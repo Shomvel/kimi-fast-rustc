@@ -324,8 +324,6 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     output.heap_allocs = std::mem::take(&mut input.heap_allocs);
     output.owned_move_params = input.owned_move_params;
     output.frozen_ref_params = input.frozen_ref_params;
-    output.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
-    output.semantic_loops = std::mem::take(&mut input.semantic_loops);
     output.container_elem_info = input.container_elem_info;
     output.intrinsics = std::mem::take(&mut input.intrinsics);
     output.data_objects = std::mem::take(&mut input.data_objects);

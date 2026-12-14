@@ -75,19 +75,23 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
 /// patterns before `result_forward`, nor alter callee `sret` layouts / inline costs before
 /// Stage 2 inlining + SROA.
 pub fn run_memcpyopt_stage(func: &mut Function, post_inline: bool) -> MemcpyOptStats {
-    run_memcpyopt_stage_with_semantic(func, post_inline, None)
+    let mut cache = crate::OptCache::new(func);
+    run_memcpyopt_stage_cached(func, post_inline, &mut cache)
 }
 
-/// Run the `memcpyopt` suite with an optional cached [`crate::semantic::SemanticAnalysis`]
-/// enabling Phase U4 `variant_copy_trim` on large local enum copies.
-pub fn run_memcpyopt_stage_with_semantic(
+/// Query the current graph, never a snapshot indexed by pre-forward ValueIds.
+pub(crate) fn run_memcpyopt_stage_cached(
     func: &mut Function,
     post_inline: bool,
-    semantic: Option<&crate::semantic::SemanticAnalysis>,
+    cache: &mut crate::OptCache,
 ) -> MemcpyOptStats {
     let mut stats = MemcpyOptStats::default();
     let flags = func.compute_flags();
 
+    // Consume the analysis before any store/slot rewrites can invalidate it.
+    if flags.has(FuncFlags::HAS_COPY_BYTES) {
+        variant_trim::run_variant_copy_trim(func, cache, &mut stats);
+    }
     run_splat_store_coalesce(func, &mut stats);
     stats.narrow_or_inplace_copies += run_store_merge(func);
 
@@ -95,7 +99,6 @@ pub fn run_memcpyopt_stage_with_semantic(
         if !kfrc_cfg_ir::PassEnv::get().is_disabled("uninit_splat") {
             stats.dead_slot_writes_removed += uninit_splat::elide_uninit_splats(func);
         }
-        variant_trim::run_variant_copy_trim(func, semantic, &mut stats);
         if return_place::forward_return_stores(func) {
             stats.narrow_or_inplace_copies += 1;
         }

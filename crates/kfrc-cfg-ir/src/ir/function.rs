@@ -1491,32 +1491,28 @@ impl Function {
         if self.blocks.is_empty() {
             return Vec::new();
         }
-        let n = self.blocks.len();
-        let mut visited = vec![false; n];
-        let mut postorder = Vec::with_capacity(n);
-        let mut stack: Vec<(BlockId, usize)> = vec![(BlockId(0), 0)];
-        visited[0] = true;
-
-        let mut succs_cache: Vec<Vec<BlockId>> = Vec::with_capacity(n);
-        for b in &self.blocks {
-            let mut s = Vec::new();
-            b.term.for_each_target(|t| s.push(t.block));
-            succs_cache.push(s);
+        if self.blocks.len() == 1 {
+            return vec![BlockId(0)];
         }
-
-        while let Some((bb, idx)) = stack.last_mut() {
-            let cur = *bb;
-            let succs = &succs_cache[cur.index()];
-            if *idx < succs.len() {
-                let next = succs[*idx];
-                *idx += 1;
-                if !visited[next.index()] {
-                    visited[next.index()] = true;
-                    stack.push((next, 0));
-                }
-            } else {
-                postorder.push(cur);
-                stack.pop();
+        // Push an exit marker below the successors. Mark blocks on entry
+        // (not on push) so cross edges preserve recursive DFS order.
+        let mut visited = vec![false; self.blocks.len()];
+        let mut postorder = Vec::with_capacity(self.blocks.len());
+        let mut stack = Vec::with_capacity(self.blocks.len());
+        stack.push((BlockId(0), false));
+        while let Some((bb, exiting)) = stack.pop() {
+            if exiting {
+                postorder.push(bb);
+            } else if !visited[bb.index()] {
+                visited[bb.index()] = true;
+                stack.push((bb, true));
+                let first = stack.len();
+                self.blocks[bb.index()].term.for_each_target(|t| {
+                    if !visited[t.block.index()] {
+                        stack.push((t.block, false));
+                    }
+                });
+                stack[first..].reverse();
             }
         }
         postorder.reverse();
@@ -1994,6 +1990,11 @@ pub struct DomTree {
 
 impl DomTree {
     pub fn build(func: &Function) -> Self {
+        Self::build_with_predecessors(func).0
+    }
+
+    /// Return the predecessor lists already built by the dominator solver.
+    pub fn build_with_predecessors(func: &Function) -> (Self, Vec<Vec<BlockId>>) {
         let n = func.blocks.len();
         let rpo = func.compute_rpo();
         let mut rpo_pos = vec![u32::MAX; n];
@@ -2051,12 +2052,13 @@ impl DomTree {
             idom[rpo[0].index()] = BlockId::NONE;
         }
 
-        Self {
+        let dom = Self {
             rpo,
             rpo_pos,
             idom,
             children,
-        }
+        };
+        (dom, preds)
     }
 
     pub fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {

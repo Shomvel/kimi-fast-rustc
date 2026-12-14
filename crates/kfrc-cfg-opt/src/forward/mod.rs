@@ -328,8 +328,7 @@ fn fused_forward_reduce_impl(
     enable_inline: bool,
 ) -> (Function, ForwardStats) {
     let mut stats = ForwardStats::default();
-    let dom = DomTree::build(&input);
-    let input_preds = input.predecessors();
+    let (dom, input_preds) = DomTree::build_with_predecessors(&input);
     let inline_cfg = PassEnv::get();
     // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
     let mut reservations = if enable_inline {
@@ -360,8 +359,6 @@ fn fused_forward_reduce_impl(
     out.heap_allocs = std::mem::take(&mut input.heap_allocs);
     out.owned_move_params = input.owned_move_params;
     out.frozen_ref_params = input.frozen_ref_params;
-    out.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
-    out.semantic_loops = std::mem::take(&mut input.semantic_loops);
     out.container_elem_info = input.container_elem_info;
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
@@ -431,32 +428,25 @@ fn fused_forward_reduce_impl(
     // Identify single-predecessor arms of wide dispatches (at least four cases)
     // so parsers / state machines (`ParserI::parse_with_comments`, `sparse::find_fwd_imp`) do not
     // explode `.text` by absorbing shared helpers into every rare arm.
-    let mut rare_blocks = vec![false; input.blocks.len()];
-    let mut caller_has_wide_switch = false;
-    {
-        let mut pred_cnt = vec![0u32; input.blocks.len()];
-        let mut switch_arm = vec![false; input.blocks.len()];
+    let mut rare_blocks = Vec::new();
+    if enable_inline {
         for &bb in &dom.rpo {
-            let term = &input.blocks[bb.index()].term;
-            term.for_each_target(|t| {
-                pred_cnt[t.block.index()] += 1;
-            });
-            if let Terminator::Switch { cases, otherwise, .. } = term
+            if let Terminator::Switch {
+                cases, otherwise, ..
+            } = &input.blocks[bb.index()].term
                 && cases.len() >= 4
             {
-                caller_has_wide_switch = true;
-                for &(_, t) in cases {
-                    switch_arm[t.block.index()] = true;
+                if rare_blocks.is_empty() {
+                    rare_blocks.resize(input.blocks.len(), false);
                 }
-                switch_arm[otherwise.block.index()] = true;
-            }
-        }
-        for bi in 0..input.blocks.len() {
-            if pred_cnt[bi] == 1 && switch_arm[bi] {
-                rare_blocks[bi] = true;
+                for &(_, t) in cases {
+                    rare_blocks[t.block.index()] = true;
+                }
+                rare_blocks[otherwise.block.index()] = true;
             }
         }
     }
+    let caller_has_wide_switch = !rare_blocks.is_empty();
     let mut inlined_per_callee: HashMap<String, u32> = HashMap::default();
     let mut hot_growth_used = 0u32;
     let mut ord_growth_used = 0u32;
@@ -466,6 +456,8 @@ fn fused_forward_reduce_impl(
     let input_live_insts = count_real_live_insts(input);
     let mut net_added_so_far: i32 = 0;
 
+    let mut reachable_preds = Vec::new();
+    let mut pred_news = Vec::new();
     for &old_bb in &dom.rpo {
         let Some(start_bb) = block_map[old_bb.index()] else {
             continue;
@@ -517,18 +509,20 @@ fn fused_forward_reduce_impl(
         // Cross-block alias-domain memory cache & single-predecessor edge refinement!
         // Forward predecessors must have emitted a live folded edge to `old_bb`; back-edges
         // (not yet visited in RPO) are conservatively kept live.
-        let reachable_preds: Vec<BlockId> = input_preds[old_bb.index()]
-            .iter()
-            .copied()
-            .filter(|&p| {
-                block_map[p.index()].is_some()
-                    && if dom.rpo_pos[p.index()] < my_rpo {
-                        live_fwd_preds[old_bb.index()].contains(&p)
-                    } else {
-                        true
-                    }
-            })
-            .collect();
+        let preds = &input_preds[old_bb.index()];
+        let in_rare_arm = caller_has_wide_switch
+            && rare_blocks[old_bb.index()]
+            && preds
+                .iter()
+                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+                .take(2)
+                .count()
+                == 1;
+        reachable_preds.clear();
+        reachable_preds.extend(preds.iter().copied().filter(|&p| {
+            block_map[p.index()].is_some()
+                && (dom.rpo_pos[p.index()] >= my_rpo || live_fwd_preds[old_bb.index()].contains(&p))
+        }));
         let mut mem_cache: HashMap<MemLocKey, CachedMemVal> = if reachable_preds.len() == 1
             && dom.rpo_pos[reachable_preds[0].index()] < my_rpo
             && let Some(p_new) = block_map[reachable_preds[0].index()]
@@ -548,10 +542,12 @@ fn fused_forward_reduce_impl(
             // Intersect `mem_cache` across all visited predecessors of a non-loop join block:
             // any location holding the exact same SSA value on every incoming path dominates `old_bb`
             // and eliminates redundant reloads after diamond `if`/`match` chains (e.g. `semver`).
-            let pred_news: Vec<usize> = reachable_preds
-                .iter()
-                .filter_map(|&p| block_map[p.index()].map(|pn| pn.index()))
-                .collect();
+            pred_news.clear();
+            pred_news.extend(
+                reachable_preds
+                    .iter()
+                    .filter_map(|p| block_map[p.index()].map(|pn| pn.index())),
+            );
             let smallest_idx = pred_news
                 .iter()
                 .copied()
@@ -723,7 +719,6 @@ fn fused_forward_reduce_impl(
                 }
                 let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
                 let in_cold = input.blocks[old_bb.index()].infrequent();
-                let in_rare_arm = rare_blocks[old_bb.index()];
                 let owned_summary;
                 let summary = if let Some(s) = callees.get_summary(&callee_sym) {
                     s

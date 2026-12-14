@@ -1513,9 +1513,12 @@ fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
     // Test OptCache epoch reuse & invalidation.
     let mut opt_cache = kfrc_cfg_opt::OptCache::new(&f);
     let _sem1 = opt_cache.semantic(&mut f, true);
-    assert_eq!(opt_cache.ir.skipped, 0);
+    assert_eq!(opt_cache.semantic_hits, 0);
     let sem2 = opt_cache.semantic(&mut f, true).clone();
-    assert_eq!(opt_cache.ir.skipped, 1, "unchanged epochs must hit OptCache");
+    assert_eq!(
+        opt_cache.semantic_hits, 1,
+        "unchanged epochs must hit OptCache"
+    );
     let q = sem2.query(&f);
 
     // Switch multi-case range [2, 5] on bb_mid.
@@ -1596,7 +1599,9 @@ fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
     f.bump_cfg_epoch();
     assert!(opt_cache.semantic_if_fresh(&f).is_none());
     let _sem3 = opt_cache.semantic(&mut f, true);
-    assert_eq!(opt_cache.ir.skipped, 1, "cfg_epoch bump must miss cache");
+    assert_eq!(opt_cache.semantic_hits, 1, "cfg_epoch bump must miss cache");
+    assert_eq!(opt_cache.semantic_solves, 2);
+    assert_eq!(opt_cache.graph_invalidations, 0);
 
     // 5. Soundness regression: comparing an `i8` Ordering value (`0..=255`, signed `[-1, 1]`)
     //    against sign-extended `Const(u64::MAX)` (`-1i8`) MUST NOT fold to `false`!

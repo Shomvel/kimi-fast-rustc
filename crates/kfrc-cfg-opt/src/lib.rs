@@ -36,13 +36,13 @@ pub use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::analysis::AnalysisCache;
 use kfrc_cfg_ir::ir::{CompileTier, FuncFlags, Function, Opcode, Terminator, ValueId};
 use crate::forward::{
-    CalleeProvider, ForwardStats, fused_forward_reduce, fused_forward_reduce_with_semantic,
+    CalleeProvider, ForwardStats, fused_forward_reduce_with_semantic,
 };
 use crate::idioms::{IdiomStats, run_endian_combine};
 use crate::lattice::solve_combined_lattice;
 use crate::legalize::LegalizeStats;
 use crate::loops::{LoopOptStats, optimize_loops_and_heap_with_semantic};
-use crate::memcpyopt::{MemcpyOptStats, run_memcpyopt_stage_with_semantic};
+use crate::memcpyopt::{MemcpyOptStats, run_memcpyopt_stage_cached};
 use crate::semantic::{DomRelationTable, SemanticAnalysis};
 use kfrc_cfg_ir::summary::FuncTier;
 
@@ -53,13 +53,16 @@ use kfrc_cfg_ir::summary::FuncTier;
 pub struct OptCache {
     pub ir: AnalysisCache,
     semantic: Option<((u64, u32, u32), SemanticAnalysis)>,
+    pub semantic_hits: u32,
+    pub semantic_solves: u32,
+    pub graph_invalidations: u32,
 }
 
 impl OptCache {
     pub fn new(func: &Function) -> Self {
         Self {
             ir: AnalysisCache::new(func),
-            semantic: None,
+            ..Self::default()
         }
     }
 
@@ -67,29 +70,74 @@ impl OptCache {
     /// (lazily building `DomRelationTable` if requested and function is non-trivial);
     /// otherwise solve `solve_combined_lattice` once and cache.
     pub fn semantic(&mut self, func: &mut Function, build_dom_rel: bool) -> &SemanticAnalysis {
+        self.semantic_with_dom(func, build_dom_rel, None)
+    }
+
+    fn semantic_with_dom(
+        &mut self,
+        func: &mut Function,
+        build_dom_rel: bool,
+        dom: Option<&kfrc_cfg_ir::ir::DomTree>,
+    ) -> &SemanticAnalysis {
         let key = (func.graph_id, func.cfg_epoch, func.def_epoch);
         let hit = self.semantic.as_ref().is_some_and(|(k, _)| *k == key);
         if hit {
-            self.ir.skipped += 1;
+            self.semantic_hits += 1;
             let need_dom = build_dom_rel
                 && self.semantic.as_ref().unwrap().1.dom_rel.is_none()
                 && !DomRelationTable::should_skip(func);
             if need_dom {
-                let dom = self.ir.dom(func);
+                let dom = dom.unwrap_or_else(|| self.ir.dom(func));
                 self.semantic.as_mut().unwrap().1.ensure_dom_rel(func, dom);
             }
             return &self.semantic.as_ref().unwrap().1;
         }
+        self.semantic_solves += 1;
+        if self
+            .semantic
+            .take()
+            .is_some_and(|(k, _)| k.0 != func.graph_id)
+        {
+            self.graph_invalidations += 1;
+        }
         let lat = solve_combined_lattice(func);
         self.ir.mark_lattice_fresh(func);
         let dom = if build_dom_rel && !DomRelationTable::should_skip(func) {
-            Some(self.ir.dom(func).clone())
+            Some(dom.unwrap_or_else(|| self.ir.dom(func)))
         } else {
             None
         };
-        let sem = SemanticAnalysis::from_lattice(func, dom.as_ref(), lat, build_dom_rel);
+        let sem = SemanticAnalysis::from_lattice(func, dom, lat, build_dom_rel);
         self.semantic = Some((key, sem));
         &self.semantic.as_ref().unwrap().1
+    }
+
+    /// Run the same guarded pass and invalidate its outputs after each forward round.
+    fn run_memcpyopt(
+        &mut self,
+        f: &mut Function,
+        inline: bool,
+        stats: &mut MemcpyOptStats,
+    ) -> bool {
+        let env = PassEnv::get();
+        if env.is_disabled("memcpyopt")
+            || !(f.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
+                || f.slots.iter().any(|s| s.size >= 16))
+        {
+            return false;
+        }
+        let mc = run_memcpyopt_stage_cached(f, inline, self);
+        if mc == MemcpyOptStats::default() {
+            return false;
+        }
+        *stats += mc;
+        f.bump_mem_epoch();
+        f.bump_def_epoch();
+        if mc.tags_threaded > 0 {
+            f.bump_cfg_epoch();
+        }
+        env.post_pass(f, "memcpyopt");
+        true
     }
 
     /// Borrow cached [`SemanticAnalysis`] only if already fresh for `func`'s current epochs.
@@ -118,8 +166,9 @@ pub struct OptStats {
     pub fsched: fsched::FschedStats,
     pub pea: reducers::PeaStats,
     pub devirt: devirt::DevirtStats,
-    /// Number of redundant pass invocations skipped by multi-dimensional `OptEpochs`.
-    pub epochs_skipped: u32,
+    pub semantic_hits: u32,
+    pub semantic_solves: u32,
+    pub graph_invalidations: u32,
 }
 
 /// Heuristic recognizing standard Rust cold panic / failure / error-formatting symbols.
@@ -651,28 +700,7 @@ pub fn optimize_function_with_cha(
     }
 
     // Phase 1c: Rust `memcpyopt` (Copy Forwarding + Dead-Slot DSE + Build-in-Place + Narrow Copies).
-    if !env.is_disabled("memcpyopt")
-        && (reduced.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
-            || reduced.slots.iter().any(|s| s.size >= 16))
-    {
-        let sem_mc = cache.semantic_if_fresh(&reduced).cloned();
-        let mc = run_memcpyopt_stage_with_semantic(&mut reduced, cfg.inline, sem_mc.as_ref());
-        let mc_progress = mc.copies_forwarded > 0
-            || mc.narrow_or_inplace_copies > 0
-            || mc.dead_slot_writes_removed > 0
-            || mc.tags_threaded > 0;
-        stats.memcpyopt += mc;
-        if mc_progress {
-            reduced.bump_mem_epoch();
-            reduced.bump_def_epoch();
-            if mc.tags_threaded > 0 {
-                reduced.bump_cfg_epoch();
-            }
-            env.post_pass(&reduced, "memcpyopt");
-        }
-        cache.ir.mark_memcpyopt_fresh(&reduced);
-    }
-
+    cache.run_memcpyopt(&mut reduced, cfg.inline, &mut stats.memcpyopt);
     // Phase 1c.5: Backend v3 M4 Two-Phase Partial Escape Analysis (PEA) & Allocation Sinking.
     // Runs right after round-0 inlining + memcpyopt and BEFORE follow-up forward/SROA rounds so
     // scalarized or stack-promoted `Box<T>` allocations collapse into pure SSA registers!
@@ -752,35 +780,7 @@ pub fn optimize_function_with_cha(
                     env.post_pass(&reduced2, "pea");
                 }
             }
-            if !env.is_disabled("memcpyopt")
-                && (reduced2.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
-                    || reduced2.slots.iter().any(|s| s.size >= 16))
-            {
-                if cache.ir.is_memcpyopt_fresh(&reduced2) {
-                    cache.ir.skipped += 1;
-                } else {
-                    let sem_mc2 = cache.semantic_if_fresh(&reduced2).cloned();
-                    let mc2 = run_memcpyopt_stage_with_semantic(
-                        &mut reduced2,
-                        cfg.inline,
-                        sem_mc2.as_ref(),
-                    );
-                    mc_changed = mc2.copies_forwarded > 0
-                        || mc2.narrow_or_inplace_copies > 0
-                        || mc2.dead_slot_writes_removed > 0
-                        || mc2.tags_threaded > 0;
-                    stats.memcpyopt += mc2;
-                    if mc_changed {
-                        reduced2.bump_mem_epoch();
-                        reduced2.bump_def_epoch();
-                        if mc2.tags_threaded > 0 {
-                            reduced2.bump_cfg_epoch();
-                        }
-                        env.post_pass(&reduced2, "memcpyopt");
-                    }
-                    cache.ir.mark_memcpyopt_fresh(&reduced2);
-                }
-            }
+            mc_changed |= cache.run_memcpyopt(&mut reduced2, cfg.inline, &mut stats.memcpyopt);
             prev_inlined = allow_inline && f2.calls_inlined > 0;
             prev_progress = prev_inlined
                 || f2.calls_devirtualized > 0
@@ -819,26 +819,7 @@ pub fn optimize_function_with_cha(
                 );
             }
             env.post_pass(&cleaned, "forward");
-            if !env.is_disabled("memcpyopt")
-                && (cleaned.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
-                    || cleaned.slots.iter().any(|s| s.size >= 16))
-            {
-                let sem_mc = cache.semantic_if_fresh(&cleaned).cloned();
-                let mc = run_memcpyopt_stage_with_semantic(&mut cleaned, cfg.inline, sem_mc.as_ref());
-                let mc_changed = mc.copies_forwarded > 0
-                    || mc.narrow_or_inplace_copies > 0
-                    || mc.dead_slot_writes_removed > 0
-                    || mc.tags_threaded > 0;
-                stats.memcpyopt += mc;
-                if mc_changed {
-                    cleaned.bump_mem_epoch();
-                    cleaned.bump_def_epoch();
-                    if mc.tags_threaded > 0 {
-                        cleaned.bump_cfg_epoch();
-                    }
-                    env.post_pass(&cleaned, "memcpyopt");
-                }
-            }
+            cache.run_memcpyopt(&mut cleaned, cfg.inline, &mut stats.memcpyopt);
             stats.forward += fc;
             reduced = cleaned;
         }
@@ -857,14 +838,17 @@ pub fn optimize_function_with_cha(
         );
         if stats.loops.loops_unrolled > prev_u {
             reduced.analyze_cfg_and_escapes();
+            reduced.bump_cfg_epoch();
+            reduced.bump_def_epoch();
             env.post_pass(&reduced, "pre_opt_unroll");
             if !env.is_disabled("forward") {
                 let lat_u = if env.is_disabled("lattice") {
                     None
                 } else {
-                    Some(solve_combined_lattice(&mut reduced))
+                    Some(cache.semantic(&mut reduced, false))
                 };
-                let (cleaned_u, fu) = fused_forward_reduce(reduced, lat_u.as_ref(), callees, false);
+                let (cleaned_u, fu) =
+                    fused_forward_reduce_with_semantic(reduced, lat_u, callees, false);
                 stats.forward += fu;
                 reduced = cleaned_u;
                 reduced.analyze_cfg_and_escapes();
@@ -908,18 +892,8 @@ pub fn optimize_function_with_cha(
         && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS | FuncFlags::HAS_BOUNDS_CHECK)
     {
         let lstats = optimize_loops_and_heap_with_semantic(&mut reduced, callees, Some(&mut cache));
-        let loops_mutated = lstats.perceus_reuses > 0
-            || lstats.heap_elided_to_stack > 0
-            || lstats.bounds_checks_eliminated > 0
-            || lstats.loops_rotated > 0
-            || lstats.scalars_promoted > 0
-            || lstats.loops_runrolled > 0
-            || lstats.loops_unrolled > 0
-            || lstats.loops_idiom_lowered > 0
-            || lstats.loops_vectorized > 0
-            || lstats.licm_hoisted > 0;
         stats.loops = lstats;
-        if loops_mutated {
+        if stats.loops.changed() {
             pass_state.record(&mut reduced, "loops", PreservedAnalyses::NONE);
         }
     }
@@ -940,17 +914,16 @@ pub fn optimize_function_with_cha(
         // Stage 4 ordering invariant: `dse` (`dead_slot_dse` + `straight_line_overwrite_dse`)
         // ALWAYS runs BEFORE `store_coalesce` (`endian_combine` / `store_merge`).
         if !env.is_disabled("dse") && !env.is_disabled("straight_line_dse") {
-            if cache.ir.is_dse_fresh(&reduced) {
-                cache.ir.skipped += 1;
-            } else {
-                let dse_slots = memcpyopt::run_dead_slot_dse(&mut reduced);
-                let dse_sl = memcpyopt::run_straight_line_overwrite_dse(&mut reduced);
-                let dse = dse_slots + dse_sl;
-                if dse > 0 {
-                    stats.memcpyopt.dead_slot_writes_removed += dse;
-                    pass_state.record(&mut reduced, "straight_line_dse", PreservedAnalyses::CFG_ONLY);
-                }
-                cache.ir.mark_dse_fresh(&reduced);
+            let dse_slots = memcpyopt::run_dead_slot_dse(&mut reduced);
+            let dse_sl = memcpyopt::run_straight_line_overwrite_dse(&mut reduced);
+            let dse = dse_slots + dse_sl;
+            if dse > 0 {
+                stats.memcpyopt.dead_slot_writes_removed += dse;
+                pass_state.record(
+                    &mut reduced,
+                    "straight_line_dse",
+                    PreservedAnalyses::CFG_ONLY,
+                );
             }
         }
         if !env.is_disabled("memcpyopt") && !env.is_disabled("endian_combine") {
@@ -962,15 +935,10 @@ pub fn optimize_function_with_cha(
             }
         }
         if !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
-            if cache.ir.is_store_coalesce_fresh(&reduced) {
-                cache.ir.skipped += 1;
-            } else {
-                let merged = crate::memcpyopt::run_store_merge(&mut reduced);
-                if merged > 0 {
-                    stats.memcpyopt.narrow_or_inplace_copies += merged;
-                    pass_state.record(&mut reduced, "store_merge", PreservedAnalyses::CFG_ONLY);
-                }
-                cache.ir.mark_store_coalesce_fresh(&reduced);
+            let merged = crate::memcpyopt::run_store_merge(&mut reduced);
+            if merged > 0 {
+                stats.memcpyopt.narrow_or_inplace_copies += merged;
+                pass_state.record(&mut reduced, "store_merge", PreservedAnalyses::CFG_ONLY);
             }
         }
         if !env.is_disabled("slp") {
@@ -988,16 +956,7 @@ pub fn optimize_function_with_cha(
 
     // Cleanup sweep if Phase 2 unlocked new folding/forwarding/DCE opportunities.
     if !env.is_disabled("forward")
-        && (stats.loops.perceus_reuses > 0
-            || stats.loops.heap_elided_to_stack > 0
-            || stats.loops.bounds_checks_eliminated > 0
-            || stats.loops.loops_rotated > 0
-            || stats.loops.scalars_promoted > 0
-            || stats.loops.loops_runrolled > 0
-            || stats.loops.loops_unrolled > 0
-            || stats.loops.loops_idiom_lowered > 0
-            || stats.loops.loops_vectorized > 0
-            || stats.loops.licm_hoisted > 0
+        && (stats.loops.changed()
             || stats.idioms.endian_loads_combined > 0
             || stats.idioms.endian_stores_combined > 0
             || stats.idioms.demanded_bits_simplified > 0
@@ -1014,9 +973,9 @@ pub fn optimize_function_with_cha(
         let lat2 = if env.is_disabled("lattice") {
             None
         } else {
-            Some(solve_combined_lattice(&mut reduced))
+            Some(cache.semantic(&mut reduced, false))
         };
-        let (cleaned, f2) = fused_forward_reduce(reduced, lat2.as_ref(), callees, false);
+        let (cleaned, f2) = fused_forward_reduce_with_semantic(reduced, lat2, callees, false);
         if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&cleaned) {
             panic!("verify post-loops-cleanup `{}` failed: {e}", cleaned.symbol);
         }
@@ -1025,17 +984,12 @@ pub fn optimize_function_with_cha(
         stats.forward += f2;
         reduced = cleaned;
         if cfg.run_loops && !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
-            if cache.ir.is_store_coalesce_fresh(&reduced) {
-                cache.ir.skipped += 1;
-            } else {
-                let merged2 = crate::memcpyopt::run_store_merge(&mut reduced);
-                if merged2 > 0 {
-                    stats.memcpyopt.narrow_or_inplace_copies += merged2;
-                    reduced.bump_mem_epoch();
-                    reduced.bump_def_epoch();
-                    env.post_pass(&reduced, "store_merge_post");
-                }
-                cache.ir.mark_store_coalesce_fresh(&reduced);
+            let merged2 = crate::memcpyopt::run_store_merge(&mut reduced);
+            if merged2 > 0 {
+                stats.memcpyopt.narrow_or_inplace_copies += merged2;
+                reduced.bump_mem_epoch();
+                reduced.bump_def_epoch();
+                env.post_pass(&reduced, "store_merge_post");
             }
         }
     }
@@ -1071,7 +1025,9 @@ pub fn optimize_function_with_cha(
         }
     }
 
-    stats.epochs_skipped = cache.ir.skipped;
+    stats.semantic_hits = cache.semantic_hits;
+    stats.semantic_solves = cache.semantic_solves;
+    stats.graph_invalidations = cache.graph_invalidations;
     stats.flags = reduced.compute_flags();
     (reduced, stats)
 }
