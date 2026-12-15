@@ -1062,7 +1062,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         && super::select_guard::niche::fold(func);
     let cached = optimize && !PassEnv::get().is_disabled("cached_field")
         && super::cached_field::fold(func);
-    if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached) {
+    let pair = optimize && !PassEnv::get().is_disabled("pair_guard")
+        && super::pair_guard::fold(func);
+    if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair) {
         lir_cleanup(func);
         term_folded = true;
     }
