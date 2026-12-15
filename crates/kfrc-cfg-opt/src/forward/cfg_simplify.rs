@@ -2044,18 +2044,20 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
     if PassEnv::get().is_disabled("phi_three_way_cmp")
         || !func.blocks.iter().skip(1).any(|b| {
             !b.params.is_empty()
+                && !b.is_feature_guard
                 && matches!(b.term, Terminator::Branch { .. } | Terminator::Switch { .. })
+        })
+        // Every successful unwrap_three_way_cmp bottoms out at a Cmp, even
+        // through casts, masks or enum wrappers. Check the flat table before
+        // building dominators and scanning all uses for the common no-Cmp case.
+        || !func.insts().iter().any(|r| {
+            r.op == Opcode::BinOp && r.aux == encode_binop(BinaryOp::Cmp) && !r.is_dead()
         })
     {
         return;
     }
     for _iter in 0..8 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
-        let n_blocks = func.blocks.len();
-        let mut in_rpo = vec![false; n_blocks];
-        for &bb in &dom.rpo {
-            in_rpo[bb.index()] = true;
-        }
         let n_insts = func.num_insts();
         let mut def_block: Vec<Option<BlockId>> = vec![None; n_insts];
         for &p in &func.param_values {
@@ -2236,7 +2238,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
             let mut incoming: Vec<(BlockId, EdgeSlot, Vec<ValueId>)> = Vec::new();
             let mut unique_preds: Vec<BlockId> = Vec::new();
             for &p in &preds[join.index()] {
-                if !in_rpo[p.index()] {
+                if dom.rpo_pos[p.index()] == u32::MAX {
                     continue;
                 }
                 if p == join {

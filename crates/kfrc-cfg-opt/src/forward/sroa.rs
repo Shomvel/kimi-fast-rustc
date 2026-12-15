@@ -401,65 +401,23 @@ fn private_word_snapshots(
     }).collect()
 }
 
-/// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
-/// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
-///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
-/// 2. Splits constant-size `CopyBytes(dst, src, N)` (`1 <= N <= 64`) touching at least one local
-///    slot into exact per-field `Load`s followed by `Store`s (filling any padding gaps with
-///    aligned `{8,4,2,1}` integer chunks so every byte is preserved), eliminating the `CopyBytes`
-///    blocker so `promote_local_slots_once` can promote the entire temporary copy chain into SSA!
-pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStats) -> bool {
-    let n_slots = func.slots.len();
-    if n_slots == 0 {
-        return false;
-    }
-    let mut changed_any = false;
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W8,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
-    let u16_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W16,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
-    );
-    let u32_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W32,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-    );
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W64,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-    );
+struct SplitAccess {
+    exact_slot_off: Vec<Option<(usize, u32)>>,
+    slot_acc: Vec<Vec<(u32, u32, TyId)>>,
+    slot_non_promotable: Vec<bool>,
+    slot_has_unsplittable_copy: Vec<bool>,
+    slot_has_non_pow2_access: Vec<bool>,
+    copy_blocks: Vec<BlockId>,
+    gate_subword: bool,
+}
 
-    // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
-    // field layouts hop-by-hop before any unguided fallback runs.
-    // Splitting changes instructions, never the CFG or slot declarations.
-    let rpo = func.compute_rpo();
-    let slot_is_pure_simd_agg: Vec<bool> = func
-        .slots
-        .iter()
-        .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
-        .collect();
-    let mut new_insts = Vec::new();
-    let mut guided_left = 3;
-    loop {
-        let guided_only = guided_left != 0;
-        let mut has_copy_candidate = false;
+impl SplitAccess {
+    fn collect(func: &Function, rpo: &[BlockId], slot_is_pure_simd_agg: &[bool]) -> Self {
+        let n_slots = func.slots.len();
+        let mut copy_blocks = Vec::new();
         let n_insts = func.num_insts();
         let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; n_insts];
-        for &bb in &rpo {
+        for &bb in rpo {
             for &v in &func.blocks[bb.index()].insts {
                 let rec = func.inst(v);
                 if rec.is_dead() {
@@ -540,7 +498,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
         let gate_subword = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_gate");
         let mut slot_has_unsplittable_copy = vec![false; n_slots];
         let mut slot_has_non_pow2_access = vec![false; n_slots];
-        for &bb in &rpo {
+        for &bb in rpo {
             let blk = &func.blocks[bb.index()];
             if let Terminator::Return(Some(rv)) = blk.term
                 && let Some((si, _)) = exact_slot_off[rv.index()]
@@ -570,7 +528,9 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     Opcode::MakeAggregate if rec.b == 1 => {}
                     Opcode::Field if rec.aux == 0 => {}
                     Opcode::CopyBytes => {
-                        has_copy_candidate |= rec.b >= 3 && !blk.is_cold;
+                        if rec.b >= 3 && !blk.is_cold && copy_blocks.last() != Some(&bb) {
+                            copy_blocks.push(bb);
+                        }
                         if gate_subword {
                             let sl = func.extra_slice(rec.a, rec.b);
                             if sl.len() >= 3 {
@@ -641,7 +601,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                         }
                     }
                     _ => {
-                        func.for_each_operand(v, |op| {
+                        func.for_each_rec_operand(rec, |op| {
                             if op.is_valid()
                                 && op.index() < exact_slot_off.len()
                                 && let Some((si, _)) = exact_slot_off[op.index()]
@@ -654,8 +614,78 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             }
         }
 
+        Self {
+            exact_slot_off, slot_acc, slot_non_promotable, slot_has_unsplittable_copy,
+            slot_has_non_pow2_access, copy_blocks, gate_subword,
+        }
+    }
+}
+
+/// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
+/// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
+///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
+/// 2. Splits constant-size `CopyBytes(dst, src, N)` (`1 <= N <= 64`) touching at least one local
+///    slot into exact per-field `Load`s followed by `Store`s (filling any padding gaps with
+///    aligned `{8,4,2,1}` integer chunks so every byte is preserved), eliminating the `CopyBytes`
+///    blocker so `promote_local_slots_once` can promote the entire temporary copy chain into SSA!
+pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStats) -> bool {
+    let n_slots = func.slots.len();
+    if n_slots == 0 {
+        return false;
+    }
+    let mut changed_any = false;
+    let u8_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W8,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+    );
+    let u16_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W16,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
+    );
+    let u32_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W32,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
+    );
+    let u64_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W64,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+    );
+
+    // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
+    // field layouts hop-by-hop before any unguided fallback runs.
+    // Splitting changes instructions, never the CFG or slot declarations.
+    let rpo = func.compute_rpo();
+    let slot_is_pure_simd_agg: Vec<bool> = func
+        .slots
+        .iter()
+        .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
+        .collect();
+    let mut new_insts = Vec::new();
+    let mut guided_left = 3;
+    let mut unchanged = None;
+    loop {
+        let guided_only = guided_left != 0;
+        let fallback = unchanged.is_some();
+        let analysis = unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, &rpo, &slot_is_pure_simd_agg));
+        let SplitAccess {
+            exact_slot_off, slot_acc, slot_non_promotable, slot_has_unsplittable_copy,
+            slot_has_non_pow2_access, copy_blocks, gate_subword,
+        } = &analysis;
+        let gate_subword = *gate_subword;
         let snapshots = if !guided_only && !PassEnv::get().is_disabled("sroa_word_snapshot") {
-            private_word_snapshots(func, &rpo, &exact_slot_off, &slot_non_promotable)
+            private_word_snapshots(func, &rpo, exact_slot_off, slot_non_promotable)
         } else {
             HashMap::default()
         };
@@ -820,7 +850,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             };
 
         let mut iter_changed = false;
-        for &bb in &rpo {
+        for &bb in if fallback { copy_blocks } else { &rpo } {
             let len = func.blocks[bb.index()].insts.len();
             new_insts.clear();
             new_insts.reserve(len);
@@ -1414,10 +1444,17 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
 
         changed_any |= iter_changed;
         // At a fixed point only the unguided CopyBytes fallback can differ.
-        if !guided_only || (!iter_changed && !has_copy_candidate) {
+        if !guided_only || (!iter_changed && copy_blocks.is_empty()) {
             break;
         }
-        guided_left = if iter_changed { guided_left - 1 } else { 0 };
+        if iter_changed {
+            guided_left -= 1;
+        } else {
+            // No instruction changed, so all slot facts still hold. Only
+            // blocks with a potential fallback copy need a final visit.
+            unchanged = Some(analysis);
+            guided_left = 0;
+        }
     }
     changed_any
 }

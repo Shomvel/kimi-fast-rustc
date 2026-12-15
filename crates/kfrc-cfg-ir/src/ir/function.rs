@@ -1262,8 +1262,13 @@ impl Function {
     }
 
     /// Iterate all operand `ValueId`s referenced by instruction `v`.
-    pub fn for_each_operand(&self, v: ValueId, mut f: impl FnMut(ValueId)) {
-        let rec = self.inst(v);
+    pub fn for_each_operand(&self, v: ValueId, f: impl FnMut(ValueId)) {
+        self.for_each_rec_operand(self.inst(v), f);
+    }
+
+    /// Visit the operands of a record already fetched from this function.
+    #[inline]
+    pub fn for_each_rec_operand(&self, rec: InstRec, mut f: impl FnMut(ValueId)) {
         match rec.op {
             Opcode::Param
             | Opcode::BlockParam
