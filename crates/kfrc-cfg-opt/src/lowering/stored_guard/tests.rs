@@ -15,6 +15,10 @@ enum Case {
     PinnedLane,
     SharedArm,
     FeatureGuard,
+    Reload,
+    WriteBeforeReload,
+    WriteAfterTest,
+    WrongPolarity,
 }
 
 // Simulate two constructors feeding the same reload block. The error producer
@@ -224,6 +228,10 @@ fn thread_only_the_edge_that_supplies_the_known_tag() {
             Case::Overwrite,
             Case::SharedArm,
             Case::FeatureGuard,
+            Case::Reload,
+            Case::WriteBeforeReload,
+            Case::WriteAfterTest,
+            Case::WrongPolarity,
         ] {
             check_arguments(case, op);
         }
@@ -281,7 +289,63 @@ fn check_arguments(case: Case, op: BinaryOp) {
         zero,
     ]);
     let mut slow = edge(join);
-    slow.args = f.push_edge_args(&[data, data]);
+    let reload = matches!(
+        case,
+        Case::Reload | Case::WriteBeforeReload | Case::WriteAfterTest | Case::WrongPolarity
+    );
+    let (route, actual) = if reload {
+        let ty = f.types.intern(
+            TypeShape::PlaceAddress { pointee: word },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let local = AliasDomain::local(0);
+        let slot = f.add_slot(StackSlotDecl {
+            ty: word,
+            size: 8,
+            align: 8,
+            alias: local,
+            is_indirect_ret: false,
+        });
+        let addr = f.append_inst(
+            entry,
+            InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
+            ty,
+            ValueFact::NonNull,
+        );
+        let write = |f: &mut Function, bb, v: ValueId| {
+            f.append_inst(
+                bb,
+                InstRec::new(Opcode::Store, local, 0, addr.0, v.0),
+                word,
+                ValueFact::Unknown,
+            )
+        };
+        write(&mut f, entry, data);
+        let read = InstRec::new(Opcode::Load, local, 0, addr.0, 0);
+        let before = f.append_inst(entry, read, size, ValueFact::Unknown);
+        let branch = if case == Case::WrongPolarity {
+            BinaryOp::Eq
+        } else {
+            BinaryOp::Ne
+        };
+        let tested = f.append_inst(
+            entry,
+            InstRec::binop(branch, false, before.0, literal.0),
+            bit,
+            ValueFact::Unknown,
+        );
+        if case == Case::WriteBeforeReload {
+            write(&mut f, fail, tag_in);
+        }
+        if case == Case::WriteAfterTest {
+            write(&mut f, entry, tag_in);
+        }
+        let after = f.append_inst(fail, read, word, ValueFact::Unknown);
+        (tested, after)
+    } else {
+        (route, data)
+    };
+    slow.args = f.push_edge_args(&[actual, data]);
     f.set_term(
         entry,
         Terminator::Branch {
@@ -341,7 +405,7 @@ fn check_arguments(case: Case, op: BinaryOp) {
     f.set_term(err, Terminator::Return(Some(sum)));
     verify_function(&f).unwrap();
     let original = f.clone();
-    let allowed = matches!(case, Case::Plain | Case::ForwardArgument);
+    let allowed = reload || matches!(case, Case::Plain | Case::ForwardArgument);
     assert_eq!(thread(&mut f), allowed, "{case:?}");
     verify_function(&f).unwrap();
     if allowed {
@@ -353,6 +417,10 @@ fn check_arguments(case: Case, op: BinaryOp) {
         else {
             panic!()
         };
+        assert_eq!(
+            matches!(f.blocks[join.index()].term, Terminator::Goto(t) if t.block==err),
+            case == Case::Reload
+        );
         assert_eq!(then_target, edge(fail));
         assert_eq!(else_target.block, ok);
         if case == Case::ForwardArgument {

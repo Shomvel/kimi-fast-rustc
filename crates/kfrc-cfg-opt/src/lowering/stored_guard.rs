@@ -203,6 +203,7 @@ pub(super) fn thread(f: &mut Function) -> bool {
     let preds = f.predecessors();
     f.recompute_uses_in(&rpo);
     let mut edits = Vec::new();
+    let mut rechecks = Vec::new();
     for (bb, g) in sites {
         if !uses_confined(f, bb, &g, &preds) {
             continue;
@@ -262,6 +263,11 @@ pub(super) fn thread(f: &mut Function) -> bool {
             };
             if proven {
                 edits.push((p, target, g.equal));
+                if matches!(g.tag, Source::Argument(_))
+                    && matches!(b.term, Terminator::Branch { .. })
+                {
+                    rechecks.push((p, bb));
+                }
             }
         }
     }
@@ -280,10 +286,21 @@ pub(super) fn thread(f: &mut Function) -> bool {
     }
     if changed {
         f.bump_cfg_epoch();
+        if !rechecks.is_empty() {
+            let preds = f.predecessors();
+            for (p, join) in rechecks {
+                if let Some((cond, other)) = recheck::redundant(f, &preds, p, join) {
+                    f.set_term(join, Terminator::Goto(other));
+                    f.mark_dead(cond);
+                }
+            }
+        }
         f.recompute_uses();
     }
     changed
 }
+
+mod recheck;
 
 #[cfg(test)]
 mod tests;
