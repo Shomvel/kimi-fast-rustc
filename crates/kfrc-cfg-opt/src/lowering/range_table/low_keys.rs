@@ -117,6 +117,120 @@ fn threshold(f: &Function, plan: &Search, n: u64) -> Option<u64> {
     Some(min)
 }
 
+// If a switch dispatches all low keys to this search, a single branch
+// can bypass both the switch and the loop. Only the index escapes; keep
+// the final row validation and every non-default switch edge intact.
+fn bypass(
+    f: &mut Function,
+    head: BlockId,
+    plan: &Search,
+    pred: BlockId,
+    min: u64,
+    zero: ValueId,
+) -> bool {
+    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32};
+
+    let dispatch = &f.blocks[pred.index()];
+    let Terminator::Switch {
+        discriminant,
+        cases,
+        otherwise,
+    } = &dispatch.term
+    else {
+        return false;
+    };
+    if *discriminant != plan.key
+        || otherwise.block != head
+        || cases.is_empty()
+        || cases.iter().any(|&(k, _)| k < min)
+        || dispatch.infrequent()
+        || dispatch.is_feature_guard
+    {
+        return false;
+    }
+    let body = &f.blocks[head.index()];
+    let Terminator::Branch {
+        then_target,
+        else_target,
+        cond,
+    } = body.term
+    else {
+        return false;
+    };
+    let exit = else_target.block;
+    if exit == BlockId(0)
+        || exit == pred
+        || !else_target.args.is_empty()
+        || !f.blocks[exit.index()].params.is_empty()
+        || body.required_features != dispatch.required_features
+        || body.is_feature_guard
+        || f.blocks.iter().enumerate().any(|(i, block)| {
+            let mut other = false;
+            if i != head.index() {
+                block.term.for_each_target(|t| other |= t.block == exit);
+            }
+            other
+        })
+    {
+        return false;
+    }
+    let features = dispatch.required_features;
+    let [_, _, _, _, cmp, selected, next, _] = plan.local;
+    let limit = f.add_const(ConstData::Scalar(min.into()));
+    let limit = f.append_inst(
+        pred,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, limit.0, 0, 0),
+        f.ty(plan.key),
+        ValueFact::Const(min),
+    );
+    let small = f.append_inst(
+        pred,
+        InstRec::binop(BinaryOp::Lt, false, plan.key.0, limit.0),
+        f.ty(cmp),
+        ValueFact::Unknown,
+    );
+    let result = f.add_block_param(exit, f.ty(selected));
+    f.remap_all_operands(|v| if v == selected { result } else { v });
+    // The only in-loop use of selected was the backedge; it still needs
+    // the current iteration's value rather than the exit parameter.
+    let back = f.push_edge_args(&[next, selected]);
+    let normal = f.push_edge_args(&[selected]);
+    let fast = f.push_edge_args(&[zero]);
+    f.set_term(
+        head,
+        Terminator::Branch {
+            cond,
+            then_target: JumpTarget {
+                args: back,
+                ..then_target
+            },
+            else_target: JumpTarget {
+                block: exit,
+                args: normal,
+            },
+        },
+    );
+    let slow = f.new_block();
+    let old = std::mem::replace(
+        &mut f.blocks[pred.index()].term,
+        Terminator::Branch {
+            cond: small,
+            then_target: JumpTarget {
+                block: exit,
+                args: fast,
+            },
+            else_target: JumpTarget {
+                block: slow,
+                args: RangeU32::EMPTY,
+            },
+        },
+    );
+    f.blocks[slow.index()].required_features = features;
+    f.set_term(slow, old);
+    f.bump_def_epoch();
+    true
+}
+
 fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Option<()> {
     if !isolated(f, bb, plan) {
         return None;
@@ -150,6 +264,12 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
     }
     let min = threshold(f, plan, count)?;
     entries.dedup_by_key(|(p, _)| *p);
+    if let &[(pred, _)] = entries.as_slice()
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("low_key_bypass")
+        && bypass(f, bb, plan, pred, min, z)
+    {
+        return Some(());
+    }
     let bit = f.ty(plan.local[4]);
     let key_ty = f.ty(plan.key);
     let size_ty = f.ty(n);
@@ -209,8 +329,14 @@ pub(in crate::lowering) fn run(f: &mut Function) {
             continue;
         }
         f.recompute_uses_in(rpo);
+        let epoch = f.cfg_epoch;
         if shorten(f, bb, &plan, rpo).is_some() {
-            f.recompute_uses_in(rpo);
+            if epoch != f.cfg_epoch {
+                f.analyze_cfg_and_uses();
+                order = None;
+            } else {
+                f.recompute_uses_in(rpo);
+            }
         }
     }
 }

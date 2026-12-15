@@ -149,3 +149,43 @@ fn dynamic_storage_and_other_observed_results_are_not_shortened() {
         assert_eq!(f.num_insts(), n, "mutation {mutation}");
     }
 }
+
+#[test]
+fn bypass_skips_only_proven_default_lookups() {
+    for reverse in [false, true] {
+        for special in [1, 47, 48, 713, u64::MAX] {
+            let mut f = fixture(reverse, 0);
+            let other = f.new_block();
+            let key = f.param_values[0];
+            f.set_term(other, Terminator::Return(Some(key)));
+            let Terminator::Switch { cases, .. } = &mut f.blocks[0].term else {
+                unreachable!()
+            };
+            cases[0] = (
+                special,
+                JumpTarget {
+                    block: other,
+                    args: RangeU32::EMPTY,
+                },
+            );
+            f.analyze_cfg_and_uses();
+            let old = f.clone();
+            run(&mut f);
+            verify_function(&f).unwrap();
+            for k in (0..=1100).chain([u64::MAX]) {
+                let eval =
+                    |g| eval_function(g, &[EvalValue::Scalar(k)], &Default::default()).unwrap();
+                let (before, after) = (eval(&old), eval(&f));
+                assert_eq!(after.value, before.value, "key={k} special={special}");
+                let loads = if k == special || (k < 48 && special >= 48) {
+                    0
+                } else if k < 48 {
+                    1
+                } else {
+                    before.stats.loads_executed
+                };
+                assert_eq!(after.stats.loads_executed, loads);
+            }
+        }
+    }
+}
