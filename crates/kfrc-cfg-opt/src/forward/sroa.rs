@@ -418,8 +418,38 @@ impl SplitAccess {
         let mut copy_blocks = Vec::new();
         let n_insts = func.num_insts();
         let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; n_insts];
+        // Collect observed `(off, sz, ty)` scalar/pair/vector accesses per slot AND track which slots
+        // are escaped / `is_indirect_ret` / oversized so we NEVER wastefully split
+        // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
+        // Stage 2b #5: Allow pure-SIMD aggregate slots up to 256B (e.g. `SlimAVX2<3>` 192B/96B)!
+        let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
+        let mut slot_non_promotable: Vec<bool> = func
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(si, s)| {
+                s.is_indirect_ret
+                    || func.is_slot_retired(SlotId(si as u32))
+                    || s.size == 0
+                    || (s.size > 64 && !slot_is_pure_simd_agg[si])
+            })
+            .collect();
+        let gate_subword = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_gate");
+        let mut slot_has_unsplittable_copy = vec![false; n_slots];
+        let mut slot_has_non_pow2_access = vec![false; n_slots];
+        let mark_escapes = |rec, offsets: &[Option<(usize, u32)>], escaped: &mut [bool]| {
+            func.for_each_rec_operand(rec, |op| {
+                if let Some(&Some((si, _))) = offsets.get(op.index()) {
+                    escaped[si] = true;
+                }
+            });
+        };
+        // A reachable SSA operand is defined earlier in RPO. Resolve the
+        // address at its definition and record consumers in the same walk;
+        // edge arguments can refer to the last instruction in the block.
         for &bb in rpo {
-            for &v in &func.blocks[bb.index()].insts {
+            let blk = &func.blocks[bb.index()];
+            for &v in &blk.insts {
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     continue;
@@ -473,61 +503,12 @@ impl SplitAccess {
                             && let Some(off) = base_off.checked_add(delta32)
                         {
                             exact_slot_off[v.index()] = Some((si, off));
+                        } else {
+                            // A dynamic or overflowing index is an opaque use of its base.
+                            mark_escapes(rec, &exact_slot_off, &mut slot_non_promotable);
                         }
                     }
-                    _ => {}
-                }
-            }
-        }
-
-        // Collect observed `(off, sz, ty)` scalar/pair/vector accesses per slot AND track which slots
-        // are escaped / `is_indirect_ret` / oversized so we NEVER wastefully split
-        // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
-        // Stage 2b #5: Allow pure-SIMD aggregate slots up to 256B (e.g. `SlimAVX2<3>` 192B/96B)!
-        let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
-        let mut slot_non_promotable: Vec<bool> = func
-            .slots
-            .iter()
-            .enumerate()
-            .map(|(si, s)| {
-                s.is_indirect_ret
-                    || func.is_slot_retired(SlotId(si as u32))
-                    || s.size == 0
-                    || (s.size > 64 && !slot_is_pure_simd_agg[si])
-            })
-            .collect();
-        let gate_subword = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_gate");
-        let mut slot_has_unsplittable_copy = vec![false; n_slots];
-        let mut slot_has_non_pow2_access = vec![false; n_slots];
-        for &bb in rpo {
-            let blk = &func.blocks[bb.index()];
-            if let Terminator::Return(Some(rv)) = blk.term
-                && let Some((si, _)) = exact_slot_off[rv.index()]
-            {
-                slot_non_promotable[si] = true;
-            }
-            blk.term.for_each_target(|t| {
-                for &arg in func.edge_arg_slice(t.args) {
-                    if let Some((si, _)) = exact_slot_off[arg.index()] {
-                        slot_non_promotable[si] = true;
-                    }
-                }
-            });
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                match rec.op {
-                    Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
-                    Opcode::IndexAddr if exact_slot_off[v.index()].is_some() => {}
-                    Opcode::Cast
-                        if matches!(
-                            decode_cast(rec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ) => {}
-                    Opcode::MakeAggregate if rec.b == 1 => {}
-                    Opcode::Field if rec.aux == 0 => {}
+                    Opcode::Escape => {}
                     Opcode::CopyBytes => {
                         if rec.b >= 3 && !blk.is_cold && copy_blocks.last() != Some(&bb) {
                             copy_blocks.push(bb);
@@ -564,55 +545,45 @@ impl SplitAccess {
                             }
                         }
                     }
-                    Opcode::Load => {
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
-                            if let Some(off) = base_off.checked_add(rec.aux) {
-                                let ty = func.ty(v);
-                                let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                                if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
-                                    if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
-                                        slot_acc[si].push((off, sz, ty));
-                                    }
-                                } else {
-                                    slot_has_non_pow2_access[si] = true;
-                                }
-                            } else {
-                                slot_has_non_pow2_access[si] = true;
-                            }
-                        }
-                    }
-                    Opcode::Store => {
-                        if let Some((si, _)) = exact_slot_off[rec.b as usize] {
-                            slot_non_promotable[si] = true;
-                        }
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
-                            if let Some(off) = base_off.checked_add(rec.aux) {
-                                let ty = func.ty(ValueId(rec.b));
-                                let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                                if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
-                                    if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
-                                        slot_acc[si].push((off, sz, ty));
-                                    }
-                                } else {
-                                    slot_has_non_pow2_access[si] = true;
-                                }
-                            } else {
-                                slot_has_non_pow2_access[si] = true;
-                            }
-                        }
-                    }
-                    _ => {
-                        func.for_each_rec_operand(rec, |op| {
-                            if op.is_valid()
-                                && op.index() < exact_slot_off.len()
-                                && let Some((si, _)) = exact_slot_off[op.index()]
-                            {
+                    Opcode::Load | Opcode::Store => {
+                        let value = if rec.op == Opcode::Store {
+                            if let Some((si, _)) = exact_slot_off[rec.b as usize] {
                                 slot_non_promotable[si] = true;
                             }
-                        });
+                            ValueId(rec.b)
+                        } else {
+                            v
+                        };
+                        let Some((si, base_off)) = exact_slot_off[rec.a as usize] else {
+                            continue;
+                        };
+                        let ty = func.ty(value);
+                        let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
+                        if let Some(off) = base_off.checked_add(rec.aux)
+                            && matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+                        {
+                            if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
+                                slot_acc[si].push((off, sz, ty));
+                            }
+                        } else {
+                            slot_has_non_pow2_access[si] = true;
+                        }
                     }
+                    _ => mark_escapes(rec, &exact_slot_off, &mut slot_non_promotable),
                 }
             }
+            if let Terminator::Return(Some(rv)) = blk.term
+                && let Some((si, _)) = exact_slot_off[rv.index()]
+            {
+                slot_non_promotable[si] = true;
+            }
+            blk.term.for_each_target(|t| {
+                for &arg in func.edge_arg_slice(t.args) {
+                    if let Some((si, _)) = exact_slot_off[arg.index()] {
+                        slot_non_promotable[si] = true;
+                    }
+                }
+            });
         }
 
         Self {
