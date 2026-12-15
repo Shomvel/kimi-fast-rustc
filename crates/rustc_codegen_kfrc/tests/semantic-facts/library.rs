@@ -87,3 +87,22 @@ pub fn counted(spin: bool, mut n: u64) -> u64 {
     }
     r ^ acc
 }
+
+// The optional alternate path builds a format-argument pair outside the loop.
+// Keep the consumer in a separately compiled driver, including early fmt errors.
+pub struct CauseChain<'a>(pub &'a [&'a str]);
+
+impl std::fmt::Display for CauseChain<'_> {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((first, rest)) = self.0.split_first() {
+            write!(f, "{}", first)?;
+            if f.alternate() {
+                for cause in rest {
+                    write!(f, ": {}", cause)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

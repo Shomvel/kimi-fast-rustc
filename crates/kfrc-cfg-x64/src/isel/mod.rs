@@ -294,19 +294,25 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     }
 
     isel.prepare_wide_edges(&rpo);
-    let mut ordered_blocks: Vec<BlockId> = Vec::with_capacity(rpo.len());
-    // ABI parameter binding belongs to entry, even for a cold function.
-    if let Some((&entry, rest)) = rpo.split_first() {
-        ordered_blocks.push(entry);
-        for cold in [false, true] {
-            ordered_blocks.extend(rest.iter().copied().filter(|bb| func.blocks[bb.index()].infrequent() == cold));
-        }
-    }
-
+    // Select in dominance order, lay out in hot/cold order. A cold hint
+    // can mark a loop preheader without marking the loop. Selecting the
+    // loop first would use unbound aliases (notably both PackWords lanes).
+    // Each stream looks ahead to its actual fallthrough in the final layout.
+    let rest = rpo.iter().copied().skip(1);
+    let mut hot = rest.clone().filter(|bb| !func.blocks[bb.index()].infrequent());
+    let mut cold = rest.filter(|bb| func.blocks[bb.index()].infrequent()).peekable();
+    let first_cold = cold.peek().copied();
+    let mut cold_blocks = Vec::new();
+    let mut mblocks = Vec::with_capacity(rpo.len());
     let func_allows_avx = func.target_features.allows_avx();
-    let mut mblocks = Vec::with_capacity(ordered_blocks.len());
-    for (pos, &bb) in ordered_blocks.iter().enumerate() {
-        let fallthrough = ordered_blocks.get(pos + 1).copied();
+    for (pos, &bb) in rpo.iter().enumerate() {
+        // Keep the ABI entry first even if the entire function is cold.
+        let (stream, fallthrough) = if pos != 0 && func.blocks[bb.index()].infrequent() {
+            cold.next();
+            (&mut cold_blocks, cold.peek().copied())
+        } else {
+            (&mut mblocks, hot.next().or(first_cold))
+        };
         let mut mb = isel.lower_block(bb, pos == 0, fallthrough);
         // Backend v3 M5 (S6): when a baseline function (`!func_allows_avx`) exits a
         // CPUID-guarded AVX2 block (`required_features & AVX2 != 0`) back to baseline
@@ -351,11 +357,11 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
                 mb.insts.insert(insert_pos, MInst::VZeroUpper);
             }
         }
-        mblocks.push(mb);
-        if !isel.extra_blocks.is_empty() {
-            mblocks.append(&mut isel.extra_blocks);
-        }
+        stream.push(mb);
+        // Trampolines can fall through to the following real block.
+        stream.append(&mut isel.extra_blocks);
     }
+    mblocks.append(&mut cold_blocks);
 
     debug_assert_eq!(isel.vreg_classes.len(), isel.next_vreg as usize);
     let ret_is_wide_vec = matches!(func.abi.ret, PassMode::Vector { bytes } if bytes > 16);

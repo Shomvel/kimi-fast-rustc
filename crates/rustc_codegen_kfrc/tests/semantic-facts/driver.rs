@@ -15,12 +15,44 @@ pub unsafe extern "C" fn my_exchange_malloc_observer(p: *mut u64) -> u64 {
     99
 }
 
+fn check_formatting() {
+    use std::fmt::{self, Write};
+
+    struct Limited(String, usize);
+    impl Write for Limited {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            if self.0.len() + s.len() > self.1 {
+                return Err(fmt::Error);
+            }
+            self.0.push_str(s);
+            Ok(())
+        }
+    }
+
+    let cases = ["invalid flag", "bad style", "", "λ", "内层"];
+    for n in 0..=cases.len() {
+        let values = &cases[..n];
+        let chain = subject::CauseChain(values);
+        assert_eq!(format!("{chain}"), values.first().copied().unwrap_or(""));
+        let expected = values.join(": ");
+        assert_eq!(format!("{chain:#}"), expected);
+        for limit in 0..=expected.len() {
+            let mut output = Limited(String::new(), limit);
+            let result = write!(output, "{chain:#}");
+            assert_eq!(result.is_ok(), limit == expected.len());
+            assert!(output.0.len() <= limit && expected.starts_with(&output.0));
+        }
+        println!("chain {n}: {expected}");
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("spin") {
         eprintln!("entering spin");
         println!("unexpected return: {}", subject::counted(true, 3));
         return;
     }
+    check_formatting();
     let mask = isize::MAX as usize;
     for len in [0, 7, mask, mask + 1, usize::MAX] {
         // Metadata inspection neither dereferences p nor constructs a reference.
