@@ -22,6 +22,7 @@ mod range_table;
 mod ordered_scan;
 mod scan_range;
 mod loop_offset;
+mod step_join;
 mod pair_guard;
 mod byte_scan;
 mod cold_store;
