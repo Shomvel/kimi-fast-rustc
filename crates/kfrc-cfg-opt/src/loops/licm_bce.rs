@@ -191,14 +191,22 @@ pub(super) fn run_alias_licm(
     sem_vals: &[crate::semantic::SemanticVal],
     stats: &mut LoopOptStats,
 ) {
-    let preds = func.predecessors();
+    // Folding a guard may leave dead blocks pointing at a live latch.
+    // Walk precisely the graph used to build dominance; a reachable side
+    // entry must still fail the natural-loop check.
+    let mut preds = func.predecessors();
+    if dom.rpo.len() != func.blocks.len() {
+        for list in &mut preds {
+            list.retain(|p| dom.rpo_pos[p.index()] != u32::MAX);
+        }
+    }
     // Map every ValueId -> defining BlockId.
     let mut def_block = vec![BlockId::NONE; func.num_insts()];
     for &p in &func.param_values {
         def_block[p.index()] = BlockId(0);
     }
-    for (bi, b) in func.blocks.iter().enumerate() {
-        let bb = BlockId(bi as u32);
+    for &bb in &dom.rpo {
+        let b = &func.blocks[bb.index()];
         for &p in &b.params {
             def_block[p.index()] = bb;
         }
@@ -215,9 +223,6 @@ pub(super) fn run_alias_licm(
         let mut outside_preds = Vec::new();
         let mut back_preds = Vec::new();
         for &p in &preds[header.index()] {
-            if dom.rpo_pos[p.index()] == u32::MAX {
-                continue;
-            }
             if dom.rpo_pos[p.index()] >= h_pos {
                 back_preds.push(p);
             } else {
@@ -294,15 +299,6 @@ pub(super) fn run_alias_licm(
             func.blocks[preheader.index()].term,
             Terminator::Goto(t) if t.block == header
         );
-        let mut loop_rpo: Vec<BlockId> = dom
-            .rpo
-            .iter()
-            .copied()
-            .filter(|b| loop_blocks.contains(b))
-            .collect();
-        if loop_rpo.is_empty() {
-            loop_rpo.push(header);
-        }
         let loop_is_read_only = written_domains.is_empty() && !loop_has_call_or_fence;
         // Record `(norm_base, off, load_sz)` pairs already loaded in blocks dominating `preheader`
         // so identical loads inside a read-only loop are proven dereferenceable even outside `header`
@@ -431,10 +427,10 @@ pub(super) fn run_alias_licm(
             dom_deref_loads.contains(&(p, off, sz))
         };
 
-        let mut hoisted_set = HashSet::default();
+        // collect_natural_loop already returns blocks in dominance order.
         for _sweep in 0..3 {
             let mut sweep_hoisted = 0u32;
-            for &lb in &loop_rpo {
+            for &lb in &loop_blocks {
                 let is_header = lb == header;
                 let lb_insts = func.blocks[lb.index()].insts.clone();
                 let mut remaining = Vec::with_capacity(lb_insts.len());
@@ -465,7 +461,7 @@ pub(super) fn run_alias_licm(
                     let header_safe = is_header && preheader_is_uncond && !header_seen_barrier;
                     let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
                         !may_trap_pure || header_safe
-                    } else if rec.op == Opcode::Load
+                    } else if rec.op == Opcode::Load && !rec.is_pinned()
                         && (header_safe
                             || crate::semantic::SemanticQuery::new(func, sem_vals, None)
                                 .is_speculatable_load(
@@ -501,14 +497,13 @@ pub(super) fn run_alias_licm(
                         let mut all_ops_outside = true;
                         func.for_each_operand(v, |op| {
                             let db = def_block[op.index()];
-                            if loop_blocks.contains(&db) && !hoisted_set.contains(&op) {
+                            if loop_blocks.contains(&db) {
                                 all_ops_outside = false;
                             }
                         });
                         if all_ops_outside {
                             func.blocks[preheader.index()].insts.push(v);
                             def_block[v.index()] = preheader;
-                            hoisted_set.insert(v);
                             stats.licm_hoisted += 1;
                             sweep_hoisted += 1;
                             lb_changed = true;
@@ -1127,3 +1122,5 @@ pub(super) fn run_loop_exit_sink(func: &mut Function, dom: &DomTree) -> u32 {
     total_sunk
 }
 
+#[cfg(test)]
+mod tests;
