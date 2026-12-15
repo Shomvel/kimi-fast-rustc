@@ -192,3 +192,50 @@ fn lattice_follows_newly_reachable_exits_even_with_stale_loop_metadata() {
     let actual = eval_function(&f, &[EvalValue::Scalar(10)], &HashMap::default()).unwrap();
     assert_eq!(actual.value, EvalValue::Scalar(1));
 }
+
+#[test]
+fn traversal_matches_recursive_dfs_with_mixed_terminators() {
+    fn visit(f: &Function, b: BlockId, seen: &mut [bool], out: &mut Vec<BlockId>) {
+        if std::mem::replace(&mut seen[b.index()], true) {
+            return;
+        }
+        f.blocks[b.index()]
+            .term
+            .for_each_target(|t| visit(f, t.block, seen, out));
+        out.push(b);
+    }
+    let mut f = graph();
+    let arg = f.add_param(f.return_ty, ValueFact::Unknown, 0);
+    let mut seed = 0x1503a1d7_u32;
+    let mut draw = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 8
+    };
+    for n in 1..=40 {
+        f.new_block();
+        for _ in 0..128 {
+            for b in &mut f.blocks {
+                let kind = draw() % 7;
+                let mut target = || edge(BlockId(draw() % n));
+                b.term = match kind {
+                    0 => Terminator::Return(Some(arg)),
+                    1 => Terminator::Goto(target()),
+                    2 | 3 => Terminator::Branch {
+                        cond: arg,
+                        then_target: target(),
+                        else_target: target(),
+                    },
+                    _ => Terminator::Switch {
+                        discriminant: arg,
+                        cases: (0..(kind - 4) * 5).map(|i| (i.into(), target())).collect(),
+                        otherwise: target(),
+                    },
+                }
+            }
+            let mut reference = Vec::new();
+            visit(&f, BlockId(0), &mut vec![false; n as usize], &mut reference);
+            reference.reverse();
+            assert_eq!(f.compute_rpo(), reference);
+        }
+    }
+}

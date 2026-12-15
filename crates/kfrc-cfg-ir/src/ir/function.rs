@@ -1526,48 +1526,79 @@ impl Function {
         if self.blocks.len() == 1 {
             return vec![BlockId(0)];
         }
-        // Keep one cursor per active block. Pushing all pending edges
-        // instead can grow the stack quadratically on dense switches.
+        // Save just the pending successor, not a cursor which forces us to
+        // decode every branch again after returning from each child. Only
+        // a switch may have an unbounded number of remaining targets.
+        enum Pending {
+            Finish,
+            Second(BlockId),
+            Cases(usize),
+        }
         let mut visited = vec![false; self.blocks.len()];
-        let mut postorder = Vec::with_capacity(self.blocks.len());
+        let mut order = Vec::with_capacity(self.blocks.len());
         let mut stack = Vec::with_capacity(self.blocks.len());
-        visited[0] = true;
-        stack.push((BlockId(0), 0usize));
-        while let Some((bb, index)) = stack.last_mut() {
-            // Visit edges in the same order as Terminator::for_each_target.
-            let next = match &self.blocks[bb.index()].term {
-                Terminator::Goto(t) => (*index == 0).then_some(t.block),
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } => match *index {
-                    0 => Some(then_target.block),
-                    1 => Some(else_target.block),
-                    _ => None,
-                },
-                Terminator::Switch { cases, otherwise, .. } => {
-                    if *index == cases.len() {
-                        Some(otherwise.block)
+        let mut next = Some(BlockId(0));
+        loop {
+            if let Some(bb) = next
+                && !visited[bb.index()]
+            {
+                visited[bb.index()] = true;
+                let (first, rest) = match &self.blocks[bb.index()].term {
+                    Terminator::Goto(t) => (t.block, Pending::Finish),
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => (then_target.block, Pending::Second(else_target.block)),
+                    Terminator::Switch {
+                        cases, otherwise, ..
+                    } => match cases.first() {
+                        Some((_, t)) => (t.block, Pending::Cases(1)),
+                        None => (otherwise.block, Pending::Finish),
+                    },
+                    Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {
+                        order.push(bb);
+                        next = None;
+                        continue;
+                    }
+                };
+                stack.push((bb, rest));
+                next = Some(first);
+                continue;
+            }
+            let Some((bb, rest)) = stack.last_mut() else {
+                break;
+            };
+            next = match rest {
+                Pending::Finish => {
+                    order.push(*bb);
+                    stack.pop();
+                    None
+                }
+                Pending::Second(target) => {
+                    let target = *target;
+                    *rest = Pending::Finish;
+                    Some(target)
+                }
+                Pending::Cases(i) => {
+                    let Terminator::Switch {
+                        cases, otherwise, ..
+                    } = &self.blocks[bb.index()].term
+                    else {
+                        unreachable!()
+                    };
+                    if let Some((_, t)) = cases.get(*i) {
+                        *i += 1;
+                        Some(t.block)
                     } else {
-                        cases.get(*index).map(|(_, t)| t.block)
+                        *rest = Pending::Finish;
+                        Some(otherwise.block)
                     }
                 }
-                Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => None,
             };
-            if let Some(succ) = next {
-                *index += 1;
-                if !visited[succ.index()] {
-                    visited[succ.index()] = true;
-                    stack.push((succ, 0));
-                }
-            } else {
-                postorder.push(*bb);
-                stack.pop();
-            }
         }
-        postorder.reverse();
-        postorder
+        order.reverse();
+        order
     }
 
     /// Compute predecessor lists for all blocks.
