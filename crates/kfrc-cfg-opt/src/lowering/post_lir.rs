@@ -389,14 +389,18 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
     let max_rounds = if post_lir_fold { 4 } else { 1 };
     let rpo = func.compute_rpo();
 
+    // Folds replace records and may intern constants, but never append
+    // instructions or change block membership during this sweep.
+    let n = func.num_insts();
+    let mut alias_map = Vec::with_capacity(n);
     for _round in 0..max_rounds {
-        let n = func.num_insts();
-        let mut alias_map: Vec<ValueId> = (0..n).map(|i| ValueId(i as u32)).collect();
+        alias_map.clear();
+        alias_map.extend((0..n).map(|i| ValueId(i as u32)));
         let mut folded_any = false;
 
         for &bb in &rpo {
-            let insts = func.blocks[bb.index()].insts.clone();
-            for v in insts {
+            for pos in 0..func.blocks[bb.index()].insts.len() {
+                let v = func.blocks[bb.index()].insts[pos];
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     continue;
@@ -871,16 +875,21 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
             .iter()
             .enumerate()
             .any(|(i, &m)| m.index() != i);
+        let mut replaced = false;
         if any_remapped {
             func.remap_all_operands(|v| {
                 if v.is_valid() && v.index() < alias_map.len() {
-                    alias_map[v.index()]
+                    let mapped = alias_map[v.index()];
+                    replaced |= mapped != v;
+                    mapped
                 } else {
                     v
                 }
             });
         }
-        if !any_remapped && !folded_any {
+        // An alias whose last use was rewritten in a previous round
+        // does not change the IR and cannot expose further folds.
+        if !replaced && !folded_any {
             break;
         }
     }
