@@ -192,6 +192,34 @@ fn scratch_slice_credit(ctx: &InlineSiteContext<'_>) -> u32 {
     }).take(12).count() as u32
 }
 
+/// Updating a cursor in a small local stack object
+/// exposes the caller's stores to scalar replacement. In particular a
+/// decoder may return after consuming one unit; its other arms do not
+/// all run. Keep the normal text growth and repetition budgets.
+fn local_cursor(ctx: &InlineSiteContext<'_>) -> bool {
+    use kfrc_body::{Mutability, TypeShape};
+    use kfrc_cfg_ir::pointer::trace_slot_offset;
+
+    let s = ctx.summary;
+    if ctx.in_loop || ctx.in_cold || ctx.in_rare_arm || ctx.repeat_count != 0
+        || ctx.projected_insts > 512 || ctx.arg_slot_mask != 1 || ctx.args.len() != 1
+        || s.calls_external || s.has_loops || s.no_write || s.slot_count != 0
+        || s.live_insts > 80 || s.emitted_hot > 64 || s.residual_cold_cost != 0
+        || s.sret_bytes != 0 || s.param_sroa_discount[0] < 8
+    {
+        return false;
+    }
+    let callee = ctx.callee_fn;
+    if !matches!(callee.types.shape(callee.ty(callee.param_values[0])),
+        TypeShape::Reference { mutability: Mutability::Mut, .. })
+    {
+        return false;
+    }
+    let Some((slot, 0)) = trace_slot_offset(ctx.caller, ctx.args[0]) else { return false };
+    let local = &ctx.caller.slots[slot.index()];
+    !local.is_indirect_ret && local.size <= 16
+}
+
 /// Shape accepted by the nested inliner, before checking the actual call's ABI
 /// and other hard guardrails.
 pub(crate) fn tiny_nested_leaf(s: &FunctionSummary, always_inline: bool) -> bool {
@@ -1116,6 +1144,11 @@ impl InlinePolicy {
             && let Some(path) = kfrc_cfg_ir::summary::mean_hot_path(ctx.callee_fn)
         {
             hot_work = hot_work.min((path + hot_ins) * 0.5);
+        }
+        if local_cursor(ctx) && !inline_cfg.is_disabled("inline_cursor")
+            && let Some(path) = kfrc_cfg_ir::summary::mean_hot_path(ctx.callee_fn)
+        {
+            hot_work = hot_work.min(path);
         }
         let local_cost = hot_work * penalty + cold_penalty;
         // The small-loop premium and the fanout premium price the same cloned
