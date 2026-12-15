@@ -476,6 +476,40 @@ fn setcc_zero_first_respects_comparison_operands_and_rex() {
 }
 
 #[test]
+fn double_shift_reuses_only_an_intact_count() {
+    let [ax, cx, di, si] = [PReg::Rax, PReg::Rcx, PReg::Rdi, PReg::Rsi].map(Reg::Phys);
+    for result in [ax, cx, di] {
+        let copy = MInst::Mov { dst: cx, src: di };
+        let mut seq = vec![
+            copy.clone(),
+            MInst::ShrdCl {
+                dst: result,
+                lo: si,
+                hi: di,
+                cnt: cx,
+            },
+            copy,
+            MInst::AluRR {
+                op: AluOp::Shr,
+                dst: ax,
+                lhs: result,
+                rhs: cx,
+                is_32: false,
+            },
+            ret(),
+        ];
+        let before = machine(vec![bb(0, 0, seq.clone())]);
+        peephole_phys_block(&mut seq, false, None, (0, 0));
+        assert_eq!(seq.len(), if result == ax { 4 } else { 5 });
+        let after = machine(vec![bb(0, 0, seq)]);
+        for cnt in [0, 1, 7, 33, 63, 64, 127, u64::MAX] {
+            let eval = |m: &MFunc| crate::eval::eval_machine(m, &[cnt, 0x93fce6b1a7d95]).unwrap().0;
+            assert_eq!(eval(&before), eval(&after));
+        }
+    }
+}
+
+#[test]
 fn wide_multiply_can_exchange_factors_but_not_read_an_overwritten_source() {
     let [ax, dx, di, si] = [PReg::Rax, PReg::Rdx, PReg::Rdi, PReg::Rsi].map(Reg::Phys);
     for (a, b, src, fold) in [

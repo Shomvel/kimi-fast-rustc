@@ -51,6 +51,26 @@ pub(super) fn run_combine_pass(
                 {
                     continue;
                 }
+                // The two halves of a variable u128 shift use the same CL.
+                // SHRD preserves the count unless it defines RCX or its source.
+                if dst == Reg::Phys(PReg::Rcx)
+                    && src != Reg::Phys(PReg::R11)
+                    && let [
+                        ..,
+                        MInst::Mov { dst: d, src: s },
+                        MInst::ShrdCl {
+                            dst: result, cnt, ..
+                        },
+                    ] = out.as_slice()
+                    && *d == dst
+                    && *s == src
+                    && *cnt == dst
+                    && *result != dst
+                    && *result != src
+                    && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_keep_shift_count")
+                {
+                    continue;
+                }
                 // Fold `MovImm/LeaSymbol/Load/Mov -> scratch; Mov dst, scratch` directly into `dst`!
                 if is_scratch(src) {
                     match out.last_mut() {
