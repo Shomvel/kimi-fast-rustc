@@ -10,6 +10,7 @@
 //! 4. `LirFunction::try_seal`: unconditional L-IR verification & sealing gate (L49).
 
 pub mod abi_lower;
+mod cached_field;
 mod checked_tuple;
 mod guarded_args;
 mod result_layout;
