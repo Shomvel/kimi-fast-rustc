@@ -18,20 +18,14 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
 
     // Use the conservative function-wide escape state for non-slot `Unique`/`Shared` domains,
     // PLUS an exact unlimited per-slot `slot_escaped: Vec<bool>` for ALL local `StackSlot`s.
-    func.analyze_cfg_and_escapes();
+    let (dom, preds) = func.analyze_cfg_with_dominators();
     let mut global_esc = kfrc_cfg_ir::alias::EscapeState::EMPTY;
     for b in &func.blocks {
         global_esc = global_esc.merge(b.escape_in).merge(b.escape_out);
     }
 
     let n_slots = func.slots.len();
-    let dom = kfrc_cfg_ir::ir::DomTree::build(func);
     let rpo = &dom.rpo;
-    let preds = func.predecessors();
-    let mut in_rpo = vec![false; func.blocks.len()];
-    for &bb in rpo {
-        in_rpo[bb.index()] = true;
-    }
 
     // Track defining block of every ValueId so cross-block forwarding strictly preserves dominance.
     let mut def_block: Vec<Option<BlockId>> = vec![None; func.num_insts()];
@@ -263,18 +257,19 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         Some((cur_ac, cur_delta))
     };
 
-    let rpo_owned: Vec<BlockId> = rpo.clone();
-    for bb in rpo_owned {
+    let mut new_insts = Vec::new();
+    for &bb in rpo {
         let bi = bb.index();
-        let insts = func.blocks[bi].insts.clone();
-        let mut new_insts: Vec<ValueId> = Vec::with_capacity(insts.len());
+        let len = func.blocks[bi].insts.len();
+        new_insts.clear();
+        new_insts.reserve(len);
         // Map `(mid_slot, mid_off)` -> active copy source.
         let mut active: HashMap<(SlotId, u64), ActiveCopy> = HashMap::default();
         if enable_dom_fwd && bb != BlockId(0) {
             let rpreds: Vec<BlockId> = preds[bi]
                 .iter()
                 .copied()
-                .filter(|p| in_rpo[p.index()])
+                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
                 .collect();
             if !rpreds.is_empty() && rpreds.iter().all(|p| active_out[p.index()].is_some()) {
                 let first = active_out[rpreds[0].index()].as_ref().unwrap();
@@ -303,7 +298,8 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         // instead of letting downstream `StorageDead`-based DSE kill live stores!
         let mut storage_dead_markers: HashMap<SlotId, Vec<ValueId>> = HashMap::default();
 
-        for v in insts {
+        for pos in 0..len {
+            let v = func.blocks[bi].insts[pos];
             let rec = func.inst(v);
             if rec.is_dead() {
                 new_insts.push(v);
@@ -633,7 +629,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
             new_insts.push(v);
         }
         new_insts.retain(|&v| !func.inst(v).is_dead());
-        func.blocks[bi].insts = new_insts;
+        std::mem::swap(&mut func.blocks[bi].insts, &mut new_insts);
         if enable_dom_fwd {
             active_out[bi] = Some(active);
         }
@@ -648,13 +644,17 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
 /// `SimdWide(dead_slot, ...)` when `dead_slot` is an unescaped local `StackSlot` that is
 /// NEVER read, passed to a call, returned, edge-passed, or dynamically indexed anywhere
 /// in the function. Runs to a fixpoint (up to 6 rounds) so entire dead copy chains collapse!
-pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOptStats) {
-    stats.dead_slot_writes_removed += run_dead_slot_dse(func);
+pub(super) fn run_dead_slot_write_dse(
+    func: &mut Function,
+    stats: &mut MemcpyOptStats,
+    rpo: &[BlockId],
+) {
+    stats.dead_slot_writes_removed += run_dead_slot_dse_in(func, rpo);
     if !kfrc_cfg_ir::PassEnv::get().is_disabled("storage_dead_dse") {
-        let sd = run_storage_dead_cross_block_dse(func);
+        let sd = run_storage_dead_cross_block_dse(func, rpo);
         if sd > 0 {
             stats.dead_slot_writes_removed += sd;
-            stats.dead_slot_writes_removed += run_dead_slot_dse(func);
+            stats.dead_slot_writes_removed += run_dead_slot_dse_in(func, rpo);
         }
     }
 }
@@ -664,13 +664,20 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
 /// copied from, or escaped (including through `FieldAddr`/`IndexAddr`/`Cast(PtrToPtr)`
 /// and `AliasDomain::Local`), and retires unread non-`is_indirect_ret` slots.
 pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
+    if func.slots.is_empty() {
+        return 0;
+    }
+    let rpo = func.compute_rpo();
+    run_dead_slot_dse_in(func, &rpo)
+}
+
+pub(crate) fn run_dead_slot_dse_in(func: &mut Function, rpo: &[BlockId]) -> u32 {
     let n_slots = func.slots.len();
     if n_slots == 0 {
         return 0;
     }
-    let rpo = func.compute_rpo();
     let mut val_slot: Vec<Option<SlotId>> = vec![None; func.num_insts()];
-    for &bb in &rpo {
+    for &bb in rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -814,16 +821,15 @@ pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
 /// this eliminates `Store` and `CopyBytes` to a reused/partially-live local slot whenever every
 /// outgoing CFG path hits `StorageDead(slot)`, `StorageLive(slot)`, or function exit before any
 /// read of `slot`.
-fn run_storage_dead_cross_block_dse(func: &mut Function) -> u32 {
+fn run_storage_dead_cross_block_dse(func: &mut Function, rpo: &[BlockId]) -> u32 {
     let n_slots = func.slots.len().min(64);
     let n_blocks = func.blocks.len();
     if n_slots == 0 || n_blocks == 0 || n_blocks > 512 {
         return 0;
     }
 
-    let rpo = func.compute_rpo();
     let mut val_slot: Vec<Option<u8>> = vec![None; func.num_insts()];
-    for &bb in &rpo {
+    for &bb in rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -998,11 +1004,10 @@ fn run_storage_dead_cross_block_dse(func: &mut Function) -> u32 {
 
     // 4. Backward sweep per block: eliminate writes to slots that are strictly dead after the write!
     let mut removed = 0u32;
-    for &bb in &rpo {
+    for &bb in rpo {
         let bi = bb.index();
         let mut live = live_out[bi];
-        let insts = func.blocks[bi].insts.clone();
-        for v in insts.into_iter().rev() {
+        for &v in func.blocks[bi].insts.iter().rev() {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;

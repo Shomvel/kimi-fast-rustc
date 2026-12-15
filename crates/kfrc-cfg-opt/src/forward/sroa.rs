@@ -445,9 +445,18 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
 
     // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
     // field layouts hop-by-hop before any unguided fallback runs.
-    for iter in 0..4 {
-        let guided_only = iter < 3;
-        let rpo = func.compute_rpo();
+    // Splitting changes instructions, never the CFG or slot declarations.
+    let rpo = func.compute_rpo();
+    let slot_is_pure_simd_agg: Vec<bool> = func
+        .slots
+        .iter()
+        .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
+        .collect();
+    let mut new_insts = Vec::new();
+    let mut guided_left = 3;
+    loop {
+        let guided_only = guided_left != 0;
+        let mut has_copy_candidate = false;
         let n_insts = func.num_insts();
         let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; n_insts];
         for &bb in &rpo {
@@ -517,11 +526,6 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
         // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
         // Stage 2b #5: Allow pure-SIMD aggregate slots up to 256B (e.g. `SlimAVX2<3>` 192B/96B)!
         let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
-        let slot_is_pure_simd_agg: Vec<bool> = func
-            .slots
-            .iter()
-            .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
-            .collect();
         let mut slot_non_promotable: Vec<bool> = func
             .slots
             .iter()
@@ -566,6 +570,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                     Opcode::MakeAggregate if rec.b == 1 => {}
                     Opcode::Field if rec.aux == 0 => {}
                     Opcode::CopyBytes => {
+                        has_copy_candidate |= rec.b >= 3 && !blk.is_cold;
                         if gate_subword {
                             let sl = func.extra_slice(rec.a, rec.b);
                             if sl.len() >= 3 {
@@ -816,11 +821,13 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
 
         let mut iter_changed = false;
         for &bb in &rpo {
-            let old_insts = func.blocks[bb.index()].insts.clone();
-            let mut new_insts = Vec::with_capacity(old_insts.len());
+            let len = func.blocks[bb.index()].insts.len();
+            new_insts.clear();
+            new_insts.reserve(len);
             let mut block_modified = false;
 
-            for v in old_insts {
+            for pos in 0..len {
+                let v = func.blocks[bb.index()].insts[pos];
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     new_insts.push(v);
@@ -1401,16 +1408,16 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             }
 
             if block_modified {
-                func.blocks[bb.index()].insts = new_insts;
+                std::mem::swap(&mut func.blocks[bb.index()].insts, &mut new_insts);
             }
         }
 
-        if iter_changed {
-            changed_any = true;
-            // Extend exact_slot_off next iteration if needed.
-        } else if !guided_only {
+        changed_any |= iter_changed;
+        // At a fixed point only the unguided CopyBytes fallback can differ.
+        if !guided_only || (!iter_changed && !has_copy_candidate) {
             break;
         }
+        guided_left = if iter_changed { guided_left - 1 } else { 0 };
     }
     changed_any
 }

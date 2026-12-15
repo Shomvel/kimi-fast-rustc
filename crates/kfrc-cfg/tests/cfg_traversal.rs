@@ -70,8 +70,20 @@ fn escapes_match_path_reachability_including_irreducible_cycles() {
                 }
             }
         }
+        let mut combined = f.clone();
         f.analyze_cfg_and_uses();
+        let (dom, preds) = combined.analyze_cfg_with_dominators();
+        assert_eq!(dom.rpo, f.compute_rpo());
+        assert_eq!(preds, f.predecessors());
+        assert_eq!(combined.has_loops, f.has_loops);
+        assert_eq!(combined.single_natural_loop, f.single_natural_loop);
         for (i, b) in f.blocks.iter().enumerate() {
+            let c = &combined.blocks[i];
+            assert_eq!(
+                (c.escape_in, c.escape_out, c.loop_depth),
+                (b.escape_in, b.escape_out, b.loop_depth),
+                "combined analysis {graph:#x} bb{i}"
+            );
             let mut before = EscapeState::EMPTY;
             for (j, domain) in domains.iter().enumerate() {
                 if (j == 0 || reach[0][j]) && reach[j][i] {

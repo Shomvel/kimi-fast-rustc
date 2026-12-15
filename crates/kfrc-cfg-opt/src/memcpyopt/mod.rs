@@ -30,6 +30,7 @@ mod word_prefix;
 pub(crate) use word_prefix::forward_word_prefixes;
 
 pub use self::copy_fwd::run_dead_slot_dse;
+pub(crate) use self::copy_fwd::run_dead_slot_dse_in;
 pub use self::inplace_nrvo::run_straight_line_overwrite_dse;
 pub use self::store_merge::run_store_merge;
 use self::copy_fwd::{run_copy_forwarding, run_dead_slot_write_dse};
@@ -103,10 +104,12 @@ pub(crate) fn run_memcpyopt_stage_cached(
             stats.narrow_or_inplace_copies += 1;
         }
         run_copy_forwarding(func, &mut stats);
-        run_dead_slot_write_dse(func, &mut stats);
+        let rpo = cache.ir.rpo(func);
+        run_dead_slot_write_dse(func, &mut stats, rpo);
         if slot_tag_thread::run_slot_tag_threading(func, &mut stats) {
             run_copy_forwarding(func, &mut stats);
-            run_dead_slot_write_dse(func, &mut stats);
+            let rpo = cache.ir.rpo(func);
+            run_dead_slot_write_dse(func, &mut stats, rpo);
         }
         // Threading can change the CFG. The remaining passes only rewrite
         // instructions, so one fresh order covers all their provenance scans.
@@ -118,9 +121,10 @@ pub(crate) fn run_memcpyopt_stage_cached(
             }
             run_sret_nrvo(func, &mut stats, rpo);
         }
-        run_dead_slot_write_dse(func, &mut stats);
+        run_dead_slot_write_dse(func, &mut stats, rpo);
     } else if !func.slots.is_empty() {
-        run_dead_slot_write_dse(func, &mut stats);
+        let rpo = cache.ir.rpo(func);
+        run_dead_slot_write_dse(func, &mut stats, rpo);
     }
 
     if stats.copies_forwarded > 0
@@ -128,7 +132,7 @@ pub(crate) fn run_memcpyopt_stage_cached(
         || stats.dead_slot_writes_removed > 0
         || stats.tags_threaded > 0
     {
-        func.recompute_uses();
+        func.recompute_uses_in(cache.ir.rpo(func));
     }
     stats
 }

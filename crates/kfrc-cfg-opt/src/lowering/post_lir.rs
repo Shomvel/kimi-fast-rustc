@@ -867,19 +867,11 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
         }
     }
 
-    // Shared dead-slot DSE (eliminates unread temporary slots created by lowering or Assume erasure).
-    crate::memcpyopt::run_dead_slot_dse(func);
-
-    // Reverse-RPO linear DCE (sweeps dead half-words, dead stores, dead tags/constants).
-    // IMPORTANT: Must use post-terminator-fold RPO matching `recompute_uses()`! Iterating the
-    // stale pre-fold RPO would visit newly-unreachable blocks whose uses were NOT counted by
-    // `recompute_uses()`, double-decrementing live values defined in dominating blocks!
-    func.recompute_uses();
-    let dce_rpo = if cfg_changed {
-        func.compute_rpo()
-    } else {
-        rpo
-    };
+    // A folded terminator can make blocks unreachable. DSE, use counting
+    // and reverse DCE must agree on the same set of live blocks.
+    let dce_rpo = if cfg_changed { func.compute_rpo() } else { rpo };
+    crate::memcpyopt::run_dead_slot_dse_in(func, &dce_rpo);
+    func.recompute_uses_in(&dce_rpo);
     let mut worklist: Vec<ValueId> = Vec::new();
     for &bb in dce_rpo.iter().rev() {
         for &v in func.blocks[bb.index()].insts.iter().rev() {

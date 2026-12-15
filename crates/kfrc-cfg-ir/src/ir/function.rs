@@ -1565,12 +1565,29 @@ impl Function {
         self.recompute_uses_in(&rpo);
     }
 
+    /// Compute loop and escape facts alongside dominance without rebuilding
+    /// the traversal, block positions or predecessors.
+    pub fn analyze_cfg_with_dominators(&mut self) -> (DomTree, Vec<Vec<BlockId>>) {
+        let (dom, preds) = DomTree::build_with_predecessors(self);
+        self.analyze_cfg_order(&dom.rpo, &dom.rpo_pos, Some(&preds));
+        (dom, preds)
+    }
+
     fn analyze_cfg_in(&mut self, rpo: &[BlockId]) {
         let mut rpo_pos = vec![u32::MAX; self.blocks.len()];
         for (pos, &bb) in rpo.iter().enumerate() {
             rpo_pos[bb.index()] = pos as u32;
         }
 
+        self.analyze_cfg_order(rpo, &rpo_pos, None);
+    }
+
+    fn analyze_cfg_order(
+        &mut self,
+        rpo: &[BlockId],
+        rpo_pos: &[u32],
+        preds: Option<&[Vec<BlockId>]>,
+    ) {
         // 1. Detect back-edges (`succ_rpo <= cur_rpo`) and loop headers.
         let mut has_loops = false;
         for bb in &mut self.blocks {
@@ -1593,7 +1610,14 @@ impl Function {
 
         // Mark natural loop bodies by walking predecessors from back-edge tail to header.
         if has_loops {
-            let preds = self.predecessors();
+            let fresh;
+            let preds = match preds {
+                Some(preds) => preds,
+                None => {
+                    fresh = self.predecessors();
+                    &fresh
+                }
+            };
             let mut work = Vec::new();
             let mut in_loop = vec![false; self.blocks.len()];
             for (tail, header) in back_edges {
