@@ -995,28 +995,41 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
                         .scalar_int_info(func.ty(ValueId(r.a)))
                         .is_some_and(|(w, _)| w <= 64)
             };
-            if constant > 1 || !is_compare(ValueId(nested.aux)) || !is_compare(condition) {
+            if constant > 1 || !is_compare(ValueId(nested.aux)) {
                 continue;
             }
-            let conditional = func.alloc_inst(
-                InstRec::new(Opcode::Select, AliasDomain::NONE, condition.0, sel.a, sel.b),
-                func.ty(v),
-                ValueFact::Unknown,
-            );
-            func.blocks[bi].insts.insert(pos - 1, conditional);
-            pos += 1;
-            let fixed = if constant == 0 { sel.b } else { sel.a };
-            let (t, e) = if guard_true {
-                (fixed, conditional.0)
+            // A folded diamond often leaves select(c, false, true). Route
+            // the two words directly, without materializing and testing !c.
+            let arm = |bit| if bit == 0 { sel.b } else { sel.a };
+            let other = if let Some(bit @ 0..=1) = scalar_const_u64(func, condition) {
+                arm(bit)
+            } else if is_compare(condition) {
+                let conditional = func.alloc_inst(
+                    InstRec::new(Opcode::Select, AliasDomain::NONE, condition.0, sel.a, sel.b),
+                    func.ty(v),
+                    ValueFact::Unknown,
+                );
+                func.blocks[bi].insts.insert(pos - 1, conditional);
+                pos += 1;
+                conditional.0
             } else {
-                (conditional.0, fixed)
+                continue;
             };
-            *func.inst_mut(v) = InstRec::new(Opcode::Select, AliasDomain::NONE, nested.aux, t, e);
+            let fixed = arm(constant);
+            let (t, e) = if guard_true { (fixed, other) } else { (other, fixed) };
+            *func.inst_mut(v) = if t == e {
+                InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, t, 0)
+            } else {
+                InstRec::new(Opcode::Select, AliasDomain::NONE, nested.aux, t, e)
+            };
             changed = true;
         }
     }
     changed
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Run the full 3-step L2 `post_lir` sequence on unsealed L-IR `func`.
 pub fn run_post_lir(func: &mut Function, optimize: bool) {
