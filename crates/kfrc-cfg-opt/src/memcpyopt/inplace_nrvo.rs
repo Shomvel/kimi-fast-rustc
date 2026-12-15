@@ -48,6 +48,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
         seen_copy_read: bool,
     }
 
+    let allow_pair = !kfrc_cfg_ir::PassEnv::get().is_disabled("inplace_pair");
     let allow_subcopy = !kfrc_cfg_ir::PassEnv::get().is_disabled("inplace_subcopy_merge");
     let allow_alloc_subcopy = allow_subcopy
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("alloc_inplace_subcopy");
@@ -156,6 +157,14 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                         decode_cast(rec.aux),
                         CastKind::PtrToPtr | CastKind::Transmute
                     ) => {}
+                Opcode::StorageLive | Opcode::StorageDead => {
+                    // A lifetime boundary between the first write and the
+                    // snapshot can discard the very bytes being forwarded.
+                    let ss = &mut info[rec.aux as usize];
+                    if ss.write_block == Some(bb) && !ss.seen_copy_read {
+                        ss.ineligible = true;
+                    }
+                }
                 Opcode::Store => {
                     // Storing the slot's ADDRESS as a value escapes it!
                     mark_inelig(ValueId(rec.b), &val_slot, &mut info);
@@ -170,7 +179,9 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                         } else if let (Some(off), Some(sz)) = (
                             base_off.checked_add(u64::from(rec.aux)),
                             func.types.size_align(func.ty(ValueId(rec.b))).map(|sa| sa.size),
-                        ) && (matches!(sz, 1 | 2 | 4 | 8)
+                        ) && off.checked_add(sz).is_some_and(|end| end <= u64::from(func.slots[sid.index()].size))
+                            && (matches!(sz, 1 | 2 | 4 | 8)
+                            || (allow_pair && sz == 16 && return_place::pair_snapshot(func, ValueId(rec.b)))
                             || (func.vec_width_bits(func.ty(ValueId(rec.b))).is_some()
                                 && matches!(sz, 16 | 32 | 64)))
                         {
@@ -243,6 +254,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
                                 ss.ineligible = true;
                             } else if let Some(total_bytes) = const_copy_bytes(func, rec)
                                 && total_bytes > 0
+                                && total_bytes <= u64::from(func.slots[sid.index()].size)
                             {
                                 ss.seen_copy_read = true;
                                 ss.copy_read = Some((bb, ii, v, dst_v, total_bytes));
