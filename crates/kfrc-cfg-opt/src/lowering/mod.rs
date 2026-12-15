@@ -18,6 +18,7 @@ mod sret_edge;
 mod stored_guard;
 mod range_pair;
 mod range_table;
+mod ordered_scan;
 mod select_guard;
 mod wide_return;
 

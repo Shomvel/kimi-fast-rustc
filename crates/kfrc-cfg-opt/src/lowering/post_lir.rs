@@ -1072,6 +1072,10 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         func.slot_conflict_bits.clear();
         func.recompute_uses();
     }
+    if optimize && !env.is_disabled("ordered_scan") && super::ordered_scan::fold(func) {
+        lir_cleanup(func);
+        func.analyze_cfg_and_escapes();
+    }
     if optimize && !env.is_disabled("scaled_iv") && crate::loops::scaled_iv::reduce(func) {
         lir_cleanup(func);
     }
