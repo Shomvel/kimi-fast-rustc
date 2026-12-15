@@ -36,7 +36,21 @@ fn trace(
         path[k] = i;
         let mut continuation = None;
         for dst in next(i).into_iter().flatten() {
-            if slow[dst] || blocks[dst].loop_depth < depth {
+            // An edge split to place parallel copies may inherit the
+            // source's depth. Its only possible continuation is the exit.
+            let split_exit = blocks[dst].loop_depth == depth
+                && blocks[dst].insts.len() <= 4
+                && blocks[dst].insts.iter().all(|op| {
+                    matches!(
+                        op,
+                        MInst::Mov { .. }
+                            | MInst::Mov32 { .. }
+                            | MInst::MovImm { .. }
+                            | MInst::Jmp { .. }
+                    )
+                })
+                && matches!(next(dst), [Some(out), None] if blocks[out].loop_depth < depth);
+            if slow[dst] || blocks[dst].loop_depth < depth || split_exit {
                 exits += 1;
             } else if continuation.replace(dst).is_some() {
                 // Two local successors could form a loop diamond.
