@@ -150,15 +150,8 @@ pub fn write_object_with_options(
         }
         require_storage_kind(&mut storage_kinds, &function.function.symbol, false)?;
     }
-    let folded_into: Vec<Option<usize>> = vec![None; functions.len()];
-    let canonical_align: Vec<u64> = functions
-        .iter()
-        .map(|code| code.function.align.max(1))
-        .collect();
-    let mut emitted_sections: Vec<Option<(object::write::SectionId, u64)>> =
-        vec![None; functions.len()];
-    for (idx, code) in functions.iter().enumerate() {
-        let symbol_name = code.function.symbol.clone();
+    for code in functions {
+        let symbol_name = &code.function.symbol;
         let bytes = &code.function.bytes;
         let (scope, weak) = match code.binding {
             SymbolBinding::Global { hidden: false } => (SymbolScope::Dynamic, false),
@@ -167,31 +160,14 @@ pub fn write_object_with_options(
             SymbolBinding::Weak { hidden: true } => (SymbolScope::Linkage, true),
             SymbolBinding::Local => (SymbolScope::Compilation, false),
         };
-        if let Some(canon) = folded_into[idx]
-            && let Some((text, offset)) = emitted_sections[canon]
-        {
-            let sid = object.add_symbol(Symbol {
-                name: symbol_name.into_bytes(),
-                value: offset,
-                size: bytes.len() as u64,
-                kind: SymbolKind::Text,
-                scope,
-                weak,
-                section: SymbolSection::Section(text),
-                flags: SymbolFlags::None,
-            });
-            sym_ids.insert(code.function.symbol.as_str(), sid);
-            continue;
-        }
         let text = object.add_section(
             Vec::new(),
-            code.function.section_tier.section_name(&symbol_name).into_bytes(),
+            code.function.section_tier.section_name(symbol_name).into_bytes(),
             StandardSection::Text.kind(),
         );
-        let offset = object.append_section_data(text, bytes, canonical_align[idx]);
-        emitted_sections[idx] = Some((text, offset));
+        let offset = object.append_section_data(text, bytes, code.function.align.max(1));
         let sid = object.add_symbol(Symbol {
-            name: symbol_name.into_bytes(),
+            name: symbol_name.as_bytes().to_vec(),
             value: offset,
             size: bytes.len() as u64,
             kind: SymbolKind::Text,
@@ -250,64 +226,70 @@ pub fn write_object_with_options(
             DataBinding::Weak { hidden: true } => (SymbolScope::Linkage, true),
             DataBinding::Weak { hidden: false } => (SymbolScope::Dynamic, true),
         };
-        if let Some(canon) = rodata_folded[idx]
-            && let Some((section, offset)) = emitted_data_sections[canon]
-        {
-            let sid = object.add_symbol(Symbol {
+        // Only internal, address-insignificant constants can use a section
+        // symbol. Each blob owns the start of its section, so both PC-relative
+        // references and pointers in initializers keep their original addends.
+        let private = datum.binding == DataBinding::Local
+            && datum.unnamed_address
+            && !datum.writable
+            && !datum.thread_local
+            && datum.symbol.starts_with(".Lkfrc_");
+        let (section, offset) = if let Some(canon) = rodata_folded[idx] {
+            emitted_data_sections[canon].expect("canonical data precedes alias")
+        } else {
+            let all_zero =
+                datum.relocations.is_empty() && datum.bytes.iter().all(|byte| *byte == 0);
+            let zero_tls = datum.thread_local && all_zero;
+            let zero_bss = !datum.thread_local && datum.writable && all_zero;
+            let (prefix, kind) = if zero_tls {
+                (".tbss", StandardSection::UninitializedTls)
+            } else if datum.thread_local {
+                (".tdata", StandardSection::Tls)
+            } else if zero_bss {
+                (".bss", StandardSection::UninitializedData)
+            } else if datum.writable {
+                (".data", StandardSection::Data)
+            } else if datum.relocations.is_empty() {
+                (".rodata", StandardSection::ReadOnlyData)
+            } else {
+                (".data.rel.ro", StandardSection::ReadOnlyDataWithRel)
+            };
+            let section = object.add_section(
+                Vec::new(),
+                if private {
+                    format!("{prefix}.c{idx:x}").into_bytes()
+                } else {
+                    format!("{prefix}.{}", datum.symbol).into_bytes()
+                },
+                kind.kind(),
+            );
+            let offset = if zero_tls || zero_bss {
+                object.append_section_bss(section, datum.bytes.len() as u64, rodata_align[idx])
+            } else {
+                object.append_section_data(section, &datum.bytes, rodata_align[idx])
+            };
+            emitted_data_sections[idx] = Some((section, offset));
+            (section, offset)
+        };
+        let sid = if private {
+            debug_assert_eq!(offset, 0);
+            object.section_symbol(section)
+        } else {
+            object.add_symbol(Symbol {
                 name: datum.symbol.as_bytes().to_vec(),
                 value: offset,
                 size: datum.bytes.len() as u64,
-                kind: SymbolKind::Data,
+                kind: if datum.thread_local {
+                    SymbolKind::Tls
+                } else {
+                    SymbolKind::Data
+                },
                 scope,
                 weak,
                 section: SymbolSection::Section(section),
                 flags: SymbolFlags::None,
-            });
-            sym_ids.insert(datum.symbol.as_str(), sid);
-            continue;
-        }
-        let all_zero =
-            datum.relocations.is_empty() && datum.bytes.iter().all(|byte| *byte == 0);
-        let zero_tls = datum.thread_local && all_zero;
-        let zero_bss = !datum.thread_local && datum.writable && all_zero;
-        let (prefix, kind) = if zero_tls {
-            (".tbss", StandardSection::UninitializedTls)
-        } else if datum.thread_local {
-            (".tdata", StandardSection::Tls)
-        } else if zero_bss {
-            (".bss", StandardSection::UninitializedData)
-        } else if datum.writable {
-            (".data", StandardSection::Data)
-        } else if datum.relocations.is_empty() {
-            (".rodata", StandardSection::ReadOnlyData)
-        } else {
-            (".data.rel.ro", StandardSection::ReadOnlyDataWithRel)
+            })
         };
-        let section = object.add_section(
-            Vec::new(),
-            format!("{prefix}.{}", datum.symbol).into_bytes(),
-            kind.kind(),
-        );
-        let offset = if zero_tls || zero_bss {
-            object.append_section_bss(section, datum.bytes.len() as u64, rodata_align[idx])
-        } else {
-            object.append_section_data(section, &datum.bytes, rodata_align[idx])
-        };
-        emitted_data_sections[idx] = Some((section, offset));
-        let sid = object.add_symbol(Symbol {
-            name: datum.symbol.as_bytes().to_vec(),
-            value: offset,
-            size: datum.bytes.len() as u64,
-            kind: if datum.thread_local {
-                SymbolKind::Tls
-            } else {
-                SymbolKind::Data
-            },
-            scope,
-            weak,
-            section: SymbolSection::Section(section),
-            flags: SymbolFlags::None,
-        });
         sym_ids.insert(datum.symbol.as_str(), sid);
         for relocation in &datum.relocations {
             pending_relocations.push((
@@ -568,6 +550,9 @@ pub fn extract_x86_64_asm_elf(obj: &[u8]) -> Result<ExtractedX86Asm, &'static st
         relocs,
     })
 }
+
+#[cfg(test)]
+mod private_data_tests;
 
 #[cfg(test)]
 mod bss_tests {
