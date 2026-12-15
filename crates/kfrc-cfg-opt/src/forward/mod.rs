@@ -23,6 +23,7 @@ mod byte_equality_tests;
 mod block_param_opt;
 mod cfg_simplify;
 mod join_snapshot;
+mod niche_join;
 mod inline;
 mod path_mem;
 mod reduce;

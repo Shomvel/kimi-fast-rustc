@@ -253,18 +253,36 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
     let rpo = func.compute_rpo();
     func.recompute_uses_in(&rpo);
     let mut sole_use = vec![None; func.num_insts()];
+    let mut niche_tests = Vec::new();
     let mut any = false;
     for (bi, pi, cmp) in candidates {
         let bp = func.blocks[bi].params[pi];
-        if func.inst(bp).uses == 1 && func.scalar_int_info(func.ty(bp)).is_some() {
+        if func.inst(bp).uses != 1 {
+            continue;
+        }
+        if func.scalar_int_info(func.ty(bp)).is_some() {
             sole_use[bp.index()] = Some(cmp);
             any = true;
+        } else if func.blocks[bi].params.len() == 1
+            && let Some(test) = niche_join::recognize(func, bp, cmp)
+        {
+            niche_tests.push((bi, test));
         }
     }
-    if !any {
-        return;
+    if any {
+        fold_integer_edges(func, stats, &rpo, &sole_use);
     }
+    if !niche_tests.is_empty() && !PassEnv::get().is_disabled("niche_join") {
+        niche_join::fold(func, stats, &rpo, &niche_tests);
+    }
+}
 
+fn fold_integer_edges(
+    func: &mut Function,
+    stats: &mut ForwardStats,
+    rpo: &[BlockId],
+    sole_use: &[Option<ValueId>],
+) {
     // Check which candidate `(bb, pi)` params receive a scalar constant on EVERY incoming edge.
     let mut all_const_edges: Vec<Vec<bool>> = func
         .blocks
@@ -272,7 +290,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
         .map(|b| vec![true; b.params.len()])
         .collect();
     let mut edge_count = vec![0u32; func.blocks.len()];
-    for &bb in &rpo {
+    for &bb in rpo {
         func.blocks[bb.index()].term.for_each_target(|t| {
             edge_count[t.block.index()] += 1;
             let args = func.edge_arg_slice(t.args);
@@ -299,7 +317,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
     let mut fold_plan: Vec<Option<Vec<Option<CmpFoldPlan>>>> = vec![None; func.blocks.len()];
     let mut any_fold = false;
 
-    for &bb in &rpo {
+    for &bb in rpo {
         if bb == BlockId(0) || edge_count[bb.index()] == 0 {
             continue;
         }
@@ -375,7 +393,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
         return;
     }
 
-    for &bb in &rpo {
+    for &bb in rpo {
         let mut term = std::mem::replace(
             &mut func.blocks[bb.index()].term,
             Terminator::Unreachable,
