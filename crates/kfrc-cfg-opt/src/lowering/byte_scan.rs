@@ -71,6 +71,7 @@ fn source(f: &Function, v: ValueId) -> Option<ValueId> {
     };
     (f.scalar_int_info(f.ty(src))?.0 == 64).then_some(src)
 }
+
 // A header test for the end followed by a pure byte test and
 // synchronized pointer/index increments on the backedge.
 struct Search {
@@ -94,7 +95,14 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
     else {
         return None;
     };
-    if h.insts.as_slice() != [cond]
+    // Layout cleanup leaves deleted storage markers and retired
+    // aggregate operations in the instruction vectors until scheduling.
+    if !h
+        .insts
+        .iter()
+        .copied()
+        .filter(|&v| !f.inst(v).is_dead())
+        .eq([cond])
         || !step.args.is_empty()
         || !fail.args.is_empty()
         || fail.block == step.block
@@ -151,10 +159,12 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
         || f.scalar_int_info(f.ty(v)) != Some((8, false))
         || literal(f, zero)? != 0
         || f.ty(v) != f.ty(zero)
-        || !allowed.iter().all(|x| b.insts.contains(x))
+        || !allowed
+            .iter()
+            .all(|x| b.insts.contains(x) && !f.inst(*x).is_dead())
         || b.insts
             .iter()
-            .any(|&x| !allowed.contains(&x) || f.inst(x).is_pinned() || f.inst(x).is_dead())
+            .any(|&x| !f.inst(x).is_dead() && (!allowed.contains(&x) || f.inst(x).is_pinned()))
     {
         return None;
     }
@@ -200,10 +210,14 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
     let &[start, initial] = f.edge_arg_slice(edge.args) else {
         return None;
     };
-    let store = f.inst(*b.insts.last()?);
+    let store = b
+        .insts
+        .iter()
+        .rev()
+        .map(|&v| f.inst(v))
+        .find(|r| !r.is_dead())?;
     if store.op != Opcode::Store
         || store.aux != 0
-        || store.is_dead()
         || !store.alias.is_local()
         || !word(f, initial)
         || literal(f, initial)? != 0
@@ -229,7 +243,8 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
     // An exit could depend on the pointer, loaded byte or next index.
     // Only the current index is reproduced outside the removed loop.
     let h = &f.blocks[s.head.index()];
-    let mut local = vec![h.params[0], h.insts[0]];
+    let mut local = vec![h.params[0]];
+    local.extend_from_slice(&h.insts);
     local.extend_from_slice(&f.blocks[s.body.index()].insts);
     let mut used = false;
     f.recompute_uses_and_visit(&rpo, |bb, v| {
@@ -275,6 +290,7 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
     }
     Some(())
 }
+
 pub(super) fn fold(f: &mut Function) -> bool {
     if !cfg!(target_endian = "little") || !f.has_loops || !f.slots.iter().any(|s| s.size == 8) {
         return false;

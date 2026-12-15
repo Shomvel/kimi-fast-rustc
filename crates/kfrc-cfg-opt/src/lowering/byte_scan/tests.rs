@@ -183,3 +183,74 @@ fn reject_ambiguous_ranges_nonprogress_and_live_outs() {
         assert!(!fold(&mut f), "{case}");
     }
 }
+
+// Reproduce the instruction vectors after a tagged pair was forwarded
+// and its now-dead stores and lifetime markers were retired in place.
+#[test]
+fn skip_tombstones_but_preserve_live_guards_and_effects() {
+    for case in 0..6 {
+        let mut f = fixture();
+        let [pre, h, body, ok] = [1, 2, 3, 4].map(BlockId);
+        let cond = f.blocks[h.index()].insts[0];
+        let store = f.blocks[pre.index()].insts[0];
+        let unit = f.ty(store);
+        let marker = InstRec::new(Opcode::StorageLive, AliasDomain::NONE, 0, 0, 0);
+        let copy = f.inst(store);
+        for (b, r) in [(pre, marker), (h, marker), (body, copy)] {
+            let v = f.append_inst(b, r, unit, ValueFact::Unknown);
+            if b != pre {
+                f.blocks[b.index()].insts.rotate_right(1);
+            }
+            if !(case == 1 && b == h || case == 2 && b == body || case == 3 && b == pre) {
+                f.mark_dead(v);
+            }
+        }
+        let Terminator::Branch {
+            else_target: edge, ..
+        } = f.blocks[body.index()].term
+        else {
+            panic!()
+        };
+        let args = f.edge_arg_slice(edge.args).to_vec();
+        let next = args
+            .iter()
+            .map(|&v| {
+                f.append_inst(
+                    body,
+                    InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, v.0, 0),
+                    f.ty(v),
+                    ValueFact::Unknown,
+                )
+            })
+            .collect::<Vec<_>>();
+        let args = f.push_edge_args(&next);
+        let Terminator::Branch { else_target, .. } = &mut f.blocks[body.index()].term else {
+            panic!()
+        };
+        else_target.args = args;
+        let dead = f.new_block();
+        f.set_term(dead, Terminator::Goto(JumpTarget { block: h, args }));
+        if case == 4 {
+            f.set_term(ok, Terminator::Return(Some(cond)));
+        }
+        if case == 5 {
+            f.inst_mut(next[0]).flags |= inst_flags::PINNED;
+        }
+        let before = f.clone();
+        assert_eq!(fold(&mut f), case == 0, "{case}");
+        if case == 0 {
+            super::super::post_lir::lir_cleanup(&mut f);
+            crate::forward::cleanup_layout_cfg(&mut f);
+            f.analyze_cfg_and_uses();
+            verify_function(&f).unwrap();
+            for x in [0, 1, 128, 256, 65536, 1 << 63, u64::MAX] {
+                let run = |g| {
+                    eval_function(g, &[EvalValue::Scalar(x)], &Default::default())
+                        .unwrap()
+                        .value
+                };
+                assert_eq!(run(&f), run(&before));
+            }
+        }
+    }
+}
