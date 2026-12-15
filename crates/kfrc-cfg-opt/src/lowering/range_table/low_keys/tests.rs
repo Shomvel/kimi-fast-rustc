@@ -189,3 +189,106 @@ fn bypass_skips_only_proven_default_lookups() {
         }
     }
 }
+
+fn subslice(reverse: bool, observed: bool) -> Function {
+    let mut f = fixture(reverse, 0);
+    let [entry, head, exit] = [0, 1, 2].map(BlockId);
+    let plan = search(&f, head).unwrap();
+    let Terminator::Switch { otherwise, .. } = f.blocks[0].term else {
+        panic!()
+    };
+    let zero = f.edge_arg_slice(otherwise.args)[1];
+    let one = ValueId(f.inst(plan.local[7]).b);
+    let word = f.ty(zero);
+    f.abi.args.push(PassMode::Direct);
+    let n = f.add_param(word, ValueFact::Unknown, 0);
+    let table = f.append_inst(
+        entry,
+        InstRec::new(
+            Opcode::IndexAddr,
+            AliasDomain::READONLY_CONST,
+            8,
+            plan.table.0,
+            zero.0,
+        ),
+        f.ty(plan.table),
+        ValueFact::NonNull,
+    );
+    f.inst_table.get_mut(plan.local[2]).a = table.0;
+    let cond = f.append_inst(
+        entry,
+        InstRec::binop(BinaryOp::Gt, false, n.0, one.0),
+        f.ty(plan.local[7]),
+        ValueFact::Unknown,
+    );
+    let [start, empty, done] = [
+        f.push_edge_args(&[n, zero]),
+        f.push_edge_args(&[zero]),
+        f.push_edge_args(&[plan.local[5]]),
+    ];
+    f.set_term(
+        entry,
+        Terminator::Branch {
+            cond,
+            then_target: JumpTarget {
+                block: head,
+                args: start,
+            },
+            else_target: JumpTarget {
+                block: exit,
+                args: empty,
+            },
+        },
+    );
+    let Terminator::Branch { else_target, .. } = &mut f.blocks[1].term else {
+        panic!()
+    };
+    else_target.args = done;
+    let result = f.add_block_param(exit, word);
+    f.set_term(exit, Terminator::Return(Some(result)));
+    if observed {
+        let _ = f.append_inst(
+            head,
+            InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, plan.local[5].0, 0),
+            word,
+            ValueFact::Unknown,
+        );
+    }
+    f.analyze_cfg_and_uses();
+    f
+}
+
+#[test]
+fn final_probe_preserves_dynamic_search_results_and_read_count() {
+    for reverse in [false, true] {
+        let mut f = subslice(reverse, false);
+        verify_function(&f).unwrap();
+        let old = f.clone();
+        run(&mut f);
+        verify_function(&f).unwrap();
+        assert!(f.blocks.len() > old.blocks.len());
+        for len in 0..=33 {
+            for key in (0..=33)
+                .flat_map(|i| [32 * i + 15, 32 * i + 16, 32 * i + 17])
+                .chain([0, u64::MAX])
+            {
+                let eval = |g| {
+                    eval_function(
+                        g,
+                        &[EvalValue::Scalar(key), EvalValue::Scalar(len)],
+                        &Default::default(),
+                    )
+                    .unwrap()
+                };
+                let a = eval(&old);
+                let b = eval(&f);
+                assert_eq!(a.value, b.value, "len={len}, key={key}");
+                assert_eq!(a.stats.loads_executed, b.stats.loads_executed);
+            }
+        }
+        let mut observed = subslice(reverse, true);
+        let count = observed.blocks.len();
+        run(&mut observed);
+        assert_eq!(observed.blocks.len(), count);
+    }
+}
