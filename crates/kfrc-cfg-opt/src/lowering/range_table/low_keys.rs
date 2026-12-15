@@ -252,14 +252,6 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
     let &[n, z] = f.edge_arg_slice(first) else {
         return None;
     };
-    if literal(f, n).is_none() {
-        if let &[(pred, args)] = entries.as_slice()
-            && !kfrc_cfg_ir::PassEnv::get().is_disabled("search_tail")
-        {
-            return tail::peel(f, bb, plan, pred, args);
-        }
-        return None;
-    }
     let count = literal(f, n)?;
     if literal(f, z)? != 0
         || !word(f, z)
@@ -348,8 +340,6 @@ pub(in crate::lowering) fn run(f: &mut Function) {
         }
     }
 }
-
-mod tail;
 
 #[cfg(test)]
 mod tests;
