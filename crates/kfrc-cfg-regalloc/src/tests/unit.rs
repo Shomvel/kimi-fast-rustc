@@ -1364,7 +1364,48 @@ fn reload_of_a_value_still_in_its_register_is_a_register_move() {
     assert_eq!(o.edits, vec![mv(1, p3, Loc::Stack(0)), mv(3, p3, p1), mv(5, Loc::Stack(0), p2), mv(5, p2, p3)]);
 }
 
-/// An instruction of [`edit_func`] that touches no register.
+#[test]
+fn call_bypass_can_forward_a_spill_in_another_register() {
+    // The call loses both values. B2, the short way to B3, has
+    // them in p3 and p1; B3 wants different registers.
+    let j: &[(Option<u8>, &[u8])] = &[(None, &[])];
+    let (f, allocs) = edit_func(&[
+        (&[(Some(3), &[]), (Some(1), &[]), (None, &[])], &[1, 2]),
+        (&[(None, &[1, 3]), (None, &[])], &[3]),
+        (j, &[3]),
+        (j, &[]),
+    ]);
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let (p1, p2, p3) = (Loc::Reg(PReg(1)), Loc::Reg(PReg(2)), Loc::Reg(PReg(3)));
+    let (s, t) = (Loc::Stack(0), Loc::Stack(1));
+    let run = |target: &RegEnv, edits| {
+        let mut o = RaOutput { allocs: allocs.clone(), edits, num_spill_slots: 2, ..Default::default() };
+        forward_reloads(&f, target, &mut o);
+        o
+    };
+    let mut target = env(5);
+    let original = vec![mv(2, p3, s), mv(2, p1, t), mv(6, s, p2), mv(6, t, p3)];
+    assert_eq!(run(&target, original.clone()).edits, original);
+    target.has_pair_ldst = false;
+    let mut o = run(&target, original);
+    sink_spill_stores(&f, &target, &mut o);
+    assert_eq!(o.edits, vec![
+        mv(3, p3, s), mv(3, p1, t), mv(4, s, p2), mv(4, t, p3), mv(5, p3, p2), mv(5, p1, p3),
+    ]);
+
+    // Avoid splitting a single reload across both predecessors.
+    let single = vec![mv(2, p3, s), mv(6, s, p1)];
+    assert_eq!(run(&target, single.clone()).edits, single);
+
+    // The first copy destroys the second mirror. Don't swap by
+    // sequential copies: the second value must come from memory.
+    let o = run(&target, vec![mv(2, p3, s), mv(2, p1, t), mv(6, s, p1), mv(6, t, p3)]);
+    assert_eq!(&o.edits[2..], &[mv(4, s, p1), mv(4, t, p3), mv(5, p3, p1), mv(5, t, p3)]);
+
+    // B3 reads p1 before the reload. Neither edge may overwrite it.
+    let guarded = vec![mv(2, p3, s), mv(2, p1, t), mv(6, p1, p2), mv(6, s, p1), mv(6, t, p3)];
+    assert_eq!(run(&target, guarded.clone()).edits, guarded);
+}
 
 #[test]
 fn reload_at_a_loop_start_moves_to_the_way_in() {
