@@ -14,6 +14,7 @@ enum Case {
     Overwrite,
     PinnedLane,
     SharedArm,
+    FeatureGuard,
 }
 
 // Simulate two constructors feeding the same reload block. The error producer
@@ -208,6 +209,165 @@ fn only_bypass_the_proven_store_when_skipped_reads_are_unobserved() {
             Case::SharedArm,
         ] {
             check(case, op);
+        }
+    }
+}
+
+#[test]
+fn thread_only_the_edge_that_supplies_the_known_tag() {
+    for op in [BinaryOp::Eq, BinaryOp::Ne] {
+        for case in [
+            Case::Plain,
+            Case::ForwardArgument,
+            Case::ForwardLane,
+            Case::SuccessReadsLane,
+            Case::Overwrite,
+            Case::SharedArm,
+            Case::FeatureGuard,
+        ] {
+            check_arguments(case, op);
+        }
+    }
+}
+
+fn check_arguments(case: Case, op: BinaryOp) {
+    let mut types = RecordedTypes::new();
+    let [word, size] = [IntegerWidth::W64, IntegerWidth::Pointer].map(|width| {
+        types.intern(
+            TypeShape::Int {
+                width,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        )
+    });
+    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let mut f = Function::new(
+        "scalarized_guard",
+        FunctionAbi {
+            args: vec![PassMode::Direct; 2],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        word,
+        types,
+    );
+    let route = f.add_param(bit, ValueFact::Unknown, 0);
+    let data = f.add_param(word, ValueFact::Unknown, 0);
+    let [entry, fail, join, ok, err] = std::array::from_fn(|_| f.new_block());
+    let edge = |block| JumpTarget {
+        block,
+        args: RangeU32::EMPTY,
+    };
+    let key = (1u128 << 63) + 5;
+    let [tag_in, literal, zero] = [(word, key), (size, key), (word, 0)].map(|(ty, n)| {
+        let id = f.add_const(ConstData::Scalar(n));
+        f.append_inst(
+            entry,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+            ty,
+            ValueFact::Unknown,
+        )
+    });
+    let tag = f.add_block_param(join, word);
+    let payload = f.add_block_param(join, word);
+    let mut fast = edge(join);
+    fast.args = f.push_edge_args(&[
+        if case == Case::Overwrite {
+            zero
+        } else {
+            tag_in
+        },
+        zero,
+    ]);
+    let mut slow = edge(join);
+    slow.args = f.push_edge_args(&[data, data]);
+    f.set_term(
+        entry,
+        Terminator::Branch {
+            cond: route,
+            then_target: edge(fail),
+            else_target: fast,
+        },
+    );
+    f.blocks[entry.index()].is_feature_guard = case == Case::FeatureGuard;
+    f.set_term(fail, Terminator::Goto(slow));
+    let cond = f.append_inst(
+        join,
+        InstRec::binop(op, false, tag.0, literal.0),
+        bit,
+        ValueFact::Unknown,
+    );
+    let mut yes = edge(ok);
+    let result = match case {
+        Case::ForwardLane | Case::ForwardArgument => {
+            yes.args = f.push_edge_args(&[if case == Case::ForwardLane {
+                payload
+            } else {
+                data
+            }]);
+            f.add_block_param(ok, word)
+        }
+        Case::SuccessReadsLane => payload,
+        _ => tag_in,
+    };
+    let (then_target, else_target) = if op == BinaryOp::Eq {
+        (yes, edge(err))
+    } else {
+        (edge(err), yes)
+    };
+    f.set_term(
+        join,
+        Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        },
+    );
+    f.set_term(
+        ok,
+        if case == Case::SharedArm {
+            Terminator::Goto(edge(err))
+        } else {
+            Terminator::Return(Some(result))
+        },
+    );
+    let sum = f.append_inst(
+        err,
+        InstRec::binop(BinaryOp::Add, false, tag.0, payload.0),
+        word,
+        ValueFact::Unknown,
+    );
+    f.set_term(err, Terminator::Return(Some(sum)));
+    verify_function(&f).unwrap();
+    let original = f.clone();
+    let allowed = matches!(case, Case::Plain | Case::ForwardArgument);
+    assert_eq!(thread(&mut f), allowed, "{case:?}");
+    verify_function(&f).unwrap();
+    if allowed {
+        let Terminator::Branch {
+            then_target,
+            else_target,
+            ..
+        } = f.blocks[entry.index()].term
+        else {
+            panic!()
+        };
+        assert_eq!(then_target, edge(fail));
+        assert_eq!(else_target.block, ok);
+        if case == Case::ForwardArgument {
+            assert_ne!(else_target.args, yes.args);
+        }
+    }
+    for r in [0, 1] {
+        for d in [0, 1, 37, key as u64, key as u64 - 1] {
+            let args = [r, d].map(EvalValue::Scalar);
+            let run = |fun| {
+                eval_function(fun, &args, &Default::default())
+                    .unwrap()
+                    .value
+            };
+            assert_eq!(run(&original), run(&f), "{case:?}, {r}, {d}");
         }
     }
 }
