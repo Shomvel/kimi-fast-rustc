@@ -18,6 +18,8 @@
 //! 6. **Branch/Switch Folding, Jump Threading of Trivial Blocks, Cold TailMerge, and Linear DCE**.
 
 mod byte_demand;
+#[cfg(test)]
+mod byte_equality_tests;
 mod block_param_opt;
 mod cfg_simplify;
 mod join_snapshot;

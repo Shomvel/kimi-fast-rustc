@@ -2155,6 +2155,17 @@ pub(super) fn reduce_single_inst(
             if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                 let lrec = out.inst(l);
                 let rrec = out.inst(r);
+                // p == p.add(limit - offset) iff limit == offset for a
+                // unit byte stride, even when the arithmetic wraps.
+                if (matches!(lrec.op, Opcode::Cast | Opcode::IndexAddr)
+                    || matches!(rrec.op, Opcode::Cast | Opcode::IndexAddr))
+                    && let Some((a, b)) = byte_range_bounds(out, l, r)
+                    && !PassEnv::get().is_disabled("byte_equality")
+                {
+                    stats.constants_folded += 1;
+                    let cmp = InstRec::binop(op, false, a.0, b.0);
+                    return emit_gvn_inst(out, bb, cmp, ty, fact, gvn, stats);
+                }
                 if lrec.op == Opcode::BinOp
                     && rrec.op == Opcode::BinOp
                     && decode_binop(lrec.aux) == BinaryOp::Offset
@@ -2211,7 +2222,9 @@ pub(super) fn reduce_single_inst(
             // `(x + y) - x -> y`, `(y + x) - x -> y`, `x - (x - y) -> y`, `(x - y) + y -> x`!
             // Directly folds `SliceLen(&buf[i..i + 32]) = (i + 32) - i -> 32`, crushing chunk BCE!
             if is_int_64 && matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
-                if let Some(index) = byte_address_difference(out, l, r, ty) {
+                if let Some(index) = byte_address_difference(out, l, r)
+                    && out.ty(index) == ty
+                {
                     stats.constants_folded += 1;
                     return index;
                 }
@@ -4059,12 +4072,28 @@ pub(super) fn reduce_single_inst(
     }
 }
 
+fn byte_range_bounds(out: &Function, l: ValueId, r: ValueId) -> Option<(ValueId, ValueId)> {
+    let delta = byte_address_difference(out, l, r).or_else(|| byte_address_difference(out, r, l))?;
+    let diff = out.inst(delta);
+    if diff.op != Opcode::BinOp
+        || diff.is_dead()
+        || diff.is_pinned()
+        || !matches!(decode_binop(diff.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+    {
+        return None;
+    }
+    let (a, b) = (ValueId(diff.a), ValueId(diff.b));
+    [a, b]
+        .iter()
+        .all(|&v| matches!(out.types.shape(out.ty(v)), TypeShape::Int { width, .. } if width.bits(64) == 64))
+        .then_some((a, b))
+}
+
 /// Integerized byte addresses still obey (base + index) - base == index.
 fn byte_address_difference(
     out: &Function,
     end: ValueId,
     base: ValueId,
-    ty: TyId,
 ) -> Option<ValueId> {
     if !matches!(out.inst(end).op, Opcode::Copy | Opcode::Cast | Opcode::IndexAddr) {
         return None;
@@ -4092,8 +4121,8 @@ fn byte_address_difference(
         return None;
     }
     let index = ValueId(addr.b);
-    if out.ty(index) == ty
-        && matches!(out.types.shape(ty), TypeShape::Int { .. })
+    let ty = out.ty(index);
+    if matches!(out.types.shape(ty), TypeShape::Int { .. })
         && out.scalar_int_info(ty)?.0 == 64
         && address_bits(ValueId(addr.a))? == address_bits(base)?
     {
