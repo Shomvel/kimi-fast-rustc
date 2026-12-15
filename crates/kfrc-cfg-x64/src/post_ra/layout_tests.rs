@@ -649,3 +649,70 @@ fn a_mask_miss_falls_into_the_scan_step_only_for_the_tested_register() {
         }
     }
 }
+
+#[test]
+fn split_latch_runs_directly_unless_its_label_is_shared() {
+    let n = Reg::Phys(PReg::Rdi);
+    let mut m = machine(vec![
+        bb(0, 0, vec![cmp(), je(3)]),
+        bb(
+            1,
+            1,
+            vec![
+                MInst::AluRI {
+                    op: AluOp::Sub,
+                    dst: n,
+                    lhs: n,
+                    imm: 1,
+                    is_32: false,
+                },
+                cmp(),
+                je(3),
+            ],
+        ),
+        bb(9, 1, vec![j(1)]),
+        bb(
+            3,
+            0,
+            vec![
+                MInst::SetCc {
+                    dst: Reg::Phys(PReg::Rax),
+                    cc: CondCode::E,
+                },
+                ret(),
+            ],
+        ),
+    ]);
+    let orig = m.clone();
+    super::layout::fold_split_latches(&mut m.blocks);
+    assert_eq!(m.blocks.len(), 3);
+    assert!(matches!(
+        m.blocks[1].insts.last(),
+        Some(MInst::Jcc {
+            cc: CondCode::Ne,
+            target: 1
+        })
+    ));
+    for arg in [0, 1, 2, 23, 499] {
+        let (value, steps) = crate::eval::eval_machine(&m, &[arg]).unwrap();
+        let (reference, original_steps) = crate::eval::eval_machine(&orig, &[arg]).unwrap();
+        // The exit consumes the comparison flags, and each taken backedge
+        // should execute exactly one fewer machine instruction.
+        assert_eq!((value, reference), (1, 1));
+        assert_eq!(original_steps - steps, arg.saturating_sub(1));
+    }
+    for incoming in [
+        j(9),
+        je(9),
+        MInst::JumpTable {
+            idx: n,
+            tmp: Reg::Phys(PReg::R11),
+            targets: vec![3, 9],
+        },
+    ] {
+        let mut shared = orig.blocks.clone();
+        shared[0].insts[1] = incoming;
+        super::layout::fold_split_latches(&mut shared);
+        assert_eq!(shared.len(), 4);
+    }
+}

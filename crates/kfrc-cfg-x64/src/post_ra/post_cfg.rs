@@ -686,6 +686,9 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
             insts.pop();
         }
     }
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("direct_latch") {
+        super::layout::fold_split_latches(&mut mfunc.blocks);
+    }
 }
 
 fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {

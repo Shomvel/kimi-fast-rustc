@@ -432,3 +432,46 @@ fn place_ext_tsp(
 
     order
 }
+
+/// Placement can expose a split backedge only after redundant jumps to
+/// the next block have disappeared. Turn "exit if done; jump to this
+/// loop" into one conditional backedge, without losing any label used
+/// elsewhere (including switch targets).
+pub(super) fn fold_split_latches(blocks: &mut Vec<MBlock>) {
+    let mut remove = HashMap::default();
+    for (i, w) in blocks.windows(3).enumerate() {
+        if w[0].loop_depth != 0
+            && !w[0].is_diverging
+            && matches!(w[0].insts.last(), Some(MInst::Jcc {target,..}) if *target == w[2].label)
+            && matches!(w[1].insts.as_slice(), [MInst::Jmp {target}] if *target == w[0].label)
+        {
+            remove.insert(w[1].label, i);
+        }
+    }
+    if remove.is_empty() {
+        return;
+    }
+    for b in blocks.iter() {
+        for inst in &b.insts {
+            match inst {
+                MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                    remove.remove(target);
+                }
+                MInst::JumpTable { targets, .. } => {
+                    for t in targets {
+                        remove.remove(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for &i in remove.values() {
+        let b = &mut blocks[i];
+        if let Some(MInst::Jcc { cc, target }) = b.insts.last_mut() {
+            *cc = cc.invert();
+            *target = b.label;
+        }
+    }
+    blocks.retain(|b| !remove.contains_key(&b.label));
+}

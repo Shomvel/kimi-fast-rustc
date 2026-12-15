@@ -414,6 +414,31 @@ pub(super) fn sink_pointer_updates(insts: &mut [MInst]) {
     }
 }
 
+/// Fold the second LEA of a compound stride into its sole memory use.
+/// Only virtual inputs: slot/stack operands require later frame fixups.
+fn fold_indexed_access(insts: &mut [MInst], reads: &[u32]) -> bool {
+    let [MInst::Lea { dst: Reg::Virt(addr), mem: expr }, next, ..] = insts else {
+        return false;
+    };
+    if !matches!(expr.base, Reg::Virt(_))
+        || !matches!(expr.index, Some((Reg::Virt(_), 1 | 2 | 4 | 8)))
+        || reads.get(addr.0 as usize) != Some(&1)
+    {
+        return false;
+    }
+    let mem = match next {
+        MInst::CmpRM { mem, .. } | MInst::CmpMI { mem, .. }
+        | MInst::Load { mem, .. } | MInst::LoadSx { mem, .. } => mem,
+        _ => return false,
+    };
+    if mem.base != Reg::Virt(*addr) || mem.index.is_some() {
+        return false;
+    }
+    let Some(disp) = expr.disp.checked_add(mem.disp) else { return false };
+    *mem = MemOp {disp, ..*expr};
+    true
+}
+
 /// Fuse `AddCarry(lo, Some(c)) + Add(..., c)` into `AddCarry(lo, None) + AdcRI / AdcRR`
 /// before Wimmer allocation (preserving hardware `addq` + `adcq` carry-chain codegen).
 pub(super) fn fuse_add_carry_adc(mfunc: &mut MFunc) {
@@ -430,10 +455,17 @@ pub(super) fn fuse_add_carry_adc(mfunc: &mut MFunc) {
             });
         }
     }
+    let fold_index = !kfrc_cfg_ir::PassEnv::get().is_disabled("indexed_access");
     for blk in &mut mfunc.blocks {
         let mut i = 0;
         let mut out = Vec::with_capacity(blk.insts.len());
         while i < blk.insts.len() {
+            if fold_index && matches!(blk.insts[i], MInst::Lea {..})
+                && fold_indexed_access(&mut blk.insts[i..], &read_count)
+            {
+                i += 1;
+                continue;
+            }
             if let MInst::AddCarry {
                 dst_lo,
                 carry: Some(Reg::Virt(c_vr)),
@@ -1239,5 +1271,56 @@ fn pointer_update_can_cross_an_old_base_load_but_not_a_new_index_use() {
         let original = code.clone();
         sink_pointer_updates(&mut code);
         assert_eq!(code, original);
+    }
+}
+
+#[test]
+fn indexed_operand_requires_a_single_use_and_encodable_displacement() {
+    let [base, idx, addr, key] = [0, 1, 2, 3].map(|i| Reg::Virt(VReg(i)));
+    for (uses, displacement, index, allowed) in [
+        (1, -9, None, true),
+        (2, -9, None, false),
+        (1, i32::MAX, None, false),
+        (1, 0, Some((idx, 2)), false),
+    ] {
+        let mut code = [
+            MInst::Lea {
+                dst: addr,
+                mem: MemOp {
+                    base,
+                    index: Some((idx, 4)),
+                    disp: 8,
+                },
+            },
+            MInst::CmpRM {
+                reg: key,
+                mem: MemOp {
+                    base: addr,
+                    index,
+                    disp: displacement,
+                },
+                mem_is_lhs: true,
+                bytes: 4,
+            },
+        ];
+        let original = code.clone();
+        assert_eq!(fold_indexed_access(&mut code, &[1, 1, uses, 1]), allowed);
+        if allowed {
+            assert_eq!(
+                code[1],
+                MInst::CmpRM {
+                    reg: key,
+                    mem: MemOp {
+                        base,
+                        index: Some((idx, 4)),
+                        disp: -1
+                    },
+                    mem_is_lhs: true,
+                    bytes: 4
+                }
+            );
+        } else {
+            assert_eq!(code, original);
+        }
     }
 }
