@@ -3,6 +3,9 @@
 
 mod cache;
 mod merge;
+mod path_cost;
+
+pub use path_cost::mean_hot_path;
 
 pub use self::cache::{CacheKey, CodeCache, QueryDeps, ShapeKey, TrackedQueryOracle, safe_icf_fingerprint};
 pub use self::merge::{MergedGroup, merge_parameterized_functions};
@@ -551,55 +554,7 @@ impl FunctionSummary {
                             crate::ir::decode_cast(rec.aux),
                             kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                         ));
-                let res_cost: u32 = match rec.op {
-                    Opcode::Copy
-                    | Opcode::Assume
-                    | Opcode::Escape
-                    | Opcode::StorageLive
-                    | Opcode::StorageDead
-                    | Opcode::PackWords
-                    | Opcode::ExtractWord
-                    | Opcode::MakeSlice
-                    | Opcode::SlicePtr
-                    | Opcode::SliceLen
-                    | Opcode::Const
-                    | Opcode::Param
-                    | Opcode::BlockParam
-                    | Opcode::SlotAddr => 0,
-                    Opcode::Cast
-                        if matches!(
-                            crate::ir::decode_cast(rec.aux),
-                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                        ) =>
-                    {
-                        0
-                    }
-                    Opcode::Load => {
-                        let sz = mem_access_bytes(func, func.ty(v));
-                        sz.div_ceil(8).clamp(1, 4)
-                    }
-                    Opcode::Store => {
-                        let sz = mem_access_bytes(func, func.ty(crate::ir::ValueId(rec.b)));
-                        sz.div_ceil(8).clamp(1, 4)
-                    }
-                    Opcode::CopyBytes => 4,
-                    Opcode::Call => {
-                        let callee = &func.callees[rec.aux as usize];
-                        if callee.atomic_kind.is_some() {
-                            2
-                        } else {
-                            4 + rec.b.min(6)
-                        }
-                    }
-                    Opcode::CallIndirect => 6 + rec.b.min(6),
-                    Opcode::InlineAsm => 4 + rec.b.min(6),
-                    Opcode::BinOp => match crate::ir::decode_binop(rec.aux) {
-                        kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem => 3,
-                        _ => 1,
-                    },
-                    Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => 1,
-                    _ => 1,
-                };
+                let res_cost = path_cost::residual_cost(func, v, rec);
                 let emitted_insts = match rec.op {
                     Opcode::BinOp => 1,
                     Opcode::Call | Opcode::CallIndirect => 1 + rec.b.min(6) / 2,

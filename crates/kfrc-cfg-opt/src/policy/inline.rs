@@ -1099,7 +1099,25 @@ impl InlinePolicy {
         let copies = if in_loop { 1 + ctx.repeat_count as usize } else { call_sites_total.max(1) };
         let duplication = if is_sole { 0.0 } else { 1.0 - 1.0 / copies as f64 };
         let growth = (footprint - f64::from(savings)).max(0.0);
-        let local_cost = f64::from(effective_hot_cost) * penalty + cold_penalty;
+        // A loop can repeatedly materialize a small aggregate only to
+        // dispatch on its tag. For an acyclic producer with a single
+        // direct site, charge the average hot path plus a footprint
+        // allowance. No profile is available, so retain half of each
+        // estimate, and still reserve the full copy below.
+        let mut hot_work = f64::from(effective_hot_cost);
+        if in_loop && !in_cold && !in_rare_arm && !is_drop_glue
+            && ctx.repeat_count == 0 && ctx.inline_depth == 0
+            && incoming.is_some_and(|i| i.sites == 1)
+            && (1..=32).contains(&summary.sret_bytes) && ctx.arg_slot_mask & 1 != 0
+            && !summary.has_loops && !summary.is_self_recursive && !summary.calls_drop_glue
+            && summary.slot_count <= 8 && summary.live_insts <= 192
+            && merged_insts <= 512 && ctx.pruned_residual_preview.is_none()
+            && hot_work > hot_ins && !inline_cfg.is_disabled("inline_path_cost")
+            && let Some(path) = kfrc_cfg_ir::summary::mean_hot_path(ctx.callee_fn)
+        {
+            hot_work = hot_work.min((path + hot_ins) * 0.5);
+        }
+        let local_cost = hot_work * penalty + cold_penalty;
         // The small-loop premium and the fanout premium price the same cloned
         // body. Use the larger premium, then add the independent frame cost.
         // Cold instructions execute less often but occupy the full text when
