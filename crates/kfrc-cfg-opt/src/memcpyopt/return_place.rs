@@ -495,7 +495,8 @@ mod tests {
         f.blocks[build.index()].insts.extend(ret.insts);
         let optimize = |f: &mut Function| {
             let mut stats = MemcpyOptStats::default();
-            run_narrow_and_inplace_copies(f, &mut stats);
+            let rpo = f.compute_rpo();
+            run_narrow_and_inplace_copies(f, &mut stats, &rpo);
             stats.narrow_or_inplace_copies
         };
         let mut indirect = f.clone();

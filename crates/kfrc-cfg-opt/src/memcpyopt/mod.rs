@@ -108,12 +108,15 @@ pub(crate) fn run_memcpyopt_stage_cached(
             run_copy_forwarding(func, &mut stats);
             run_dead_slot_write_dse(func, &mut stats);
         }
-        run_narrow_and_inplace_copies(func, &mut stats);
+        // Threading can change the CFG. The remaining passes only rewrite
+        // instructions, so one fresh order covers all their provenance scans.
+        let rpo = cache.ir.rpo(func);
+        run_narrow_and_inplace_copies(func, &mut stats, rpo);
         if post_inline {
-            if sret_call_slot::run_sret_call_slot_elision(func, &mut stats) {
+            if sret_call_slot::run_sret_call_slot_elision(func, &mut stats, rpo) {
                 run_copy_forwarding(func, &mut stats);
             }
-            run_sret_nrvo(func, &mut stats);
+            run_sret_nrvo(func, &mut stats, rpo);
         }
         run_dead_slot_write_dse(func, &mut stats);
     } else if !func.slots.is_empty() {
@@ -128,6 +131,32 @@ pub(crate) fn run_memcpyopt_stage_cached(
         func.recompute_uses();
     }
     stats
+}
+
+/// Map a projection only after its base has been visited. Inlining can put
+/// the SlotAddr in a higher-numbered dominator than the FieldAddr. Missing
+/// even one such projection can turn a full copy into a partial write.
+fn slot_offsets(func: &Function, rpo: &[BlockId]) -> Vec<Option<(SlotId, u64)>> {
+    let mut offsets: Vec<Option<(SlotId, u64)>> = vec![None; func.num_insts()];
+    for &bb in rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let r = func.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            offsets[v.index()] = match r.op {
+                Opcode::SlotAddr => Some((SlotId(r.aux), 0)),
+                Opcode::Copy => offsets[r.a as usize],
+                Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
+                    offsets[r.a as usize]
+                }
+                Opcode::FieldAddr => offsets[r.a as usize]
+                    .and_then(|(id, off)| Some((id, off.checked_add(u64::from(r.aux))?))),
+                _ => continue,
+            };
+        }
+    }
+    offsets
 }
 
 /// Canonical base pointer for contiguous store/copy-pair merging: either a direct

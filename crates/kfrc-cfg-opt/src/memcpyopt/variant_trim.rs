@@ -107,43 +107,7 @@ pub(super) fn run_variant_copy_trim(
     }
 
     // 1. Map every pointer value derived from a local `SlotAddr` to `(SlotId, const_offset)`.
-    let nv = func.num_insts();
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; nv];
-    for block in &func.blocks {
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some((SlotId(rec.aux), 0)),
-                Opcode::Copy => {
-                    if (rec.a as usize) < nv {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    if (rec.a as usize) < nv {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::FieldAddr => {
-                    if (rec.a as usize) < nv
-                        && let Some((sid, base_off)) = val_slot[rec.a as usize]
-                        && let Some(no) = base_off.checked_add(u64::from(rec.aux))
-                    {
-                        val_slot[v.index()] = Some((sid, no));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let val_slot = slot_offsets(func, cache.ir.rpo(func));
 
     // 2. Track per-slot mutation count/blocks and escape status so cross-block dominating tag
     //    proofs are ONLY trusted when the slot is never mutated outside blocks dominating the tag load.

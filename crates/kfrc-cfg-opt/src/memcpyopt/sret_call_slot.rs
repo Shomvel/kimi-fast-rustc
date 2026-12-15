@@ -21,7 +21,11 @@ enum ElideDest {
     CallerSret { sret_p: ValueId, off: u64 },
 }
 
-pub(super) fn run_sret_call_slot_elision(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
+pub(super) fn run_sret_call_slot_elision(
+    func: &mut Function,
+    stats: &mut MemcpyOptStats,
+    rpo: &[BlockId],
+) -> bool {
     if kfrc_cfg_ir::PassEnv::get().is_disabled("sret_call_slot_elision") {
         return false;
     }
@@ -35,7 +39,7 @@ pub(super) fn run_sret_call_slot_elision(func: &mut Function, stats: &mut Memcpy
         16
     };
     for _round in 0..max_rounds {
-        if !run_one_round(func, stats) {
+        if !run_one_round(func, stats, rpo) {
             break;
         }
         any_changed = true;
@@ -43,7 +47,11 @@ pub(super) fn run_sret_call_slot_elision(func: &mut Function, stats: &mut Memcpy
     any_changed
 }
 
-fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
+fn run_one_round(
+    func: &mut Function,
+    stats: &mut MemcpyOptStats,
+    rpo: &[BlockId],
+) -> bool {
     let n_slots = func.slots.len();
     let n_insts = func.num_insts();
     let n_blocks = func.blocks.len();
@@ -90,8 +98,9 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
         });
     }
 
-    // Pass 1a: pointer provenance + SSA use counts.
-    for block in &func.blocks {
+    // Pass 1a: pointer provenance + SSA use counts in definition order.
+    for &bb in rpo {
+        let block = &func.blocks[bb.index()];
         match &block.term {
             Terminator::Return(Some(v))
             | Terminator::Branch { cond: v, .. }

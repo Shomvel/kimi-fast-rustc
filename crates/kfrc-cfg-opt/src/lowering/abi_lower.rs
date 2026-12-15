@@ -1008,7 +1008,9 @@ pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) -> bool {
         }
     }
 
-    for (bi, blk) in func.blocks.iter().enumerate() {
+    for bb in func.compute_rpo() {
+        let bi = bb.index();
+        let blk = &func.blocks[bi];
         for (pos, &v) in blk.insts.iter().enumerate() {
             let rec = func.inst(v);
             if rec.is_dead() {

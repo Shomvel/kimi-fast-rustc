@@ -150,41 +150,34 @@ fn private_caller_slots(
     }
 
     let mut val_slot: Vec<Option<usize>> = vec![None; caller.num_insts()];
-    for _ in 0..8 {
-        let mut changed = false;
-        for blk in &caller.blocks {
-            for &v in &blk.insts {
-                let rec = caller.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                let s = match rec.op {
-                    Opcode::SlotAddr => Some(rec.aux as usize),
-                    Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr => {
-                        val_slot[rec.a as usize]
-                    }
-                    Opcode::BinOp
-                        if matches!(
-                            decode_binop(rec.aux),
-                            BinaryOp::Add
-                                | BinaryOp::AddUnchecked
-                                | BinaryOp::Sub
-                                | BinaryOp::SubUnchecked
-                                | BinaryOp::Offset
-                        ) =>
-                    {
-                        val_slot[rec.a as usize].or(val_slot[rec.b as usize])
-                    }
-                    _ => None,
-                };
-                if s.is_some() && val_slot[v.index()] != s {
-                    val_slot[v.index()] = s;
-                    changed = true;
-                }
+    // SSA definitions dominate their uses regardless of block numbering.
+    // A bounded number of layout-order scans can silently lose long chains.
+    for bb in caller.compute_rpo() {
+        let blk = &caller.blocks[bb.index()];
+        for &v in &blk.insts {
+            let rec = caller.inst(v);
+            if rec.is_dead() {
+                continue;
             }
-        }
-        if !changed {
-            break;
+            val_slot[v.index()] = match rec.op {
+                Opcode::SlotAddr => Some(rec.aux as usize),
+                Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr => {
+                    val_slot[rec.a as usize]
+                }
+                Opcode::BinOp
+                    if matches!(
+                        decode_binop(rec.aux),
+                        BinaryOp::Add
+                            | BinaryOp::AddUnchecked
+                            | BinaryOp::Sub
+                            | BinaryOp::SubUnchecked
+                            | BinaryOp::Offset
+                    ) =>
+                {
+                    val_slot[rec.a as usize].or(val_slot[rec.b as usize])
+                }
+                _ => None,
+            };
         }
     }
 

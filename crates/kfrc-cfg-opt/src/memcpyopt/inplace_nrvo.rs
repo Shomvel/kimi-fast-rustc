@@ -12,7 +12,11 @@ use super::*;
 /// then replaces `CopyBytes(dst, s, N)` right in place with direct `Store(dst + off, val)`
 /// for each store whose byte range lies within `[0, N)`, and marks the original `Store`s to `s`
 /// and `CopyBytes` dead!
-pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut MemcpyOptStats) {
+pub(super) fn run_narrow_and_inplace_copies(
+    func: &mut Function,
+    stats: &mut MemcpyOptStats,
+    rpo: &[BlockId],
+) {
     let n_slots = func.slots.len();
     if n_slots == 0 {
         return;
@@ -78,45 +82,7 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
     };
 
     // 1. Identify all ValueIds derived purely from each SlotId (plus constant offset).
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; func.num_insts()];
-    for block in &func.blocks {
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => {
-                    val_slot[v.index()] = Some((SlotId(rec.aux), 0));
-                }
-                Opcode::Copy => {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::FieldAddr => {
-                    if (rec.a as usize) < val_slot.len()
-                        && let Some((sid, base_off)) = val_slot[rec.a as usize]
-                        && let Some(new_off) = base_off.checked_add(u64::from(rec.aux))
-                    {
-                        val_slot[v.index()] = Some((sid, new_off));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
+    let val_slot = slot_offsets(func, rpo);
     let mut info = vec![SlotSummary::default(); n_slots];
     let mark_inelig = |v: ValueId, val_slot: &[Option<(SlotId, u64)>], info: &mut [SlotSummary]| {
         if v.is_valid()
@@ -693,7 +659,11 @@ pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut Mem
 /// `CopyBytes(sret + 0, tmp + 0, N)` (`N == tmp.size`), redirect every `SlotAddr(tmp)` directly
 /// to `Copy(sret)` (updating `AliasDomain::local(tmp)` -> `AliasDomain::unique(0)`), kill the
 /// `CopyBytes`, and zero `func.slots[tmp].size`!
-pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
+pub(super) fn run_sret_nrvo(
+    func: &mut Function,
+    stats: &mut MemcpyOptStats,
+    rpo: &[BlockId],
+) {
     let nrvo_fix = !kfrc_cfg_ir::PassEnv::get().is_disabled("sret_nrvo_fix");
     let (sret_size, sret_align) = if nrvo_fix {
         let Some(sz) = kfrc_cfg_ir::abi::sret_return_size(func) else {
@@ -729,8 +699,8 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats) {
     let mut sret_off: Vec<Option<u64>> = vec![None; func.num_insts()];
     let mut slot_off: Vec<Option<(usize, u64)>> = vec![None; func.num_insts()];
     sret_off[sret_p.index()] = Some(0);
-    for block in &func.blocks {
-        for &v in &block.insts {
+    for &bb in rpo {
+        for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
