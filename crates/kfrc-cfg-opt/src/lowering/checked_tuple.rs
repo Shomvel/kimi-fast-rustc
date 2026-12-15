@@ -9,6 +9,23 @@ use kfrc_cfg_ir::ir::{
     BlockId, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
 };
 
+// The unchecked expression is defined only for the non-overflowing
+// result. Operand canonicalization may commute one side but not the other.
+fn matches_low_word(check: InstRec, r: InstRec) -> bool {
+    if r.op != Opcode::BinOp || r.is_dead() || r.is_pinned() {
+        return false;
+    }
+    let same = r.a == check.a && r.b == check.b;
+    match (decode_binop(check.aux), decode_binop(r.aux)) {
+        (BinaryOp::AddWithOverflow, BinaryOp::AddUnchecked)
+        | (BinaryOp::MulWithOverflow, BinaryOp::MulUnchecked) => {
+            same || (r.a == check.b && r.b == check.a)
+        }
+        (BinaryOp::SubWithOverflow, BinaryOp::SubUnchecked) => same,
+        _ => false,
+    }
+}
+
 // checked_add and friends can lower to an overflow test followed by
 // unchecked arithmetic in the success block. Keep the flags and use
 // the low result already produced by the checked operation.
@@ -37,12 +54,6 @@ pub(super) fn reuse_checked_word(f: &mut Function) -> bool {
         {
             continue;
         }
-        let op = match decode_binop(check.aux) {
-            BinaryOp::AddWithOverflow => BinaryOp::AddUnchecked,
-            BinaryOp::SubWithOverflow => BinaryOp::SubUnchecked,
-            BinaryOp::MulWithOverflow => BinaryOp::MulUnchecked,
-            _ => continue,
-        };
         let dst = else_target.block;
         if dst == BlockId(0)
             || dst.index() == i
@@ -53,14 +64,7 @@ pub(super) fn reuse_checked_word(f: &mut Function) -> bool {
         for j in 0..f.blocks[dst.index()].insts.len() {
             let v = f.blocks[dst.index()].insts[j];
             let r = f.inst(v);
-            if !r.is_dead()
-                && !r.is_pinned()
-                && r.op == Opcode::BinOp
-                && decode_binop(r.aux) == op
-                && r.a == check.a
-                && r.b == check.b
-                && f.ty(v) == ty
-            {
+            if matches_low_word(check, r) && f.ty(v) == ty {
                 *f.inst_mut(v) = InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, pair.0, 0);
                 f.set_fact(v, ValueFact::Unknown);
                 changed = true;
@@ -226,19 +230,7 @@ fn forward_private_fields(f: &mut Function, defs: &HashMap<ValueId, [ValueId; 3]
                 for j in i + 3..(i + 12).min(f.blocks[bi].insts.len()) {
                     let val = f.blocks[bi].insts[j];
                     let r = f.inst(val);
-                    if r.op == Opcode::BinOp
-                        && !r.is_dead()
-                        && !r.is_pinned()
-                        && r.a == check.a
-                        && r.b == check.b
-                        && f.ty(val) == result_ty
-                        && matches!(
-                            (decode_binop(check.aux), decode_binop(r.aux)),
-                            (BinaryOp::AddWithOverflow, BinaryOp::AddUnchecked)
-                                | (BinaryOp::SubWithOverflow, BinaryOp::SubUnchecked)
-                                | (BinaryOp::MulWithOverflow, BinaryOp::MulUnchecked)
-                        )
-                    {
+                    if matches_low_word(check, r) && f.ty(val) == result_ty {
                         *f.inst_mut(val) =
                             InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, raw.0, 0);
                         f.set_fact(val, ValueFact::Unknown);
@@ -324,6 +316,20 @@ fn checked_sub_reuses_only_the_matching_success_word() {
     swapped.inst_mut(value).a = y.0;
     swapped.inst_mut(value).b = x.0;
     assert!(!reuse_checked_word(&mut swapped));
+    for (checked, unchecked) in [
+        (BinaryOp::AddWithOverflow, BinaryOp::AddUnchecked),
+        (BinaryOp::MulWithOverflow, BinaryOp::MulUnchecked),
+    ] {
+        let mut commuted = swapped.clone();
+        commuted.inst_mut(sub).aux = encode_binop(checked);
+        commuted.inst_mut(value).aux = encode_binop(unchecked);
+        let mut wrong = commuted.clone();
+        wrong.inst_mut(value).b = y.0;
+        assert!(!reuse_checked_word(&mut wrong));
+        assert!(reuse_checked_word(&mut commuted));
+        assert_eq!(commuted.inst(value).op, Opcode::ExtractWord);
+        assert_eq!(commuted.inst(value).a, sub.0);
+    }
     assert!(reuse_checked_word(&mut f));
     assert_eq!(f.inst(value).op, Opcode::ExtractWord);
     assert_eq!((f.inst(value).a, f.inst(value).aux), (sub.0, 0));
