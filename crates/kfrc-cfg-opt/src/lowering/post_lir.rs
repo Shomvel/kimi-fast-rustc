@@ -1040,7 +1040,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         }
     }
     let mut term_folded = lir_cleanup(func);
-    if optimize && super::range_pair::fold_nested_bounds(func) {
+    let niche = optimize && !PassEnv::get().is_disabled("niche_guard")
+        && super::select_guard::niche::fold(func);
+    if optimize && (super::range_pair::fold_nested_bounds(func) || niche) {
         lir_cleanup(func);
         term_folded = true;
     }
