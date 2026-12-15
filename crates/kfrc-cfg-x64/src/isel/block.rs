@@ -1416,18 +1416,24 @@ impl<'a> IselCtx<'a> {
                 } else {
                     (ia, ib, Some(other_outer), None)
                 };
-                // Prefer placing a single-use operand in `src1` (tied to `dst`) for zero-move coalescing.
-                let (src1, src2, src3) = if self.func.inst(reg_a).uses == 1 {
-                    (reg_a, reg_b, reg_c)
-                } else if self.func.inst(reg_b).uses == 1 {
-                    (reg_b, reg_a, reg_c)
-                } else if let Some(rc) = reg_c
-                    && self.func.inst(rc).uses == 1
-                {
-                    (rc, reg_a, Some(reg_b))
-                } else {
-                    (reg_a, reg_b, reg_c)
+                // XOR is symmetric, but VPTERNLOG overwrites src1. Of two
+                // single-use products of the same accumulator, the later
+                // product can reuse the old accumulator's register. Tying
+                // the earlier one instead forces a copy on the backedge.
+                let prefer_late = block.loop_depth > 0
+                    && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_ternlog_tie");
+                let rank = |v: ValueId| {
+                    let single = self.func.inst(v).uses == 1;
+                    (single, if single && prefer_late { inst_pos.get(&v) } else { None })
                 };
+                let (mut src1, mut src2, mut src3) = (reg_a, reg_b, reg_c);
+                if rank(src2) > rank(src1) {
+                    std::mem::swap(&mut src1, &mut src2);
+                }
+                if let Some(rc) = reg_c && rank(rc) > rank(src1) {
+                    src3 = Some(src1);
+                    src1 = rc;
+                }
                 fused_vec_loads.remove(&v);
                 fused_vec_loads.remove(&inner_v);
                 skipped_loads.insert(inner_v, ());
