@@ -1,5 +1,48 @@
 use super::*;
 
+// A narrow-written slot is loaded in two GPRs to avoid a partial-store
+// forwarding stall. If the sole consumer immediately copies it to a
+// local, keep both loads before both stores, including for overlap.
+fn store_loaded_halves(out: &mut [MInst], src: VReg, mem: MemOp) -> bool {
+    let [.., lo, hi] = out else {
+        return false;
+    };
+    let (
+        MInst::MovToXmm {
+            xmm,
+            src: a,
+            is_f32: false,
+        },
+        MInst::MovHiToXmm {
+            dst,
+            lo: base,
+            src: b,
+            ..
+        },
+    ) = (&*lo, &*hi)
+    else {
+        return false;
+    };
+    if *dst != XmmOperand::Virt(src) || xmm != base {
+        return false;
+    }
+    let Some(disp) = mem.disp.checked_add(8) else {
+        return false;
+    };
+    let (a, b) = (*a, *b);
+    *lo = MInst::Store {
+        mem,
+        src: a,
+        bytes: 8,
+    };
+    *hi = MInst::Store {
+        mem: MemOp { disp, ..mem },
+        src: b,
+        bytes: 8,
+    };
+    true
+}
+
 impl<'a> IselCtx<'a> {
     pub(super) fn emit_load_exact(&mut self, dst: Reg, mem: MemOp, size: u64, out: &mut Vec<MInst>) {
         match size {
@@ -317,6 +360,16 @@ impl<'a> IselCtx<'a> {
                 }
                 if let Some(cls) = self.vec_class_of_ty(val_ty) {
                     let src_x = self.vreg_of(val_id);
+                    if cls == RegClass::Vec128 && rec.alias.is_local() {
+                        let load = self.func.inst(val_id);
+                        if load.op == Opcode::Load && load.uses == 1 && load.alias.is_local()
+                            && !load.is_pinned()
+                            && !kfrc_cfg_ir::PassEnv::get().is_disabled("stlf_pair_copy")
+                            && store_loaded_halves(out, src_x, mem)
+                        {
+                            return;
+                        }
+                    }
                     match cls {
                         RegClass::Vec128 => out.push(MInst::StoreXmm128 {
                             mem,
