@@ -67,6 +67,46 @@ fn classify_sysv_gpr_arg(func: &Function, ty: kfrc_body::TyId) -> Option<(PassMo
     }
 }
 
+// Outlining a pair of straight-line, diverging calls needs a selector,
+// a second entry, argument moves and an extra call or jump. When only
+// one arm needs locals, the encoder can set up its frame on that arm.
+fn compact_exits(f: &Function, targets: &[BlockId]) -> bool {
+    if targets.len() != 2 || f.has_loops || f.blocks.len() > 48 || f.slots.is_empty() {
+        return false;
+    }
+    let mut frames = 0;
+    for &t in targets {
+        let b = &f.blocks[t.index()];
+        if !matches!(b.term, Terminator::Unreachable) || !b.infrequent() {
+            return false;
+        }
+        let mut frame = false;
+        let mut call = false;
+        let mut n = 0;
+        for &v in &b.insts {
+            let r = f.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            n += 1;
+            if call || n > 20 {
+                return false;
+            }
+            match r.op {
+                Opcode::SlotAddr => frame = true,
+                Opcode::Call if is_real_call_inst(f, r) => call = true,
+                _ if needs_frame_inst(f, v, r) => return false,
+                _ => {}
+            }
+        }
+        if !call {
+            return false;
+        }
+        frames += usize::from(frame);
+    }
+    frames == 1
+}
+
 /// Attempt to split a single L-IR function into a frameless leaf fastpath (mutated in place)
 /// and an internal hidden `<sym>.slow` helper (returned as `Some(slow_fn)`).
 ///
@@ -163,6 +203,10 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     }
     // Multi-target split requires parameterless targets (clean selector dispatch).
     if targets.len() > 1 && targets.iter().any(|&t| !func.blocks[t.index()].params.is_empty()) {
+        return None;
+    }
+
+    if compact_exits(func, &targets) && !kfrc_cfg_ir::PassEnv::get().is_disabled("compact_exits") {
         return None;
     }
 

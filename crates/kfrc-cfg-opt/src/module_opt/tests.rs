@@ -304,6 +304,43 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
     verify_function(&f).unwrap();
 
     let orig = f.clone();
+    // Two terminal calls with a single local frame fit in the original
+    // cold exits. The returning variant below must
+    // still split, since its slow blocks do real work after the calls.
+    let mut exits = orig.clone();
+    let store = exits.blocks[bb_s1.index()].insts[2];
+    exits.inst_mut(store).b = x.0;
+    exits.blocks[bb_s1.index()].insts = vec![sp, store, ld1, r1];
+    exits.blocks[bb_s2.index()].insts = vec![r2];
+    exits.mark_dead(c100);
+    exits.mark_dead(r2p);
+    for b in [bb_s1, bb_s2] {
+        exits.set_term(b, Terminator::Unreachable);
+    }
+    // If both calls share a cold decision there is just one slow entry:
+    // keep the original outlining policy for that entire subgraph.
+    exits.analyze_cfg_and_uses();
+    verify_function(&exits).unwrap();
+    let mut shared = exits.clone();
+    assert!(try_split_fastpath(&mut shared).is_some());
+
+    // Two independent guards each have a path to the leaf return.
+    let edge = |block| JumpTarget { block, args: RangeU32::EMPTY };
+    exits.set_term(bb0, Terminator::Branch {
+        cond: is0,
+        then_target: edge(bb_s1),
+        else_target: edge(bb_check1),
+    });
+    exits.set_term(bb_check1, Terminator::Branch {
+        cond: is1,
+        then_target: edge(bb_fast),
+        else_target: edge(bb_s2),
+    });
+    exits.analyze_cfg_and_uses();
+    verify_function(&exits).unwrap();
+    assert!(try_split_fastpath(&mut exits).is_none());
+    assert_eq!(exits.slots.len(), 1);
+
     let slow = try_split_fastpath(&mut f).expect("must split slow-only slot + 2 targets");
     assert!(f.slots.is_empty(), "fastpath must have 0 stack slots!");
     assert_eq!(slow.slots.len(), 1, "slow helper must own the stack slot!");
