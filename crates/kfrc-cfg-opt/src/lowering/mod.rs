@@ -23,6 +23,7 @@ mod ordered_scan;
 mod scan_range;
 mod loop_offset;
 mod pair_guard;
+mod byte_scan;
 mod select_guard;
 mod wide_return;
 

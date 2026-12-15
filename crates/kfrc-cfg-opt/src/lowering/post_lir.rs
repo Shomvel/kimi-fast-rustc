@@ -1098,6 +1098,11 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         func.slot_conflict_bits.clear();
         func.recompute_uses();
     }
+    if optimize && !env.is_disabled("byte_scan") && super::byte_scan::fold(func) {
+        lir_cleanup(func);
+        crate::forward::cleanup_layout_cfg(func);
+        func.analyze_cfg_and_escapes();
+    }
     if optimize && !env.is_disabled("ordered_scan") && super::ordered_scan::fold(func) {
         lir_cleanup(func);
         func.analyze_cfg_and_escapes();
