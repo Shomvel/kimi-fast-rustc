@@ -1225,7 +1225,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
             crate::memcpyopt::sink_discarded_copies(func);
         }
     }
-    let mut term_folded = lir_cleanup(func);
+    let peeled = optimize && func.has_loops && !PassEnv::get().is_disabled("peel_checked")
+        && super::peel_checked::fold(func);
+    let mut term_folded = lir_cleanup(func) || peeled;
     let projected = optimize && !PassEnv::get().is_disabled("stored_select")
         && super::stored_select::fold(func);
     let niche = optimize && !PassEnv::get().is_disabled("niche_guard")
