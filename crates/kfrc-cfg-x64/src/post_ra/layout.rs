@@ -4,6 +4,8 @@ use kfrc_body::fx_hash::HashMap;
 
 use crate::mir::{CondCode, MBlock, MInst};
 
+mod score;
+
 // If no lanes matched, a vector scan often just advances to its next chunk.
 // Keep this common outer-loop edge adjacent rather than falling through into
 // a nested loop that verifies candidate lanes.
@@ -343,36 +345,7 @@ fn place_ext_tsp(
 
     // Order remaining hot chains by affinity with the previously placed chain tail,
     // preserving RPO order on ties so loop nests remain cohesive.
-    let mut hot_order: Vec<usize> = Vec::with_capacity(n);
-    if !hot_chains.is_empty() {
-        let mut used = vec![false; hot_chains.len()];
-        used[0] = true;
-        hot_order.extend_from_slice(&hot_chains[0]);
-        for _ in 1..hot_chains.len() {
-            let tail = *hot_order.last().unwrap();
-            let mut best_ci = None;
-            let mut best_key = (i64::MIN, usize::MAX);
-            for (ci, c) in hot_chains.iter().enumerate() {
-                if used[ci] {
-                    continue;
-                }
-                let head = c[0];
-                let w = edges
-                    .iter()
-                    .filter(|&&(a, b, _)| a == tail && b == head)
-                    .map(|&(_, _, w)| w)
-                    .sum::<i64>();
-                // Maximize direct edge weight from `tail`, tie-break by smallest RPO head.
-                if best_ci.is_none() || (w > best_key.0) || (w == best_key.0 && head < best_key.1) {
-                    best_ci = Some(ci);
-                    best_key = (w, head);
-                }
-            }
-            let ci = best_ci.unwrap();
-            used[ci] = true;
-            hot_order.extend_from_slice(&hot_chains[ci]);
-        }
-    }
+    let hot_order = score::order_chains(&hot_chains, &edges, owner);
 
     let hot_len = hot_order.len();
     let mut order = hot_order;
@@ -386,48 +359,7 @@ fn place_ext_tsp(
             .iter()
             .map(|b| ((b.insts.len() as i64) + 1) * 4)
             .collect();
-        let score = |seq: &[usize]| -> i64 {
-            let mut offset = vec![0i64; n];
-            let mut cursor = 0i64;
-            for &j in seq {
-                offset[j] = cursor;
-                cursor += size[j];
-            }
-            edges
-                .iter()
-                .map(|&(a, b, w)| {
-                    let d = offset[b] - (offset[a] + size[a]);
-                    let bonus = if d == 0 {
-                        1024
-                    } else if d > 0 {
-                        (256 - 2 * d).max(0)
-                    } else {
-                        (128 + d).max(0)
-                    };
-                    w.saturating_mul(bonus)
-                })
-                .sum()
-        };
-
-        let mut best_score = score(&order);
-        let mut trials = 0usize;
-        for _ in 0..2 {
-            for i in 1..hot_len {
-                for j in (i + 1)..(i + 8).min(hot_len) {
-                    if trials >= 256 {
-                        break;
-                    }
-                    trials += 1;
-                    order[i..=j].reverse();
-                    let s = score(&order);
-                    if s > best_score {
-                        best_score = s;
-                    } else {
-                        order[i..=j].reverse();
-                    }
-                }
-            }
-        }
+        score::refine(&mut order, hot_len, &size, &edges);
     }
 
     order
