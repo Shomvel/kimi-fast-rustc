@@ -254,3 +254,60 @@ fn skip_tombstones_but_preserve_live_guards_and_effects() {
         }
     }
 }
+
+#[test]
+fn sentinel_uses_the_exact_hit_range_and_preserves_edge_arguments() {
+    for code in [BinaryOp::Eq, BinaryOp::Ne] {
+        for n in [7, 8, u64::MAX] {
+            for swap in [false, true] {
+                let mut f = fixture();
+                let hit = BlockId(4);
+                let result = f.new_block();
+                let index = f.blocks[2].params[1];
+                let word = f.ty(index);
+                let bit = f.ty(f.blocks[2].insts[0]);
+                let limit = crate::reducers::emit_scalar_const(&mut f, hit, n, word);
+                let (a, b) = if swap { (limit, index) } else { (index, limit) };
+                let test = f.append_inst(
+                    hit,
+                    InstRec::binop(code, false, a.0, b.0),
+                    bit,
+                    ValueFact::Unknown,
+                );
+                let [then_target, else_target] = [limit, index].map(|v| JumpTarget {
+                    block: result,
+                    args: f.push_edge_args(&[v]),
+                });
+                f.set_term(
+                    hit,
+                    Terminator::Branch {
+                        cond: test,
+                        then_target,
+                        else_target,
+                    },
+                );
+                let selected = f.add_block_param(result, word);
+                f.set_term(result, Terminator::Return(Some(selected)));
+                f.analyze_cfg_and_uses();
+                let before = f.clone();
+                assert!(fold(&mut f));
+                assert_eq!(
+                    matches!(f.blocks[hit.index()].term, Terminator::Goto(_)),
+                    n >= 8
+                );
+                super::super::post_lir::lir_cleanup(&mut f);
+                crate::forward::cleanup_layout_cfg(&mut f);
+                f.analyze_cfg_and_uses();
+                verify_function(&f).unwrap();
+                for x in [0, 1, 256, 1 << 48, 1 << 56, 1 << 63, u64::MAX] {
+                    let run = |g| {
+                        eval_function(g, &[EvalValue::Scalar(x)], &Default::default())
+                            .unwrap()
+                            .value
+                    };
+                    assert_eq!(run(&f), run(&before));
+                }
+            }
+        }
+    }
+}

@@ -177,6 +177,40 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
     })
 }
 
+// The hit index is in 0..8. Many iterators recheck a sentinel after
+// advancing their cursor, even though the guarded word was not zero.
+// Preserve all work in the hit block and the selected edge arguments.
+fn fold_sentinel(f: &mut Function, hit: BlockId, byte: ValueId) {
+    let Terminator::Branch {
+        cond,
+        then_target,
+        else_target,
+    } = f.blocks[hit.index()].term
+    else {
+        return;
+    };
+    let cmp = f.inst(cond);
+    if cmp.op != Opcode::BinOp || cmp.is_dead() || cmp.is_pinned() {
+        return;
+    }
+    let limit = if cmp.a == byte.0 {
+        ValueId(cmp.b)
+    } else if cmp.b == byte.0 {
+        ValueId(cmp.a)
+    } else {
+        return;
+    };
+    if !word(f, limit) || !matches!(literal(f, limit), Some(8..)) {
+        return;
+    }
+    let edge = match decode_binop(cmp.aux) {
+        BinaryOp::Eq => else_target,
+        BinaryOp::Ne => then_target,
+        _ => return,
+    };
+    f.set_term(hit, Terminator::Goto(edge));
+}
+
 fn replace(f: &mut Function, s: Search) -> Option<()> {
     let rpo = f.compute_rpo();
     let mut incoming = vec![Vec::new(); f.blocks.len()];
@@ -275,6 +309,7 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
         ValueFact::UnsignedRange { min: 0, max: 7 },
     );
     f.remap_all_operands(|v| if v == s.index { byte } else { v });
+    fold_sentinel(f, s.found, byte);
     f.set_term(
         pre,
         Terminator::Goto(kfrc_cfg_ir::ir::JumpTarget {
