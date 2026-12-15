@@ -17,6 +17,7 @@ pub mod post_lir;
 mod sret_edge;
 mod stored_guard;
 mod range_pair;
+mod range_table;
 mod select_guard;
 mod wide_return;
 
@@ -69,6 +70,9 @@ pub fn lower_data_to_lir_in_place(data: &mut Function, optimize: bool) {
     }
     if optimize && !env.is_disabled("wide_return_copy") {
         wide_return::forward(data);
+    }
+    if optimize && !env.is_disabled("range_table") {
+        range_table::fold(data);
     }
     abi_lower::lower_abi_and_semantics(data);
     if data.compute_flags().has(FuncFlags::HAS_I128) && !env.is_disabled("legalize") {
