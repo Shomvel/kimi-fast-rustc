@@ -120,13 +120,14 @@ impl OptCache {
         stats: &mut MemcpyOptStats,
     ) -> bool {
         let env = PassEnv::get();
-        if env.is_disabled("memcpyopt")
-            || !(f.compute_flags().has(FuncFlags::HAS_COPY_BYTES)
-                || f.slots.iter().any(|s| s.size >= 16))
-        {
+        if env.is_disabled("memcpyopt") {
             return false;
         }
-        let mc = run_memcpyopt_stage_cached(f, inline, self);
+        let has_copies = f.has_opcode_flag(FuncFlags::HAS_COPY_BYTES);
+        if !has_copies && !f.slots.iter().any(|s| s.size >= 16) {
+            return false;
+        }
+        let mc = run_memcpyopt_stage_cached(f, inline, self, has_copies);
         if mc == MemcpyOptStats::default() {
             return false;
         }
@@ -675,7 +676,7 @@ pub fn optimize_function_with_cha(
     // Phase 1b.5: Intra-function join/vtable + Pillar 7 CHA devirtualization (`devirt`) before
     // follow-up rounds so newly devirtualized direct calls can immediately inline in round 1!
     if !env.is_disabled("devirt")
-        && reduced.compute_flags().has(FuncFlags::HAS_CALLS)
+        && reduced.has_opcode_flag(FuncFlags::HAS_CALLS)
     {
         let dv = devirt::run_devirt_with_cha(&mut reduced, None, cha);
         if dv.calls_devirtualized > 0
@@ -703,7 +704,7 @@ pub fn optimize_function_with_cha(
     // Phase 1c.5: Backend v3 M4 Two-Phase Partial Escape Analysis (PEA) & Allocation Sinking.
     // Runs right after round-0 inlining + memcpyopt and BEFORE follow-up forward/SROA rounds so
     // scalarized or stack-promoted `Box<T>` allocations collapse into pure SSA registers!
-    if !env.is_disabled("pea") && reduced.compute_flags().has(FuncFlags::HAS_HEAP_OPS) {
+    if !env.is_disabled("pea") && reduced.has_opcode_flag(FuncFlags::HAS_HEAP_OPS) {
         let pea_st = reducers::run_partial_escape_analysis(&mut reduced, callees);
         let pea_progress = pea_st.scalarized > 0
             || pea_st.stack_promoted > 0
@@ -760,7 +761,7 @@ pub fn optimize_function_with_cha(
             }
             env.post_pass(&reduced2, "forward");
             let mut mc_changed = false;
-            if !env.is_disabled("pea") && reduced2.compute_flags().has(FuncFlags::HAS_HEAP_OPS) {
+            if !env.is_disabled("pea") && reduced2.has_opcode_flag(FuncFlags::HAS_HEAP_OPS) {
                 let pea2 = reducers::run_partial_escape_analysis(&mut reduced2, callees);
                 if pea2.scalarized > 0
                     || pea2.stack_promoted > 0

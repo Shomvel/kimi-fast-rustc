@@ -77,7 +77,8 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
 /// Stage 2 inlining + SROA.
 pub fn run_memcpyopt_stage(func: &mut Function, post_inline: bool) -> MemcpyOptStats {
     let mut cache = crate::OptCache::new(func);
-    run_memcpyopt_stage_cached(func, post_inline, &mut cache)
+    let has_copies = func.has_opcode_flag(FuncFlags::HAS_COPY_BYTES);
+    run_memcpyopt_stage_cached(func, post_inline, &mut cache, has_copies)
 }
 
 /// Query the current graph, never a snapshot indexed by pre-forward ValueIds.
@@ -85,18 +86,18 @@ pub(crate) fn run_memcpyopt_stage_cached(
     func: &mut Function,
     post_inline: bool,
     cache: &mut crate::OptCache,
+    has_copies: bool,
 ) -> MemcpyOptStats {
     let mut stats = MemcpyOptStats::default();
-    let flags = func.compute_flags();
 
     // Consume the analysis before any store/slot rewrites can invalidate it.
-    if flags.has(FuncFlags::HAS_COPY_BYTES) {
+    if has_copies {
         variant_trim::run_variant_copy_trim(func, cache, &mut stats);
     }
     run_splat_store_coalesce(func, &mut stats);
     stats.narrow_or_inplace_copies += run_store_merge(func);
 
-    if flags.has(FuncFlags::HAS_COPY_BYTES) {
+    if has_copies {
         if !kfrc_cfg_ir::PassEnv::get().is_disabled("uninit_splat") {
             stats.dead_slot_writes_removed += uninit_splat::elide_uninit_splats(func);
         }

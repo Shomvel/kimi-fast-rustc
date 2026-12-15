@@ -442,6 +442,19 @@ impl FuncFlags {
     pub const HAS_MEMOPS: u16 = 1 << 8;
 
     #[inline]
+    const fn for_opcode(op: Opcode) -> u16 {
+        match op {
+            Opcode::CopyBytes => Self::HAS_COPY_BYTES,
+            Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => Self::HAS_SIMD,
+            Opcode::HeapAlloc | Opcode::HeapFree => Self::HAS_HEAP_OPS,
+            Opcode::BoundsCheck => Self::HAS_BOUNDS_CHECK,
+            Opcode::Call | Opcode::CallIndirect => Self::HAS_CALLS,
+            Opcode::Load | Opcode::Store => Self::HAS_MEMOPS,
+            _ => 0,
+        }
+    }
+
+    #[inline]
     pub const fn has(self, bit: u16) -> bool {
         (self.0 & bit) != 0
     }
@@ -702,6 +715,17 @@ impl Function {
         }
     }
 
+    /// Short-circuit a pass gate that only needs opcode flags. Like
+    /// compute_flags, ignore dead records and records detached from blocks.
+    #[inline]
+    pub fn has_opcode_flag(&self, mask: u16) -> bool {
+        assert_eq!(mask & (FuncFlags::HAS_I128 | FuncFlags::HAS_LOOPS | FuncFlags::HAS_SWITCH), 0);
+        self.blocks.iter().any(|b| b.insts.iter().any(|&v| {
+            let r = self.inst(v);
+            !r.is_dead() && FuncFlags::for_opcode(r.op) & mask != 0
+        }))
+    }
+
     /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions.
     pub fn compute_flags(&self) -> FuncFlags {
         let mut flags = FuncFlags::EMPTY;
@@ -730,17 +754,7 @@ impl Function {
                 if rec.is_dead() {
                     continue;
                 }
-                match rec.op {
-                    Opcode::CopyBytes => flags.set(FuncFlags::HAS_COPY_BYTES),
-                    Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
-                        flags.set(FuncFlags::HAS_SIMD)
-                    }
-                    Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
-                    Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
-                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
-                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
-                    _ => {}
-                }
+                flags.set(FuncFlags::for_opcode(rec.op));
                 if matches!(
                     self.types.shape(self.ty(v)),
                     TypeShape::Int { width, .. } if width.bits(64) == 128
@@ -1472,8 +1486,9 @@ impl Function {
                 }
             };
             for &v in &block.insts {
-                if !self.inst(v).is_dead() {
-                    self.for_each_operand(v, &mut note);
+                let rec = self.inst(v);
+                if !rec.is_dead() {
+                    self.for_each_rec_operand(rec, &mut note);
                 }
             }
             match block.term {

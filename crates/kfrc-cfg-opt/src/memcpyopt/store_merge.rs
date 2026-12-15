@@ -1016,7 +1016,7 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
     };
 
     let has_avx2 = func.target_features.has_avx2();
-    let has_simd = has_avx2 || func.compute_flags().has(FuncFlags::HAS_SIMD);
+    let has_simd = has_avx2 || func.has_opcode_flag(FuncFlags::HAS_SIMD);
     if !has_simd {
         return 0;
     }
@@ -1305,7 +1305,7 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
 ///    (e.g. `half` `transmute!([i, 0..0])` / `transmute!([f, 0.0..0.0])`)
 ///    -> `VecUnary(ScalarToVecZero, val_0): Vec128` + `Store(Vec128)`.
 fn run_simd_lane0_and_const_vec_promote(func: &mut Function) -> u32 {
-    let has_simd = func.target_features.has_avx2() || func.compute_flags().has(FuncFlags::HAS_SIMD);
+    let has_simd = func.target_features.has_avx2() || func.has_opcode_flag(FuncFlags::HAS_SIMD);
     if !has_simd {
         return 0;
     }
