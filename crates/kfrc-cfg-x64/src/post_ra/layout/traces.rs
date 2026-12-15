@@ -57,6 +57,7 @@ fn trace(
                         MInst::Mov { .. }
                             | MInst::Mov32 { .. }
                             | MInst::MovImm { .. }
+                            | MInst::Lea { .. }
                             | MInst::Jmp { .. }
                     )
                 })

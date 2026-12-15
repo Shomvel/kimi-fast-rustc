@@ -5,6 +5,8 @@ use super::operands::{
 };
 use super::pre_ra::block_succ_indices;
 
+mod exit_index;
+
 #[derive(Clone, Copy)]
 enum EntryUndefInit {
     GprPhys(PReg, VReg),
@@ -663,6 +665,9 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         .into_iter()
         .map(|ps| ps.into_iter().map(|(_, pv)| pv).collect())
         .collect();
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_exit_index") {
+        exit_index::sink(&mut mfunc.blocks, &preds, &block_args, next_vreg as usize);
+    }
     (block_params, block_args)
 }
 
