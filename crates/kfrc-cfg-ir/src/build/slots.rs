@@ -477,24 +477,18 @@ pub(super) fn compute_body_rpo(body: &Body) -> Vec<BodyBlockId> {
     let n = body.blocks.len();
     let mut visited = vec![false; n];
     let mut postorder = Vec::with_capacity(n);
-    let mut stack = vec![(BodyBlockId(0), 0usize)];
+    let mut stack = Vec::with_capacity(n);
+    let frame = |bb| (bb, body.block(bb).terminator.normal_successors());
+    stack.push(frame(BodyBlockId(0)));
     visited[0] = true;
-    let succs: Vec<Vec<BodyBlockId>> = body
-        .blocks
-        .iter()
-        .map(|b| b.terminator.successors())
-        .collect();
-    while let Some((bb, idx)) = stack.last_mut() {
-        let cur = *bb;
-        if *idx < succs[cur.index()].len() {
-            let next = succs[cur.index()][*idx];
-            *idx += 1;
+    while let Some((bb, succs)) = stack.last_mut() {
+        if let Some(next) = succs.next() {
             if !visited[next.index()] {
                 visited[next.index()] = true;
-                stack.push((next, 0));
+                stack.push(frame(next));
             }
         } else {
-            postorder.push(cur);
+            postorder.push(*bb);
             stack.pop();
         }
     }
@@ -730,7 +724,7 @@ pub(super) fn compute_ssa_live_in(
         changed = false;
         for &bb in rpo.iter().rev() {
             let b_base = bb.index() * words;
-            for succ in body.block(bb).terminator.successors() {
+            for succ in body.block(bb).terminator.normal_successors() {
                 let s_base = succ.index() * words;
                 for w in 0..words {
                     let add = live_in[s_base + w] & !def_set[b_base + w];

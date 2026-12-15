@@ -1064,25 +1064,27 @@ pub enum Terminator {
 }
 
 impl Terminator {
+    /// Normal edges in source order, including parallel switch arms.
+    pub fn normal_successors(&self) -> impl Iterator<Item = BlockId> + '_ {
+        let mut cases: &[(u128, BlockId)] = &[];
+        let last = match self {
+            Self::Goto(target) | Self::Assert { target, .. } | Self::Drop { target, .. } => {
+                Some(*target)
+            }
+            Self::SwitchInt { targets, .. } => {
+                cases = &targets.cases;
+                Some(targets.otherwise)
+            }
+            Self::Return | Self::Unreachable | Self::UnwindResume | Self::UnwindTerminate => None,
+            Self::Call { target, .. } | Self::CallIndirect { target, .. } => *target,
+            Self::InlineAsm(asm) => asm.target,
+        };
+        cases.iter().map(|&(_, target)| target).chain(last)
+    }
+
     /// Normal (non-unwind) successors.
     pub fn successors(&self) -> Vec<BlockId> {
-        match self {
-            Self::Goto(target) => vec![*target],
-            Self::SwitchInt { targets, .. } => {
-                let mut successors: Vec<BlockId> =
-                    targets.cases.iter().map(|(_, target)| *target).collect();
-                successors.push(targets.otherwise);
-                successors
-            }
-            Self::Return | Self::Unreachable | Self::UnwindResume | Self::UnwindTerminate => {
-                Vec::new()
-            }
-            Self::Call { target, .. } | Self::CallIndirect { target, .. } => {
-                target.iter().copied().collect()
-            }
-            Self::Assert { target, .. } | Self::Drop { target, .. } => vec![*target],
-            Self::InlineAsm(asm) => asm.target.iter().copied().collect(),
-        }
+        self.normal_successors().collect()
     }
 
     pub fn unwind(&self) -> Option<UnwindAction> {
@@ -1170,7 +1172,7 @@ impl Body {
     pub fn predecessors(&self) -> Vec<Vec<BlockId>> {
         let mut predecessors = vec![Vec::new(); self.blocks.len()];
         for (index, block) in self.blocks.iter().enumerate() {
-            for successor in block.terminator.successors() {
+            for successor in block.terminator.normal_successors() {
                 predecessors[successor.index()].push(BlockId(index as u32));
             }
         }
