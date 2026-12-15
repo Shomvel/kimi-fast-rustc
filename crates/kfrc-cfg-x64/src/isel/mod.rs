@@ -36,6 +36,7 @@ pub const WIDE_RET_REGS: [u8; 6] = [0, 2, 1, 6, 7, 8]; // rax, rdx, rcx, rsi, rd
 /// Lower a verified, sealed L2 [`LirFunction`] directly into x86-64 `MFunc` (no Cranelift!).
 pub fn select_instructions(func: &LirFunction) -> MFunc {
     let func: &Function = func;
+    let flags = func.compute_flags();
     let mut isel = IselCtx {
         func,
         val_to_vreg: vec![None; func.num_insts()],
@@ -52,7 +53,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         local_frame_bytes: 0,
         max_local_slot_align: 8,
         has_calls: false,
-        has_simd: func.compute_flags().has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD),
+        has_simd: flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD),
         narrow_written_slots: HashSet::default(),
         cur_block_is_cold: false,
         const_div_cache: HashMap::default(),
@@ -61,15 +62,6 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         wide_sret_slot: None,
         wide_edges: Default::default(),
     };
-
-    if !func.slots.is_empty()
-        && (isel.has_simd
-            || func
-                .compute_flags()
-                .has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
-    {
-        isel.narrow_written_slots = compute_narrow_written_slots(func);
-    }
 
     // Order blocks: HOT blocks first in RPO, COLD blocks pushed to the tail!
     let rpo = func.compute_rpo();
@@ -81,6 +73,8 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         &rpo,
         &mut isel.slot_offsets,
         &mut isel.local_frame_bytes,
+        (isel.has_simd || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
+            .then_some(&mut isel.narrow_written_slots),
     );
 
     // Pillar 2 `WideMultiRegReturn`: for 24..=48B `sret` returns (both normalized

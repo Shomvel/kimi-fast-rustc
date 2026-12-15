@@ -116,6 +116,47 @@ impl<'a> IselCtx<'a> {
     }
 
 
+    /// A scalarized pair often becomes a single 16-byte copy at ABI lowering.
+    /// Keep both halves in GPRs instead of packing them into an XMM register
+    /// solely for the store. Read both halves before writing either: the two
+    /// ranges can overlap, including after stack slot coloring.
+    pub(super) fn try_split_slot_copy(
+        &mut self,
+        load: ValueId,
+        store: ValueId,
+        out: &mut Vec<MInst>,
+    ) -> bool {
+        let src = self.func.inst(load);
+        let dst = self.func.inst(store);
+        // Plain Store is always pinned. Preserve its position and all 16
+        // bytes. Atomic/volatile accesses have distinct opcodes or calls.
+        if dst.op != Opcode::Store
+            || dst.b != load.0
+            || dst.is_dead()
+            || !dst.alias.is_local()
+            || src.uses != 1
+            || src.is_pinned()
+            || !src.alias.is_local()
+            || self.func.vec_width_bits(self.func.ty(load)) != Some(128)
+            || !self.ptr_is_narrow_written_slot(ValueId(src.a))
+            || kfrc_cfg_ir::PassEnv::get().is_disabled("split_slot_copy")
+        {
+            return false;
+        }
+        let from = self.select_mem_op(ValueId(src.a), src.aux as i32);
+        let to = self.select_mem_op(ValueId(dst.a), dst.aux as i32);
+        let (Some(hi_from), Some(hi_to)) = (from.disp.checked_add(8), to.disp.checked_add(8)) else {
+            return false;
+        };
+        let lo = Reg::Virt(self.alloc_vreg());
+        let hi = Reg::Virt(self.alloc_vreg());
+        out.push(MInst::Load { dst: lo, mem: from, bytes: 8 });
+        out.push(MInst::Load { dst: hi, mem: MemOp { disp: hi_from, ..from }, bytes: 8 });
+        out.push(MInst::Store { src: lo, mem: to, bytes: 8 });
+        out.push(MInst::Store { src: hi, mem: MemOp { disp: hi_to, ..to }, bytes: 8 });
+        true
+    }
+
     pub(super) fn lower_load_inst(&mut self, v: ValueId, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
                 if let Some(&sub) = self.wide_edges.sub_loads.get(&v) {
                     let dst = self.vreg_of(v);

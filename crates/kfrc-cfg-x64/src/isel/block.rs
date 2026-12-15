@@ -1747,7 +1747,8 @@ impl<'a> IselCtx<'a> {
         };
 
         self.cur_block_is_cold = block.is_cold;
-        for &v in &block.insts {
+        let mut insts = block.insts.iter().copied().peekable();
+        while let Some(v) = insts.next() {
             let rec = self.func.inst(v);
             if rec.is_dead()
                 || Some(v) == fused_cmp_val
@@ -1933,6 +1934,14 @@ impl<'a> IselCtx<'a> {
                         });
                     }
                 }
+                continue;
+            }
+            if rec.op == Opcode::Load
+                && !self.narrow_written_slots.is_empty()
+                && let Some(&store) = insts.peek()
+                && self.try_split_slot_copy(v, store, &mut out)
+            {
+                insts.next();
                 continue;
             }
             self.lower_inst(

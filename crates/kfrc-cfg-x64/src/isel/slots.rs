@@ -8,6 +8,7 @@ pub(super) fn assign_colored_slot_offsets(
     rpo: &[BlockId],
     slot_offsets: &mut Vec<i32>,
     local_frame_bytes: &mut u32,
+    mut narrow: Option<&mut HashSet<usize>>,
 ) -> u32 {
     let n_slots = func.slots.len();
     slot_offsets.resize(n_slots, 0);
@@ -77,6 +78,13 @@ pub(super) fn assign_colored_slot_offsets(
                 }
                 Opcode::Store => {
                     if let Some((si, _)) = val_slot[rec.a as usize] {
+                        // Reuse the same slot provenance walk for the 16B
+                        // store-to-load forwarding guard.
+                        if let Some(slots) = narrow.as_deref_mut()
+                            && (1..16).contains(&func.types.size_align(func.ty(ValueId(rec.b))).map_or(8, |sa| sa.size))
+                        {
+                            slots.insert(si);
+                        }
                         access_count[si] += weight;
                         slot_min[si] = slot_min[si].min(ri);
                         slot_max[si] = slot_max[si].max(ri);
@@ -575,49 +583,6 @@ fn prioritize_locals(
     }
 }
 
-/// Collect stack slot indices written by any `< 16B` store so 16-byte
-/// `LoadXmm128` avoids store-to-load forwarding (STLF) stalls on narrow-written slots.
-pub(super) fn compute_narrow_written_slots(func: &Function) -> HashSet<usize> {
-    let mut narrow = HashSet::default();
-    let mut val_slot: Vec<Option<usize>> = vec![None; func.num_insts()];
-    let rpo = func.compute_rpo();
-    for &bb in &rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some(rec.aux as usize),
-                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
-                    val_slot[v.index()] = val_slot[rec.a as usize];
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    val_slot[v.index()] = val_slot[rec.a as usize];
-                }
-                Opcode::Store => {
-                    if let Some(si) = val_slot[rec.a as usize] {
-                        let sz = func
-                            .types
-                            .size_align(func.ty(ValueId(rec.b)))
-                            .map_or(8, |sa| sa.size);
-                        if sz > 0 && sz < 16 {
-                            narrow.insert(si);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    narrow
-}
-
 /// Merge identical terminating tail blocks (bare `Trap`, identical `Ret`, identical `TailCallDirect`,
 /// or identical cold panic blocks) into one canonical block!
 pub(super) fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
@@ -846,7 +811,7 @@ mod tests {
         let mut offsets = Vec::new();
         let mut bytes = 0;
         assert_eq!(
-            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes),
+            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes, None),
             8
         );
         assert_eq!(bytes, 0);
@@ -866,7 +831,7 @@ mod tests {
             ValueFact::NonNull,
         );
         assert_eq!(
-            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes),
+            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes, None),
             64
         );
         assert_eq!(bytes, 64);
