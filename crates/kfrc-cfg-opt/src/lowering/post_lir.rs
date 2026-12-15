@@ -311,6 +311,76 @@ fn is_non_null_symbol_value(func: &Function, mut v: ValueId) -> bool {
     false
 }
 
+// A byte iterator over a subslice often retains the end for later
+// iterations. Compute it from the original base and length in parallel
+// with the start, even if the slice is packed and cast on the way.
+fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, ValueId)> {
+    let sub = f.inst(count);
+    if sub.op != Opcode::BinOp
+        || sub.is_dead()
+        || sub.is_pinned()
+        || !matches!(
+            decode_binop(sub.aux),
+            BinaryOp::Sub | BinaryOp::SubUnchecked
+        )
+    {
+        return None;
+    }
+    let (len, offset) = (ValueId(sub.a), ValueId(sub.b));
+    if [len, offset, count]
+        .iter()
+        .any(|&v| !matches!(f.types.shape(f.ty(v)),TypeShape::Int {width,..} if width.bits(64)==64))
+    {
+        return None;
+    }
+    let mut cursor = base;
+    for _ in 0..6 {
+        if f.scalar_int_info(f.ty(cursor))?.0 != 64 {
+            return None;
+        }
+        let r = f.inst(cursor);
+        if r.is_pinned() || r.is_dead() {
+            return None;
+        }
+        match r.op {
+            Opcode::Copy => cursor = ValueId(r.a),
+            Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => cursor = ValueId(r.a),
+            Opcode::ExtractWord if r.aux == 0 => {
+                let mut pair = ValueId(r.a);
+                let cast = f.inst(pair);
+                if cast.op == Opcode::Cast
+                    && !cast.is_pinned()
+                    && !cast.is_dead()
+                    && decode_cast(cast.aux) == CastKind::Transmute
+                    && f.types.size_align(f.ty(pair))?.size == 16
+                {
+                    pair = ValueId(cast.a);
+                }
+                let pack = f.inst(pair);
+                if pack.op != Opcode::PackWords
+                    || pack.aux != 0
+                    || pack.is_dead()
+                    || pack.is_pinned()
+                    || f.types.size_align(f.ty(pair))?.size != 16
+                    || pack.b != count.0
+                {
+                    return None;
+                }
+                cursor = ValueId(pack.a);
+            }
+            Opcode::IndexAddr
+                if r.aux == 1
+                    && r.b == offset.0
+                    && f.scalar_int_info(f.ty(ValueId(r.a)))?.0 == 64 =>
+            {
+                return Some((ValueId(r.a), len));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Step 1: RPO cleanup & constant-folding sweep (fixpoint up to 4 rounds) + shared dead-slot DSE
 /// + linear reverse-RPO DCE.
 /// Returns `true` if any terminator was simplified (e.g. `Branch(Const) -> Goto`).
@@ -462,6 +532,17 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                     continue;
                                 }
                             }
+                        }
+                    }
+                    Opcode::IndexAddr if post_lir_fold && rec.aux == 1 && !rec.is_pinned() => {
+                        if let Some((base, len)) = slice_end(func, ValueId(rec.a), ValueId(rec.b))
+                            && !PassEnv::get().is_disabled("slice_end")
+                        {
+                            let dst = func.inst_mut(v);
+                            dst.a = base.0;
+                            dst.b = len.0;
+                            func.bump_def_epoch();
+                            folded_any = true;
                         }
                     }
                     Opcode::ExtractWord if !rec.is_pinned() && rec.aux <= 1 => {

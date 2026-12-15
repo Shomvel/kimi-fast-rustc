@@ -198,3 +198,122 @@ fn bounded_tag_tests_preserve_wrapping_bias_and_the_default_arm() {
         }
     }
 }
+
+#[test]
+fn reconstruct_the_end_of_a_packed_subslice() {
+    use kfrc_body::SizeAlign;
+    use kfrc_cfg_ir::ir::{encode_cast, inst_flags};
+    for case in 0..7 {
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let pair = types.intern(
+            TypeShape::Tuple(vec![word, word]),
+            Some(SizeAlign { size: 16, align: 8 }),
+        );
+        let mut f = Function::new(
+            "slice_end",
+            FunctionAbi {
+                args: vec![PassMode::Direct; 3],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            word,
+            types,
+        );
+        let [base, len, offset] = [(); 3].map(|_| f.add_param(word, ValueFact::Unknown, 0));
+        let entry = f.new_block();
+        let mut add = |r, ty| f.append_inst(entry, r, ty, ValueFact::Unknown);
+        let sub = add(InstRec::binop(BinaryOp::Sub, false, len.0, offset.0), word);
+        let index = if case == 1 { len } else { offset };
+        let start = add(
+            InstRec::new(
+                Opcode::IndexAddr,
+                AliasDomain::NONE,
+                if case == 2 { 2 } else { 1 },
+                base.0,
+                index.0,
+            ),
+            word,
+        );
+        let pair_v = add(
+            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, start.0, sub.0),
+            pair,
+        );
+        let cast = add(
+            InstRec::new(
+                Opcode::Cast,
+                AliasDomain::NONE,
+                encode_cast(CastKind::Transmute),
+                pair_v.0,
+                0,
+            ),
+            pair,
+        );
+        let unpack = add(
+            InstRec::new(
+                Opcode::ExtractWord,
+                AliasDomain::NONE,
+                u32::from(case == 3),
+                cast.0,
+                0,
+            ),
+            word,
+        );
+        let end = add(
+            InstRec::new(
+                Opcode::IndexAddr,
+                AliasDomain::NONE,
+                if case == 4 { 2 } else { 1 },
+                if case == 6 { start.0 } else { unpack.0 },
+                sub.0,
+            ),
+            word,
+        );
+        if case == 5 {
+            f.inst_mut(unpack).flags |= inst_flags::PINNED;
+        }
+        f.set_term(entry, Terminator::Return(Some(end)));
+        f.analyze_cfg_and_uses();
+        let before = f.clone();
+        lir_cleanup(&mut f);
+        assert_eq!(
+            (f.inst(end).a, f.inst(end).b) == (base.0, len.0),
+            case == 0 || case == 6,
+            "case {case}"
+        );
+        for g in [&before, &f] {
+            verify_function(g).unwrap();
+            for p in [1u64, 1 << 63, u64::MAX] {
+                for n in [0u64, 7, 1 << 32, u64::MAX] {
+                    for i in [0, 1, 7, 1 << 63, u64::MAX] {
+                        let args = [p, n, i].map(EvalValue::Scalar);
+                        let delta = n.wrapping_sub(i);
+                        let start = p.wrapping_add(if case == 1 {
+                            n
+                        } else if case == 2 {
+                            i.wrapping_mul(2)
+                        } else {
+                            i
+                        });
+                        let begin = if case == 3 { delta } else { start };
+                        let expect = begin.wrapping_add(if case == 4 {
+                            delta.wrapping_mul(2)
+                        } else {
+                            delta
+                        });
+                        assert_eq!(
+                            eval_function(g, &args, &Default::default()).unwrap().value,
+                            EvalValue::Scalar(expect)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
