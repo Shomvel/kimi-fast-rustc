@@ -1447,43 +1447,39 @@ impl Function {
     /// The order can be reused across changes to instructions and edge arguments,
     /// but must be rebuilt after any change to reachability.
     pub fn recompute_uses_in(&mut self, rpo: &[BlockId]) {
+        self.recompute_uses_and_visit(rpo, |_, _| {});
+    }
+
+    /// Collect additional per-use information in the same traversal as
+    /// saturated SSA use counts. Edges belong to their source block.
+    pub fn recompute_uses_and_visit(
+        &mut self,
+        rpo: &[BlockId],
+        mut visit: impl FnMut(BlockId, ValueId),
+    ) {
         let mut counts = vec![0u8; self.num_insts()];
         for &bb in rpo {
             let block = &self.blocks[bb.index()];
+            let mut note = |v: ValueId| {
+                if let Some(count) = counts.get_mut(v.index()) {
+                    *count = count.saturating_add(1);
+                    visit(bb, v);
+                }
+            };
             for &v in &block.insts {
-                if self.inst(v).is_dead() {
-                    continue;
+                if !self.inst(v).is_dead() {
+                    self.for_each_operand(v, &mut note);
                 }
-                self.for_each_operand(v, |op| {
-                    if op.is_valid() && op.index() < counts.len() {
-                        counts[op.index()] = counts[op.index()].saturating_add(1);
-                    }
-                });
             }
-            match &block.term {
-                Terminator::Branch { cond, .. } => {
-                    if cond.is_valid() {
-                        counts[cond.index()] = counts[cond.index()].saturating_add(1);
-                    }
-                }
-                Terminator::Switch { discriminant, .. } => {
-                    if discriminant.is_valid() {
-                        counts[discriminant.index()] =
-                            counts[discriminant.index()].saturating_add(1);
-                    }
-                }
-                Terminator::Return(Some(v)) => {
-                    if v.is_valid() {
-                        counts[v.index()] = counts[v.index()].saturating_add(1);
-                    }
-                }
+            match block.term {
+                Terminator::Branch { cond: v, .. }
+                | Terminator::Switch { discriminant: v, .. }
+                | Terminator::Return(Some(v)) => note(v),
                 _ => {}
             }
             block.term.for_each_target(|t| {
                 for &arg in self.edge_arg_slice(t.args) {
-                    if arg.is_valid() {
-                        counts[arg.index()] = counts[arg.index()].saturating_add(1);
-                    }
+                    note(arg);
                 }
             });
         }

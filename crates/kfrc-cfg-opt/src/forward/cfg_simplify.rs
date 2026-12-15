@@ -14,36 +14,17 @@ enum Sites {
 pub(super) struct UseBlocks(Vec<Sites>);
 
 impl UseBlocks {
-    fn collect(f: &Function, rpo: &[BlockId]) -> Self {
+    fn collect(f: &mut Function, rpo: &[BlockId]) -> Self {
         let mut sites = vec![Sites::Empty; f.num_insts()];
-        for &bb in rpo {
-            let mut note = |v: ValueId| {
-                let Some(slot) = sites.get_mut(v.index()) else { return };
-                match slot {
-                    Sites::Empty => *slot = Sites::One(bb),
-                    Sites::One(prev) if *prev != bb => *slot = Sites::Many(vec![*prev, bb]),
-                    Sites::Many(list) if list.last() != Some(&bb) => list.push(bb),
-                    _ => {}
-                }
-            };
-            let block = &f.blocks[bb.index()];
-            for &v in &block.insts {
-                if !f.inst(v).is_dead() {
-                    f.for_each_operand(v, &mut note);
-                }
-            }
-            match block.term {
-                Terminator::Branch { cond: v, .. }
-                | Terminator::Switch { discriminant: v, .. }
-                | Terminator::Return(Some(v)) => note(v),
+        f.recompute_uses_and_visit(rpo, |bb, v| {
+            let slot = &mut sites[v.index()];
+            match slot {
+                Sites::Empty => *slot = Sites::One(bb),
+                Sites::One(prev) if *prev != bb => *slot = Sites::Many(vec![*prev, bb]),
+                Sites::Many(list) if list.last() != Some(&bb) => list.push(bb),
                 _ => {}
             }
-            block.term.for_each_target(|t| {
-                for &v in f.edge_arg_slice(t.args) {
-                    note(v);
-                }
-            });
-        }
+        });
         Self(sites)
     }
 
@@ -59,7 +40,18 @@ impl UseBlocks {
 /// Thread jumps through empty `Goto`-forwarding blocks (`mid(p0..): goto dst(args)`).
 /// Eliminates chained trampoline jumps and redundant block-param copies across nested `if`/`match`!
 pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
-    func.recompute_uses();
+    let mut candidates = func.blocks.iter().enumerate().skip(1).filter(|(bi, blk)| {
+        matches!(blk.term, Terminator::Goto(t) if t.block.index() != *bi)
+            && blk.insts.iter().all(|&v| func.inst(v).is_dead())
+    }).peekable();
+    if candidates.peek().is_none() {
+        return;
+    }
+    let needs_uses = candidates.any(|(_, blk)| !blk.params.is_empty());
+    let rpo = func.compute_rpo();
+    if needs_uses {
+        func.recompute_uses_in(&rpo);
+    }
     let n = func.blocks.len();
     let mut forward_info: Vec<Option<(BlockId, Vec<ValueId>, Vec<ValueId>)>> = vec![None; n];
     for (bi, blk) in func.blocks.iter().enumerate() {
@@ -86,7 +78,6 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
         return;
     }
 
-    let rpo = func.compute_rpo();
     for &bb in &rpo {
         let mut term = std::mem::replace(
             &mut func.blocks[bb.index()].term,
@@ -153,7 +144,14 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
 /// `(tag, payload)` joins!) as long as every `BlockParam` of `join` is only used inside
 /// `join`'s `Branch` condition or target edge arguments (preserving strict SSA dominance!).
 pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
-    func.recompute_uses();
+    if !func.blocks.iter().skip(1).any(|blk| {
+        matches!(blk.term, Terminator::Branch { cond, .. } if blk.params.contains(&cond))
+            && blk.insts.iter().all(|&v| func.inst(v).is_dead())
+    }) {
+        return;
+    }
+    let rpo = func.compute_rpo();
+    func.recompute_uses_in(&rpo);
     let n = func.blocks.len();
     // `(cond_param_idx, join_params, then_target, else_target)`
     let mut branch_info: Vec<Option<(usize, Vec<ValueId>, JumpTarget, JumpTarget)>> = vec![None; n];
@@ -190,7 +188,6 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
         return;
     }
 
-    let rpo = func.compute_rpo();
     for &bb in &rpo {
         let Terminator::Goto(t) = func.blocks[bb.index()].term else {
             continue;
@@ -579,9 +576,11 @@ pub(super) fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: Valu
 /// Collapses Rust `?` / `ok_or` / `map_err` / `Try::branch` / `slice::get` cascades directly
 /// into straight-line branches with zero intermediate tag bounces.
 pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
+    if !func.blocks.iter().skip(1).any(|b| !b.params.is_empty()) {
+        return;
+    }
     for _iter in 0..16 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
-        func.recompute_uses_in(&dom.rpo);
         let n = func.blocks.len();
         let mut in_rpo = vec![false; n];
         for &bb in &dom.rpo {

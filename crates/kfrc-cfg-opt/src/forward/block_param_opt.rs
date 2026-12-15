@@ -6,6 +6,14 @@ use super::*;
 /// projects incoming `MakeVariant(tag, payload)` edges directly to `Const(tag)`, making the dead
 /// payload computation (`Err(base + (val < c))`) vanish completely in DCE!
 pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: &mut ForwardStats) {
+    // Most functions have no discriminant of a join argument. Check
+    // the compact instruction column before allocating per-value lists.
+    if !func.insts().iter().any(|r| {
+        r.op == Opcode::Discriminant && !r.is_dead()
+            && func.inst(ValueId(r.a)).op == Opcode::BlockParam
+    }) {
+        return;
+    }
     let rpo = func.compute_rpo();
     let n_insts = func.num_insts();
     if n_insts == 0 {
@@ -212,89 +220,49 @@ pub(super) fn eval_const_int_cmp(op: BinaryOp, signed: bool, bits: u8, lhs: u64,
 /// on every incoming edge and pass the resulting `bool` (`0`/`1`) directly!
 /// Immediately collapses dead diamonds (`Less` and `Equal` both mapping to `false`)!
 pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut ForwardStats) {
-    let rpo = func.compute_rpo();
-    let n_insts = func.num_insts();
-    if n_insts == 0 {
-        return;
-    }
-
-    let mut is_bp = vec![false; n_insts];
-    let mut bp_block = vec![BlockId(0); n_insts];
-    for &bb in &rpo {
-        if bb == BlockId(0) {
+    // Find local comparisons first. Only in the uncommon case where a
+    // candidate exists do we need full use counts (including edge args).
+    let mut candidates = Vec::new();
+    for (bi, block) in func.blocks.iter().enumerate().skip(1) {
+        if block.params.is_empty() {
             continue;
         }
-        for &bp in &func.blocks[bb.index()].params {
-            if func.scalar_int_info(func.ty(bp)).is_some() {
-                is_bp[bp.index()] = true;
-                bp_block[bp.index()] = bb;
-            }
-        }
-    }
-    if !is_bp.iter().any(|&x| x) {
-        return;
-    }
-
-    let mut bad_use = vec![false; n_insts];
-    let mut sole_use: Vec<Option<ValueId>> = vec![None; n_insts];
-
-    for &bb in &rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            if func.inst(v).is_dead() {
+        for &v in &block.insts {
+            let r = func.inst(v);
+            if r.op != Opcode::BinOp || r.is_dead()
+                || !matches!(decode_binop(r.aux),
+                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                    | BinaryOp::Gt | BinaryOp::Ge)
+            {
                 continue;
             }
-            func.for_each_operand(v, |op| {
-                if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
-                    if sole_use[op.index()].is_none() && bb == bp_block[op.index()] {
-                        sole_use[op.index()] = Some(v);
-                    } else {
-                        bad_use[op.index()] = true;
-                    }
+            for (arg, k) in [(r.a, r.b), (r.b, r.a)] {
+                let bp = ValueId(arg);
+                if func.inst(bp).op == Opcode::BlockParam && arg != k
+                    && const_scalar_of(func, ValueId(k)).is_some()
+                    && let Some(pi) = block.params.iter().position(|&p| p == bp)
+                {
+                    candidates.push((bi, pi, v));
                 }
-            });
+            }
         }
-        let mut mark_bad = |op: ValueId| {
-            if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
-                bad_use[op.index()] = true;
-            }
-        };
-        match &func.blocks[bb.index()].term {
-            Terminator::Goto(t) => {
-                for &a in func.edge_arg_slice(t.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                mark_bad(*cond);
-                for &a in func.edge_arg_slice(then_target.args) {
-                    mark_bad(a);
-                }
-                for &a in func.edge_arg_slice(else_target.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                mark_bad(*discriminant);
-                for &(_, t) in cases {
-                    for &a in func.edge_arg_slice(t.args) {
-                        mark_bad(a);
-                    }
-                }
-                for &a in func.edge_arg_slice(otherwise.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Return(Some(rv)) => mark_bad(*rv),
-            _ => {}
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let rpo = func.compute_rpo();
+    func.recompute_uses_in(&rpo);
+    let mut sole_use = vec![None; func.num_insts()];
+    let mut any = false;
+    for (bi, pi, cmp) in candidates {
+        let bp = func.blocks[bi].params[pi];
+        if func.inst(bp).uses == 1 && func.scalar_int_info(func.ty(bp)).is_some() {
+            sole_use[bp.index()] = Some(cmp);
+            any = true;
         }
+    }
+    if !any {
+        return;
     }
 
     // Check which candidate `(bb, pi)` params receive a scalar constant on EVERY incoming edge.
@@ -342,10 +310,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
         let mut plan = vec![None; params.len()];
         let mut blk_changed = false;
         for (pi, &bp) in params.iter().enumerate() {
-            if !is_bp[bp.index()]
-                || bad_use[bp.index()]
-                || !all_const_edges[bb.index()][pi]
-            {
+            if !all_const_edges[bb.index()][pi] {
                 continue;
             }
             let Some(cmp_v) = sole_use[bp.index()] else {
