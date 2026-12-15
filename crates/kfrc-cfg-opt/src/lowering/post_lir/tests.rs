@@ -317,3 +317,112 @@ fn reconstruct_the_end_of_a_packed_subslice() {
         }
     }
 }
+
+#[test]
+fn forward_word_through_neighbor_stores_but_not_partial_overwrites() {
+    use kfrc_body::SizeAlign;
+    use kfrc_cfg_ir::ir::{StackSlotDecl, inst_flags};
+    let mut types = RecordedTypes::new();
+    let [word, index] = [IntegerWidth::W64, IntegerWidth::Pointer].map(|width| {
+        types.intern(
+            TypeShape::Int {
+                width,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        )
+    });
+    let unit = types.intern_shape(TypeShape::Unit);
+    let mut f = Function::new(
+        "cursor",
+        FunctionAbi {
+            args: vec![PassMode::Direct; 2],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        word,
+        types,
+    );
+    let x = f.add_param(index, ValueFact::Unknown, 0);
+    let y = f.add_param(word, ValueFact::Unknown, 1);
+    let b = f.new_block();
+    let local = AliasDomain::local(0);
+    let slot = f.add_slot(StackSlotDecl {
+        ty: word,
+        size: 32,
+        align: 8,
+        alias: local,
+        is_indirect_ret: false,
+    });
+    let addr = f.append_inst(
+        b,
+        InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
+        word,
+        ValueFact::Unknown,
+    );
+    let [_, middle, _] = [(8, x), (0, y), (16, y)].map(|(off, val)| {
+        f.append_inst(
+            b,
+            InstRec::new(Opcode::Store, local, off, addr.0, val.0),
+            unit,
+            ValueFact::Unknown,
+        )
+    });
+    let load = f.append_inst(
+        b,
+        InstRec::new(Opcode::Load, local, 8, addr.0, 0),
+        word,
+        ValueFact::Unknown,
+    );
+    f.set_term(b, Terminator::Return(Some(load)));
+    f.analyze_cfg_and_uses();
+    let mut single = f.clone();
+    lir_cleanup(&mut single);
+    assert!(!single.inst(load).is_dead());
+
+    let twice = f.append_inst(
+        b,
+        InstRec::binop(BinaryOp::Add, false, load.0, load.0),
+        word,
+        ValueFact::Unknown,
+    );
+    f.set_term(b, Terminator::Return(Some(twice)));
+    f.analyze_cfg_and_uses();
+
+    for offset in 0..=24 {
+        let mut g = f.clone();
+        g.inst_mut(middle).aux = offset;
+        let before = g.clone();
+        lir_cleanup(&mut g);
+        g.analyze_cfg_and_uses();
+        verify_function(&g).unwrap();
+        let overlap = offset.abs_diff(8) < 8 && offset != 8;
+        assert_eq!(g.inst(load).is_dead(), !overlap, "offset {offset}");
+        for (x, y) in [
+            (0, 1),
+            (u64::MAX, 0),
+            (0x0123456789abcdef, 0xfedcba9876543210),
+        ] {
+            let run = |fun| {
+                eval_function(
+                    fun,
+                    &[EvalValue::Scalar(x), EvalValue::Scalar(y)],
+                    &Default::default(),
+                )
+                .unwrap()
+                .value
+            };
+            assert_eq!(run(&g), run(&before), "offset {offset}");
+        }
+    }
+    for case in 0..3 {
+        let mut g = f.clone();
+        match case {
+            0 => g.inst_mut(load).flags |= inst_flags::PINNED,
+            1 => g.inst_mut(middle).a = x.0,
+            _ => g.inst_mut(middle).alias = AliasDomain::SHARED_UNKNOWN,
+        }
+        lir_cleanup(&mut g);
+        assert!(!g.inst(load).is_dead(), "{case}");
+    }
+}

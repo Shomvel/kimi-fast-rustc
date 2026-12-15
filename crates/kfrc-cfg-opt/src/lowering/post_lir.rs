@@ -381,11 +381,42 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
     None
 }
 
+// Aggregate publication commonly writes several independent fields,
+// then reloads the cursor from the very first one. Look through a short
+// contiguous run of plain word stores. A different base, an overlap or
+// any intervening operation ends the proof.
+fn stored_word(f: &Function, v: ValueId, prefix: &[ValueId]) -> Option<ValueId> {
+    let load = f.inst(v);
+    let is_word = |x: ValueId| matches!(f.types.shape(f.ty(x)),TypeShape::Int{width,signed:false} if width.bits(64)==64);
+    for &prev in prefix.iter().rev().take(8) {
+        let s = f.inst(prev);
+        if s.is_dead() {
+            continue;
+        }
+        if s.op != Opcode::Store || load.a != s.a || load.alias != s.alias {
+            return None;
+        }
+        let val = ValueId(s.b);
+        if !is_word(val) {
+            return None;
+        }
+        if load.aux == s.aux {
+            return is_word(v).then_some(val);
+        }
+        // Offsets are encoded as signed x64 displacements.
+        if load.aux.abs_diff(s.aux) < 8 || (load.aux as i32).abs_diff(s.aux as i32) < 8 {
+            return None;
+        }
+    }
+    None
+}
+
 /// Step 1: RPO cleanup & constant-folding sweep (fixpoint up to 4 rounds) + shared dead-slot DSE
 /// + linear reverse-RPO DCE.
 /// Returns `true` if any terminator was simplified (e.g. `Branch(Const) -> Goto`).
 pub fn lir_cleanup(func: &mut Function) -> bool {
     let post_lir_fold = !PassEnv::get().is_disabled("post_lir_fold");
+    let forward_words = post_lir_fold && !PassEnv::get().is_disabled("stored_word");
     let max_rounds = if post_lir_fold { 4 } else { 1 };
     let rpo = func.compute_rpo();
 
@@ -536,6 +567,13 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                     continue;
                                 }
                             }
+                        }
+                    }
+                    // Preserve single-use loads for DAG folding into
+                    // memory-source arithmetic and in-place updates.
+                    Opcode::Load if forward_words && rec.uses > 1 && !rec.is_pinned() => {
+                        if let Some(src) = stored_word(func, v, &func.blocks[bb.index()].insts[..pos]) {
+                            alias_map[v.index()] = alias_map[src.index()];
                         }
                     }
                     Opcode::IndexAddr if post_lir_fold && rec.aux == 1 && !rec.is_pinned() => {
