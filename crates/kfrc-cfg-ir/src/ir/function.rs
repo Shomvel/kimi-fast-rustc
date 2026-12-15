@@ -1047,6 +1047,16 @@ impl Function {
         RangeU32::new(start, args.len() as u32)
     }
 
+    /// Copy a possibly shared edge argument list and append one new lane.
+    #[inline]
+    pub fn append_edge_arg(&mut self, old: RangeU32, value: ValueId) -> RangeU32 {
+        let start = self.edge_args.len() as u32;
+        self.edge_args.extend_from_within(old.as_usize_range());
+        self.edge_args.push(value);
+        self.bump_cfg_epoch();
+        RangeU32::new(start, old.len + 1)
+    }
+
     #[inline]
     pub fn edge_arg_slice(&self, range: RangeU32) -> &[ValueId] {
         &self.edge_args[range.as_usize_range()]

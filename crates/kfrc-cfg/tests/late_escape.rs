@@ -364,3 +364,47 @@ fn reject_observers_and_partial_writes_at_terminal_call() {
         assert_eq!(loop_accesses(&f), 2);
     }
 }
+
+#[test]
+fn promotion_splits_shared_argument_ranges_before_appending_values() {
+    let mut f = accumulator();
+    let Terminator::Goto(header) = f.blocks[0].term else {
+        panic!()
+    };
+    let Terminator::Branch { cond, .. } = f.blocks[1].term else {
+        panic!()
+    };
+    let zero = f.edge_arg_slice(header.args)[0];
+    let n = f.param_values[0];
+    let init = *f.blocks[0].insts.last().unwrap();
+    let mut store = f.inst(init);
+    assert_eq!(store.op, Opcode::Store);
+    store.b = zero.0;
+    let clear = f.new_block();
+    f.append_inst(clear, store, f.ty(init), ValueFact::Unknown);
+    f.set_term(clear, Terminator::Goto(header));
+    let route = f.append_inst(
+        BlockId(0),
+        InstRec::binop(BinaryOp::Eq, false, n.0, zero.0),
+        f.ty(cond),
+        ValueFact::Unknown,
+    );
+    f.set_term(
+        BlockId(0),
+        Terminator::Branch {
+            cond: route,
+            then_target: edge(clear),
+            else_target: header,
+        },
+    );
+    f.analyze_cfg_and_escapes();
+    let original = f.clone();
+    promote_local_slots(&mut f, &mut ForwardStats::default());
+    f.analyze_cfg_and_escapes();
+    verify_function_strict(&f).unwrap();
+    assert_eq!(loop_accesses(&f), 0);
+    for n in [0, 1, 7, 30] {
+        assert_eq!(run(&f, n), run(&original, n));
+        assert_eq!(run(&f, n), if n == 0 { 0 } else { 1 + n * (n + 1) / 2 });
+    }
+}

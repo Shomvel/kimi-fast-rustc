@@ -2228,38 +2228,17 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 live_in[bb.index()] = true;
                 work.push(bb);
             }
-            for &(l_bb, _, l_pos) in &floads {
-                let latest_store_before = fstores
-                    .iter()
-                    .filter(|&&(sb, _, _, sp)| sb == l_bb && sp < l_pos)
-                    .map(|&(_, _, _, sp)| sp)
-                    .max();
-                let latest_sl_before = if use_sl_kills {
-                    storage_lives_of_slot[si]
-                        .iter()
-                        .filter(|&&(slb, slp)| slb == l_bb && slp < l_pos)
-                        .map(|&(_, slp)| slp)
-                        .max()
-                } else {
-                    None
-                };
-                let dominated_in_bb = match (latest_store_before, latest_sl_before) {
-                    (Some(_), None) => true,
-                    (Some(st), Some(sl)) => {
-                        if sl > st {
-                            used_sl_undef = true;
-                        }
-                        true
+            use reaching::Source;
+            let resets = if use_sl_kills { &storage_lives_of_slot[si][..] } else { &[] };
+            let sources = || reaching::sources(&dom.rpo_pos, &fstores, resets, &floads);
+            for (bb, _, source) in sources() {
+                match source {
+                    Source::Input if !live_in[bb.index()] => {
+                        live_in[bb.index()] = true;
+                        work.push(bb);
                     }
-                    (None, Some(_)) => {
-                        used_sl_undef = true;
-                        true
-                    }
-                    (None, None) => false,
-                };
-                if !dominated_in_bb && !live_in[l_bb.index()] {
-                    live_in[l_bb.index()] = true;
-                    work.push(l_bb);
+                    Source::Reset => used_sl_undef = true,
+                    _ => {}
                 }
             }
             used_sl_undef |= reaching::trace(
@@ -2397,50 +2376,22 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     entry_val[bb.index()] = Some(bp);
                 }
             }
-            let mut exit_val: Vec<Option<ValueId>> = vec![None; n_blocks];
             for &bb in &dom.rpo {
-                exit_val[bb.index()] = if block_exit_is_sl_undef[bb.index()] {
+                let out_v = if block_exit_is_sl_undef[bb.index()] {
                     undef_zero
                 } else {
                     block_last_store[bb.index()].or(entry_val[bb.index()])
                 };
-            }
-            for &bb in &dom.rpo {
                 let mut term = std::mem::replace(
                     &mut func.blocks[bb.index()].term,
                     Terminator::Unreachable,
                 );
-                let out_v = exit_val[bb.index()];
-                let mut wire = |t: &mut JumpTarget| {
+                term.for_each_target_mut(|t| {
                     if t.block != BlockId(0) && live_in[t.block.index()] {
-                        let v = out_v
-                            .or(undef_zero)
-                            .expect("verified live_in predecessor has exit_val");
-                        let mut args = func.edge_arg_slice(t.args).to_vec();
-                        args.push(v);
-                        t.args = func.push_edge_args(&args);
+                        let v = out_v.expect("verified live_in predecessor has exit_val");
+                        t.args = func.append_edge_arg(t.args, v);
                     }
-                };
-                match &mut term {
-                    Terminator::Goto(t) => wire(t),
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => {
-                        wire(then_target);
-                        wire(else_target);
-                    }
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => {
-                        for (_, t) in cases {
-                            wire(t);
-                        }
-                        wire(otherwise);
-                    }
-                    Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-                }
+                });
                 func.blocks[bb.index()].term = term;
             }
 
@@ -2467,50 +2418,35 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 let pos = block.insts.iter().position(|&v| v == inst).unwrap();
                 block.insts.splice(pos..pos, [addr, write]);
             }
-            let mut store_set: HashMap<ValueId, ValueId> = HashMap::default();
-            for &(_, s_inst, sv, _) in &fstores {
-                store_set.insert(s_inst, sv);
+            for &(_, inst, _, _) in &fstores {
+                func.inst_table.get_mut(inst).mark_dead();
             }
-            let mut load_set: HashMap<ValueId, ()> = HashMap::default();
-            for &(_, l_inst, _) in &floads {
-                load_set.insert(l_inst, ());
-            }
-            for &bb in &dom.rpo {
-                let mut cur = entry_val[bb.index()];
-                let insts = func.blocks[bb.index()].insts.clone();
-                for v in insts {
-                    if let Some(&sv) = store_set.get(&v) {
-                        cur = Some(sv);
-                        func.inst_table.get_mut(v).mark_dead();
-                    } else if use_sl_kills
-                        && func.inst(v).op == Opcode::StorageLive
-                        && func.inst(v).aux == si as u32
-                    {
-                        cur = undef_zero;
-                    } else if load_set.contains_key(&v) {
-                        let src = cur.or(undef_zero).expect("verified load has reaching def");
-                        let needs_transmute = nullable_word || (allow_signedness_cast
-                            && single_reg_layout(func, func.ty(v))
-                                != single_reg_layout(func, func.ty(src)));
-                        if needs_transmute {
-                            func.insts_mut()[v.index()] = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                                src.0,
-                                0,
-                            );
-                            func.facts_mut()[v.index()] = ValueFact::Unknown;
-                        } else {
-                            let alias = func.value_ptr_alias(src);
-                            func.insts_mut()[v.index()] =
-                                InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
-                            func.facts_mut()[v.index()] = func.fact(src);
-                        }
-                        stats.loads_forwarded += 1;
-                        promoted_any = true;
-                    }
+            for (bb, v, source) in sources() {
+                let src = match source {
+                    Source::Input => entry_val[bb.index()],
+                    Source::Written(value) => Some(value),
+                    Source::Reset => undef_zero,
+                }.expect("verified load has reaching def");
+                let needs_transmute = nullable_word || (allow_signedness_cast
+                    && single_reg_layout(func, func.ty(v))
+                        != single_reg_layout(func, func.ty(src)));
+                if needs_transmute {
+                    func.insts_mut()[v.index()] = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                        src.0,
+                        0,
+                    );
+                    func.facts_mut()[v.index()] = ValueFact::Unknown;
+                } else {
+                    let alias = func.value_ptr_alias(src);
+                    func.insts_mut()[v.index()] =
+                        InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
+                    func.facts_mut()[v.index()] = func.fact(src);
                 }
+                stats.loads_forwarded += 1;
+                promoted_any = true;
             }
         }
         if all_fields_promoted {

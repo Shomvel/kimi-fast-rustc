@@ -1,6 +1,46 @@
 //! Backward slice for a single promoted field.
 use kfrc_cfg_ir::ir::{BlockId, ValueId};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Input,
+    Reset,
+    Written(ValueId),
+}
+
+/// The access collector visits instructions in (RPO, position) order.
+/// Find the last earlier write and reset with two monotone cursors.
+/// Slot publication can insert instructions later, so use original
+/// positions and stable value IDs rather than indexing edited blocks.
+pub(super) fn sources<'a>(
+    order: &'a [u32],
+    stores: &'a [(BlockId, ValueId, ValueId, usize)],
+    resets: &'a [(BlockId, usize)],
+    loads: &'a [(BlockId, ValueId, usize)],
+) -> impl Iterator<Item = (BlockId, ValueId, Source)> + 'a {
+    let key = move |bb: BlockId, pos| (order[bb.index()], pos);
+    let (mut s, mut r) = (0, 0);
+    loads.iter().map(move |&(bb, v, pos)| {
+        let loc = key(bb, pos);
+        while s < stores.len() && key(stores[s].0, stores[s].3) < loc {
+            s += 1;
+        }
+        while r < resets.len() && key(resets[r].0, resets[r].1) < loc {
+            r += 1;
+        }
+        let store = s > 0 && stores[s - 1].0 == bb;
+        let reset = r > 0 && resets[r - 1].0 == bb;
+        let src = if reset && (!store || resets[r - 1].1 > stores[s - 1].3) {
+            Source::Reset
+        } else if store {
+            Source::Written(stores[s - 1].2)
+        } else {
+            Source::Input
+        };
+        (bb, v, src)
+    })
+}
+
 /// All seeds are reachable, including the virtual load at publication.
 /// A definition is available on every incoming path iff the slice never
 /// reaches function entry. Each predecessor is either a definition, a
@@ -104,6 +144,52 @@ fn compare_with_forward_path_states_on_all_three_block_graphs() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn local_sources_follow_execution_order_and_fresh_lifetimes() {
+    // Enumerate short streams of reads, writes, resets and unrelated
+    // instructions. Split at every position and put block 2 before 1.
+    let order = [0, 2, 1];
+    for stream in 0..4096 {
+        for split in 0..=6 {
+            let mut stores = Vec::new();
+            let mut resets = Vec::new();
+            let mut loads = Vec::new();
+            let mut expected = Vec::new();
+            let mut source = Source::Input;
+            for i in 0..6 {
+                if i == split {
+                    source = Source::Input;
+                }
+                let (bb, pos) = if i < split {
+                    (BlockId(2), i)
+                } else {
+                    (BlockId(1), i - split)
+                };
+                let val = ValueId(i as u32 + 10);
+                match (stream >> (i * 2)) & 3 {
+                    0 => {
+                        loads.push((bb, val, pos));
+                        expected.push((bb, val, source));
+                    }
+                    1 => {
+                        stores.push((bb, ValueId(i as u32), val, pos));
+                        source = Source::Written(val);
+                    }
+                    2 => {
+                        resets.push((bb, pos));
+                        source = Source::Reset;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                sources(&order, &stores, &resets, &loads).eq(expected),
+                "stream={stream} split={split}"
+            );
         }
     }
 }
