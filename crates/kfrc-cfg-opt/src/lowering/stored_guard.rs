@@ -131,9 +131,37 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
     })
 }
 
+// A successful return often branches on a single byte of its payload.
+// Let the success block take that lane explicitly instead of depending
+// on a definition in the tag join that this path will skip.
+fn branch_lane(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -> Option<usize> {
+    let dst = g.equal.block;
+    let ok = &f.blocks[dst.index()];
+    if !matches!(g.tag, Source::Argument(_))
+        || dst == BlockId(0) || dst == bb || preds[dst.index()] != [bb]
+        || g.equal.args.len != 0 || !ok.params.is_empty()
+        || ok.is_feature_guard || ok.required_features != f.blocks[bb.index()].required_features
+    {
+        return None;
+    }
+    let Terminator::Branch { cond, .. } = ok.term else { return None };
+    if !matches!(f.types.shape(f.ty(cond)), TypeShape::Int { .. } | TypeShape::Bool)
+        || !matches!(f.scalar_int_info(f.ty(cond))?.0, 1 | 8 | 16 | 32 | 64)
+    {
+        return None;
+    }
+    f.blocks[bb.index()].params.iter().position(|&v| v == cond)
+}
+
 // Every definition we skip must remain available at every surviving use.
-// Count uses inside the join and on its untaken arm only; bail on saturation.
-fn uses_confined(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -> bool {
+// Count uses in the join, on the untaken arm and the forwarded test only.
+fn uses_confined(
+    f: &Function,
+    bb: BlockId,
+    g: &Guard,
+    preds: &[Vec<BlockId>],
+    lane: Option<usize>,
+) -> bool {
     let b = &f.blocks[bb.index()];
     let mut counts: HashMap<_, u32> = b
         .insts
@@ -152,6 +180,9 @@ fn uses_confined(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -
         return false;
     };
     count(cond);
+    if let Some(i) = lane {
+        count(b.params[i]);
+    }
     // Deliberately exclude equal.args: values on the new edge must already
     // dominate the join, not be defined by any instruction we skip.
     for &v in f.edge_arg_slice(g.other.args) {
@@ -204,8 +235,11 @@ pub(super) fn thread(f: &mut Function) -> bool {
     f.recompute_uses_in(&rpo);
     let mut edits = Vec::new();
     let mut rechecks = Vec::new();
+    let mut carried = Vec::new();
     for (bb, g) in sites {
-        if !uses_confined(f, bb, &g, &preds) {
+        let lane = branch_lane(f, bb, &g, &preds);
+        let before = edits.len();
+        if !uses_confined(f, bb, &g, &preds, lane) {
             continue;
         }
         for &p in &preds[bb.index()] {
@@ -262,7 +296,13 @@ pub(super) fn thread(f: &mut Function) -> bool {
                 }
             };
             if proven {
-                edits.push((p, target, g.equal));
+                let payload = lane.map(|i| f.edge_arg_slice(target.args)[i]);
+                if let (Some(i), Some(v)) = (lane, payload)
+                    && f.ty(v) != f.ty(f.blocks[bb.index()].params[i])
+                {
+                    continue;
+                }
+                edits.push((p, target, g.equal, payload));
                 if matches!(g.tag, Source::Argument(_))
                     && matches!(b.term, Terminator::Branch { .. })
                 {
@@ -270,11 +310,29 @@ pub(super) fn thread(f: &mut Function) -> bool {
                 }
             }
         }
+        if before != edits.len() && let Some(i) = lane {
+            carried.push((bb, g.equal, f.blocks[bb.index()].params[i]));
+        }
     }
     let changed = !edits.is_empty();
-    for (p, old, mut dest) in edits {
+    for (bb, target, source) in carried {
+        let param = f.add_block_param(target.block, f.ty(source));
+        let args = f.push_edge_args(&[source]);
+        f.blocks[bb.index()].term.for_each_target_mut(|t| {
+            if *t == target {
+                t.args = args;
+            }
+        });
+        let Terminator::Branch { cond, .. } = &mut f.blocks[target.block.index()].term else {
+            unreachable!()
+        };
+        *cond = param;
+    }
+    for (p, old, mut dest, payload) in edits {
         // Later passes may rewrite one edge in place; give it its own operands.
-        if dest.args.len != 0 {
+        if let Some(v) = payload {
+            dest.args = f.push_edge_args(&[v]);
+        } else if dest.args.len != 0 {
             let args = f.edge_arg_slice(dest.args).to_vec();
             dest.args = f.push_edge_args(&args);
         }

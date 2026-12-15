@@ -9,6 +9,9 @@ use kfrc_cfg_ir::verify::verify_function;
 enum Case {
     Plain,
     SuccessReadsLane,
+    BranchLane,
+    BranchReload,
+    SharedTest,
     ForwardArgument,
     ForwardLane,
     Overwrite,
@@ -225,6 +228,9 @@ fn thread_only_the_edge_that_supplies_the_known_tag() {
             Case::ForwardArgument,
             Case::ForwardLane,
             Case::SuccessReadsLane,
+            Case::BranchLane,
+            Case::BranchReload,
+            Case::SharedTest,
             Case::Overwrite,
             Case::SharedArm,
             Case::FeatureGuard,
@@ -279,6 +285,7 @@ fn check_arguments(case: Case, op: BinaryOp) {
     });
     let tag = f.add_block_param(join, word);
     let payload = f.add_block_param(join, word);
+    let branch = matches!(case, Case::BranchLane | Case::BranchReload | Case::SharedTest);
     let mut fast = edge(join);
     fast.args = f.push_edge_args(&[
         if case == Case::Overwrite {
@@ -286,12 +293,12 @@ fn check_arguments(case: Case, op: BinaryOp) {
         } else {
             tag_in
         },
-        zero,
+        if branch { data } else { zero },
     ]);
     let mut slow = edge(join);
     let reload = matches!(
         case,
-        Case::Reload | Case::WriteBeforeReload | Case::WriteAfterTest | Case::WrongPolarity
+        Case::Reload | Case::BranchReload | Case::WriteBeforeReload | Case::WriteAfterTest | Case::WrongPolarity
     );
     let (route, actual) = if reload {
         let ty = f.types.intern(
@@ -403,9 +410,23 @@ fn check_arguments(case: Case, op: BinaryOp) {
         ValueFact::Unknown,
     );
     f.set_term(err, Terminator::Return(Some(sum)));
+    if branch {
+        let nonzero = f.new_block();
+        let is_zero = f.new_block();
+        f.set_term(ok, Terminator::Branch {
+            cond: payload,
+            then_target: edge(nonzero),
+            else_target: edge(is_zero),
+        });
+        f.set_term(nonzero, Terminator::Return(Some(tag_in)));
+        f.set_term(is_zero, Terminator::Return(Some(zero)));
+        if case == Case::SharedTest {
+            f.set_term(err, Terminator::Goto(edge(ok)));
+        }
+    }
     verify_function(&f).unwrap();
     let original = f.clone();
-    let allowed = reload || matches!(case, Case::Plain | Case::ForwardArgument);
+    let allowed = reload || matches!(case, Case::Plain | Case::ForwardArgument | Case::BranchLane);
     assert_eq!(thread(&mut f), allowed, "{case:?}");
     verify_function(&f).unwrap();
     if allowed {
@@ -419,10 +440,14 @@ fn check_arguments(case: Case, op: BinaryOp) {
         };
         assert_eq!(
             matches!(f.blocks[join.index()].term, Terminator::Goto(t) if t.block==err),
-            case == Case::Reload
+            matches!(case, Case::Reload | Case::BranchReload)
         );
         assert_eq!(then_target, edge(fail));
         assert_eq!(else_target.block, ok);
+        if branch {
+            assert_eq!(f.edge_arg_slice(else_target.args), &[data]);
+            assert_eq!(f.blocks[ok.index()].params.len(), 1);
+        }
         if case == Case::ForwardArgument {
             assert_ne!(else_target.args, yes.args);
         }
