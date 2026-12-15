@@ -118,8 +118,7 @@ fn strip_ptr_const_offset(func: &Function, mut v: ValueId) -> ValueId {
 }
 
 fn count_loop_headers(func: &Function) -> usize {
-    let dom = DomTree::build(func);
-    let preds = func.predecessors();
+    let (dom, preds) = DomTree::build_with_predecessors(func);
     dom.rpo
         .iter()
         .filter(|&&h| preds[h.index()].iter().any(|&p| dom.dominates(h, p)))
@@ -141,8 +140,7 @@ fn find_rodata_loop(func: &Function) -> Option<RodataLoopCand> {
     if func.data_objects.is_empty() || !func.has_loops {
         return None;
     }
-    let dom = DomTree::build(func);
-    let preds = func.predecessors();
+    let (dom, preds) = DomTree::build_with_predecessors(func);
 
     // Innermost loops first (reverse RPO).
     for &h in dom.rpo.iter().rev() {
@@ -613,8 +611,7 @@ pub fn run_peel(func: &mut Function) -> u32 {
                 break;
             };
             clone_loop_iteration(func, &cand);
-            func.analyze_cfg_and_escapes();
-            func.recompute_uses();
+            func.analyze_cfg_and_uses();
 
             // Run lightweight forward rounds so merged entry blocks fold `.rodata` loads & branches.
             for _ in 0..4 {
@@ -770,8 +767,7 @@ mod tests {
         let out_p = f.add_block_param(bb_exit, u64_ty);
         f.blocks[bb_exit.index()].term = Terminator::Return(Some(out_p));
 
-        f.analyze_cfg_and_escapes();
-        f.recompute_uses();
+        f.analyze_cfg_and_uses();
         verify_function(&f).unwrap();
 
         let orig = f.clone();
@@ -893,8 +889,7 @@ mod tests {
         let res = f.add_block_param(bb_exit, u64_ty);
         f.blocks[bb_exit.index()].term = Terminator::Return(Some(res));
 
-        f.analyze_cfg_and_escapes();
-        f.recompute_uses();
+        f.analyze_cfg_and_uses();
         verify_function(&f).unwrap();
 
         let orig = f.clone();

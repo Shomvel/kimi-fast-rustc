@@ -122,8 +122,7 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
     if pairs.is_empty() {
         return false;
     }
-    let dom = DomTree::build(f);
-    let preds = f.predecessors();
+    let (dom, preds) = DomTree::build_with_predecessors(f);
     let mut used = Vec::new();
     for (body, h, idx, next, current, bumped, k, base) in pairs {
         if used.contains(&h) || !dom.dominates(h, body) {

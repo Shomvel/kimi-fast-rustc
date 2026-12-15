@@ -1124,8 +1124,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 );
             }
         }
-        helper.analyze_cfg_and_escapes();
-        helper.recompute_uses();
+        helper.analyze_cfg_and_uses();
 
         // Build 1-block sibling tail-call wrapper for every member (including `canon`)!
         let mut wrappers = Vec::with_capacity(members.len());
@@ -1300,8 +1299,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             } else {
                 Some(call_v)
             });
-            w.analyze_cfg_and_escapes();
-            w.recompute_uses();
+            w.analyze_cfg_and_uses();
             wrappers.push((m_sym.clone(), w, desc_obj));
         }
 

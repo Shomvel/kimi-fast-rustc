@@ -412,8 +412,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
     stats: &mut LoopOptStats,
 ) {
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
         // Lazily build the reverse parameter index once when a bound needs it.
         let owners = std::cell::OnceCell::<HashMap<ValueId, (usize, usize)>>::new();
@@ -949,8 +948,7 @@ pub(super) fn run_bounded_div_loop_unroll(
         return;
     }
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
 
         for header in dom.rpo.clone() {
@@ -1378,8 +1376,7 @@ pub(super) fn run_runtime_unroll_4x(
     // Recompute DomTree/predecessors after each unrolled loop so newly inserted `fast_bb`
     // blocks never cause stale `dom.rpo_pos` indexing on a subsequent loop in the same function!
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
         let candidates: Vec<BlockId> = dom.rpo.clone();
         for bb in candidates {

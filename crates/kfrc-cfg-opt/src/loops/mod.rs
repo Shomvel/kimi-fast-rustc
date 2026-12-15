@@ -179,8 +179,7 @@ pub fn optimize_loops_and_heap_with_semantic(
             None
         };
         if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
-            func.analyze_cfg_and_escapes();
-            func.recompute_uses();
+            func.analyze_cfg_and_uses();
             func.bump_cfg_epoch();
             func.bump_def_epoch();
             dom_dirty = true;
@@ -228,8 +227,7 @@ pub fn optimize_loops_and_heap_with_semantic(
             run_semantic_bce(func, &dom, sem_snap, &mut stats);
         }
         if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
-            func.analyze_cfg_and_escapes();
-            func.recompute_uses();
+            func.analyze_cfg_and_uses();
             func.bump_cfg_epoch();
             func.bump_def_epoch();
             dom_dirty = true;

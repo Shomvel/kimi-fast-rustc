@@ -757,8 +757,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
     }
 
     if lowered > 0 {
-        func.analyze_cfg_and_escapes();
-        func.recompute_uses();
+        func.analyze_cfg_and_uses();
     }
     lowered
 }

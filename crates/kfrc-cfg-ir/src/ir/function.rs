@@ -1440,9 +1440,15 @@ impl Function {
 
     /// Recompute exact saturating 1-byte use counts for all live instructions and terminators.
     pub fn recompute_uses(&mut self) {
-        let rpo = self.compute_rpo();
+        self.recompute_uses_in(&self.compute_rpo());
+    }
+
+    /// Count uses with an existing traversal of exactly the reachable blocks.
+    /// The order can be reused across changes to instructions and edge arguments,
+    /// but must be rebuilt after any change to reachability.
+    pub fn recompute_uses_in(&mut self, rpo: &[BlockId]) {
         let mut counts = vec![0u8; self.num_insts()];
-        for &bb in &rpo {
+        for &bb in rpo {
             let block = &self.blocks[bb.index()];
             for &v in &block.insts {
                 if self.inst(v).is_dead() {
@@ -1553,7 +1559,17 @@ impl Function {
     /// Flow-sensitive forward dataflow pass computing `escape_in`/`escape_out` bitsets
     /// and classifying cold blocks + loop detection.
     pub fn analyze_cfg_and_escapes(&mut self) {
+        self.analyze_cfg_in(&self.compute_rpo());
+    }
+
+    /// Both analyses need the same set of reachable blocks.
+    pub fn analyze_cfg_and_uses(&mut self) {
         let rpo = self.compute_rpo();
+        self.analyze_cfg_in(&rpo);
+        self.recompute_uses_in(&rpo);
+    }
+
+    fn analyze_cfg_in(&mut self, rpo: &[BlockId]) {
         let mut rpo_pos = vec![u32::MAX; self.blocks.len()];
         for (pos, &bb) in rpo.iter().enumerate() {
             rpo_pos[bb.index()] = pos as u32;
@@ -1565,7 +1581,7 @@ impl Function {
             bb.loop_depth = 0;
         }
         let mut back_edges: Vec<(BlockId, BlockId)> = Vec::new();
-        for &bb in &rpo {
+        for &bb in rpo {
             let cur_pos = rpo_pos[bb.index()];
             self.blocks[bb.index()].term.for_each_target(|t| {
                 let succ_pos = rpo_pos[t.block.index()];
@@ -1579,14 +1595,14 @@ impl Function {
         self.single_natural_loop = back_edges.first().is_some_and(|&(_, header)|
             back_edges.iter().all(|&(_, target)| target == header));
 
-        let preds = self.predecessors();
-
         // Mark natural loop bodies by walking predecessors from back-edge tail to header.
         if has_loops {
+            let preds = self.predecessors();
+            let mut work = Vec::new();
+            let mut in_loop = vec![false; self.blocks.len()];
             for (tail, header) in back_edges {
-                let mut in_loop = vec![false; self.blocks.len()];
+                in_loop.fill(false);
                 in_loop[header.index()] = true;
-                let mut work = Vec::new();
                 if !in_loop[tail.index()] {
                     in_loop[tail.index()] = true;
                     work.push(tail);
@@ -1611,36 +1627,50 @@ impl Function {
             }
         }
 
-        // 2. Flow-sensitive escape dataflow (monotone bitwise OR over RPO until fixpoint).
+        // All escape transitions only set bits. Scan instructions once;
+        // on a backedge, union the new incoming bits with the previous
+        // output instead of reinterpreting the entire block.
         for b in &mut self.blocks {
             b.escape_in = EscapeState::EMPTY;
             b.escape_out = EscapeState::EMPTY;
         }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &bb in &rpo {
-                let mut ein = EscapeState::EMPTY;
-                for &p in &preds[bb.index()] {
-                    if rpo_pos[p.index()] != u32::MAX {
-                        ein = ein.merge(self.blocks[p.index()].escape_out);
-                    }
-                }
+        let mut incoming = vec![EscapeState::EMPTY; self.blocks.len()];
+        let mut first = true;
+        loop {
+            let mut revisit = false;
+            for &bb in rpo {
+                let i = bb.index();
+                let block = &self.blocks[i];
+                let ein = incoming[i];
                 let mut eout = ein;
-                for &v in &self.blocks[bb.index()].insts {
-                    let rec = self.inst(v);
-                    if !rec.is_dead() {
+                if first {
+                    for &v in &block.insts {
                         self.mark_inst_escapes(v, &mut eout);
                     }
+                    self.mark_term_escapes(bb, &mut eout);
+                } else {
+                    if ein == block.escape_in {
+                        continue;
+                    }
+                    eout = eout.merge(block.escape_out);
                 }
-                self.mark_term_escapes(bb, &mut eout);
-                let b = &mut self.blocks[bb.index()];
-                if b.escape_in != ein || b.escape_out != eout {
-                    b.escape_in = ein;
-                    b.escape_out = eout;
-                    changed = true;
+                if eout != block.escape_out {
+                    block.term.for_each_target(|t| {
+                        let j = t.block.index();
+                        let merged = incoming[j].merge(eout);
+                        if incoming[j] != merged {
+                            incoming[j] = merged;
+                            revisit |= rpo_pos[j] <= rpo_pos[i];
+                        }
+                    });
+                    self.blocks[i].escape_out = eout;
                 }
+                self.blocks[i].escape_in = ein;
             }
+            if !revisit {
+                break;
+            }
+            first = false;
         }
 
         // 3. Cold-path propagation (backward pass: any block whose every successor is cold

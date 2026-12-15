@@ -330,8 +330,7 @@ pub fn run_loop_carried_perceus(
     let mut hoisted = 0u32;
     // Bounded pass over candidate natural loops (recomputing DomTree after each transform).
     for _attempt in 0..8 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let n_blks = func.blocks.len();
 
         // Find a natural loop `(header, preheader, latch, loop_blocks)` with a valid candidate.

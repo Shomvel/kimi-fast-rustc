@@ -348,6 +348,10 @@ fn fused_forward_reduce_impl(
         input.return_ty,
         std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
+    // Each sweep copies most surviving definitions into the new graph.
+    out.inst_table.reserve(input.num_insts());
+    out.blocks.reserve(dom.rpo.len());
+    out.consts.reserve(input.consts.len());
     out.calling_conv = input.calling_conv;
     out.compile_tier = input.compile_tier;
     out.is_nounwind = input.is_nounwind;
@@ -1413,12 +1417,14 @@ fn fused_forward_reduce_impl(
     }
 
     // 4. Linear reverse DCE pass using the 1-byte saturating use count!
-    out.recompute_uses();
     let rpo_out = out.compute_rpo();
+    out.recompute_uses_in(&rpo_out);
+    let mut ops = Vec::new();
     for &bb in rpo_out.iter().rev() {
-        let insts = std::mem::take(&mut out.blocks[bb.index()].insts);
-        let mut kept = Vec::with_capacity(insts.len());
-        for &v in insts.iter().rev() {
+        let mut insts = std::mem::take(&mut out.blocks[bb.index()].insts);
+        let mut kept_start = insts.len();
+        for index in (0..insts.len()).rev() {
+            let v = insts[index];
             let rec = out.inst(v);
             let is_safe_dead_local_load = rec.op == Opcode::Load
                 && rec.uses == 0
@@ -1456,20 +1462,20 @@ fn fused_forward_reduce_impl(
             {
                 out.insts_mut()[v.index()].mark_dead();
                 // Decrement operand refcounts so cascading dead chains vanish in ONE sweep!
-                let mut ops = Vec::new();
                 out.for_each_operand(v, |op| ops.push(op));
-                for op in ops {
+                for op in ops.drain(..) {
                     if op.is_valid() && op.index() < out.num_insts() {
                         out.insts_mut()[op.index()].dec_use();
                     }
                 }
                 stats.dead_insts_removed += 1;
             } else {
-                kept.push(v);
+                kept_start -= 1;
+                insts[kept_start] = v;
             }
         }
-        kept.reverse();
-        out.blocks[bb.index()].insts = kept;
+        insts.drain(..kept_start);
+        out.blocks[bb.index()].insts = insts;
     }
 
     let check_sub = PassEnv::get().verify_each_pass;
@@ -1523,7 +1529,7 @@ fn fused_forward_reduce_impl(
     eliminate_redundant_block_params(&mut out);
     chk(&out, "elim_redundant_bp");
 
-    // 8. Linear Block Coalescing (O(B) per merge): merge `bbA -> Goto(bbB(args))` whenever `bbB`
+    // 8. Linear Block Coalescing: merge `bbA -> Goto(bbB(args))` whenever `bbB`
     //    has a single predecessor (`bbA`), turning folded branch/inlined chains into straight-line blocks!
     merge_linear_blocks(&mut out);
     chk(&out, "merge_linear");
@@ -1538,8 +1544,7 @@ fn fused_forward_reduce_impl(
     compact_live_slots(&mut out);
     chk(&out, "compact_live_slots");
 
-    out.analyze_cfg_and_escapes();
-    out.recompute_uses();
+    out.analyze_cfg_and_uses();
     (out, stats)
 }
 

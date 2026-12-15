@@ -110,8 +110,7 @@ pub(super) fn run_guardless_simd_autovec(
     );
 
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut vec_any = false;
         let candidates: Vec<BlockId> = dom.rpo.clone();
 

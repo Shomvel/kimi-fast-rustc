@@ -165,8 +165,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
 
     let mut total_threaded = false;
     for _round in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut in_rpo = vec![false; func.blocks.len()];
         for &bb in &dom.rpo {
             in_rpo[bb.index()] = true;

@@ -446,8 +446,7 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     reducer.finish(&mut ctx);
     let mut out = ctx.output;
     if ctx.changed {
-        out.analyze_cfg_and_escapes();
-        out.recompute_uses();
+        out.analyze_cfg_and_uses();
     } else {
         out.has_loops = input_ref.has_loops;
         out.single_natural_loop = input_ref.single_natural_loop;

@@ -416,8 +416,7 @@ pub(crate) fn run(f: &mut Function) -> bool {
     f.blocks[fast.index()].term = Terminator::Return(Some(out));
     f.bump_def_epoch();
     f.bump_mem_epoch();
-    f.analyze_cfg_and_escapes();
-    f.recompute_uses();
+    f.analyze_cfg_and_uses();
     true
 }
 

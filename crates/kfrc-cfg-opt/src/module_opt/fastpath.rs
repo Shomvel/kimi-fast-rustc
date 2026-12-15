@@ -776,8 +776,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         func.blocks[old_b.index()].term = Terminator::Unreachable;
     }
 
-    func.analyze_cfg_and_escapes();
-    func.recompute_uses();
+    func.analyze_cfg_and_uses();
     if kfrc_cfg_ir::verify::verify_function(func).is_err() {
         *func = backup_fast;
         return None;

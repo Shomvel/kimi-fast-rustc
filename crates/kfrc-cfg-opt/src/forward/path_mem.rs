@@ -895,8 +895,7 @@ fn slice_view_observes_the_last_overlapping_store() {
         let value = f.append_inst(bb, InstRec::new(Opcode::Load, alias, 0, data.0, 0),
             byte, ValueFact::Unknown);
         f.set_term(bb, Terminator::Return(Some(value)));
-        f.analyze_cfg_and_escapes();
-        f.recompute_uses();
+        f.analyze_cfg_and_uses();
         let (out, _) = fused_forward_reduce(f, None, &NoCallees, false);
         assert_eq!(out.blocks[0].term, Terminator::Return(Some(out.param_values[expected])));
     }

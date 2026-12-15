@@ -573,8 +573,7 @@ pub fn optimize_function_with_cha(
     let env = PassEnv::get();
     let mut stats = OptStats::default();
     if !cfg.optimize {
-        func.analyze_cfg_and_escapes();
-        func.recompute_uses();
+        func.analyze_cfg_and_uses();
         stats.flags = func.compute_flags();
         stats.tier = Some(if func.has_loops {
             FuncTier::HotLoop

@@ -351,8 +351,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
 
     // Up to 8 rounds so edge-splitting refreshes DomTree cleanly.
     for _round in 0..8 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
 
         // Collect `(n, header, param, c)` candidates passed on a backedge to `header`.
         let mut cands: Vec<(ValueId, BlockId, ValueId, i64)> = Vec::new();
@@ -696,8 +695,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
     }
 
     if rewrites > 0 {
-        func.analyze_cfg_and_escapes();
-        func.recompute_uses();
+        func.analyze_cfg_and_uses();
     }
     rewrites
 }

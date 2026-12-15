@@ -824,8 +824,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             }
         }
     }
-    func.analyze_cfg_and_escapes();
-    func.recompute_uses();
+    func.analyze_cfg_and_uses();
 
     // L20: Reject unsupported scalar float widths (`f16`/`f128`) on live emitted IR values,
     // params, return type, and slots (without rejecting unused MIR temporaries folded away

@@ -468,19 +468,19 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
 
 /// Remove unused `BlockParam`s and fold `BlockParam`s whose incoming edges all pass the same value.
 pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
+    // Rewriting parameters never changes edge destinations. Reuse the
+    // traversal, and keep slices into the edge pool instead of copying args.
+    let rpo = func.compute_rpo();
     for _ in 0..3 {
-        func.recompute_uses();
-        let rpo = func.compute_rpo();
-        let mut in_rpo = vec![false; func.blocks.len()];
-        for &bb in &rpo {
-            in_rpo[bb.index()] = true;
+        func.recompute_uses_in(&rpo);
+        if !rpo.iter().any(|b| !func.blocks[b.index()].params.is_empty()) {
+            break;
         }
-        // Collect incoming arguments per block from reachable predecessors.
-        let mut incoming: Vec<Vec<Vec<ValueId>>> = vec![Vec::new(); func.blocks.len()];
+        let mut incoming: Vec<Vec<RangeU32>> = vec![Vec::new(); func.blocks.len()];
         for &bb in &rpo {
             func.blocks[bb.index()].term.for_each_target(|t| {
-                if t.block.index() < func.blocks.len() {
-                    incoming[t.block.index()].push(func.edge_arg_slice(t.args).to_vec());
+                if !func.blocks[t.block.index()].params.is_empty() {
+                    incoming[t.block.index()].push(t.args);
                 }
             });
         }
@@ -509,8 +509,8 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
                 if !edges.is_empty() {
                     let mut unique: Option<ValueId> = None;
                     let mut same = true;
-                    for edge in edges {
-                        let Some(&arg) = edge.get(pi) else {
+                    for &edge in edges {
+                        let Some(&arg) = func.edge_arg_slice(edge).get(pi) else {
                             same = false;
                             break;
                         };
@@ -563,44 +563,21 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
         if !changed {
             break;
         }
-        // Rewrite edge arguments on all reachable blocks to match the narrowed `params`.
+        func.bump_cfg_epoch();
+        // Only append filtered args: an existing range may be shared.
         for &bb in &rpo {
-            let mut term = std::mem::replace(
-                &mut func.blocks[bb.index()].term,
-                Terminator::Unreachable,
-            );
-            let mut rewrite_target = |t: &mut JumpTarget| {
-                if let Some(ref mask) = keep_masks[t.block.index()] {
-                    let old_args = func.edge_arg_slice(t.args);
-                    let filtered: Vec<ValueId> = old_args
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &a)| mask.get(i).copied().unwrap_or(false).then_some(a))
-                        .collect();
-                    t.args = func.push_edge_args(&filtered);
-                }
-            };
-            match &mut term {
-                Terminator::Goto(t) => rewrite_target(t),
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } => {
-                    rewrite_target(then_target);
-                    rewrite_target(else_target);
-                }
-                Terminator::Switch {
-                    cases, otherwise, ..
-                } => {
-                    for (_, t) in cases {
-                        rewrite_target(t);
+            let args = &mut func.edge_args;
+            func.blocks[bb.index()].term.for_each_target_mut(|t| {
+                if let Some(mask) = &keep_masks[t.block.index()] {
+                    let start = args.len();
+                    for (i, index) in t.args.as_usize_range().enumerate() {
+                        if mask.get(i).copied().unwrap_or(false) {
+                            args.push(args[index]);
+                        }
                     }
-                    rewrite_target(otherwise);
+                    t.args = RangeU32::new(start as u32, (args.len() - start) as u32);
                 }
-                Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-            }
-            func.blocks[bb.index()].term = term;
+            });
         }
     }
 }

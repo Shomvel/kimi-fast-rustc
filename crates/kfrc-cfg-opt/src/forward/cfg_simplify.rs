@@ -1,6 +1,61 @@
 use super::*;
 use kfrc_body::fx_hash::HashSet;
 
+#[derive(Clone, Default)]
+enum Sites {
+    #[default]
+    Empty,
+    One(BlockId),
+    Many(Vec<BlockId>),
+}
+
+/// Dense SSA ids, usually with all uses in a single block. Each block is
+/// scanned exactly once, so a duplicate use must be the most recent one.
+pub(super) struct UseBlocks(Vec<Sites>);
+
+impl UseBlocks {
+    fn collect(f: &Function, rpo: &[BlockId]) -> Self {
+        let mut sites = vec![Sites::Empty; f.num_insts()];
+        for &bb in rpo {
+            let mut note = |v: ValueId| {
+                let Some(slot) = sites.get_mut(v.index()) else { return };
+                match slot {
+                    Sites::Empty => *slot = Sites::One(bb),
+                    Sites::One(prev) if *prev != bb => *slot = Sites::Many(vec![*prev, bb]),
+                    Sites::Many(list) if list.last() != Some(&bb) => list.push(bb),
+                    _ => {}
+                }
+            };
+            let block = &f.blocks[bb.index()];
+            for &v in &block.insts {
+                if !f.inst(v).is_dead() {
+                    f.for_each_operand(v, &mut note);
+                }
+            }
+            match block.term {
+                Terminator::Branch { cond: v, .. }
+                | Terminator::Switch { discriminant: v, .. }
+                | Terminator::Return(Some(v)) => note(v),
+                _ => {}
+            }
+            block.term.for_each_target(|t| {
+                for &v in f.edge_arg_slice(t.args) {
+                    note(v);
+                }
+            });
+        }
+        Self(sites)
+    }
+
+    pub(super) fn get(&self, v: &ValueId) -> Option<&[BlockId]> {
+        match self.0.get(v.index())? {
+            Sites::Empty => None,
+            Sites::One(bb) => Some(std::slice::from_ref(bb)),
+            Sites::Many(list) => Some(list),
+        }
+    }
+}
+
 /// Thread jumps through empty `Goto`-forwarding blocks (`mid(p0..): goto dst(args)`).
 /// Eliminates chained trampoline jumps and redundant block-param copies across nested `if`/`match`!
 pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
@@ -38,6 +93,9 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
             Terminator::Unreachable,
         );
         let mut thread_target = |t: &mut JumpTarget| {
+            if forward_info[t.block.index()].is_none() {
+                return;
+            }
             let mut cur_blk = t.block;
             let mut cur_args = func.edge_arg_slice(t.args).to_vec();
             let mut changed = false;
@@ -213,9 +271,9 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
     if PassEnv::get().is_disabled("cfg_switchify") || func.blocks.len() < 3 {
         return;
     }
-    func.recompute_uses();
-    let preds = func.predecessors();
     let rpo = func.compute_rpo();
+    func.recompute_uses_in(&rpo);
+    let preds = func.predecessors();
     let mut in_rpo = vec![false; func.blocks.len()];
     for &b in &rpo {
         in_rpo[b.index()] = true;
@@ -522,96 +580,18 @@ pub(super) fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: Valu
 /// into straight-line branches with zero intermediate tag bounces.
 pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
     for _iter in 0..16 {
-        func.recompute_uses();
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
+        func.recompute_uses_in(&dom.rpo);
         let n = func.blocks.len();
         let mut in_rpo = vec![false; n];
         for &bb in &dom.rpo {
             in_rpo[bb.index()] = true;
         }
 
-        // Precompute which reachable blocks use each `BlockParam` or live inst of non-entry blocks.
-        let mut use_blocks: HashMap<ValueId, Vec<BlockId>> = HashMap::default();
-        let mut has_any_param = false;
-        let mut tracked_val = vec![false; func.num_insts()];
-        for &bb in &dom.rpo {
-            if bb != BlockId(0) {
-                for &p in &func.blocks[bb.index()].params {
-                    tracked_val[p.index()] = true;
-                    has_any_param = true;
-                }
-                for &v in &func.blocks[bb.index()].insts {
-                    if !func.inst(v).is_dead() {
-                        tracked_val[v.index()] = true;
-                    }
-                }
-            }
-        }
-        if !has_any_param {
+        if !dom.rpo.iter().skip(1).any(|b| !func.blocks[b.index()].params.is_empty()) {
             break;
         }
-        for &bb in &dom.rpo {
-            for &v in &func.blocks[bb.index()].insts {
-                if func.inst(v).is_dead() {
-                    continue;
-                }
-                func.for_each_operand(v, |op| {
-                    if op.is_valid() && op.index() < tracked_val.len() && tracked_val[op.index()]
-                    {
-                        let entry = use_blocks.entry(op).or_default();
-                        if !entry.contains(&bb) {
-                            entry.push(bb);
-                        }
-                    }
-                });
-            }
-            let mut rec_term_use = |op: ValueId| {
-                if op.is_valid() && op.index() < tracked_val.len() && tracked_val[op.index()] {
-                    let entry = use_blocks.entry(op).or_default();
-                    if !entry.contains(&bb) {
-                        entry.push(bb);
-                    }
-                }
-            };
-            match &func.blocks[bb.index()].term {
-                Terminator::Goto(t) => {
-                    for &a in func.edge_arg_slice(t.args) {
-                        rec_term_use(a);
-                    }
-                }
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => {
-                    rec_term_use(*cond);
-                    for &a in func.edge_arg_slice(then_target.args) {
-                        rec_term_use(a);
-                    }
-                    for &a in func.edge_arg_slice(else_target.args) {
-                        rec_term_use(a);
-                    }
-                }
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
-                    rec_term_use(*discriminant);
-                    for &(_, t) in cases {
-                        for &a in func.edge_arg_slice(t.args) {
-                            rec_term_use(a);
-                        }
-                    }
-                    for &a in func.edge_arg_slice(otherwise.args) {
-                        rec_term_use(a);
-                    }
-                }
-                Terminator::Return(Some(rv)) => rec_term_use(*rv),
-                _ => {}
-            }
-        }
+        let use_blocks = UseBlocks::collect(func, &dom.rpo);
 
         let mut threaded_any = false;
         // The new output CFG may not have had its loop metadata rebuilt yet.
@@ -680,7 +660,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 // keep an Option/Result join or execute on the hot path.
                 if !on_edge && rec.op == Opcode::Const && !rec.is_pinned()
                     && matches!(func.consts[rec.aux as usize], ConstData::SymbolAddress { .. })
-                    && let Some(&[target]) = use_blocks.get(&v).map(Vec::as_slice)
+                    && let Some(&[target]) = use_blocks.get(&v)
                     && target != join && target != BlockId(0)
                     && preds[target.index()] == [join]
                     && func.blocks[target.index()].required_features == blk.required_features
@@ -1435,24 +1415,22 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
 
 /// Merge single-predecessor `Goto` chains (`bbA -> bbB`) in O(B) time.
 pub fn merge_linear_blocks(func: &mut Function) {
-    let mut merged_any = true;
-    while merged_any {
-        merged_any = false;
-        let preds = func.predecessors();
-        let rpo = func.compute_rpo();
-        let mut in_rpo = vec![false; func.blocks.len()];
-        for &bb in &rpo {
-            in_rpo[bb.index()] = true;
-        }
-        let mut pred_count = vec![0usize; func.blocks.len()];
-        for &bb in &rpo {
-            for &p in &preds[bb.index()] {
-                if in_rpo[p.index()] {
-                    pred_count[bb.index()] += 1;
-                }
-            }
-        }
-        for &bb in &rpo {
+    if !func.blocks.iter().any(|b| matches!(b.term, Terminator::Goto(_))) {
+        return;
+    }
+    // Contracting A -> B removes B's only incoming edge and transfers
+    // all of its outgoing edges to A. No other target changes its number
+    // of reachable incoming edges, even for loops or parallel switch arms.
+    let rpo = func.compute_rpo();
+    let mut pred_count = vec![0u8; func.blocks.len()];
+    for &bb in &rpo {
+        func.blocks[bb.index()].term.for_each_target(|t| {
+            let count = &mut pred_count[t.block.index()];
+            *count = count.saturating_add(1);
+        });
+    }
+    for bb in rpo {
+        loop {
             let target = match func.blocks[bb.index()].term {
                 Terminator::Goto(t)
                     if t.block != bb
@@ -1461,10 +1439,9 @@ pub fn merge_linear_blocks(func: &mut Function) {
                 {
                     t
                 }
-                _ => continue,
+                _ => break,
             };
             let dst = target.block;
-            let args: Vec<ValueId> = func.edge_arg_slice(target.args).to_vec();
             let dst_params = std::mem::take(&mut func.blocks[dst.index()].params);
             let dst_insts = std::mem::take(&mut func.blocks[dst.index()].insts);
             let dst_term = std::mem::replace(
@@ -1472,7 +1449,8 @@ pub fn merge_linear_blocks(func: &mut Function) {
                 Terminator::Unreachable,
             );
 
-            for (bp, arg) in dst_params.into_iter().zip(args) {
+            for (bp, index) in dst_params.into_iter().zip(target.args.as_usize_range()) {
+                let arg = func.edge_args[index];
                 let alias = func.value_ptr_alias(arg);
                 func.insts_mut()[bp.index()] = InstRec::new(Opcode::Copy, alias, 0, arg.0, 0);
                 func.facts_mut()[bp.index()] = func.fact(arg);
@@ -1485,8 +1463,6 @@ pub fn merge_linear_blocks(func: &mut Function) {
             func.blocks[bb.index()].returns_err |= err;
             func.blocks[bb.index()].is_cold |= err;
             func.blocks[bb.index()].term = dst_term;
-            merged_any = true;
-            break;
         }
     }
 }
@@ -1857,9 +1833,8 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
     }
 
     for _iter in 0..8 {
-        func.recompute_uses();
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
+        func.recompute_uses_in(&dom.rpo);
         let mut in_rpo = vec![false; func.blocks.len()];
         for &bb in &dom.rpo {
             in_rpo[bb.index()] = true;
@@ -2067,12 +2042,16 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
 /// (eliminating `seta/setb/sub/and/movsbq/test` in `#[derive(PartialOrd, Ord)]`, `IntervalSet`,
 /// `quicksort`, and `binary_search`).
 pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut ForwardStats) {
-    if PassEnv::get().is_disabled("phi_three_way_cmp") {
+    if PassEnv::get().is_disabled("phi_three_way_cmp")
+        || !func.blocks.iter().skip(1).any(|b| {
+            !b.params.is_empty()
+                && matches!(b.term, Terminator::Branch { .. } | Terminator::Switch { .. })
+        })
+    {
         return;
     }
     for _iter in 0..8 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let n_blocks = func.blocks.len();
         let mut in_rpo = vec![false; n_blocks];
         for &bb in &dom.rpo {
