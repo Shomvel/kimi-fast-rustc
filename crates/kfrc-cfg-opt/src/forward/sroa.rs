@@ -1459,6 +1459,19 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
     changed_any
 }
 
+// A raw pointer formation emits an Escape even when the only use is
+// the following full-width store into the same local. All pointer users
+// are also checked by the slot walk. Never ignore a standalone marker.
+fn private_raw_store(f: &Function, addr: u32, tail: &[ValueId]) -> bool {
+    let [cast, store, ..] = *tail else { return false };
+    let ptr = f.inst(cast);
+    let st = f.inst(store);
+    ptr.op == Opcode::Cast && decode_cast(ptr.aux) == CastKind::PtrToPtr
+        && ptr.a == addr && !ptr.is_dead() && !ptr.is_pinned() && ptr.uses == 1
+        && matches!(f.types.shape(f.ty(cast)), TypeShape::RawPointer { .. })
+        && st.op == Opcode::Store && st.a == cast.0 && st.aux == 0 && !st.is_dead()
+}
+
 /// The publishing block must be outside every cycle. A branch may also
 /// reach earlier accesses without a backedge to this block, so loop depth
 /// or layout order alone cannot prove that the memory version is final.
@@ -1489,12 +1502,14 @@ fn is_last_slot_use(
     // escape markers may describe uses not visible in the ordinary def-use graph.
     for (bi, block) in func.blocks.iter().enumerate() {
         let mut published = seen[bi] && bi != publish.index();
-        for &v in &block.insts {
+        for (pos, &v) in block.insts.iter().enumerate() {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
             }
-            if (rec.op == Opcode::Escape && origins.get(rec.a as usize) == Some(&Some(si)))
+            if (rec.op == Opcode::Escape && origins.get(rec.a as usize) == Some(&Some(si))
+                && !(func.inst(inst).op == Opcode::Call && !published
+                    && private_raw_store(func, rec.a, &block.insts[pos + 1..])))
                 || (rec.op == Opcode::StorageDead && rec.aux == si as u32 && !published)
                 || (rec.op == Opcode::StorageLive && rec.aux == si as u32 && bi == publish.index())
             {
@@ -1510,8 +1525,12 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     let n_slots = func.slots.len();
     let (dom, preds) = DomTree::build_with_predecessors(func);
     let mut in_rpo = vec![false; func.blocks.len()];
+    // A freshly rebuilt forward graph inherits block depths but does not
+    // refresh the function-level loop flag until after this pass.
+    let mut has_loop = false;
     for &bb in &dom.rpo {
         in_rpo[bb.index()] = true;
+        has_loop |= func.blocks[bb.index()].loop_depth != 0;
     }
     let mut promoted_any = false;
 
@@ -1615,9 +1634,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     // Wave E2 Cold-Branch Materialization (Lightweight PEA): tracks cold-only escape blocks
     // where a slot escapes ONLY on cold error/panic branches so hot paths stay register-resident!
     let mut cold_escape_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_slots];
-    // A single store of &slot after the last use can consume an SSA value:
+    // A final store of &slot or a call taking &slot can consume an SSA value:
     // keep the original slot addressable, but materialize it only at publication.
     let allow_late = !PassEnv::get().is_disabled("sroa_late_escape");
+    let late_call = allow_late && has_loop && !PassEnv::get().is_disabled("sroa_final_call");
     let mut publish = HashMap::default();
     for (si, s) in func.slots.iter().enumerate() {
         if s.is_indirect_ret || func.is_slot_retired(SlotId(si as u32)) || s.size == 0 {
@@ -1760,6 +1780,14 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                                 if !escaped_ranges[si].contains(&(off, psz)) {
                                     escaped_ranges[si].push((off, psz));
                                 }
+                            } else if late_call && is_call && !is_cold_blk
+                                && !ineligible[si] && block.loop_depth == 0
+                                && matches!(func.slots[si].size, 1 | 2 | 4 | 8)
+                                && func.inst(op).op == Opcode::SlotAddr
+                            {
+                                if publish.insert(si, (bb, v)).is_some() {
+                                    ineligible[si] = true;
+                                }
                             } else if is_cold_blk {
                                 if !cold_escape_blocks[si].contains(&bb) {
                                     cold_escape_blocks[si].push(bb);
@@ -1786,6 +1814,21 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             let slot = &func.slots[si];
             let stores = &stores_of_slot[si];
             let loads = &loads_of_slot[si];
+            // The object may be a newtype. Preserve its address and use
+            // the actual integral access type throughout the SSA chain.
+            let Some(&(_, _, first, ..)) = stores.first() else { continue };
+            let word = func.ty(first);
+            if func.inst(inst).op == Opcode::Call {
+                if !matches!(func.types.shape(word), TypeShape::Int { .. })
+                    || !func.types.size_align(word).is_some_and(|sa| sa.size == u64::from(slot.size))
+                    || func.types.semantic().is_union(slot.ty)
+                    || func.types.semantic().is_enum(slot.ty)
+                {
+                    continue;
+                }
+            } else if word != slot.ty {
+                continue;
+            }
             // Only whole, initialized integer words. Partial writes, another
             // escape, or an access reachable after publication would need
             // additional memory state. Require a loop to pay for the rewrite.
@@ -1794,10 +1837,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 || stores.len() < 2 || loads.is_empty()
                 || !stores.iter().any(|&(b, ..)| func.blocks[b.index()].loop_depth > 0)
                 || stores.iter().any(|&(_, _, val, _, off, sz)| {
-                    off != 0 || sz != slot.size || func.ty(val) != slot.ty
+                    off != 0 || sz != slot.size || func.ty(val) != word
                 })
                 || loads.iter().any(|&(_, v, _, off, sz)| {
-                    off != 0 || sz != slot.size || func.ty(v) != slot.ty || func.inst(v).is_pinned()
+                    off != 0 || sz != slot.size || func.ty(v) != word || func.inst(v).is_pinned()
                 })
                 || !is_last_slot_use(func, si, bb, inst, &any_slot_ptr,
                     stores.iter().map(|s| s.0).chain(loads.iter().map(|l| l.0)))
@@ -2476,7 +2519,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 // type. Reuse the original slot with its own pointee and alias.
                 let alias = func.slots[si].alias;
                 let ptr_ty = func.types.intern(
-                    TypeShape::PlaceAddress { pointee: slot_ty },
+                    TypeShape::PlaceAddress { pointee: func.slots[si].ty },
                     Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
                 );
                 let addr = func.alloc_inst(

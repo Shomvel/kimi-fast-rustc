@@ -222,3 +222,145 @@ fn reject_fresh_uninitialized_lifetime() {
     promote_local_slots(&mut f, &mut ForwardStats::default());
     assert_eq!(loop_accesses(&f), 2);
 }
+
+// Model a transparent state word: one loop exit updates it through a
+// raw address, then an ordinary call observes the final state by reference.
+fn call_accumulator() -> (Function, Function) {
+    use kfrc_body::CastKind;
+    use kfrc_cfg::ir::{CalleeDecl, encode_cast};
+    let mut f = accumulator();
+    let word = f.return_ty;
+    let ptr = f.blocks[0].insts[2];
+    let wrapper = f.types.intern(
+        TypeShape::Adt {
+            name: "State".into(),
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    f.slots[0].ty = wrapper;
+    let addr = f.types.intern(
+        TypeShape::PlaceAddress { pointee: wrapper },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let raw = f.types.intern(
+        TypeShape::RawPointer {
+            pointee: word,
+            mutability: Mutability::Mut,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    f.set_ty(ptr, addr);
+    let st = f.blocks[2].insts.pop().unwrap();
+    let unit = f.ty(st);
+    f.append_inst(
+        BlockId(2),
+        InstRec::new(Opcode::Escape, AliasDomain::local(0), 0, ptr.0, 0),
+        unit,
+        ValueFact::Unknown,
+    );
+    let cast = f.append_inst(
+        BlockId(2),
+        InstRec::new(
+            Opcode::Cast,
+            AliasDomain::SHARED_UNKNOWN,
+            encode_cast(CastKind::PtrToPtr),
+            ptr.0,
+            0,
+        ),
+        raw,
+        ValueFact::Unknown,
+    );
+    f.inst_mut(st).a = cast.0;
+    f.inst_mut(st).alias = AliasDomain::SHARED_UNKNOWN;
+    f.blocks[2].insts.push(st);
+
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut read = Function::new("observe", abi.clone(), word, f.types.clone());
+    let p = read.add_param(addr, ValueFact::NonNull, 8);
+    let entry = read.new_block();
+    let v = read.append_inst(
+        entry,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0),
+        word,
+        ValueFact::Unknown,
+    );
+    read.set_term(entry, Terminator::Return(Some(v)));
+
+    let callee = f.add_callee(CalleeDecl {
+        symbol: "observe".into(),
+        abi,
+        calling_conv: CallingConv::SysV,
+        atomic_kind: None,
+    });
+    let (a, b) = f.push_extra(&[ptr.0]);
+    let publish = f.blocks[3].insts[0];
+    *f.inst_mut(publish) = InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, a, b);
+    f.set_ty(publish, word);
+    f.set_term(BlockId(3), Terminator::Return(Some(publish)));
+    f.analyze_cfg_and_uses();
+    (f, read)
+}
+
+#[test]
+fn terminal_call_observes_last_word_including_zero_trips() {
+    let (original, read) = call_accumulator();
+    let mut f = original.clone();
+    // Forward reduction rebuilds blocks before refreshing summary flags.
+    f.has_loops = false;
+    promote_local_slots(&mut f, &mut ForwardStats::default());
+    f.analyze_cfg_and_uses();
+    verify_function_strict(&f).unwrap();
+    assert_eq!(loop_accesses(&f), 0);
+    let mut callees = HashMap::default();
+    callees.insert("observe".to_string(), &read);
+    for n in [0, 1, 2, 7, 100] {
+        for fun in [&original, &f] {
+            let got = eval_function(fun, &[EvalValue::Scalar(n), EvalValue::Scalar(0)], &callees)
+                .unwrap();
+            assert_eq!(got.value.as_u64().unwrap(), 1 + n * (n + 1) / 2);
+            assert_eq!(got.stats.calls_executed, 1);
+        }
+    }
+}
+
+#[test]
+fn reject_observers_and_partial_writes_at_terminal_call() {
+    let (base, _) = call_accumulator();
+    let ptr = base.blocks[0].insts[2];
+    let store = *base.blocks[2].insts.last().unwrap();
+    let mut partial = base.clone();
+    partial.inst_mut(store).aux = 1;
+    let mut late = base.clone();
+    late.set_term(BlockId(3), Terminator::Goto(edge(BlockId(4))));
+    let v = late.append_inst(
+        BlockId(4),
+        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, ptr.0, 0),
+        late.return_ty,
+        ValueFact::Unknown,
+    );
+    late.set_term(BlockId(4), Terminator::Return(Some(v)));
+    let mut extra = base.clone();
+    extra.append_inst(
+        BlockId(2),
+        InstRec::new(Opcode::Escape, AliasDomain::local(0), 0, ptr.0, 0),
+        base.ty(store),
+        ValueFact::Unknown,
+    );
+    let mut repeated = base.clone();
+    let call = base.blocks[3].insts[0];
+    repeated.append_inst(
+        BlockId(3),
+        base.inst(call),
+        base.ty(call),
+        ValueFact::Unknown,
+    );
+    for mut f in [partial, late, extra, repeated] {
+        f.analyze_cfg_and_uses();
+        promote_local_slots(&mut f, &mut ForwardStats::default());
+        assert_eq!(loop_accesses(&f), 2);
+    }
+}
