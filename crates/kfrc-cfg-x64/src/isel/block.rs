@@ -33,8 +33,7 @@ impl<'a> IselCtx<'a> {
                 if i == 0
                     && let Some((sret_off, _)) = self.wide_sret_slot
                 {
-                    let live = self.func.inst(pv).uses > 0;
-                    if live {
+                    if !self.wide_edges.direct_sret && self.func.inst(pv).uses > 0 {
                         let dst = self.vreg_of(pv);
                         out.push(MInst::SlotAddr {
                             dst: Reg::Virt(dst),

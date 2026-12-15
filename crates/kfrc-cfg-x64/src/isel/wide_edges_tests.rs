@@ -273,7 +273,24 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
 
     f.analyze_cfg_and_escapes();
     f.recompute_uses();
+    let mut mixed = f.clone();
+    // A value initialized before the branch is still needed in memory
+    // on the tag-only exit. Do not shrink the frame for this function.
+    mixed.append_inst(
+        entry,
+        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 16, sret.0, flag.0),
+        u64_ty,
+        ValueFact::Unknown,
+    );
+    mixed.analyze_cfg_and_escapes();
+    mixed.recompute_uses();
+    let fallback = select_instructions(&LirFunction::try_seal(mixed).unwrap());
+    assert_eq!(fallback.local_frame_bytes, 32);
+    assert!(fallback.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MInst::Load { .. })));
+
     let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
+    assert_eq!(mf.local_frame_bytes, 0);
+    assert!(!mf.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MInst::SlotAddr { .. })));
 
     let ok_m = mf.blocks.iter().find(|b| b.label == 1).unwrap();
     assert!(

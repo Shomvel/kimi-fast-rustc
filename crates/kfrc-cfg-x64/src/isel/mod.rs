@@ -86,8 +86,8 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         && kfrc_cfg_ir::abi::sret_return_size(func) == Some(u64::from(gprs) * 8)
     {
         let bytes = u32::from(gprs) * 8;
-        isel.local_frame_bytes = align_up(isel.local_frame_bytes, 8) + bytes;
-        let sret_off = -(isel.local_frame_bytes as i32);
+        // Reserve this buffer only if wide-edge forwarding leaves memory uses.
+        let sret_off = -((align_up(isel.local_frame_bytes, 8) + bytes) as i32);
         isel.wide_sret_slot = Some((sret_off, gprs));
     }
 
@@ -288,6 +288,11 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     }
 
     isel.prepare_wide_edges(&rpo);
+    if let Some((offset, _)) = isel.wide_sret_slot
+        && !isel.wide_edges.direct_sret
+    {
+        isel.local_frame_bytes = offset.unsigned_abs();
+    }
     // Select in dominance order, lay out in hot/cold order. A cold hint
     // can mark a loop preheader without marking the loop. Selecting the
     // loop first would use unbound aliases (notably both PackWords lanes).

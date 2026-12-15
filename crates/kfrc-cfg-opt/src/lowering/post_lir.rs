@@ -1055,15 +1055,17 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Step 2: Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
     let before_blocks = func.blocks.len();
     crate::forward::cleanup_layout_cfg(func);
-    let threaded = optimize && !PassEnv::get().is_disabled("stored_guard")
+    let env = PassEnv::get();
+    let exposed = optimize && !env.is_disabled("wide_ret_join")
+        && !env.is_disabled("wide_edges_general") && super::wide_return::expose_returns(func);
+    let threaded = optimize && !env.is_disabled("stored_guard")
         && super::stored_guard::thread(func);
-    if threaded || term_folded || func.blocks.len() != before_blocks || func.has_loops {
+    if exposed || threaded || term_folded || func.blocks.len() != before_blocks || func.has_loops {
         func.analyze_cfg_and_escapes();
     }
 
     // Step 3: `fsched` — unconditional `sink_constants` (even at `-O0`, including hot→cold sinking),
     // plus `optimize`-gated `sink_increments` + critical-path list scheduling.
-    let env = PassEnv::get();
     // Threading return edges exposes final-destination stores that did not
     // jump directly to the ABI return block earlier in the pipeline.
     if optimize && !env.is_disabled("memcpyopt") && crate::memcpyopt::forward_final_return(func) {

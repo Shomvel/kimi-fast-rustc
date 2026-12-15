@@ -44,6 +44,8 @@ pub(super) struct WideEdges {
     pub(super) callee_rets: HashMap<BlockId, Vec<WideCalleeWord>>,
     /// Callee-side `Store`/`CopyBytes` instructions forwarded directly into `WIDE_RET_REGS`.
     pub(super) callee_skipped_writes: HashSet<ValueId>,
+    /// No surviving address use or return word needs the private sret buffer.
+    pub(super) direct_sret: bool,
 }
 
 struct Projection {
@@ -956,5 +958,20 @@ impl IselCtx<'_> {
                 self.wide_edges.callee_rets.insert(bb, plan);
             }
         }
+
+        // No derived addresses: even an otherwise dead SlotAddr must not point
+        // outside the frame. Check every reachable exit, including mixed
+        // forwarded/memory plans, before removing the reservation.
+        let edges = &self.wide_edges;
+        self.wide_edges.direct_sret = sret_addrs.len() == 1
+            && inst_users[sret_param.index()]
+                .iter()
+                .all(|v| edges.callee_skipped_writes.contains(v))
+            && rpo.iter().all(|&bb| {
+                !matches!(f.blocks[bb.index()].term, Terminator::Return(_))
+                    || edges.callee_rets.get(&bb).is_some_and(|plan| {
+                        plan.iter().all(|w| !matches!(w, WideCalleeWord::Mem))
+                    })
+            });
     }
 }
