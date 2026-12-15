@@ -116,6 +116,24 @@ fn scalar_reference(op: Simd128Op, a: u64, b: u64) -> u64 {
     out
 }
 
+// Both VEX forms can encode 256.66.0F.W0. Require a ModRM byte
+// and the same map, mandatory prefix and vector length in either form.
+fn has_packed_ymm(code: &[u8], opcode: u8) -> bool {
+    code.windows(4).any(|w| w[0] == 0xc5 && w[1] & 7 == 5 && w[2] == opcode)
+        || code.windows(5).any(|w| {
+            w[0] == 0xc4 && w[1] & 31 == 1 && w[2] & 0x87 == 5 && w[3] == opcode
+        })
+}
+
+#[test]
+fn packed_matcher_keeps_map_and_width_constraints_for_both_prefixes() {
+    assert!(has_packed_ymm(&[0xc5, 0xfd, 0xd5, 0x04, 0x24], 0xd5));
+    assert!(has_packed_ymm(&[0xc4, 0xc1, 0x7d, 0xd5, 0xc0], 0xd5));
+    assert!(!has_packed_ymm(&[0xc5, 0xf9, 0xd5, 0xc0], 0xd5));
+    assert!(!has_packed_ymm(&[0xc4, 0xc2, 0x7d, 0xd5, 0xc0], 0xd5));
+    assert!(!has_packed_ymm(&[0xc4, 0xc1, 0x79, 0xd5, 0xc0], 0xd5));
+}
+
 #[test]
 fn packed_arithmetic_matches_scalar_lanes_before_and_after_allocation() {
     for (op, opcode) in OPS {
@@ -129,8 +147,7 @@ fn packed_arithmetic_matches_scalar_lanes_before_and_after_allocation() {
                     || code.windows(4).any(|w| w[0] == 0x66 && w[1] & 0xf0 == 0x40
                         && w[2..] == [0x0f, opcode])
             } else {
-                code.windows(4).any(|w| w[0] == 0xc4 && w[1] & 31 == 1
-                    && w[2] & 7 == 5 && w[3] == opcode)
+                has_packed_ymm(&code, opcode)
             };
             assert!(packed, "missing {op:?} at {bytes} bytes: {code:02x?}");
             for (a, b) in [
