@@ -369,6 +369,51 @@ pub(super) fn block_succ_indices(
     out
 }
 
+/// A folded memory operand can keep the old pointer live past its
+/// increment. Schedule the flag-neutral increment after the access so
+/// allocation can coalesce the old and new loop-carried pointers.
+/// Runs in strict SSA: a virtual base cannot be redefined in the window.
+pub(super) fn sink_pointer_updates(insts: &mut [MInst]) {
+    for i in (0..insts.len()).rev() {
+        let MInst::Lea {
+            dst: dst @ Reg::Virt(_),
+            mem: MemOp { base: base @ Reg::Virt(_), index: None, disp },
+        } = insts[i] else {
+            continue;
+        };
+        if disp == 0 {
+            continue;
+        }
+        let mut last = i;
+        for (j, inst) in insts.iter().enumerate().skip(i + 1).take(12) {
+            if !matches!(inst,
+                MInst::Load { .. } | MInst::LoadSx { .. } | MInst::Store { .. }
+                | MInst::StoreImm { .. } | MInst::LoadFloat { .. } | MInst::StoreFloat { .. }
+                | MInst::LoadXmm128 { .. } | MInst::StoreXmm128 { .. }
+                | MInst::LoadVecWide { .. } | MInst::StoreVecWide { .. }
+                | MInst::SimdWideXmm { .. } | MInst::Vpternlogq512 { .. }
+                | MInst::AluRR { .. } | MInst::AluRI { .. } | MInst::AluRM { .. }
+                | MInst::Mov { .. } | MInst::MovImm { .. }
+            ) {
+                break;
+            }
+            let mut consumes_result = false;
+            inst.for_each_use_reg(|reg| consumes_result |= reg == dst);
+            if consumes_result {
+                break;
+            }
+            inst.for_each_mem_op(|m| {
+                if m.base == base {
+                    last = j;
+                }
+            });
+        }
+        if last > i {
+            insts[i..=last].rotate_left(1);
+        }
+    }
+}
+
 /// Fuse `AddCarry(lo, Some(c)) + Add(..., c)` into `AddCarry(lo, None) + AdcRI / AdcRR`
 /// before Wimmer allocation (preserving hardware `addq` + `adcq` carry-chain codegen).
 pub(super) fn fuse_add_carry_adc(mfunc: &mut MFunc) {
@@ -1173,4 +1218,26 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
         mfunc.vreg_classes.resize(next_vreg as usize, RegClass::Int);
     }
     mfunc.outgoing_stack_bytes = align_up(max_outgoing_bytes, frame_stack_align);
+}
+
+#[test]
+fn pointer_update_can_cross_an_old_base_load_but_not_a_new_index_use() {
+    let [base, next, tmp, dst] = [0, 1, 2, 3].map(|n| Reg::Virt(VReg(n)));
+    let advance = MInst::Lea { dst: next, mem: MemOp::base_disp(base, 64) };
+    let load = MInst::Load { dst, mem: MemOp::base_disp(base, 56), bytes: 8 };
+    let mut code = [advance.clone(), load.clone()];
+    sink_pointer_updates(&mut code);
+    assert_eq!(code, [load.clone(), advance.clone()]);
+
+    let indexed = MInst::Load {
+        dst: tmp,
+        mem: MemOp { base, index: Some((next, 1)), disp: 0 },
+        bytes: 8,
+    };
+    for barrier in [indexed, MInst::Jmp { target: 1 }] {
+        let mut code = [advance.clone(), barrier, load.clone()];
+        let original = code.clone();
+        sink_pointer_updates(&mut code);
+        assert_eq!(code, original);
+    }
 }

@@ -212,6 +212,14 @@ pub fn allocate_registers_wimmer_with_ipra(
     // 4. Construct strict SSA over all VRegs (eliminating all ParallelCopys).
     let (block_params, block_args) = construct_strict_ssa(mfunc);
 
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_sink_ptr") {
+        for block in &mut mfunc.blocks {
+            if block.loop_depth > 0 && !block.is_cold {
+                pre_ra::sink_pointer_updates(&mut block.insts);
+            }
+        }
+    }
+
     let nv = mfunc.vreg_count as usize;
     let n_blocks = mfunc.blocks.len();
     let mut label_to_idx: HashMap<u32, usize> = HashMap::default();
