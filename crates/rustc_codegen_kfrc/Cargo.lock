@@ -129,4 +129,5 @@ dependencies = [
  "kfrc-body",
  "kfrc-cfg",
  "kfrc-object",
+ "memchr",
 ]

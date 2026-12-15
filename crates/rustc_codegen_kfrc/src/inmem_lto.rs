@@ -203,28 +203,8 @@ pub(crate) fn server_session_nonce() -> u64 {
     })
 }
 
-/// Scan an `.rlib` archive for any `__kfrc_inmem_deferred_<crate_id>[_<nonce>]` stub marker.
-pub(crate) fn scan_rlib_deferred_marker(rlib_path: &Path) -> Option<(u64, Option<u64>)> {
-    let bytes = fs::read(rlib_path).ok()?;
-    let prefix = b"__kfrc_inmem_deferred_";
-    let pos = bytes
-        .windows(prefix.len())
-        .position(|w| w == prefix)?;
-    let tail = &bytes[pos + prefix.len()..];
-    let end = tail
-        .iter()
-        .position(|&b| !(b.is_ascii_hexdigit() || b == b'_'))
-        .unwrap_or(tail.len());
-    let text = std::str::from_utf8(&tail[..end]).ok()?;
-    if let Some((cid_s, nonce_s)) = text.split_once('_') {
-        let cid = u64::from_str_radix(cid_s, 16).ok()?;
-        let nonce = u64::from_str_radix(nonce_s, 16).ok()?;
-        Some((cid, Some(nonce)))
-    } else {
-        let cid = u64::from_str_radix(text, 16).ok()?;
-        Some((cid, None))
-    }
-}
+mod deferred_marker;
+use deferred_marker::scan_rlib_deferred_marker;
 
 impl InMemCratePlan {
     pub(crate) fn disabled(crate_id: u64) -> Self {
