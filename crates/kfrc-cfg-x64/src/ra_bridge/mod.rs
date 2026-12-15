@@ -32,6 +32,7 @@ use crate::wimmer::{
 };
 
 
+mod call_moves;
 mod frame;
 mod gap_resolver;
 mod operands;
@@ -883,6 +884,9 @@ pub fn allocate_registers_wimmer_with_ipra(
             out.push(inst);
         }
         spill_fold::fold_reloads(&mut out, &reloads);
+        if mfunc.has_calls && !kfrc_cfg_ir::PassEnv::get().is_disabled("call_moves") {
+            call_moves::fold(&mut out, callee_ipra);
+        }
         peephole_phys_block(&mut out, false, frame_opt, spill_range);
         new_blocks.push(MBlock {
             label: blk.label,
