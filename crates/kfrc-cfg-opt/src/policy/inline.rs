@@ -1150,6 +1150,21 @@ impl InlinePolicy {
         {
             hot_work = hot_work.min(path);
         }
+        // A small result producer reached through a hot caller can fill
+        // several mutually exclusive error payloads. Charge the executed
+        // path, not all payloads on every invocation. Keep the physical
+        // duplication charge and reserve the complete clone below.
+        if inherited_hot && !is_drop_glue && ctx.repeat_count == 0 && ctx.inline_depth == 0
+            && incoming.is_some_and(|i| i.private && i.distinct_callers == 1 && i.sites <= 2)
+            && ctx.arg_slot_mask & 1 != 0 && (24..=48).contains(&summary.sret_bytes)
+            && !summary.has_loops && !summary.is_self_recursive && !summary.calls_drop_glue
+            && summary.slot_count == 0 && summary.live_insts <= 80 && summary.block_count <= 24
+            && summary.residual_cold_cost <= 12 && merged_insts <= 768
+            && ctx.pruned_residual_preview.is_none() && !inline_cfg.is_disabled("inline_result_path")
+            && let Some(path) = kfrc_cfg_ir::summary::mean_hot_path(ctx.callee_fn)
+        {
+            hot_work = hot_work.min(path);
+        }
         let local_cost = hot_work * penalty + cold_penalty;
         // The small-loop premium and the fanout premium price the same cloned
         // body. Use the larger premium, then add the independent frame cost.
