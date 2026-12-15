@@ -119,38 +119,18 @@ fn replacement(f: &Function, probe: &Test, from: BlockId, init: BlockId) -> Opti
     .then_some(val)
 }
 
-fn recheck(f: &Function, preds: &[Vec<BlockId>], probe: &Test) -> Option<(BlockId, Test)> {
+// Only split a memory compare when the result is consumed on *every*
+// hit. A check beyond a fork might be cold or never executed.
+fn recheck(f: &Function, probe: &Test) -> Option<Test> {
     let join = probe.hit.block;
-    let b = &f.blocks[join.index()];
-    let matches = |bb: BlockId| {
-        let checked = test(f, bb)?;
-        let insts = &f.blocks[bb.index()].insts;
-        let i = insts.iter().position(|&v| v == checked.load)?;
-        (checked.invalid == probe.invalid
-            && f.ty(checked.load) == f.ty(probe.load)
-            && same_location(f.inst(checked.load), f.inst(probe.load))
-            && pure(f, &insts[..i]))
-        .then_some((bb, checked))
-    };
-    if let Some(direct) = matches(join) {
-        return Some(direct);
-    }
-    if !pure(f, &b.insts) {
-        return None;
-    }
-    let mut result = None;
-    b.term.for_each_target(|edge| {
-        let dest = edge.block;
-        if result.is_none()
-            && dest != BlockId(0)
-            && dest != join
-            && preds[dest.index()] == [join]
-            && f.blocks[dest.index()].required_features == b.required_features
-        {
-            result = matches(dest);
-        }
-    });
-    result
+    let checked = test(f, join)?;
+    let insts = &f.blocks[join.index()].insts;
+    let i = insts.iter().position(|&v| v == checked.load)?;
+    (checked.invalid == probe.invalid
+        && f.ty(checked.load) == f.ty(probe.load)
+        && same_location(f.inst(checked.load), f.inst(probe.load))
+        && pure(f, &insts[..i]))
+    .then_some(checked)
 }
 
 pub(super) fn fold(f: &mut Function) -> bool {
@@ -198,12 +178,9 @@ pub(super) fn fold(f: &mut Function) -> bool {
         let Some(val) = replacement(f, &probe, from, init) else {
             continue;
         };
-        let Some((checked, guard)) = recheck(f, preds, &probe) else {
+        let Some(guard) = recheck(f, &probe) else {
             continue;
         };
-        if checked == BlockId(0) || checked == from || checked == init {
-            continue;
-        }
         let ty = f.ty(probe.load);
         let new = if f.ty(val) == ty {
             val
@@ -232,7 +209,7 @@ pub(super) fn fold(f: &mut Function) -> bool {
         }
         *f.inst_mut(guard.load) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, param.0, 0);
         f.set_fact(guard.load, ValueFact::Unknown);
-        f.set_term(checked, Terminator::Goto(guard.hit));
+        f.set_term(join, Terminator::Goto(guard.hit));
         changed = true;
     }
     changed

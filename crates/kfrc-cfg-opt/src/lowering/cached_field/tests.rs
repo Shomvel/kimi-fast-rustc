@@ -108,7 +108,7 @@ fn check(case: Case, op: BinaryOp) {
         bit,
         ValueFact::Unknown,
     );
-    let delayed = matches!(case, Case::Delayed | Case::ClobberJoin | Case::SharedCheck);
+    let delayed = matches!(case, Case::Delayed | Case::SharedCheck);
     let check = if delayed { f.new_block() } else { join };
     let branch = |cond, yes, no| Terminator::Branch {
         cond,
@@ -150,10 +150,10 @@ fn check(case: Case, op: BinaryOp) {
     );
     store(&mut f, init, u32::from(case == Case::WrongOffset), new);
     f.set_term(init, Terminator::Goto(edge(join)));
+    if case == Case::ClobberJoin {
+        store(&mut f, join, 0, k);
+    }
     if delayed {
-        if case == Case::ClobberJoin {
-            store(&mut f, join, 0, k);
-        }
         f.set_term(join, branch(route, check, fail));
     }
     let reloaded = load(&mut f, check);
@@ -169,7 +169,7 @@ fn check(case: Case, op: BinaryOp) {
     f.recompute_uses();
     verify_function(&f).unwrap();
     let original = f.clone();
-    let positive = matches!(case, Case::Direct | Case::Delayed);
+    let positive = case == Case::Direct;
     assert_eq!(fold(&mut f), positive, "{case:?}");
     if !positive {
         return;
@@ -179,13 +179,7 @@ fn check(case: Case, op: BinaryOp) {
     for x in 0..=255 {
         for y in 0..16 {
             let args = [x, y].map(EvalValue::Scalar);
-            let expected = EvalValue::Scalar(if x == 16 {
-                y
-            } else if delayed {
-                99
-            } else {
-                x
-            });
+            let expected = EvalValue::Scalar(if x == 16 { y } else { x });
             for func in [&original, &f] {
                 assert_eq!(
                     eval_function(func, &args, &Default::default())
