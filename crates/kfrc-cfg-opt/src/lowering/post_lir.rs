@@ -1103,6 +1103,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && !env.is_disabled("scan_range") && super::scan_range::fold(func) {
         func.analyze_cfg_and_escapes();
     }
+    if optimize && !env.is_disabled("loop_offset") {
+        super::loop_offset::fold(func);
+    }
     if optimize && !env.is_disabled("scaled_iv") && crate::loops::scaled_iv::reduce(func) {
         lir_cleanup(func);
     }
