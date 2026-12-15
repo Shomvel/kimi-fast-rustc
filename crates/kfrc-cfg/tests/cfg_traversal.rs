@@ -135,3 +135,48 @@ fn coalescing_preserves_arguments_on_parallel_edges_and_ignores_dead_predecessor
         assert_eq!(actual.value, EvalValue::Scalar(expected));
     }
 }
+
+#[test]
+fn lattice_follows_newly_reachable_exits_even_with_stale_loop_metadata() {
+    use kfrc_cfg_opt::lattice::solve_combined_lattice;
+
+    let mut f = graph();
+    let ty = f.return_ty;
+    f.add_param(ty, ValueFact::Unknown, 0);
+    let [start, header, exit] = [(); 3].map(|_| f.new_block());
+    let [zero, one] = [0, 1].map(|n| {
+        let c = f.add_const(ConstData::Scalar(n));
+        f.append_inst(
+            start,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            ty,
+            ValueFact::Const(n as u64),
+        )
+    });
+    let iv = f.add_block_param(header, ty);
+    f.blocks[start.index()].term = Terminator::Goto(JumpTarget {
+        block: header,
+        args: f.push_edge_args(&[zero]),
+    });
+    let go = JumpTarget { block: header, args: f.push_edge_args(&[one]) };
+    f.blocks[header.index()].term = Terminator::Switch {
+        discriminant: iv,
+        cases: vec![(0, go)],
+        otherwise: edge(exit),
+    };
+    f.blocks[exit.index()].term = Terminator::Return(Some(iv));
+    let mut acyclic = f.clone();
+    acyclic.blocks[header.index()].term = Terminator::Goto(edge(exit));
+    acyclic.has_loops = true;
+    let exact = solve_combined_lattice(&mut acyclic);
+    assert_eq!(exact.iterations, 1);
+    assert_eq!(exact.values[iv.index()].as_const(), Some(0));
+
+    assert!(!f.has_loops);
+    let result = solve_combined_lattice(&mut f);
+    assert!(result.iterations > 1);
+    assert!(result.reachable_blocks[exit.index()]);
+    assert_eq!(result.values[iv.index()].as_const(), None);
+    let actual = eval_function(&f, &[EvalValue::Scalar(10)], &HashMap::default()).unwrap();
+    assert_eq!(actual.value, EvalValue::Scalar(1));
+}

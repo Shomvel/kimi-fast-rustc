@@ -95,6 +95,12 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
     const MAX_ROUNDS: u32 = 12;
 
     let mut scoped_inputs = Vec::new();
+    // Reachability and block arguments only flow forward on a DAG. The
+    // first sweep is already final unless an executable edge points to
+    // a block whose turn has passed. Track those edges directly; cached
+    // loop metadata may be stale after inlining or branch threading.
+    let mut visited = vec![false; n_blocks];
+    let mut back_edge = false;
     while changed && iterations < MAX_ROUNDS {
         changed = false;
         iterations += 1;
@@ -102,6 +108,9 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         let widen_to_bottom = iterations >= MAX_ROUNDS - 2;
 
         for &bb in &rpo {
+            if iterations == 1 {
+                visited[bb.index()] = true;
+            }
             if !reachable[bb.index()] {
                 continue;
             }
@@ -125,8 +134,14 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                         scoped_inputs.push((x, std::mem::replace(&mut vals[x.index()], narrower)));
                     }
                 }
-                let next = eval_inst_lattice(func, v, &vals, semantic_v2);
                 let cur = vals[v.index()];
+                if cur == SemanticVal::Bottom {
+                    continue;
+                }
+                let next = eval_inst_lattice(func, v, &vals, semantic_v2);
+                if cur == next {
+                    continue;
+                }
                 let joined = cur.join(next);
                 let merged = if joined == cur {
                     cur
@@ -152,11 +167,14 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
             }
 
             // Propagate reachability and block-argument values along feasible outgoing edges only.
-            let propagate_edge = |target_bb: BlockId,
+            let mut propagate_edge = |target_bb: BlockId,
                                   args: &[ValueId],
                                   reachable: &mut [bool],
                                   vals: &mut [SemanticVal],
                                   changed: &mut bool| {
+                if iterations == 1 && visited[target_bb.index()] {
+                    back_edge = true;
+                }
                 if !reachable[target_bb.index()] {
                     reachable[target_bb.index()] = true;
                     *changed = true;
@@ -165,6 +183,9 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                 for (&pid, &aid) in dst_params.iter().zip(args.iter()) {
                     let incoming = vals[aid.index()];
                     let cur = vals[pid.index()];
+                    if cur == SemanticVal::Bottom || cur == incoming {
+                        continue;
+                    }
                     let joined = cur.join(incoming);
                     let merged = if joined == cur {
                         cur
@@ -390,6 +411,9 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                 vals[x.index()] = original.join(vals[x.index()]);
             }
         }
+        if !back_edge {
+            changed = false;
+        }
     }
 
     // Soundness guard: if fixpoint did not converge within `MAX_ROUNDS`, newly widened
@@ -403,22 +427,21 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
     // Write lightweight `ValueFact` projections back to `func.facts` side column (for
     // `kfrc-cfg-x64` and legacy passes), verifying 5D self-consistency under `KFRC_VERIFY=1`.
     let verify = pass_env.verify;
+    let signed_nonneg_proj = !pass_env.is_disabled("signed_nonneg_fact_proj");
     for (i, &sv) in vals.iter().enumerate() {
+        let SemanticVal::Known(facts) = sv else { continue };
         let v = ValueId(i as u32);
         let ty = func.ty(v);
         let shape = func.types.shape(ty);
-        if verify
-            && let SemanticVal::Known(f) = sv
-        {
+        if verify {
             debug_assert!(
-                f.is_consistent_for_shape(shape),
+                facts.is_consistent_for_shape(shape),
                 "SemanticFacts inconsistent for {:?} ({:?}): {:?}",
                 v,
                 shape,
-                f
+                facts
             );
         }
-        let signed_nonneg_proj = !pass_env.is_disabled("signed_nonneg_fact_proj");
         let strictly_nonneg = matches!(
             (func.scalar_int_info(ty), sv),
             (Some((bits, true)), SemanticVal::Known(f))
