@@ -499,13 +499,20 @@ fn fused_forward_reduce_impl(
         let mut cur_bb = start_bb;
 
         // Inherit GVN map and dominator-scoped PathFacts from immediate dominator.
-        let (mut gvn, mut path_facts) = if dom.idom[old_bb.index()].is_valid()
-            && let Some(dom_new) = block_map[dom.idom[old_bb.index()].index()]
+        let parent = dom.idom[old_bb.index()];
+        let (mut gvn, mut path_facts) = if parent.is_valid()
+            && let Some(dom_new) = block_map[parent.index()]
         {
-            (
-                gvn_by_block[dom_new.index()].clone(),
-                path_by_block[dom_new.index()].clone(),
-            )
+            // Children are recorded and visited in input RPO. The final
+            // child owns the snapshot; skipped siblings only forgo a move.
+            // Memory, in contrast, can still be read by a later CFG join.
+            let gvn = &mut gvn_by_block[dom_new.index()];
+            let path = &mut path_by_block[dom_new.index()];
+            if dom.children[parent.index()].last() == Some(&old_bb) {
+                (std::mem::take(gvn), std::mem::take(path))
+            } else {
+                (gvn.clone(), path.clone())
+            }
         } else {
             (HashMap::default(), PathFacts::default())
         };
@@ -827,9 +834,6 @@ fn fused_forward_reduce_impl(
                         }
                     }
                     cur_bb = cont_bb;
-                    if gvn_by_block.len() < out.blocks.len() {
-                        gvn_by_block.resize_with(out.blocks.len(), HashMap::default);
-                    }
                     apply_call_effects(
                         &out,
                         args.iter().copied(),
@@ -895,19 +899,11 @@ fn fused_forward_reduce_impl(
             val_map[old_v.index()] = new_v;
         }
 
-        if cur_bb.index() >= gvn_by_block.len() {
-            gvn_by_block.resize_with(cur_bb.index() + 1, HashMap::default);
+        // Only start_bb is used as a key. Inlining can create new tail
+        // blocks, but they have no corresponding input dominator node.
+        if !dom.children[old_bb.index()].is_empty() {
+            gvn_by_block[start_bb.index()] = gvn;
         }
-        if start_bb.index() >= path_by_block.len() {
-            path_by_block.resize_with(start_bb.index() + 1, PathFacts::default);
-        }
-        if start_bb.index() >= mem_by_block.len() {
-            mem_by_block.resize_with(start_bb.index() + 1, HashMap::default);
-        }
-        if start_bb.index() >= escape_by_block.len() {
-            escape_by_block.resize_with(start_bb.index() + 1, || EscapeState::EMPTY);
-        }
-        gvn_by_block[start_bb.index()] = gvn;
         path_by_block[start_bb.index()] = path_facts;
         mem_by_block[start_bb.index()] = mem_cache;
         escape_by_block[start_bb.index()] = cur_escape;

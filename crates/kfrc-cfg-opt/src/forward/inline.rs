@@ -421,7 +421,10 @@ pub(super) fn inline_callee_partial_eval(
     let mut cblock_map: Vec<Option<BlockId>> = vec![None; callee.blocks.len()];
     cblock_map[rpo[0].index()] = Some(call_bb);
 
-    let caller_entry_gvn = gvn.clone();
+    // Keep the original snapshot as the fallback for an as-yet unvisited
+    // dominator in an irreducible callee. The entry snapshot alone can
+    // escape back to the caller.
+    let caller_entry_gvn = std::mem::take(gvn);
     let mut cgvn_by_block: Vec<Option<HashMap<GvnKey, ValueId>>> =
         vec![None; callee.blocks.len()];
     let mut emitted = vec![false; callee.blocks.len()];
@@ -510,6 +513,9 @@ pub(super) fn inline_callee_partial_eval(
             let out_bb = cur_out_bb;
             *caller_escape = caller_escape.merge(esc);
             if callee_aborted_unreachable {
+                if cbb == rpo[0] {
+                    gvn.clone_from(&caller_entry_gvn);
+                }
                 cgvn_by_block[cbb.index()] = Some(local_gvn);
                 out.blocks[out_bb.index()].term = Terminator::Unreachable;
                 continue;
@@ -635,7 +641,9 @@ pub(super) fn inline_callee_partial_eval(
                 // Only `call_bb` (callee entry) is guaranteed to dominate `cont_bb`!
                 *gvn = local_gvn.clone();
             }
-            cgvn_by_block[cbb.index()] = Some(local_gvn);
+            if !callee_dom.children[cbb.index()].is_empty() {
+                cgvn_by_block[cbb.index()] = Some(local_gvn);
+            }
         }
         if !progressed {
             break;
