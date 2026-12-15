@@ -1,5 +1,7 @@
 //! Lightweight shrink-wrapping analysis and entry-move remapping for `encode`.
 
+pub(crate) mod diverging;
+
 use kfrc_body::fx_hash::HashMap;
 use crate::mir::{AluOp, MFunc, MInst, MemOp, PReg, Reg};
 

@@ -814,3 +814,71 @@ fn bypass_only_the_inverse_full_width_return_edge() {
         );
     }
 }
+
+#[test]
+fn keep_leaf_returns_frameless_and_align_both_diverging_exits() {
+    use super::shrink_wrap::diverging::detect;
+    let call = || MInst::CallDirect {
+        symbol: "abort".into(),
+        args: vec![Reg::Phys(PReg::Rdi)],
+        stack_args: vec![],
+        ret: None,
+        ret2: None,
+        xmm_args: vec![],
+        xmm_rets: vec![],
+        has_wide_vec_arg: false,
+        varargs_al: None,
+        preserve_most: false,
+        extra_rets: vec![],
+    };
+    let slot = MInst::Lea {
+        dst: Reg::Phys(PReg::Rdi),
+        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), -8),
+    };
+    let mut m = machine(vec![
+        bb(0, 0, vec![cmp(), je(3)]),
+        bb(1, 0, vec![cmp(), je(4)]),
+        bb(2, 0, vec![mov(PReg::Rax, 7), ret()]),
+        bb(3, 0, vec![call()]),
+        bb(4, 0, vec![slot.clone(), call()]),
+    ]);
+    m.has_calls = true;
+    m.rbp_as_gpr = false;
+    m.total_frame_bytes = 16;
+    for b in &mut m.blocks[3..] {
+        b.is_cold = true;
+        b.is_diverging = true;
+    }
+    let code = crate::encode::encode_x86_64(&m);
+    let at = |i: usize| code.relocations[i].offset as usize - 1;
+    let first = at(0);
+    assert_eq!(&code.bytes[first - 2..=first], &[0xc3, 0x50, 0xe8]); // ret; push rax; call
+    let next = first + 5;
+    assert_eq!(code.bytes[next], 0x55); // push rbp
+    assert_eq!(&code.bytes[next + 4..next + 8], &[0x48, 0x83, 0xec, 0x10]);
+    assert_eq!(code.bytes[at(1)], 0xe8);
+    assert_eq!(crate::eval::eval_machine(&m, &[1]).unwrap().0, 7);
+
+    for case in 0..10 {
+        let mut f = m.clone();
+        match case {
+            0 => f.used_callee_saved.push(PReg::Rbx),
+            1 => f.blocks[1].insts.insert(0, slot.clone()),
+            2 => f.blocks[3].insts.insert(0, slot.clone()),
+            3 => f.blocks[4].insts.insert(0, je(2)),
+            4 => f.blocks[4].insts.insert(
+                0,
+                MInst::SetCc {
+                    cc: CondCode::E,
+                    dst: Reg::Phys(PReg::Rax),
+                },
+            ),
+            5 => f.blocks[4].is_diverging = false,
+            6 => f.outgoing_stack_bytes = 8,
+            7 => f.blocks[0].insts.insert(0, call()),
+            8 => f.max_local_slot_align = 32,
+            _ => f.blocks[3].insts.push(ret()),
+        }
+        assert!(detect(&f).is_none(), "{case}");
+    }
+}

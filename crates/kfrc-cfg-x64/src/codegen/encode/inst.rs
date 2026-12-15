@@ -894,7 +894,7 @@ pub(super) fn emit_minst(
                     bytes.push(modrm(3, 4, t as u8));
                 }
                 MInst::Ret { .. } => {
-                    if Some(bi) == fast_no_epilogue_bi {
+                    if frame.exit_frames.is_some() || Some(bi) == fast_no_epilogue_bi {
                         bytes.push(0xC3); // bare shrink-wrapped fast-path `ret`!
                         return;
                     }

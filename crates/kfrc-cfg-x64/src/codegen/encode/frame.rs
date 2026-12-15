@@ -4,7 +4,7 @@
 
 use crate::mir::{MFunc, MInst, MemOp, PReg, Reg};
 use crate::post_ra::shrink_wrap::{
-    ShrinkWrapPlan, detect_lightweight_shrink_wrap, remap_shrinkwrap_inst,
+    ShrinkWrapPlan, detect_lightweight_shrink_wrap, diverging, remap_shrinkwrap_inst,
 };
 
 use super::super::encode_gpr::*;
@@ -34,6 +34,7 @@ pub(super) struct FrameLayout {
     pub need_no_rbp_align: bool,
     pub aligned_frame_sub_bytes: u32,
     pub shrink_wrap: Option<ShrinkWrapPlan>,
+    pub exit_frames: Option<diverging::ExitFrames>,
     pub fast_no_epilogue_bi: Option<usize>,
     pub prologue_at_bi: Option<usize>,
     pub shared_ret_total: usize,
@@ -125,13 +126,18 @@ impl FrameLayout {
     // When `bb0` guards an immediate frame-free fast return (`Ret` or `TailCallDirect`) that
     // touches zero callee-saved regs / `rbp` / `rsp` / calls, defer the prologue into the sole
     // slow-path entry block so fast-path calls execute with 0 `push`/`pop` and 0 stack frame!
-    let shrink_wrap: Option<ShrinkWrapPlan> = if has_prologue
+    let allow_wrap = has_prologue
         && !uses_wide_vec
         && !use_dynamic_realign
         && mfunc.calling_conv != kfrc_cfg_ir::ir::CallingConv::ColdPreserveMost
         && mfunc.blocks.len() >= 2
-        && !kfrc_cfg_ir::PassEnv::get().is_disabled("shrink_wrap")
-    {
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("shrink_wrap");
+    let exit_frames = if allow_wrap && !kfrc_cfg_ir::PassEnv::get().is_disabled("exit_frames") {
+        diverging::detect(mfunc)
+    } else {
+        None
+    };
+    let shrink_wrap = if allow_wrap && exit_frames.is_none() {
         detect_lightweight_shrink_wrap(mfunc)
     } else {
         None
@@ -149,7 +155,7 @@ impl FrameLayout {
         for inst in &block.insts {
             if matches!(inst, MInst::Jmp { .. } | MInst::Jcc { .. }) {
                 branch_count += 1;
-            } else if matches!(inst, MInst::Ret { .. }) && Some(bi) != fast_no_epilogue_bi {
+            } else if matches!(inst, MInst::Ret { .. }) && exit_frames.is_none() && Some(bi) != fast_no_epilogue_bi {
                 ret_count += 1;
                 if block.is_cold {
                     cold_ret_count += 1;
@@ -219,6 +225,7 @@ impl FrameLayout {
             need_no_rbp_align,
             aligned_frame_sub_bytes,
             shrink_wrap,
+            exit_frames,
             fast_no_epilogue_bi,
             prologue_at_bi,
             shared_ret_total,

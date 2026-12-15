@@ -17,7 +17,7 @@ use kfrc_body::{CodeRelocation, EncodedFunction};
 
 pub use crate::eval::eval_machine;
 use crate::mir::{MFunc, MInst};
-use super::encode_gpr::{emit_mov_rr, emit_nop_padding};
+use super::encode_gpr::{emit_mov_rr, emit_nop_padding, emit_push};
 pub(crate) use super::encode_gpr::phys;
 
 use self::flags::analyze_flow;
@@ -76,7 +76,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         ctx.rets_seen = 0;
 
         // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
-        if frame.prologue_at_bi.is_none() {
+        if frame.prologue_at_bi.is_none() && frame.exit_frames.is_none() {
             frame.emit_prologue_body(mfunc, &mut ctx.bytes);
         }
 
@@ -85,7 +85,13 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 emit_nop_padding(&mut ctx.bytes, usize::from(pads[bi]));
             }
             ctx.label_offsets.insert(block.label, ctx.bytes.len());
-            if frame.prologue_at_bi == Some(bi) {
+            if let Some(ref exits) = frame.exit_frames {
+                if exits.full == Some(bi) {
+                    frame.emit_prologue_body(mfunc, &mut ctx.bytes);
+                } else if block.is_diverging {
+                    emit_push(&mut ctx.bytes, crate::mir::PReg::Rax);
+                }
+            } else if frame.prologue_at_bi == Some(bi) {
                 frame.emit_prologue_body(mfunc, &mut ctx.bytes);
                 if let Some(ref sw) = frame.shrink_wrap {
                     for &(cs, arg) in &sw.sunk_entry_moves {
