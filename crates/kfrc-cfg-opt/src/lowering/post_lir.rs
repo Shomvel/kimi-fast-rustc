@@ -1226,13 +1226,15 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         }
     }
     let mut term_folded = lir_cleanup(func);
+    let projected = optimize && !PassEnv::get().is_disabled("stored_select")
+        && super::stored_select::fold(func);
     let niche = optimize && !PassEnv::get().is_disabled("niche_guard")
         && super::select_guard::niche::fold(func);
     let cached = optimize && !PassEnv::get().is_disabled("cached_field")
         && super::cached_field::fold(func);
     let pair = optimize && !PassEnv::get().is_disabled("pair_guard")
         && super::pair_guard::fold(func);
-    if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair) {
+    if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected) {
         lir_cleanup(func);
         term_folded = true;
     }

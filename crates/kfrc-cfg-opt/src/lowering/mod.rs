@@ -26,6 +26,7 @@ mod pair_guard;
 mod byte_scan;
 mod cold_store;
 mod select_guard;
+mod stored_select;
 mod wide_return;
 
 use kfrc_body::fx_hash::HashMap;
