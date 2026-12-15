@@ -181,6 +181,9 @@ pub(super) fn run_semantic_bce(
     }
 }
 
+mod scan_fields;
+use scan_fields::hoist_scan_fields;
+
 /// Alias-Domain LICM:
 /// For each natural loop with a unique dominating preheader, hoists loop-invariant pure
 /// instructions and non-clobbered `Frozen`/`Unique` loads out of the loop body into the preheader.
@@ -195,9 +198,13 @@ pub(super) fn run_alias_licm(
     // Walk precisely the graph used to build dominance; a reachable side
     // entry must still fail the natural-loop check.
     let mut preds = func.predecessors();
+    let mut dead_incoming = Vec::new();
     if dom.rpo.len() != func.blocks.len() {
-        for list in &mut preds {
+        dead_incoming = vec![false; func.blocks.len()];
+        for (i, list) in preds.iter_mut().enumerate() {
+            let before = list.len();
             list.retain(|p| dom.rpo_pos[p.index()] != u32::MAX);
+            dead_incoming[i] = list.len() != before;
         }
     }
     // Map every ValueId -> defining BlockId.
@@ -242,6 +249,17 @@ pub(super) fn run_alias_licm(
         else {
             continue;
         };
+
+        // Previously an unreachable predecessor of a *body* block stopped
+        // loop discovery. In this case only recover immutable argument
+        // projections in pure scans. In particular don't extend the lifetime
+        // of loop-local objects, or move reads across updates and calls.
+        if !dead_incoming.is_empty()
+            && loop_blocks.iter().any(|&b| b != header && dead_incoming[b.index()])
+        {
+            hoist_scan_fields(func, preheader, &loop_blocks, &mut def_block, sem_vals, stats);
+            continue;
+        }
 
         // Collect all memory domains written inside the loop (and merged escape state).
         let mut written_domains: Vec<AliasDomain> = Vec::new();
