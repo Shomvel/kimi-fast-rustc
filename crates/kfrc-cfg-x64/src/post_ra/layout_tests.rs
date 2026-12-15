@@ -727,15 +727,24 @@ fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
         imm: 1,
         is_32: false,
     };
+    let lookup = || MInst::Load {
+        dst: Reg::Phys(PReg::Rcx),
+        mem: crate::mir::MemOp {
+            base: Reg::Phys(PReg::Rsp),
+            index: Some((n, 1)),
+            disp: -128,
+        },
+        bytes: 1,
+    };
     // Two implicit exits. Half the loop precedes its header in physical
     // order, so the first hop to label 20 is not the backedge.
     let mut m = machine(vec![
         bb(0, 0, vec![j(10)]),
-        bb(20, 2, vec![step(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 30}]),
+        bb(20, 2, vec![lookup(), step(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 30}]),
         // The exit edge inherits the same depth; the copied result is
         // live and must still reach the common epilogue.
         bb(21, 2, vec![mov(PReg::Rax, 1), j(40)]),
-        bb(10, 2, vec![cmp(), MInst::Jcc {cc: CondCode::Ne, target: 20}]),
+        bb(10, 2, vec![lookup(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 20}]),
         bb(11, 1, vec![mov(PReg::Rax, 0), ret()]),
         bb(30, 2, vec![step(), j(10)]),
         bb(40, 1, vec![ret()]),

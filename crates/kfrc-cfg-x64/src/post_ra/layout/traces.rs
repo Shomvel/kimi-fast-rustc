@@ -17,6 +17,7 @@ fn trace(
     let mut i = head;
     let mut exits = 0;
     let mut instructions = 0;
+    let mut indexed_steps = 0;
     for k in 0..LIMIT {
         if i == 0 || slow[i] || blocks[i].loop_depth != depth || path[..k].contains(&i) {
             return None;
@@ -32,6 +33,16 @@ fn trace(
             })
         {
             return None;
+        }
+        // Repeated indexed reads distinguish an unrolled scan from a
+        // retry loop, where the most likely path exits on the first try.
+        if indexed_steps < 2
+            && insts.iter().any(|op| {
+                matches!(op, MInst::Load { mem, .. } | MInst::LoadSx { mem, .. }
+                if mem.index.is_some())
+            })
+        {
+            indexed_steps += 1;
         }
         path[k] = i;
         let mut continuation = None;
@@ -59,7 +70,7 @@ fn trace(
         }
         i = continuation?;
         if i == head {
-            return (k >= 2 && exits >= 2).then_some(k + 1);
+            return (k >= 2 && exits >= 2 && indexed_steps >= 2).then_some(k + 1);
         }
     }
     None
@@ -115,4 +126,43 @@ pub(super) fn compact(
         }
     }
     order.copy_from_slice(&out);
+}
+
+#[test]
+fn a_retry_cycle_with_one_lookup_keeps_its_existing_layout() {
+    use crate::mir::{MemOp, PReg, Reg};
+    let next = |i| match i {
+        0 => [Some(1), None],
+        1 | 2 => [Some(i + 1), Some(4)],
+        3 => [Some(1), None],
+        _ => [None, None],
+    };
+    let mut blocks: Vec<_> = (0..5)
+        .map(|i| MBlock {
+            label: i,
+            loop_depth: u16::from((1..=3).contains(&i)),
+            is_cold: false,
+            is_diverging: false,
+            insts: Vec::new(),
+        })
+        .collect();
+    let r = Reg::Phys(PReg::Rax);
+    let load = MInst::Load {
+        dst: r,
+        mem: MemOp {
+            base: Reg::Phys(PReg::Rdi),
+            index: Some((r, 1)),
+            disp: 0,
+        },
+        bytes: 1,
+    };
+    for i in [1, 1, 2] {
+        let mut order = [0, 1, 4, 2, 3];
+        compact(&blocks, &[false; 5], &next, &mut order);
+        assert_eq!(order, [0, 1, 4, 2, 3]);
+        blocks[i].insts.push(load.clone());
+    }
+    let mut order = [0, 1, 4, 2, 3];
+    compact(&blocks, &[false; 5], &next, &mut order);
+    assert_eq!(order, [0, 1, 2, 3, 4]);
 }
