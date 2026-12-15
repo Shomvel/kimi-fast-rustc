@@ -45,8 +45,7 @@ fn test(f: &Function, v: ValueId) -> Option<(ValueId, u64, bool)> {
 }
 
 impl Guard {
-    fn new(f: &Function, cond: ValueId) -> Option<(Self, bool)> {
-        let (tag, literal, ne) = test(f, cond)?;
+    fn new(f: &Function, tag: ValueId, literal: u64) -> Option<Self> {
         let r = f.inst(tag);
         let predicate = ValueId(r.aux);
         if r.is_pinned()
@@ -78,16 +77,13 @@ impl Guard {
             ValueFact::Const(k) => k <= u64::MAX >> (64 - bits) && k != literal,
             _ => false,
         };
-        Some((
-            Self {
-                tag,
-                predicate,
-                present_if,
-                literal,
-                can_bypass,
-            },
-            ne,
-        ))
+        Some(Self {
+            tag,
+            predicate,
+            present_if,
+            literal,
+            can_bypass,
+        })
     }
 
     fn payload(self, f: &Function, mut v: ValueId) -> ValueId {
@@ -117,6 +113,65 @@ impl Guard {
     }
 }
 
+/// (x <= limit ? widen(x) : other) == k, for k <= limit and other != k,
+/// is simply x == k. Fold a wrapping discriminant bias in its original
+/// width, *before* extending; signed and truncating casts are excluded.
+fn bounded_case(f: &Function, tag: ValueId, k: u64) -> Option<(ValueId, u64)> {
+    let pick = f.inst(tag);
+    if pick.is_dead() || pick.is_pinned() {
+        return None;
+    }
+    let check = f.inst(ValueId(pick.aux));
+    if check.op != Opcode::BinOp || check.is_signed() || check.is_dead() || check.is_pinned() {
+        return None;
+    }
+    let (a, b) = (ValueId(pick.a), ValueId(pick.b));
+    let (payload, other) = match decode_binop(check.aux) {
+        BinaryOp::Le => (a, b),
+        BinaryOp::Gt => (b, a),
+        _ => return None,
+    };
+    let bits = width(f, tag)?;
+    let x = ValueId(check.a);
+    let hi = ValueId(check.b);
+    let n = width(f, x)?;
+    let mask = u64::MAX >> (64 - n);
+    let limit = scalar_const_u64(f, hi)?;
+    if !matches!(f.types.shape(f.ty(x)), TypeShape::Int { signed: false, .. })
+        || f.ty(x) != f.ty(hi)
+        || n > bits
+        || limit > mask
+        || k > limit
+        || width(f, payload)? != bits
+        || width(f, other)? != bits
+        || scalar_const_u64(f, other)? & (u64::MAX >> (64 - bits)) == k
+    {
+        return None;
+    }
+    let cast = f.inst(payload);
+    if payload != x
+        && !(cast.op == Opcode::Cast
+            && cast.a == x.0
+            && !cast.is_pinned()
+            && !cast.is_dead()
+            && decode_cast(cast.aux) == CastKind::IntToInt
+            && matches!(f.types.shape(f.ty(payload)), TypeShape::Int { .. }))
+    {
+        return None;
+    }
+    let sub = f.inst(x);
+    if sub.op == Opcode::BinOp
+        && decode_binop(sub.aux) == BinaryOp::Sub
+        && !sub.is_pinned()
+        && f.ty(ValueId(sub.a)) == f.ty(x)
+        && f.ty(ValueId(sub.b)) == f.ty(x)
+        && let Some(base) = scalar_const_u64(f, ValueId(sub.b))
+    {
+        return Some((ValueId(sub.a), base.wrapping_add(k) & mask));
+    }
+    Some((x, k))
+}
+
 /// A non-sentinel value always implies the payload arm. The converse
 /// requires a range proof; without it the original comparison stays.
 pub(crate) fn fold(f: &mut Function) -> bool {
@@ -136,7 +191,28 @@ pub(crate) fn fold(f: &mut Function) -> bool {
         if block.is_feature_guard || then_target.block == else_target.block {
             continue;
         }
-        let Some((g, ne)) = Guard::new(f, cond) else {
+        let Some((tag, key, ne)) = test(f, cond) else {
+            continue;
+        };
+        let Some(g) = Guard::new(f, tag, key) else {
+            if let Some((src, k)) = bounded_case(f, tag, key)
+                && let Some(pos) = block.insts.iter().position(|&v| v == cond)
+            {
+                use kfrc_cfg_ir::{
+                    alias::AliasDomain,
+                    ir::{ConstData, InstRec},
+                };
+                let c = f.add_const(ConstData::Scalar(k.into()));
+                let literal = f.alloc_inst(
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                    f.ty(src),
+                    ValueFact::Const(k),
+                );
+                f.blocks[i].insts.insert(pos, literal);
+                let op = if ne { BinaryOp::Ne } else { BinaryOp::Eq };
+                *f.inst_mut(cond) = InstRec::binop(op, false, src.0, literal.0);
+                changed = true;
+            }
             continue;
         };
         let (yes, no) = if ne {

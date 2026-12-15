@@ -420,7 +420,25 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                     continue;
                                 }
                             }
+                            // Enum discriminants often encode a comparison
+                            // as isize before casting the 0/1 result to bool.
+                            let arec = if arec.op == Opcode::Cast
+                                && !arec.is_dead() && !arec.is_pinned()
+                                && decode_cast(arec.aux) == CastKind::IntToInt
+                            {
+                                let inner = alias_map[arec.a as usize];
+                                if matches!(func.types.shape(func.ty(inner)), TypeShape::Int { .. })
+                                    && func.scalar_int_info(func.ty(inner)).is_some_and(|(n, _)| n <= 64)
+                                {
+                                    func.inst(inner)
+                                } else {
+                                    arec
+                                }
+                            } else {
+                                arec
+                            };
                             if !arec.is_dead()
+                                && !arec.is_pinned()
                                 && arec.op == Opcode::BinOp
                                 && let Some(inv_op) = invert_cmp_op(decode_binop(arec.aux))
                             {
