@@ -322,6 +322,19 @@ fn peel(f: &mut Function) -> Option<()> {
         && cond == i
     {
         f.set_term(positive, Terminator::Goto(plain_target(yes)));
+        // A shared string has a character boundary at both ends and
+        // after every consumed ASCII byte. Only this verified prefix
+        // may reach the boundary test we redirect.
+        if from(yes) == [positive]
+            && !kfrc_cfg_ir::PassEnv::get().is_disabled("ascii_boundary")
+            && f.blocks[positive.index()]
+                .insts
+                .iter()
+                .all(|&v| f.inst(v).op == Opcode::Const)
+            && let Some(ok) = str_boundary::successor(f, yes, i, len, ValueId(ptr.a), offset, max)
+        {
+            f.set_term(yes, Terminator::Goto(plain_target(ok)));
+        }
     }
     f.bump_mem_epoch();
     Some(())
@@ -330,6 +343,8 @@ fn peel(f: &mut Function) -> Option<()> {
 pub(super) fn fold(f: &mut Function) -> bool {
     f.has_loops && (12..=256).contains(&f.blocks.len()) && peel(f).is_some()
 }
+
+mod str_boundary;
 
 #[cfg(test)]
 mod tests;

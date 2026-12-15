@@ -10,6 +10,10 @@ use kfrc_cfg_ir::{
 
 // Return the parsed prefix or distinguish the three error paths.
 fn fixture(factor: u64) -> Function {
+    fixture_with_source(factor, None)
+}
+
+fn fixture_with_source(factor: u64, text: Option<bool>) -> Function {
     let mut types = RecordedTypes::new();
     let w = types.intern(
         TypeShape::Int {
@@ -40,7 +44,6 @@ fn fixture(factor: u64) -> Function {
         w,
         types,
     );
-    let [base, len] = [(); 2].map(|_| f.add_param(w, ValueFact::Unknown, 0));
     let [
         entry,
         h,
@@ -85,6 +88,38 @@ fn fixture(factor: u64) -> Function {
             ty,
             ValueFact::Unknown,
         )
+    };
+    let (base, len) = if let Some(str_input) = text {
+        let view = |types: &mut RecordedTypes, pointee| {
+            types.intern(
+                TypeShape::Reference {
+                    mutability: kfrc_body::Mutability::Not,
+                    pointee,
+                },
+                Some(SizeAlign { size: 16, align: 8 }),
+            )
+        };
+        let bytes = f.types.intern_shape(TypeShape::Slice { element: u });
+        let string = f.types.intern_shape(TypeShape::Str);
+        let slice = view(&mut f.types, bytes);
+        let source = view(&mut f.types, if str_input { string } else { bytes });
+        f.abi.args = vec![PassMode::Pair];
+        let input = f.add_param(source, ValueFact::Unknown, 0);
+        let bytes = put(
+            &mut f,
+            entry,
+            Opcode::Cast,
+            encode_cast(CastKind::Transmute),
+            input,
+            ValueId(0),
+            slice,
+        );
+        let [base, len] =
+            [0, 1].map(|n| put(&mut f, entry, Opcode::ExtractWord, n, bytes, ValueId(0), w));
+        (base, len)
+    } else {
+        let [base, len] = [(); 2].map(|_| f.add_param(w, ValueFact::Unknown, 0));
+        (base, len)
     };
     let cond = op(&mut f, h, BinaryOp::Lt, i, len, bit);
     f.set_term(h, branch(cond, read, leave));
@@ -145,7 +180,43 @@ fn fixture(factor: u64) -> Function {
     let valid = op(&mut f, leave, BinaryOp::Gt, i, z, bit);
     f.set_term(leave, branch(valid, positive, empty));
     f.set_term(empty, branch(i, leading, err));
-    f.set_term(positive, branch(i, ok, overflow));
+    if text.is_some() {
+        let [at, equal, byte] = [(); 3].map(|_| f.new_block());
+        f.set_term(positive, branch(i, at, overflow));
+        let end = op(&mut f, at, BinaryOp::Ge, i, len, bit);
+        f.set_term(at, branch(end, equal, byte));
+        let is_end = op(&mut f, equal, BinaryOp::Eq, i, len, bit);
+        f.set_term(equal, branch(is_end, ok, leading));
+        let signed = f.types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W8,
+                signed: true,
+            },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        let p = put(&mut f, byte, Opcode::IndexAddr, 1, base, i, w);
+        let b = put(&mut f, byte, Opcode::Load, 0, p, ValueId(0), u);
+        f.inst_mut(b).alias = AliasDomain::frozen(0);
+        let s = put(
+            &mut f,
+            byte,
+            Opcode::Cast,
+            encode_cast(CastKind::IntToInt),
+            b,
+            ValueId(0),
+            signed,
+        );
+        let cutoff = emit_scalar_const(&mut f, byte, (-64i64) as u64, signed);
+        let valid = f.append_inst(
+            byte,
+            InstRec::binop(BinaryOp::Ge, true, s.0, cutoff.0),
+            bit,
+            ValueFact::Unknown,
+        );
+        f.set_term(byte, branch(valid, ok, leading));
+    } else {
+        f.set_term(positive, branch(i, ok, overflow));
+    }
     let invalid = op(&mut f, err, BinaryOp::Add, bad, i, w);
     let invalid = op(&mut f, err, BinaryOp::Add, invalid, acc, w);
     for (bb, v) in [(ok, acc), (err, invalid), (leading, lead), (overflow, over)] {
@@ -166,7 +237,12 @@ fn run(f: &Function, input: &[u8]) -> (EvalValue, u64) {
         mem.write_bytes(ptr, input).unwrap();
     }
     let args = [ptr, input.len() as u64].map(EvalValue::Scalar);
-    let r = eval_function_with_memory(f, &args, &Default::default(), &mut mem).unwrap();
+    let values = if f.param_values.len() == 1 {
+        vec![EvalValue::Aggregate(args.to_vec())]
+    } else {
+        args.to_vec()
+    };
+    let r = eval_function_with_memory(f, &values, &Default::default(), &mut mem).unwrap();
     (r.value, r.stats.loads_executed)
 }
 
@@ -251,5 +327,80 @@ fn no_peeling_with_alternate_entries_live_tests_or_unsafe_arithmetic() {
             _ => f.edge_args[1] = one,
         }
         assert!(!fold(&mut f), "case {mode}");
+    }
+}
+
+#[test]
+fn ascii_prefix_of_a_string_ends_at_a_boundary() {
+    let before = fixture_with_source(10, Some(true));
+    let mut after = before.clone();
+    assert!(fold(&mut after));
+    assert!(matches!(after.blocks[15].term,Terminator::Goto(t) if t.block==BlockId(13)));
+    super::super::post_lir::lir_cleanup(&mut after);
+    crate::forward::cleanup_layout_cfg(&mut after);
+    after.analyze_cfg_and_uses();
+    verify_function(&before).unwrap();
+    verify_function(&after).unwrap();
+    for prefix in [
+        "",
+        "0",
+        "00",
+        "1",
+        "42",
+        "18446744073709551615",
+        "18446744073709551616",
+    ] {
+        for tail in [
+            "",
+            "-x",
+            ".",
+            "\u{7f}",
+            "\u{80}",
+            "\u{7ff}",
+            "\u{800}",
+            "你好",
+            "\u{10000}",
+            "\u{10ffff}",
+        ] {
+            let s = format!("{prefix}{tail}");
+            assert_eq!(
+                run(&before, s.as_bytes()).0,
+                run(&after, s.as_bytes()).0,
+                "{s}"
+            );
+        }
+    }
+    assert_eq!(run(&before, "42é".as_bytes()), (EvalValue::Scalar(42), 4));
+    assert_eq!(run(&after, "42é".as_bytes()), (EvalValue::Scalar(42), 3));
+}
+
+#[test]
+fn keep_checks_for_byte_slices_and_unproved_boundaries() {
+    for mode in 0..9 {
+        let mut f = fixture_with_source(10, Some(mode != 0));
+        let [ptr, load, _, k, cmp] = f.blocks[17].insts[..].try_into().unwrap();
+        let max = f.blocks[0].insts[7];
+        let base = f.blocks[0].insts[9];
+        let alt = f.blocks[0].insts[1];
+        match mode {
+            0 => {}
+            1 => f.inst_mut(ptr).aux = 2,
+            2 => f.inst_mut(load).flags |= inst_flags::PINNED,
+            3 => f.inst_mut(cmp).flags &= !inst_flags::SIGNED,
+            4 => f.inst_mut(k).aux = f.add_const(kfrc_cfg_ir::ir::ConstData::Scalar(0xc1)).0,
+            5 => f.inst_mut(max).aux = f.add_const(kfrc_cfg_ir::ir::ConstData::Scalar(80)).0,
+            6 => f.inst_mut(base).a = alt.0,
+            7 => f.inst_mut(load).alias = AliasDomain::SHARED_UNKNOWN,
+            _ => f.blocks[16].is_feature_guard = true,
+        }
+        f.analyze_cfg_and_uses();
+        assert!(fold(&mut f));
+        assert!(
+            matches!(f.blocks[15].term, Terminator::Branch { .. }),
+            "mode {mode}"
+        );
+        if mode == 0 {
+            assert_eq!(run(&f, b"1\x80").0, EvalValue::Scalar(102));
+        }
     }
 }
