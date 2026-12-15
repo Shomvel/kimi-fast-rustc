@@ -7,7 +7,7 @@ use kfrc_cfg_ir::ir::{
     BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
 };
 
-fn op(f: &Function, v: ValueId, op: BinaryOp) -> Option<(ValueId, ValueId)> {
+pub(super) fn op(f: &Function, v: ValueId, op: BinaryOp) -> Option<(ValueId, ValueId)> {
     let r = f.inst(v);
     (r.op == Opcode::BinOp
         && !r.is_dead()
@@ -17,7 +17,7 @@ fn op(f: &Function, v: ValueId, op: BinaryOp) -> Option<(ValueId, ValueId)> {
         .then_some((ValueId(r.a), ValueId(r.b)))
 }
 
-fn literal(f: &Function, v: ValueId) -> Option<u64> {
+pub(super) fn literal(f: &Function, v: ValueId) -> Option<u64> {
     let r = f.inst(v);
     if r.op == Opcode::Const
         && let ConstData::Scalar(n) = f.consts[r.aux as usize]
