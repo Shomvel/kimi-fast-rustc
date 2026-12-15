@@ -1287,6 +1287,11 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     // Reclaim S-IR memory before Phase 2b/2c.
     drop(shared_irs);
 
+    if optimize && !pass_env.is_disabled("reuse_returned_calls") {
+        crate::opt::module_opt::reuse_returned_calls(&mut lowered_map, &internal_symbols, &address_taken)
+            .map_err(|e| format!("kfrc-cfg: repeated call: {e}"))?;
+    }
+
     // Phase 2b: Crate-wide Parameterized Safe Function Merging (MergeFunctions).
     let mut shape_dedup = 0usize;
     let mut merged_helpers = Vec::new();

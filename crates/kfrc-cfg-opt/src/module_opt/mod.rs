@@ -5,6 +5,8 @@ mod cold_args;
 pub use cold_args::outline as outline_cold_call_args;
 mod fastpath;
 mod ipcp;
+mod repeat_call;
+pub use repeat_call::fold as reuse_returned_calls;
 #[cfg(test)]
 mod tests;
 
