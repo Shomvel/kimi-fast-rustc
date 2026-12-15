@@ -256,6 +256,13 @@ impl<'a> IselCtx<'a> {
                     let mut mem_hi = mem;
                     mem_hi.disp = mem.disp.wrapping_add(8);
                     self.emit_load_exact(Reg::Virt(hi), mem_hi, sa_size - 8, out);
+                    if sa_size == 16 && !rec.is_pinned() {
+                        // An ExtractWord may use only one half, even through
+                        // copies and bitcasts. Use actual machine operands.
+                        self.pair_loads.resize(hi.0 as usize + 1, false);
+                        self.pair_loads[dst.0 as usize] = true;
+                        self.pair_loads[hi.0 as usize] = true;
+                    }
                 } else if let Some((bits, signed)) = self.func.scalar_int_info(ty) {
                     let bytes = (bits.div_ceil(8)).clamp(1, 8);
                     if signed && matches!(bits, 8 | 16 | 32) {

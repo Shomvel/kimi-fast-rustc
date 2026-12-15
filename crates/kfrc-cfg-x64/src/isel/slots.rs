@@ -657,7 +657,12 @@ pub(super) fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
 }
 
 /// Fast post-ISel dead virtual register elimination across Bank-0 GPR and Bank-1 Float/SIMD ops.
-pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc) {
+pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc, pair_loads: &[bool]) {
+    let pairs = if !pair_loads.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_pair_load") {
+        pair_loads
+    } else {
+        &[]
+    };
     let n = mfunc.vreg_count as usize;
     if n == 0 {
         return;
@@ -673,9 +678,13 @@ pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc) {
         let mut removed_any = false;
         for blk in &mut mfunc.blocks {
             let before = blk.insts.len();
-            blk.insts.retain(|inst| match pure_def_vreg(inst) {
-                Some(vr) => used[vr.0 as usize],
-                None => true,
+            blk.insts.retain(|inst| match inst {
+                MInst::Load { dst: Reg::Virt(v), bytes: 8, .. }
+                    if pairs.get(v.0 as usize) == Some(&true) => used[v.0 as usize],
+                _ => match pure_def_vreg(inst) {
+                    Some(vr) => used[vr.0 as usize],
+                    None => true,
+                },
             });
             if blk.insts.len() < before {
                 removed_any = true;

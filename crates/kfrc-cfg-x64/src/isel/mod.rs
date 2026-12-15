@@ -59,6 +59,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         const_div_cache: HashMap::default(),
         rodata_xmm_cache: HashMap::default(),
         u128_hi_dead: HashSet::default(),
+        pair_loads: Vec::new(),
         wide_sret_slot: None,
         wide_edges: Default::default(),
     };
@@ -387,7 +388,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         is_nounwind: func.is_nounwind,
         section_tier: func.compile_tier.section_tier(),
     };
-    eliminate_dead_vreg_defs(&mut mfunc);
+    eliminate_dead_vreg_defs(&mut mfunc, &isel.pair_loads);
     merge_identical_tail_blocks(&mut mfunc);
     mfunc
 }
@@ -400,6 +401,8 @@ mod inst;
 mod int128;
 mod match_dag;
 mod mem;
+#[cfg(test)]
+mod pair_load_tests;
 mod simd;
 mod slots;
 mod terminator;
@@ -438,6 +441,8 @@ struct IselCtx<'a> {
     rodata_xmm_cache: HashMap<(kfrc_cfg_ir::ir::SymbolId, i64), VReg>,
     /// Per-block 128-bit values whose sole uses truncate to `<= 64` bits (upper limb dead).
     u128_hi_dead: HashSet<ValueId>,
+    // VRegs that come from an unpinned, fully split two-word load.
+    pair_loads: Vec<bool>,
     /// Pillar 2 `WideMultiRegReturn`: callee-local `(rbp_neg_offset, gprs)` replacing `sret` param 0.
     wide_sret_slot: Option<(i32, u8)>,
     wide_edges: wide_edges::WideEdges,
