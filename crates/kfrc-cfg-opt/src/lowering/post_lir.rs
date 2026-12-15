@@ -1240,6 +1240,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         && super::pair_guard::fold(func);
     if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected || stepped) {
         lir_cleanup(func);
+        if stepped && !PassEnv::get().is_disabled("step_compare") {
+            super::step_join::compare::fold(func);
+        }
         term_folded = true;
     }
 

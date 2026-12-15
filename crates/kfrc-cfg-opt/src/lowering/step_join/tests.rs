@@ -172,3 +172,122 @@ fn keep_other_bases_live_cursors_and_feature_edges() {
         assert!(!fold(&mut f), "case {mode}");
     }
 }
+
+fn comparison() -> Function {
+    let mut f = sample(false);
+    let [entry, left, right, join] = [0, 3, 4, 5].map(BlockId);
+    let code = f.types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: false,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let char_ty = f
+        .types
+        .intern(TypeShape::Char, Some(SizeAlign { size: 4, align: 4 }));
+    let bit = f
+        .types
+        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    f.abi.args.push(PassMode::Direct);
+    let needle = f.add_param(char_ty, ValueFact::Unknown, 0);
+    let key = f.add_block_param(join, code);
+    let cast = |f: &mut Function, b, kind, x: ValueId, ty| {
+        f.append_inst(
+            b,
+            InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(kind), x.0, 0),
+            ty,
+            ValueFact::Unknown,
+        )
+    };
+    let data = f.param_values[0];
+    let direct = cast(&mut f, left, CastKind::IntToInt, data, code);
+    let other = emit_scalar_const(&mut f, entry, 0x10000, code);
+    for (p, value) in [(left, direct), (right, other)] {
+        let Terminator::Goto(t) = f.blocks[p.index()].term else {
+            unreachable!()
+        };
+        let args = f.append_edge_arg(t.args, value);
+        f.set_term(p, Terminator::Goto(JumpTarget { block: join, args }));
+    }
+    let ch = cast(&mut f, join, CastKind::Transmute, key, char_ty);
+    let cond = f.append_inst(
+        join,
+        InstRec::binop(BinaryOp::Eq, false, needle.0, ch.0),
+        bit,
+        ValueFact::Unknown,
+    );
+    let Terminator::Goto(yes) = f.blocks[5].term else {
+        unreachable!()
+    };
+    let miss = f.new_block();
+    let index = f.blocks[1].params[0];
+    let old = f.add_block_param(miss, f.ty(index));
+    let args = f.push_edge_args(&[index]);
+    f.set_term(
+        join,
+        Terminator::Branch {
+            cond,
+            then_target: yes,
+            else_target: JumpTarget { block: miss, args },
+        },
+    );
+    f.set_term(miss, Terminator::Return(Some(old)));
+    f.analyze_cfg_and_uses();
+    assert!(fold(&mut f));
+    super::super::post_lir::lir_cleanup(&mut f);
+    f
+}
+
+#[test]
+fn direct_item_advances_only_on_match() {
+    let before = comparison();
+    let mut after = before.clone();
+    assert!(compare::fold(&mut after));
+    after.analyze_cfg_and_uses();
+    for g in [&before, &after] {
+        verify_function(g).unwrap();
+        for start in [0u64, u64::MAX - 1, u64::MAX] {
+            for direct in [0, 1] {
+                for byte in [0, 1, 32, 127, 128, 255] {
+                    for needle in [byte, 32, 0x10000, 0x10ffff] {
+                        let args = [byte, 8, start, direct, needle].map(EvalValue::Scalar);
+                        let (key, step) = if direct == 1 { (byte, 1) } else { (0x10000, 4) };
+                        let result = if key == needle {
+                            start.wrapping_add(step)
+                        } else {
+                            start
+                        };
+                        assert_eq!(
+                            eval_function(g, &args, &Default::default()).unwrap().value,
+                            EvalValue::Scalar(result)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for case in 0..4 {
+        let mut bad = before.clone();
+        let Terminator::Goto(t) = bad.blocks[3].term else {
+            unreachable!()
+        };
+        let advance = bad.edge_arg_slice(t.args)[0];
+        let local = bad.blocks[5].params[0];
+        match case {
+            0 => bad.blocks[3].is_feature_guard = true,
+            1 => bad.inst_mut(advance).flags |= inst_flags::PINNED,
+            _ => {
+                let (bb, v) = if case == 2 { (3, advance) } else { (5, local) };
+                bad.append_inst(
+                    BlockId(bb),
+                    InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, v.0, 0),
+                    bad.ty(v),
+                    ValueFact::Unknown,
+                );
+            }
+        }
+        bad.analyze_cfg_and_uses();
+        assert!(!compare::fold(&mut bad));
+    }
+}

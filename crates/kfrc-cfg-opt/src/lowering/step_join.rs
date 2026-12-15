@@ -185,5 +185,7 @@ pub(super) fn fold(f: &mut Function) -> bool {
     false
 }
 
+pub(super) mod compare;
+
 #[cfg(test)]
 mod tests;
