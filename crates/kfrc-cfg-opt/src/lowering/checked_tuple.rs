@@ -126,12 +126,132 @@ pub(super) fn materialize_compact_results(f: &mut Function) {
         f.blocks[bi].insts = insts;
     }
     f.recompute_uses();
+    if !f.slots.is_empty()
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("checked_slot")
+        && forward_private_fields(f, &defs)
+    {
+        f.recompute_uses();
+    }
     // With only logical projections, avoid materializing a temporary in ABI lowering.
     for &v in defs.keys() {
         if f.inst(v).uses == 0 {
             f.inst_mut(v).mark_dead();
         }
     }
+}
+
+// A small checked tuple often survives as Store(pair); Load(&pair.1).
+// An ABI word cannot represent the two logical outputs before packing.
+// Prove that the temporary has no physical users, then project the original
+// checked instruction directly instead of packing and unpacking via memory.
+fn forward_private_fields(f: &mut Function, defs: &HashMap<ValueId, [ValueId; 3]>) -> bool {
+    let mut roots = vec![0u8; f.slots.len()];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            let r = f.inst(v);
+            if !r.is_dead() && r.op == Opcode::SlotAddr {
+                let n = &mut roots[r.aux as usize];
+                *n = n.saturating_add(1);
+            }
+        }
+    }
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        for i in 0..f.blocks[bi].insts.len() {
+            let v = f.blocks[bi].insts[i];
+            let store = f.inst(v);
+            if store.is_dead()
+                || store.op != Opcode::Store
+                || store.aux != 0
+                || !store.alias.is_local()
+            {
+                continue;
+            }
+            let pair = ValueId(store.b);
+            let Some(&[raw, ..]) = defs.get(&pair) else {
+                continue;
+            };
+            let addr = ValueId(store.a);
+            let base = f.inst(addr);
+            if base.op != Opcode::SlotAddr || base.uses != 2 || roots[base.aux as usize] != 1 {
+                continue;
+            }
+            let slot = &f.slots[base.aux as usize];
+            if slot.is_indirect_ret
+                || slot.ty != f.ty(pair)
+                || slot.alias != store.alias
+                || f.types
+                    .size_align(slot.ty)
+                    .is_none_or(|s| s.size != u64::from(slot.size))
+            {
+                continue;
+            }
+            // Require an immediate projection and ordinary load. In
+            // particular, never cross storage markers or a pinned read.
+            let [field, load, ..] = f.blocks[bi].insts[i + 1..] else {
+                continue;
+            };
+            let ptr = f.inst(field);
+            let read = f.inst(load);
+            if ptr.op != Opcode::FieldAddr
+                || ptr.a != addr.0
+                || ptr.uses != 1
+                || ptr.is_dead()
+                || ptr.is_pinned()
+                || read.op != Opcode::Load
+                || read.is_dead()
+                || read.is_pinned()
+                || read.a != field.0
+                || read.aux != 0
+                || read.alias != store.alias
+            {
+                continue;
+            }
+            let Some(index) = (0..=1).find(|&index| {
+                f.types.field(slot.ty, None, index).is_some_and(|layout| {
+                    layout.offset == u64::from(ptr.aux) && layout.ty == f.ty(load)
+                })
+            }) else {
+                continue;
+            };
+            *f.inst_mut(load) =
+                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, index, raw.0, 0);
+            f.set_fact(load, ValueFact::Unknown);
+            // A checked operation may be followed by its unchecked
+            // equivalent feeding a select. The low word is identical
+            // wherever unchecked arithmetic is defined.
+            let check = f.inst(raw);
+            let result_ty = f.ty(ValueId(check.a));
+            if f.scalar_int_info(result_ty).is_some_and(|(w, _)| w == 32) {
+                for j in i + 3..(i + 12).min(f.blocks[bi].insts.len()) {
+                    let val = f.blocks[bi].insts[j];
+                    let r = f.inst(val);
+                    if r.op == Opcode::BinOp
+                        && !r.is_dead()
+                        && !r.is_pinned()
+                        && r.a == check.a
+                        && r.b == check.b
+                        && f.ty(val) == result_ty
+                        && matches!(
+                            (decode_binop(check.aux), decode_binop(r.aux)),
+                            (BinaryOp::AddWithOverflow, BinaryOp::AddUnchecked)
+                                | (BinaryOp::SubWithOverflow, BinaryOp::SubUnchecked)
+                                | (BinaryOp::MulWithOverflow, BinaryOp::MulUnchecked)
+                        )
+                    {
+                        *f.inst_mut(val) =
+                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, raw.0, 0);
+                        f.set_fact(val, ValueFact::Unknown);
+                    }
+                }
+            }
+            for dead in [addr, v, field] {
+                f.mark_dead(dead);
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[test]
