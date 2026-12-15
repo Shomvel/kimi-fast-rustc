@@ -2,6 +2,7 @@
 //! the middle of an unrolled scan. Follow the actual cycle from its entry
 //! rather than using instruction numbers to identify the latch.
 use super::{MBlock, MInst};
+use crate::mir::{MemOp, PReg, Reg};
 
 const LIMIT: usize = 12;
 type Next = [Option<usize>; 2];
@@ -48,9 +49,10 @@ fn trace(
         let mut continuation = None;
         for dst in next(i).into_iter().flatten() {
             // An edge split to place parallel copies may inherit the
-            // source's depth. Its only possible continuation is the exit.
+            // source's depth. Include a reload and a three-move swap:
+            // register allocation may need both before leaving the loop.
             let split_exit = blocks[dst].loop_depth == depth
-                && blocks[dst].insts.len() <= 4
+                && blocks[dst].insts.len() <= 5
                 && blocks[dst].insts.iter().all(|op| {
                     matches!(
                         op,
@@ -58,6 +60,14 @@ fn trace(
                             | MInst::Mov32 { .. }
                             | MInst::MovImm { .. }
                             | MInst::Lea { .. }
+                            | MInst::Load {
+                                mem: MemOp {
+                                    base: Reg::Phys(PReg::Rsp | PReg::Rbp),
+                                    index: None,
+                                    ..
+                                },
+                                ..
+                            }
                             | MInst::Jmp { .. }
                     )
                 })
@@ -131,7 +141,6 @@ pub(super) fn compact(
 
 #[test]
 fn a_retry_cycle_with_one_lookup_keeps_its_existing_layout() {
-    use crate::mir::{MemOp, PReg, Reg};
     let next = |i| match i {
         0 => [Some(1), None],
         1 | 2 => [Some(i + 1), Some(4)],

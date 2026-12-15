@@ -743,7 +743,17 @@ fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
         bb(20, 2, vec![lookup(), step(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 30}]),
         // The exit edge inherits the same depth; the copied result is
         // live and must still reach the common epilogue.
-        bb(21, 2, vec![mov(PReg::Rax, 1), j(40)]),
+        bb(21, 2, vec![
+            MInst::Load {
+                dst: Reg::Phys(PReg::Rcx),
+                mem: crate::mir::MemOp::base_disp(Reg::Phys(PReg::Rsp), -8),
+                bytes: 8,
+            },
+            mov(PReg::Rdx, 1),
+            MInst::Mov { dst: Reg::Phys(PReg::Rax), src: Reg::Phys(PReg::Rdx) },
+            MInst::Mov { dst: Reg::Phys(PReg::Rdx), src: Reg::Phys(PReg::Rcx) },
+            j(40),
+        ]),
         bb(10, 2, vec![lookup(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 20}]),
         bb(11, 1, vec![mov(PReg::Rax, 0), ret()]),
         bb(30, 2, vec![step(), j(10)]),
