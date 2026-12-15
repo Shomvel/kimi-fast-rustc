@@ -426,3 +426,76 @@ fn forward_word_through_neighbor_stores_but_not_partial_overwrites() {
         assert!(!g.inst(load).is_dead(), "{case}");
     }
 }
+
+#[test]
+fn uniform_switch_preserves_argument_values_and_observable_trampolines() {
+    use crate::reducers::{emit_scalar_const, plain_target};
+    for mode in 0..4 {
+        let mut types = RecordedTypes::new();
+        let w = types.intern_shape(TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        });
+        let mut f = Function::new(
+            "dispatch",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            w,
+            types,
+        );
+        let x = f.add_param(w, ValueFact::Unknown, 0);
+        let [entry, mid, join] = std::array::from_fn(|_| f.new_block());
+        let a = emit_scalar_const(&mut f, entry, 23, w);
+        let b = emit_scalar_const(&mut f, entry, 44, w);
+        let edge = |f: &mut Function, v| JumpTarget {
+            block: join,
+            args: f.push_edge_args(&[v]),
+        };
+        let direct = edge(&mut f, a);
+        let fallback = edge(&mut f, a);
+        let choice = edge(&mut f, if mode == 1 { b } else { a });
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: x,
+                then_target: direct,
+                else_target: plain_target(mid),
+            },
+        );
+        if mode == 2 {
+            f.append_inst(
+                mid,
+                InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, x.0, 0),
+                w,
+                ValueFact::Unknown,
+            );
+        }
+        f.blocks[mid.index()].is_feature_guard = mode == 3;
+        f.set_term(
+            mid,
+            Terminator::Switch {
+                discriminant: x,
+                cases: vec![(0, choice)],
+                otherwise: fallback,
+            },
+        );
+        let p = f.add_block_param(join, w);
+        f.set_term(join, Terminator::Return(Some(p)));
+        f.analyze_cfg_and_uses();
+        lir_cleanup(&mut f);
+        verify_function(&f).unwrap();
+        assert_eq!(matches!(f.blocks[0].term, Terminator::Goto(_)), mode == 0);
+        for n in [0, 1, 7] {
+            let value = eval_function(&f, &[EvalValue::Scalar(n)], &Default::default())
+                .unwrap()
+                .value;
+            assert_eq!(
+                value,
+                EvalValue::Scalar(if mode == 1 && n == 0 { 44 } else { 23 })
+            );
+        }
+    }
+}

@@ -411,6 +411,30 @@ fn stored_word(f: &Function, v: ValueId, prefix: &[ValueId]) -> Option<ValueId> 
     None
 }
 
+/// A threaded switch may pass different values to the same successor.
+/// Compare the actual arguments, not just the destination or pool offset.
+fn same_edge(f: &Function, a: JumpTarget, b: JumpTarget) -> bool {
+    a.block == b.block && (a.args == b.args || f.edge_arg_slice(a.args) == f.edge_arg_slice(b.args))
+}
+
+/// Follow a single empty edge. Reverse order lets a cascade of identical
+/// switches collapse without scanning the graph again. Never bypass a
+/// parameter definition, an effect, or a target-feature boundary.
+fn empty_edge(f: &Function, t: JumpTarget) -> JumpTarget {
+    let b = &f.blocks[t.block.index()];
+    if t.args.is_empty()
+        && b.insts.is_empty()
+        && b.params.is_empty()
+        && !b.is_feature_guard
+        && let Terminator::Goto(next) = b.term
+        && b.required_features == f.blocks[next.block.index()].required_features
+    {
+        next
+    } else {
+        t
+    }
+}
+
 /// Step 1: RPO cleanup & constant-folding sweep (fixpoint up to 4 rounds) + shared dead-slot DSE
 /// + linear reverse-RPO DCE.
 /// Returns `true` if any terminator was simplified (e.g. `Branch(Const) -> Goto`).
@@ -934,9 +958,25 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
 
     // Fold constant `Branch`/`Switch` terminators and 2-way Switches (`[0 => a, 1 => b] -> Branch`).
     let select_truth = post_lir_fold && !PassEnv::get().is_disabled("select_truth");
+    let fold_edges = post_lir_fold && !PassEnv::get().is_disabled("uniform_edges");
     let mut cfg_changed = false;
-    for &bb in &rpo {
-        let replacement = match &func.blocks[bb.index()].term {
+    for &bb in rpo.iter().rev() {
+        let block = &func.blocks[bb.index()];
+        let replacement = match &block.term {
+            Terminator::Switch { cases, otherwise, .. }
+                if fold_edges && !block.is_feature_guard
+                    && cases.iter().all(|&(_, t)| same_edge(func, t, *otherwise)) =>
+            {
+                Some(Terminator::Goto(*otherwise))
+            }
+            Terminator::Branch { then_target, else_target, .. }
+                if fold_edges && !block.is_feature_guard
+                    && (same_edge(func, *then_target, *else_target)
+                        || (cfg_changed && same_edge(func, empty_edge(func, *then_target),
+                            empty_edge(func, *else_target)))) =>
+            {
+                Some(Terminator::Goto(*then_target))
+            }
             Terminator::Branch {
                 cond,
                 then_target,
