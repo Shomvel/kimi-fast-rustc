@@ -5,6 +5,7 @@ use kfrc_body::fx_hash::HashMap;
 use crate::mir::{CondCode, MBlock, MInst};
 
 mod score;
+mod traces;
 
 // If no lanes matched, a vector scan often just advances to its next chunk.
 // Keep this common outer-loop edge adjacent rather than falling through into
@@ -149,12 +150,15 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
         is_latch.then_some(zero)
     };
 
-    let order = if n <= 1024 && !kfrc_cfg_ir::PassEnv::get().is_disabled("ext_tsp_layout") {
+    let mut order = if n <= 1024 && !kfrc_cfg_ir::PassEnv::get().is_disabled("ext_tsp_layout") {
         place_ext_tsp(blocks, &labels, &next, &slow, &detect_scan_latch)
     } else {
         place_greedy_legacy(blocks, &next, &slow, &detect_scan_latch)
     };
 
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("scan_trace") {
+        traces::compact(blocks, &slow, &next, &mut order);
+    }
     if order.iter().copied().eq(0..n) {
         return;
     }

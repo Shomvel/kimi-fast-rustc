@@ -716,3 +716,35 @@ fn split_latch_runs_directly_unless_its_label_is_shared() {
         assert_eq!(shared.len(), 4);
     }
 }
+
+#[test]
+fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
+    let n = Reg::Phys(PReg::Rdi);
+    let step = || MInst::AluRI {
+        op: AluOp::Sub,
+        dst: n,
+        lhs: n,
+        imm: 1,
+        is_32: false,
+    };
+    // Two implicit exits. Half the loop precedes its header in physical
+    // order, so the first hop to label 20 is not the backedge.
+    let mut m = machine(vec![
+        bb(0, 0, vec![j(10)]),
+        bb(20, 2, vec![step(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 30}]),
+        bb(21, 1, vec![mov(PReg::Rax, 1), ret()]),
+        bb(10, 2, vec![cmp(), MInst::Jcc {cc: CondCode::Ne, target: 20}]),
+        bb(11, 1, vec![mov(PReg::Rax, 0), ret()]),
+        bb(30, 2, vec![step(), j(10)]),
+    ]);
+    let original = m.clone();
+    super::layout::place(&mut m.blocks);
+    let order: Vec<_> = m.blocks.iter().map(|b| b.label).collect();
+    assert!(order.windows(3).any(|w| w == [10, 20, 30]), "{order:?}");
+    assert_eq!(order[0], 0);
+    for arg in 0..=127 {
+        let old = crate::eval::eval_machine(&original, &[arg]).unwrap().0;
+        assert_eq!(old, arg % 2);
+        assert_eq!(crate::eval::eval_machine(&m, &[arg]).unwrap().0, old);
+    }
+}
