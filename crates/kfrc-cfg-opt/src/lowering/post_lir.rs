@@ -1214,6 +1214,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && crate::wide_int::reuse_low_products(func) {
         func.recompute_uses();
     }
+    if optimize && !env.is_disabled("cold_store") {
+        super::cold_store::sink(func);
+    }
     crate::fsched::run_sink_constants(func);
     if optimize && !env.is_disabled("fsched") {
         crate::fsched::run_fsched_post_sink(func);
