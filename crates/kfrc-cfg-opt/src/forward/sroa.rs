@@ -1,6 +1,7 @@
 use super::*;
 use kfrc_cfg_ir::ir::SlotId;
 
+mod reaching;
 mod subword;
 
 /// Return the byte size, signedness and register bank of a promotable scalar, pair or vector.
@@ -2193,14 +2194,8 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
 
             let n_blocks = func.blocks.len();
             let mut block_last_store: Vec<Option<ValueId>> = vec![None; n_blocks];
-            let mut block_first_store_pos: Vec<Option<usize>> = vec![None; n_blocks];
-            let mut block_last_store_pos: Vec<Option<usize>> = vec![None; n_blocks];
-            for &(s_bb, _, sv, s_pos) in &fstores {
+            for &(s_bb, _, sv, _) in &fstores {
                 block_last_store[s_bb.index()] = Some(sv);
-                if block_first_store_pos[s_bb.index()].is_none() {
-                    block_first_store_pos[s_bb.index()] = Some(s_pos);
-                }
-                block_last_store_pos[s_bb.index()] = Some(s_pos);
             }
             // Wave 1-B: For unescaped single-register scalar/vector local slots, `StorageLive(si)`
             // begins a fresh uninitialized lifetime (all fields become `undef`, soundly refined
@@ -2214,26 +2209,16 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     slot_layout,
                     Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
                 );
-            let mut block_last_sl_pos: Vec<Option<usize>> = vec![None; n_blocks];
+            let mut block_exit_is_sl_undef = vec![false; n_blocks];
             if use_sl_kills {
-                for &(sl_bb, sl_pos) in &storage_lives_of_slot[si] {
-                    block_last_sl_pos[sl_bb.index()] = Some(sl_pos);
+                let mut last_store = vec![None; n_blocks];
+                for &(bb, _, _, pos) in &fstores {
+                    last_store[bb.index()] = Some(pos);
+                }
+                for &(bb, pos) in &storage_lives_of_slot[si] {
+                    block_exit_is_sl_undef[bb.index()] = last_store[bb.index()].is_none_or(|st| pos > st);
                 }
             }
-            let block_exit_is_sl_undef: Vec<bool> = (0..n_blocks)
-                .map(|bi| {
-                    use_sl_kills
-                        && match (block_last_sl_pos[bi], block_last_store_pos[bi]) {
-                            (Some(sl), Some(st)) => sl > st,
-                            (Some(_), None) => true,
-                            _ => false,
-                        }
-                })
-                .collect();
-            let block_defines_exit = |bi: usize| -> bool {
-                block_last_store[bi].is_some() || block_exit_is_sl_undef[bi]
-            };
-
             let mut live_in = vec![false; n_blocks];
             let mut work = Vec::new();
             let mut used_sl_undef = false;
@@ -2277,64 +2262,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     work.push(l_bb);
                 }
             }
-            let mut uninit_risk = false;
-            while let Some(bb) = work.pop() {
-                if bb == BlockId(0) {
-                    uninit_risk = true;
-                    break;
-                }
-                for &p in &preds[bb.index()] {
-                    if !in_rpo[p.index()] {
-                        continue;
-                    }
-                    if block_exit_is_sl_undef[p.index()] {
-                        used_sl_undef = true;
-                    } else if !block_defines_exit(p.index()) && !live_in[p.index()] {
-                        live_in[p.index()] = true;
-                        work.push(p);
-                    }
-                }
-            }
-
-            let mut def_available = vec![true; n_blocks];
-            def_available[0] = block_defines_exit(0);
-            loop {
-                let mut changed = false;
-                for &bb in &dom.rpo {
-                    if bb == BlockId(0) {
-                        continue;
-                    }
-                    let avail = if block_defines_exit(bb.index()) {
-                        true
-                    } else {
-                        let rpreds: Vec<BlockId> = preds[bb.index()]
-                            .iter()
-                            .copied()
-                            .filter(|p| in_rpo[p.index()])
-                            .collect();
-                        !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
-                    };
-                    if def_available[bb.index()] != avail {
-                        def_available[bb.index()] = avail;
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-            let all_live_defined = !uninit_risk
-                && (0..n_blocks).all(|b| {
-                    if !live_in[b] {
-                        return true;
-                    }
-                    let rpreds: Vec<BlockId> = preds[b]
-                        .iter()
-                        .copied()
-                        .filter(|p| in_rpo[p.index()])
-                        .collect();
-                    !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
-                });
+            used_sl_undef |= reaching::trace(
+                &preds, &in_rpo, &block_last_store, &block_exit_is_sl_undef, &mut live_in, work,
+            );
+            let all_live_defined = !live_in[0];
             let live_in_count = live_in.iter().filter(|&&b| b).count();
             let live_in_hits_loop_header = (0..n_blocks).any(|bi| {
                 live_in[bi]
