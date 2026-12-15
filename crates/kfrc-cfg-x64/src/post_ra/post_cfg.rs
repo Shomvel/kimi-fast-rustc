@@ -689,6 +689,63 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     if !kfrc_cfg_ir::PassEnv::get().is_disabled("direct_latch") {
         super::layout::fold_split_latches(&mut mfunc.blocks);
     }
+    // With a bare return, one alignment pop or leave;ret the inlined
+    // epilogue is shorter than a single 64-bit register move.
+    if !needs_ret_vzeroupper
+        && mfunc.used_callee_saved.is_empty()
+        && mfunc.max_local_slot_align <= 16
+        && (mfunc.total_frame_bytes == 0 || !mfunc.rbp_as_gpr)
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("direct_ret")
+    {
+        bypass_return_copy(&mut mfunc.blocks);
+    }
+}
+
+// A shared return block may undo the allocator's edge copy immediately.
+// Only bypass the fallthrough edge: other incoming paths still need the
+// move, and a 32-bit copy might intentionally clear the high half.
+fn bypass_return_copy(blocks: &mut [MBlock]) {
+    let rax = Reg::Phys(PReg::Rax);
+    for i in 1..blocks.len() {
+        let (before, tail) = blocks.split_at_mut(i);
+        let prev = &mut before[i - 1];
+        let [
+            MInst::Mov { dst, src },
+            ret @ MInst::Ret { ret_regs, ret_xmms },
+        ] = tail[0].insts.as_slice()
+        else {
+            continue;
+        };
+        if *dst != rax
+            || ret_regs.as_slice() != [PReg::Rax]
+            || !ret_xmms.is_empty()
+            || !matches!(
+                src,
+                Reg::Phys(
+                    PReg::Rcx
+                        | PReg::Rdx
+                        | PReg::Rsi
+                        | PReg::Rdi
+                        | PReg::R8
+                        | PReg::R9
+                        | PReg::R10
+                        | PReg::R11
+                )
+            )
+            || prev.is_diverging
+        {
+            continue;
+        }
+        if let Some(last @ MInst::Mov { .. }) = prev.insts.last_mut()
+            && *last
+                == (MInst::Mov {
+                    dst: *src,
+                    src: rax,
+                })
+        {
+            *last = ret.clone();
+        }
+    }
 }
 
 fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {

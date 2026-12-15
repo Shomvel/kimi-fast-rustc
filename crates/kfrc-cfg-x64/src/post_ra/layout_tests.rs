@@ -760,3 +760,57 @@ fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
         assert_eq!(crate::eval::eval_machine(&m, &[arg]).unwrap().0, old);
     }
 }
+
+#[test]
+fn bypass_only_the_inverse_full_width_return_edge() {
+    let [a, b] = [PReg::Rax, PReg::Rdi].map(Reg::Phys);
+    let mut m = machine(vec![
+        bb(0, 0, vec![mov(PReg::Rax, -17), cmp(), je(2)]),
+        bb(1, 0, vec![MInst::Mov { dst: b, src: a }]),
+        bb(2, 0, vec![MInst::Mov { dst: a, src: b }, ret()]),
+    ]);
+    m.total_frame_bytes = 32;
+    m.rbp_as_gpr = false;
+    let mut optimized = m.clone();
+    super::post_alloc_cfg_cleanup(&mut optimized);
+    for input in [0, 1, u64::MAX] {
+        let expected = if input == 0 { 0 } else { (-17i64) as u64 };
+        for f in [&m, &optimized] {
+            assert_eq!(crate::eval::eval_machine(f, &[input]).unwrap().0, expected);
+        }
+    }
+    assert_eq!(
+        optimized
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, MInst::Ret { .. }))
+            .count(),
+        2
+    );
+    for case in 0..5 {
+        let mut g = m.clone();
+        match case {
+            0 => g.blocks[1].insts[0] = MInst::Mov32 { dst: b, src: a },
+            1 => g.blocks[2].insts[0] = MInst::Mov32 { dst: a, src: b },
+            2 => {
+                g.blocks[2].insts[1] = MInst::Ret {
+                    ret_regs: vec![PReg::Rax, PReg::Rdi],
+                    ret_xmms: vec![],
+                }
+            }
+            3 => g.rbp_as_gpr = true,
+            _ => g.max_local_slot_align = 32,
+        }
+        super::post_alloc_cfg_cleanup(&mut g);
+        assert_eq!(
+            g.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| matches!(i, MInst::Ret { .. }))
+                .count(),
+            1,
+            "{case}"
+        );
+    }
+}
