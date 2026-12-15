@@ -111,6 +111,10 @@ fn rows(f: &Function, bb: BlockId, row: ValueId) -> Option<&[u8]> {
         base = ValueId(from.a);
         checked_slice(f, BlockId(owner as u32), start, end)?
     };
+    table_bytes(f, base, max, r.aux)
+}
+
+fn table_bytes(f: &Function, base: ValueId, max: u64, stride: u32) -> Option<&[u8]> {
     let (sym, offset) = crate::module_opt::symbol_addr_of(f, base)?;
     let mut objects = f.data_objects.iter().filter(|o| o.symbol == sym);
     let data = objects.next()?;
@@ -118,7 +122,7 @@ fn rows(f: &Function, bb: BlockId, row: ValueId) -> Option<&[u8]> {
         return None;
     }
     let start = usize::try_from(offset).ok()?;
-    let bytes = usize::try_from(max.checked_mul(u64::from(r.aux))?).ok()?;
+    let bytes = usize::try_from(max.checked_mul(u64::from(stride))?).ok()?;
     // Bound compiler work, even on deeply inlined generated data.
     if bytes > 256 * 1024 {
         return None;
@@ -149,6 +153,23 @@ fn ordered(f: &Function, bb: BlockId, low: ValueId, high: ValueId, key: ValueId)
     if f.ty(low) != ty || f.ty(high) != ty {
         return None;
     }
+    let width = field_width(f, key)?;
+    let (row, lo) = read_at(f, low)?;
+    let (other, hi) = read_at(f, high)?;
+    if row != other {
+        return None;
+    }
+    let bytes = rows(f, bb, row)?;
+    for record in bytes.chunks_exact(f.inst(row).aux as usize) {
+        if field(record, lo, width)? > field(record, hi, width)? {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn field_width(f: &Function, key: ValueId) -> Option<usize> {
+    let ty = f.ty(key);
     let bits = match f.types.shape(ty) {
         TypeShape::Char => 32,
         TypeShape::Int {
@@ -160,25 +181,16 @@ fn ordered(f: &Function, bb: BlockId, low: ValueId, high: ValueId, key: ValueId)
     if !matches!(bits, 8 | 16 | 32 | 64) || f.types.size_align(ty)?.size != u64::from(bits / 8) {
         return None;
     }
-    let (row, lo) = read_at(f, low)?;
-    let (other, hi) = read_at(f, high)?;
-    if row != other {
-        return None;
-    }
-    let bytes = rows(f, bb, row)?;
-    let width = usize::from(bits / 8);
-    for record in bytes.chunks_exact(f.inst(row).aux as usize) {
-        let read = |offset: usize| {
-            let mut buf = [0; 8];
-            buf[..width].copy_from_slice(record.get(offset..offset.checked_add(width)?)?);
-            Some(u64::from_le_bytes(buf))
-        };
-        if read(lo)? > read(hi)? {
-            return None;
-        }
-    }
-    Some(())
+    Some(usize::from(bits / 8))
 }
+
+fn field(record: &[u8], offset: usize, width: usize) -> Option<u64> {
+    let mut buf = [0; 8];
+    buf[..width].copy_from_slice(record.get(offset..offset.checked_add(width)?)?);
+    Some(u64::from_le_bytes(buf))
+}
+
+pub(super) mod low_keys;
 
 // Handle both the diamond and the branchless form of the same test.
 pub(super) fn fold(f: &mut Function) {

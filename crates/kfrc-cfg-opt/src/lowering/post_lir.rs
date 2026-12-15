@@ -1090,6 +1090,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && func.has_loops && distribute_loop_selects(func) {
         lir_cleanup(func);
     }
+    if optimize && !env.is_disabled("range_table") && !env.is_disabled("low_keys") {
+        super::range_table::low_keys::run(func);
+    }
     if optimize && super::checked_tuple::reuse_checked_word(func) {
         func.bump_def_epoch();
         func.recompute_uses();
