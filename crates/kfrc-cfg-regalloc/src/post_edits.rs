@@ -514,6 +514,15 @@ pub(crate) fn forward_reloads_with_preds(
     if !reloads && rematted.is_empty() {
         return;
     }
+    // A definition that the emitter omits cannot seed a register
+    // mirror. A later Remat edit still seeds one at the actual reload.
+    // This also holds when hoisting causes a second dataflow walk.
+    if !rematted.is_empty() {
+        for &(v, _) in &out.dead_remat_defs {
+            rematted[v as usize] = false;
+        }
+        remat_vregs.retain(|&v| rematted[v as usize]);
+    }
     let mut remat_defs: Vec<u32> = Vec::new();
     if !remat_vregs.is_empty() {
         if let Some(dp) = def_pos {
@@ -547,19 +556,11 @@ pub(crate) fn forward_reloads_with_preds(
     let mut ranges = block_edits(f, &out.edits);
     let mut outs: Vec<Option<Holds>> = Vec::new();
     let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
-    let mut hoisted_any = false;
     if hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, &ins)
     {
-        hoisted_any = true;
         ranges = block_edits(f, &out.edits);
         ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
     }
-    let track_dead_remat = !out.dead_remat_defs.is_empty() && !rematted.is_empty();
-    let mut forwarded_remat: Vec<bool> = if track_dead_remat {
-        if hoisted_any { rematted.clone() } else { vec![false; f.vreg_class.len()] }
-    } else {
-        Vec::new()
-    };
     let edits = std::mem::take(&mut out.edits);
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
     let mut holds = Holds::new();
@@ -586,15 +587,7 @@ pub(crate) fn forward_reloads_with_preds(
                     }
                 }
                 while ei < ee && edits[ei].gap <= i {
-                    let orig = edits[ei];
-                    let res = forward_edit(&mut holds, orig);
-                    if track_dead_remat
-                        && let Loc::Remat(v) = orig.from
-                        && res != Some(orig)
-                    {
-                        forwarded_remat[v as usize] = true;
-                    }
-                    kept.extend(res);
+                    kept.extend(forward_edit(&mut holds, edits[ei]));
                     ei += 1;
                 }
                 while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -608,22 +601,10 @@ pub(crate) fn forward_reloads_with_preds(
                 i += 1;
             }
             while ei < ee {
-                let orig = edits[ei];
-                let res = forward_edit(&mut holds, orig);
-                if track_dead_remat
-                    && let Loc::Remat(v) = orig.from
-                    && res != Some(orig)
-                {
-                    forwarded_remat[v as usize] = true;
-                }
-                kept.extend(res);
+                kept.extend(forward_edit(&mut holds, edits[ei]));
                 ei += 1;
             }
         }
-
-    }
-    if track_dead_remat {
-        out.dead_remat_defs.retain(|&(v, _)| !forwarded_remat[v as usize]);
     }
     out.edits = kept;
 }

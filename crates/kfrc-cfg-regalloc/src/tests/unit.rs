@@ -1745,6 +1745,26 @@ fn constants_still_in_their_register_are_not_loaded_again() {
 }
 
 #[test]
+fn omitted_constant_is_available_only_after_its_first_rematerialization() {
+    // Neither the analysis of a successor nor local forwarding may
+    // assume that the deleted definition in B0 still populates p3.
+    let (mut f, allocs) = edit_func(&[(&[(Some(3), &[]), N], &[1]), (&[N, N, N], &[])]);
+    f.remat = vec![true];
+    let load = |gap| Edit { gap, from: Loc::Remat(0), to: Loc::Reg(PReg(3)), class: RegClass::Int };
+    for gap in [1, 2] {
+        let mut o = RaOutput {
+            allocs: allocs.clone(),
+            edits: vec![load(gap), load(3)],
+            dead_remat_defs: vec![(0, 0)],
+            ..Default::default()
+        };
+        forward_reloads(&f, &env(5), &mut o);
+        assert_eq!(o.dead_remat_defs, vec![(0, 0)]);
+        assert_eq!(o.edits, vec![load(gap)]);
+    }
+}
+
+#[test]
 fn calls_keep_scalars_in_partially_saved_registers() {
     // [store p64 -> s0]; call; [reload s0 -> p64]
     let (f, allocs) = edit_func(&[(&[N, (None, &[0]), N], &[])]);
