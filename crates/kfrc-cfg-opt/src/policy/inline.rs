@@ -220,71 +220,6 @@ fn local_cursor(ctx: &InlineSiteContext<'_>) -> bool {
     !local.is_indirect_ret && local.size <= 16
 }
 
-/// A short wrapper can finish constructing a by-value argument in
-/// the frame of the loop that consumes it. Require a single private use,
-/// an already forwarded return place, and the actual entry copy. This
-/// only admits the site: normal slot promotion must prove any elision.
-fn consuming_wrapper(ctx: &InlineSiteContext<'_>) -> bool {
-    use kfrc_body::TypeShape;
-    let s = ctx.summary;
-    if !s.has_loops
-        || s.is_self_recursive
-        || ctx.in_loop
-        || ctx.in_rare_arm
-        || ctx.in_cold
-        || ctx.repeat_count != 0
-        || ctx.inline_depth != 0
-        || ctx.caller_has_wide_switch
-        || ctx.projected_insts > 48
-        || s.live_insts > 320
-        || s.block_count > 64
-        || s.slot_count > 48
-        || s.slot_bytes > 2048
-        || !(16..=64).contains(&s.sret_bytes)
-        || ctx.arg_slot_mask != 2
-    {
-        return false;
-    }
-    let f = ctx.caller;
-    let g = ctx.callee_fn;
-    let (&[ret, arg], &[_, input]) = (ctx.args, g.param_values.as_slice()) else {
-        return false;
-    };
-    if f.param_values.first() != Some(&ret)
-        || f.ty(ret) != f.return_ty
-        || !matches!(f.types.shape(f.return_ty), TypeShape::PlaceAddress { .. })
-        || g.param_tys.first() != Some(&g.return_ty)
-        || !matches!(g.types.shape(g.return_ty), TypeShape::PlaceAddress { .. })
-        || !matches!(g.types.shape(g.ty(input)), TypeShape::PlaceAddress { .. })
-    {
-        return false;
-    }
-    let addr = f.inst(arg);
-    if addr.op != Opcode::SlotAddr {
-        return false;
-    }
-    let slot = &f.slots[addr.aux as usize];
-    if slot.is_indirect_ret || !(16..=64).contains(&slot.size) {
-        return false;
-    }
-    let Some(entry) = g.blocks.first() else {
-        return false;
-    };
-    entry.insts.iter().any(|&v| {
-        let r = g.inst(v);
-        if r.op != Opcode::CopyBytes || r.is_dead() || r.aux != 1 {
-            return false;
-        }
-        let &[dst, src, count] = g.extra_slice(r.a, r.b) else {
-            return false;
-        };
-        src == input.0
-            && g.inst(ValueId(dst)).op == Opcode::SlotAddr
-            && kfrc_cfg_ir::pointer::scalar_const_u64(g, ValueId(count))
-                == Some(u64::from(slot.size))
-    })
-}
-
 /// Shape accepted by the nested inliner, before checking the actual call's ABI
 /// and other hard guardrails.
 pub(crate) fn tiny_nested_leaf(s: &FunctionSummary, always_inline: bool) -> bool {
@@ -822,8 +757,6 @@ impl InlinePolicy {
             && matches!(ctx.callee_fn.types.shape(ctx.callee_fn.return_ty),
                 kfrc_body::TypeShape::PlaceAddress { pointee }
                     if ctx.callee_fn.types.semantic().result_err(*pointee).is_some());
-        let forwards_state = is_sole && !is_drop_glue && !caller_is_drop_glue
-            && !inline_cfg.is_disabled("inline_consuming_wrapper") && consuming_wrapper(ctx);
         let loop_allowed = match summary.loop_profile {
             LoopProfile::None => true,
             LoopProfile::SingleSmallLoop {
@@ -875,7 +808,7 @@ impl InlinePolicy {
                     && in_loop && !in_rare_arm && merged_insts <= 400;
                 let sole_multi_proj_cap = if sole_rebalance { 1400 } else { 700 };
                 !in_cold
-                    && (forwards_state || compact_hot || is_fast_exit_hint
+                    && (compact_hot || is_fast_exit_hint
                         || (has_devirt && summary.live_insts <= 260)
                         || (is_sole
                             && ((in_loop
@@ -978,7 +911,7 @@ impl InlinePolicy {
                     && r.alias == kfrc_cfg_ir::alias::AliasDomain::READONLY_CONST
                     && matches!(ctx.callee_fn.callees[r.aux as usize].symbol.as_str(), "memcmp" | "bcmp")
             });
-        let is_free_site = is_free_site || short_compare || forwards_state;
+        let is_free_site = is_free_site || short_compare;
         let is_const_return_enum = !inline_cfg.is_disabled("const_return_inline_credit")
             && !in_cold
             && !summary.has_loops
