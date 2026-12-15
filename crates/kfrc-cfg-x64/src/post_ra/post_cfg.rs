@@ -176,6 +176,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::RotateImm { .. }
             | MInst::RotateCl { .. }
             | MInst::AddCarry { .. }
+            | MInst::AddCarryImm { .. }
             | MInst::AluOverflow { .. }
             | MInst::AdcRR { .. }
             | MInst::AdcRI { .. }

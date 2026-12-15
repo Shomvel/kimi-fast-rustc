@@ -198,7 +198,9 @@ pub(super) fn push_inst_operands(
                 (0, NO_CLOBBER)
             }
         }
-        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
+        MInst::AluRI { dst, lhs, .. }
+        | MInst::AddCarryImm { dst, lhs, .. }
+        | MInst::AdcRI { dst, lhs, .. } => {
             def!(*dst);
             use_r!(*lhs);
             (INST_REUSE_HINT, NO_CLOBBER)
@@ -857,7 +859,9 @@ pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize
             take!(lhs);
             take!(rhs);
         }
-        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
+        MInst::AluRI { dst, lhs, .. }
+        | MInst::AddCarryImm { dst, lhs, .. }
+        | MInst::AdcRI { dst, lhs, .. } => {
             take!(dst);
             take!(lhs);
         }
@@ -1337,6 +1341,7 @@ pub(crate) fn rewrite_inst_uses(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
             f(cnt);
         }
         MInst::AluRI { lhs, .. }
+        | MInst::AddCarryImm { lhs, .. }
         | MInst::AdcRI { lhs, .. }
         | MInst::CmpRI { lhs, .. }
         | MInst::TestRI { lhs, .. } => f(lhs),
@@ -1465,6 +1470,7 @@ pub(crate) fn rewrite_inst_defs(inst: &mut MInst, mut f: impl FnMut(&mut Reg)) {
         | MInst::ShrdImm { dst, .. }
         | MInst::ShrdCl { dst, .. }
         | MInst::AdcRR { dst, .. }
+        | MInst::AddCarryImm { dst, .. }
         | MInst::AdcRI { dst, .. }
         | MInst::AluRI { dst, .. }
         | MInst::CMov { dst, .. }

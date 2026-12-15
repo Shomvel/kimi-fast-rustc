@@ -670,6 +670,81 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
                 }
             }
         }
+        // An immediate ADD must set CF even when only the branch needs
+        // the result. Half-open signed imm32 boundaries must fall back to RR.
+        for k in [
+            1u64,
+            127,
+            128,
+            i32::MAX as u64,
+            1 << 31,
+            u32::MAX as u64,
+            u64::MAX,
+            (-128i64) as u64,
+            i32::MIN as u64,
+            (i32::MIN as u64) - 1,
+        ] {
+            for flipped in [false, true] {
+                let mut branch = f.clone();
+                let c = branch.add_const(ConstData::Scalar(k.into()));
+                let val = branch.alloc_inst(
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                    u64_ty,
+                    ValueFact::Const(k),
+                );
+                branch.blocks[0].insts.insert(0, val);
+                let (x, y) = if flipped { (val, pa) } else { (pa, val) };
+                *branch.inst_mut(ovf_pair) = InstRec::new(
+                    Opcode::CheckedBinOp,
+                    AliasDomain::NONE,
+                    encode_binop(BinaryOp::AddWithOverflow),
+                    x.0,
+                    y.0,
+                );
+                let on_carry = branch.new_block();
+                let on_clear = branch.new_block();
+                let edge = |block| JumpTarget {
+                    block,
+                    args: RangeU32::EMPTY,
+                };
+                branch.set_term(
+                    bb0,
+                    Terminator::Branch {
+                        cond: ovf,
+                        then_target: edge(on_carry),
+                        else_target: edge(on_clear),
+                    },
+                );
+                branch.set_term(on_carry, Terminator::Return(Some(pb)));
+                branch.set_term(
+                    on_clear,
+                    Terminator::Return(Some(if flipped { pa } else { prod })),
+                );
+                let lir = lower_sir_to_lir(SirFunction::new(branch)).unwrap();
+                let lowered = lower_to_x86_64(&lir);
+                let entry = &lowered.mfunc.blocks[0].insts;
+                assert_eq!(
+                    entry.iter().any(|i| matches!(i, MInst::AddCarryImm { .. })),
+                    i32::try_from(k as i64).is_ok(),
+                    "{entry:?}"
+                );
+                for a in [0, 1, !k, (!k).wrapping_add(1), u64::MAX] {
+                    let (sum, carry) = a.overflowing_add(k);
+                    let want = if carry {
+                        42
+                    } else if flipped {
+                        a
+                    } else {
+                        sum
+                    };
+                    assert_eq!(
+                        eval_machine(&lowered.mfunc, &[a, 42]).unwrap().0,
+                        want,
+                        "a={a} k={k} flipped={flipped}"
+                    );
+                }
+            }
+        }
         let mix = f.append_inst(
             bb0,
             InstRec::new(

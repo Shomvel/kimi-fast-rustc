@@ -297,6 +297,8 @@ pub enum MInst {
     /// 64-bit add capturing unsigned carry (`addq`, never `leaq`):
     /// `dst_lo = lhs + rhs`; if `carry` is `Some(c)`, `c = CF (0/1)`; always sets `CF`.
     AddCarry { dst_lo: Reg, carry: Option<Reg>, lhs: Reg, rhs: Reg },
+    /// Add a sign-extended immediate and set CF, even for +/-1 or an untied dst.
+    AddCarryImm { dst: Reg, lhs: Reg, imm: i32 },
     /// 64-bit add-with-carry register (`adcq rhs, dst`), consuming `CF` from preceding `AddCarry`.
     AdcRR { dst: Reg, lhs: Reg, rhs: Reg },
     /// 64-bit add-with-carry immediate (`adcq $imm, dst`), consuming `CF` from preceding `AddCarry`.
@@ -687,6 +689,7 @@ impl MInst {
                 f(*cnt);
             }
             Self::AluRI { lhs, .. }
+            | Self::AddCarryImm { lhs, .. }
             | Self::AdcRI { lhs, .. }
             | Self::CmpRI { lhs, .. }
             | Self::TestRI { lhs, .. } => f(*lhs),
@@ -815,6 +818,7 @@ impl MInst {
             | Self::ShrdImm { dst, .. }
             | Self::ShrdCl { dst, .. }
             | Self::AdcRR { dst, .. }
+            | Self::AddCarryImm { dst, .. }
             | Self::AdcRI { dst, .. }
             | Self::AluRI { dst, .. }
             | Self::CMov { dst, .. }

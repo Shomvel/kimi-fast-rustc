@@ -550,6 +550,7 @@ pub(super) fn run_mem_cache_pass(
                     | MInst::RotateImm { dst, .. }
                     | MInst::ShrdImm { dst, .. }
                     | MInst::AdcRR { dst, .. }
+                    | MInst::AddCarryImm { dst, .. }
                     | MInst::AdcRI { dst, .. }
                     | MInst::MovFromXmm { dst, .. }
                     | MInst::MovHiFromXmm { dst, .. }

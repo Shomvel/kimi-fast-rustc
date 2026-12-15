@@ -510,7 +510,7 @@ pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
                 if dst == value { value = src; }
             }
             MInst::SetCc { dst, cc: CondCode::B } if dst == value => {
-                return matches!(iter.next(), Some(MInst::AddCarry { .. } | MInst::MulWide { signed: false, .. }));
+                return matches!(iter.next(), Some(MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }));
             }
             _ => break,
         }

@@ -462,6 +462,12 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         regs[phys(*c) as usize] = u64::from(cf);
                     }
                 }
+                MInst::AddCarryImm { dst, lhs, imm } => {
+                    let (sum, cf) = regs[phys(*lhs) as usize].overflowing_add(*imm as i64 as u64);
+                    last_cf = cf;
+                    last_cmp = (0, u64::from(cf));
+                    regs[phys(*dst) as usize] = sum;
+                }
                 MInst::AdcRR { dst, lhs, rhs } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];

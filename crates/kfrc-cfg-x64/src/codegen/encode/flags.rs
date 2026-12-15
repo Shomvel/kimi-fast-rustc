@@ -99,6 +99,7 @@ pub(super) fn analyze_flow(
             | MInst::AluMI { .. }
             | MInst::AluMR { .. }
             | MInst::AddCarry { .. }
+            | MInst::AddCarryImm { .. }
             | MInst::AluOverflow { .. }
             | MInst::UnaryNeg { .. }
             | MInst::CallDirect { .. }

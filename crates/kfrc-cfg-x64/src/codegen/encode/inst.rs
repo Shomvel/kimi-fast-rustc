@@ -1333,6 +1333,15 @@ pub(super) fn emit_minst(
                         bytes.extend_from_slice(&[0x0F, 0xB6, modrm(3, c as u8, c as u8)]);
                     }
                 }
+                MInst::AddCarryImm { dst, lhs, imm } => {
+                    let d = phys(*dst);
+                    let l = phys(*lhs);
+                    if d != l {
+                        emit_mov_rr(bytes, d, l);
+                    }
+                    // INC/DEC preserve CF; LEA preserves all flags.
+                    emit_alu_ri_w(bytes, true, 0, d, *imm);
+                }
                 MInst::AdcRR { dst, lhs, rhs } => {
                     let d = phys(*dst);
                     let l = phys(*lhs);
