@@ -42,8 +42,8 @@ pub enum LoweredConstant {
     },
 }
 
-/// Per-body collection state. Temporary allocation names include the body's
-/// linker symbol; the crate pool interns them before interprocedural work.
+/// Per-body collection state. Each body carries its own reachable allocation
+/// graph; the crate pool interns nodes by their crate-qualified CTFE identity.
 /// References to statics and functions keep their real linker symbols.
 pub struct ConstantCx<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -234,10 +234,12 @@ impl<'tcx> ConstantCx<'tcx> {
             .tcx
             .stable_crate_id(rustc_hir::def_id::LOCAL_CRATE)
             .as_u64();
-        let symbol = format!(
-            ".Lkfrc_{crate_id:x}_{}_alloc{}",
-            self.namespace, alloc_id.0
-        );
+        // AllocId indexes the single-assignment global allocation map of
+        // this TyCtxt, including nested relocations and vtables. Two bodies
+        // using the same ID must name the same allocation. Qualify by crate
+        // because deferred LTO can join graphs from different rustc sessions.
+        // Distinct IDs stay distinct regardless of their byte contents.
+        let symbol = format!(".Lkfrc_const_{crate_id:016x}_{:x}", alloc_id.0);
         if self.emitted_allocs.insert(alloc_id) {
             let GlobalAlloc::Memory(allocation) = self.tcx.global_alloc(alloc_id) else {
                 return Err(format!("expected memory for constant {alloc_id:?}"));
