@@ -245,6 +245,39 @@ fn trace(
     }
 }
 
+/// Before a search helper is inlined, a table lookup can look like a
+/// cheap, loop-free wrapper. Duplicating it into a caller's loop hides
+/// the scalar key and the result address from the later specialization.
+pub(crate) fn wraps_search(f: &Function, callees: &dyn crate::forward::CalleeProvider) -> bool {
+    let [_, key] = *f.param_values.as_slice() else {
+        return false;
+    };
+    if !matches!(width(f, f.ty(key)), Some(16 | 32 | 64))
+        || f.num_insts() > 512
+        || !f.data_objects.iter().any(DataObject::shareable_table)
+    {
+        return false;
+    }
+    f.blocks.iter().filter(|b| !b.is_cold).any(|b| {
+        b.insts.iter().any(|&v| {
+            let r = f.inst(v);
+            if r.is_dead() || r.op != Opcode::Call || f.ty(v) != f.return_ty {
+                return false;
+            }
+            let args = f.extra_slice(r.a, r.b);
+            args.contains(&key.0)
+                && args.iter().any(|&a| {
+                    let slice = f.inst(ValueId(a));
+                    slice.op == Opcode::MakeSlice
+                        && f.inst(ValueId(slice.a)).op == Opcode::IndexAddr
+                })
+                && callees
+                    .get_summary(&f.callees[r.aux as usize].symbol)
+                    .is_some_and(|s| s.has_loops)
+        })
+    })
+}
+
 fn plan(f: &Function) -> Option<Vec<(Field, Vec<u8>)>> {
     let [_, key] = *f.param_values.as_slice() else {
         return None;
