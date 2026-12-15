@@ -998,6 +998,13 @@ pub fn optimize_function_with_cha(
     // `SliceCmp` + `SwitchLut`) in one single-pass RPO double-buffered sweep (zero `rewrite_val_everywhere`),
     // followed by `bump` loop rewrite when loops remain.
     if cfg.run_loops {
+        if reduced.has_loops
+            && !env.is_disabled("prefix_lut")
+            && reducers::prefix_lut::run(&mut reduced)
+        {
+            stats.scalar_ext.prefix_tables += 1;
+            env.post_pass(&reduced, "prefix_lut");
+        }
         let late_flags = reduced.compute_flags();
         let (post_late, late_stats) = phase::run_phase3_late_lower(
             reduced,

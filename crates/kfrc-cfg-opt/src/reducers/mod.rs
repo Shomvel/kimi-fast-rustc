@@ -22,6 +22,7 @@ use kfrc_cfg_ir::ir::{
 
 
 pub mod pea;
+pub(crate) mod prefix_lut;
 pub mod slice_cmp;
 pub mod smallcopy;
 pub mod switch_lut;
@@ -39,6 +40,7 @@ pub struct ScalarExtStats {
     pub smallcopies_inlined: u32,
     pub slice_cmps_inlined: u32,
     pub switches_lut_lowered: u32,
+    pub prefix_tables: u32,
     pub heap_copies_forwarded: u32,
     pub tag_regions_split: u32,
 }
