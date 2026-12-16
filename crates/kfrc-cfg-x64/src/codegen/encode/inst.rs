@@ -10,6 +10,9 @@ use super::super::encode_simd::*;
 use super::EncodeCtx;
 use super::frame::{EpilogueShareMode, SHARED_EPILOGUE_LABEL};
 
+/// Return the start of the final instruction if it can fuse with a
+/// following branch. A single machine op can expand to a move and ALU,
+/// or to a flag-preserving LEA/MOVZX with no fusion candidate.
 pub(super) fn emit_minst(
     ctx: &mut EncodeCtx<'_>,
     bi: usize,
@@ -17,7 +20,8 @@ pub(super) fn emit_minst(
     insts: &[MInst],
     i: usize,
     flags_live: &[bool],
-) {
+) -> Option<usize> {
+    let mut fusion = None;
     let inst = &insts[i];
     let preserve_flags = flags_live[i];
     let mfunc = ctx.mfunc;
@@ -175,6 +179,7 @@ pub(super) fn emit_minst(
                             emit_rex(bytes, rex_w, 0, 0, d as u8);
                             bytes.push(0xF7);
                             bytes.push(modrm(3, 3, d as u8)); // neg d
+                            fusion = Some(bytes.len());
                             emit_alu_rr_w(bytes, rex_w, 0x01, d, l); // add d, l
                         } else {
                             // For commutative ops when `d == r && d != l`, execute `op d, l` directly
@@ -187,6 +192,9 @@ pub(super) fn emit_minst(
                                 }
                                 r
                             };
+                            if matches!(op, AluOp::Add | AluOp::Sub | AluOp::And) {
+                                fusion = Some(bytes.len());
+                            }
                             match op {
                                 AluOp::Add => emit_alu_rr_w(bytes, rex_w, 0x01, d, rhs_reg),
                                 AluOp::Sub => emit_alu_rr_w(bytes, rex_w, 0x29, d, rhs_reg),
@@ -282,6 +290,9 @@ pub(super) fn emit_minst(
                     } else {
                         if d != l {
                             emit_mov_rr_w(bytes, rex_w, d, l);
+                        }
+                        if matches!(op, AluOp::Add | AluOp::Sub | AluOp::And) {
+                            fusion = Some(bytes.len());
                         }
                         match op {
                             AluOp::Add if *imm == 1 => {
@@ -473,11 +484,13 @@ pub(super) fn emit_minst(
                     bytes.extend_from_slice(&[0x0f, 0xa3, modrm(3, index, bits)]);
                 }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
+                    fusion = Some(bytes.len());
                     let l = phys(*lhs);
                     let r = phys(*rhs);
                     emit_alu_rr_w(bytes, !*is_32, 0x39, l, r);
                 }
                 MInst::CmpRI { lhs, imm, is_32 } => {
+                    fusion = Some(bytes.len());
                     let l = phys(*lhs);
                     let rex_w = !*is_32;
                     if *imm == 0 {
@@ -502,6 +515,7 @@ pub(super) fn emit_minst(
                     }
                 }
                 MInst::TestRI { lhs, imm, is_32 } => {
+                    fusion = Some(bytes.len());
                     let l = phys(*lhs);
                     if *imm >= 0 && *imm <= 255 {
                         // Compact 8-bit `testb $imm8, r8` (2B for `al`, 3-4B for other regs)!
@@ -534,11 +548,13 @@ pub(super) fn emit_minst(
                     mem_is_lhs,
                     bytes: w,
                 } => {
+                    fusion = Some(bytes.len());
                     let r = phys(*reg);
                     let opcode = if *mem_is_lhs { 0x39 } else { 0x3B };
                     emit_int_mem_reg(bytes, *w, opcode, r as u8, *mem);
                 }
                 MInst::TestRM { reg, mem, bytes: w } => {
+                    fusion = Some(bytes.len());
                     emit_int_mem_reg(bytes,*w,0x85,phys(*reg) as u8,*mem);
                 }
                 MInst::TestMI { mem, imm, bytes: w } => {
@@ -896,7 +912,7 @@ pub(super) fn emit_minst(
                 MInst::Ret { .. } => {
                     if frame.exit_frames.is_some() || Some(bi) == fast_no_epilogue_bi {
                         bytes.push(0xC3); // bare shrink-wrapped fast-path `ret`!
-                        return;
+                        return None;
                     }
                     let participates = match epilogue_share {
                         EpilogueShareMode::None => false,
@@ -927,7 +943,7 @@ pub(super) fn emit_minst(
                                 bytes.push(0);
                             }
                             ctx.branch_idx += 1;
-                            return;
+                            return None;
                         }
                         label_offsets.insert(SHARED_EPILOGUE_LABEL, bytes.len());
                     }
@@ -1340,6 +1356,7 @@ pub(super) fn emit_minst(
                         emit_mov_rr(bytes, d, l);
                     }
                     // INC/DEC preserve CF; LEA preserves all flags.
+                    fusion = Some(bytes.len());
                     emit_alu_ri_w(bytes, true, 0, d, *imm);
                 }
                 MInst::AdcRR { dst, lhs, rhs } => {
@@ -1787,4 +1804,5 @@ pub(super) fn emit_minst(
                 }
                 MInst::ParallelCopy(_) | MInst::SlotAddr { .. } => {}
             }
+    fusion
 }

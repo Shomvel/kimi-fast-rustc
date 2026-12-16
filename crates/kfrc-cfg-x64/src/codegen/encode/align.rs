@@ -88,6 +88,12 @@ pub(super) fn loop_headers(succs: &[Vec<usize>]) -> Vec<bool> {
     headers
 }
 
+/// Intel's JCC mitigation also affects a branch ending exactly at
+/// the boundary. The supplied end offset is exclusive.
+fn touches_boundary(start: usize, end: usize) -> bool {
+    start / 32 != end / 32
+}
+
 pub(super) fn plan(
     ctx: &EncodeCtx<'_>,
     headers: Option<&[bool]>,
@@ -160,7 +166,7 @@ pub(super) fn plan(
             }
         }
     }
-    let fuse_align = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
+    let fuse_align = max_align >= 32 && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
     let mut pads = vec![0; blocks.len()];
     let mut added = 0;
     let move_padding = !respect_rel8_slack
@@ -188,7 +194,7 @@ pub(super) fn plan(
         let target = if size <= 32 { 32 } else { 16 };
         let header_lbl = blocks[i].label;
         // Collect macro-fused `cmp/test + jcc` backedge spans belonging to this loop.
-        let backedge_span = if fuse_align && target == 16 {
+        let backedge_span = if fuse_align {
             ctx.jcc_spans
                 .iter()
                 .copied()
@@ -202,17 +208,15 @@ pub(super) fn plan(
         for alignment in [max_align.min(target), 16] {
             let mut pad = (off + added).wrapping_neg() & (alignment - 1);
             if pad <= usize::from(limit) {
-                // Wave 7C (`x64_fuse_align`): If 16-byte loop alignment places the hot backedge
-                // macro-fused `cmp/test + jcc` pair straddling a 32-byte fetch boundary, shift
-                // by +16 bytes (preserving 16-byte header alignment) so the pair stays inside
-                // one 32-byte decode/op-cache window.
-                if alignment == 16
-                    && let Some((ps, pe, _)) = backedge_span
-                {
-                    let shift = added + pad;
-                    let straddles_32 = ((ps + shift) >> 5) != ((pe - 1 + shift) >> 5);
-                    if straddles_32 && pad + 16 <= usize::from(limit) {
-                        pad += 16;
+                // The opposite 16-byte phase can require *less* padding
+                // than a 32-byte header. Only choose it with a known base.
+                if let Some((ps, pe, _)) = backedge_span {
+                    let other = pad ^ 16;
+                    if other <= usize::from(limit)
+                        && touches_boundary(ps + added + pad, pe + added + pad)
+                        && !touches_boundary(ps + added + other, pe + added + other)
+                    {
+                        pad = other;
                     }
                 }
                 pads[place] = pad as u8;
@@ -232,7 +236,7 @@ pub(super) fn plan(
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_join_boundary")
     {
         for &(start, end, label) in &ctx.jcc_spans {
-            if start / 32 == (end - 1) / 32 {
+            if !touches_boundary(start, end) {
                 continue;
             }
             let Some(&i) = indices.get(&label) else { continue };
@@ -245,7 +249,7 @@ pub(super) fn plan(
                 && blocks[i].loop_depth != 0
                 && !blocks[i - 1].falls_through()
                 && offsets[i - 1] != at
-                && (start + pad) / 32 == (end - 1 + pad) / 32
+                && !touches_boundary(start + pad, end + pad)
             {
                 pads[i] = pad as u8;
                 return Some(pads);

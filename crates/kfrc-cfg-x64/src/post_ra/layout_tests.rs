@@ -222,6 +222,35 @@ fn loop_padding_relaxes_tight_short_branch_to_align_hot_loop() {
 }
 
 #[test]
+fn backedge_padding_respects_the_exclusive_end_and_known_entry_phase() {
+    let reg = Reg::Phys(PReg::Rdi);
+    let encode = |count, tail: Vec<MInst>, alignment| {
+        let mut body = vec![mov(PReg::Rax, 0x12345678); count];
+        body.extend(tail);
+        body.push(je(1));
+        let m = machine(vec![bb(0, 0, vec![j(1)]), bb(1, 1, body), bb(2, 0, vec![ret()])]);
+        let code = crate::encode::encode_with_alignment(&m, alignment, alignment).bytes;
+        let header = 2 + usize::from(code[1]);
+        assert_eq!(code[header], 0xb8);
+        let end = code.len() - 1;
+        assert_eq!(code[end - 2], 0x74);
+        assert_eq!(end - usize::from(code[end - 1].wrapping_neg()), header);
+        (header, end)
+    };
+    // 30 bytes fit, but a 32-byte loop ends exactly at the next boundary.
+    assert_eq!(encode(5, vec![cmp()], 32), (32, 62));
+    assert_eq!(encode(5, vec![mov(PReg::Rax, 0), cmp()], 32), (16, 48));
+    let add = MInst::AddCarryImm { dst: reg, lhs: reg, imm: 3 };
+    let tail = vec![mov(PReg::Rax, 0), add];
+    // 48 bytes: the minimum 16-byte padding phase would end at 64.
+    assert_eq!(encode(8, tail.clone(), 32), (32, 80));
+    assert_eq!(encode(8, tail, 16), (16, 64));
+    // A fused TEST/Jcc pair, but not the Jcc alone, straddles 64.
+    assert_eq!(encode(9, vec![cmp()], 32), (32, 82));
+    assert_eq!(encode(9, vec![cmp()], 16), (16, 66));
+}
+
+#[test]
 fn preheader_branch_skips_padding_and_preserves_loop_alignment() {
     let blocks = vec![
         bb(0, 0, vec![j(1)]),

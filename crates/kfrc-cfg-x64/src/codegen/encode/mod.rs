@@ -112,45 +112,20 @@ pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> 
                 &block.insts
             };
             let flags_live = &block_flags_live[bi];
-            let track_jcc = frame.alignment.pad_loops() && !block.is_cold && block.loop_depth > 0;
-            let mut prev_start = ctx.bytes.len();
-            let mut prev_fusible = false;
+            let track_jcc = frame.alignment.pad_loops()
+                && !block.is_cold
+                && block.loop_depth > 0
+                && frame.alignment.preferred(0, scalar, vector) >= 32;
+            let mut fusion_start = None;
             for (inst_idx, inst) in block_insts.iter().enumerate() {
                 let start = ctx.bytes.len();
-                emit_minst(&mut ctx, bi, block.is_cold, block_insts, inst_idx, flags_live);
+                let fusion = emit_minst(&mut ctx, bi, block.is_cold, block_insts, inst_idx, flags_live);
                 let end = ctx.bytes.len();
-                if track_jcc {
+                if track_jcc && end > start {
                     if let MInst::Jcc { target, .. } = inst {
-                        let pair_start = if prev_fusible { prev_start } else { start };
-                        if end > pair_start {
-                            ctx.jcc_spans.push((pair_start, end, *target));
-                        }
-                        prev_fusible = false;
-                    } else if end > start {
-                        prev_start = start;
-                        prev_fusible = matches!(
-                            inst,
-                            MInst::CmpRR { .. }
-                                | MInst::CmpRI { .. }
-                                | MInst::CmpRM { .. }
-                                | MInst::CmpMI { .. }
-                                | MInst::TestRI { .. }
-                                | MInst::TestRM { .. }
-                                | MInst::TestMI { .. }
-                                | MInst::AluRR {
-                                    op: crate::mir::AluOp::Add
-                                        | crate::mir::AluOp::Sub
-                                        | crate::mir::AluOp::And,
-                                    ..
-                                }
-                                | MInst::AluRI {
-                                    op: crate::mir::AluOp::Add
-                                        | crate::mir::AluOp::Sub
-                                        | crate::mir::AluOp::And,
-                                    ..
-                                }
-                        );
+                        ctx.jcc_spans.push((fusion_start.unwrap_or(start), end, *target));
                     }
+                    fusion_start = fusion;
                 }
             }
         }
