@@ -65,11 +65,7 @@ fn load(f: &Function, base: Val, offset: u32, ty: TyId) -> Option<u64> {
     // Resolve only when a pointer is read. An unused address (e.g. the
     // location passed to a bounds-check panic) need not denote a table.
     let name = f.symbols.get(id as usize)?;
-    let mut defs = f.data_objects.iter().filter(|o| o.symbol == *name);
-    let obj = defs.next()?;
-    if !obj.shareable_table() || defs.next().is_some() || f.weak_extern_symbols.contains(name) {
-        return None;
-    }
+    let table = f.readonly_table(name)?;
     let size = match width(f, ty) {
         Some(8 | 16 | 32 | 64) => f.types.size_align(ty)?.size as usize,
         None if tags(f, ty).is_some() => 1,
@@ -77,7 +73,7 @@ fn load(f: &Function, base: Val, offset: u32, ty: TyId) -> Option<u64> {
     };
     let mut raw = [0; 8];
     raw.get_mut(..size)?
-        .copy_from_slice(obj.bytes.get(start..start.checked_add(size)?)?);
+        .copy_from_slice(table.get(start..start.checked_add(size)?)?);
     Some(u64::from_le_bytes(raw))
 }
 
@@ -111,6 +107,9 @@ fn trace(
     loop {
         budget = budget.checked_sub(1)?;
         let b = &f.blocks[block.index()];
+        if b.is_feature_guard || b.required_features & !f.blocks[0].required_features != 0 {
+            return None;
+        }
         for &v in &b.insts {
             let r = f.inst(v);
             if r.is_dead() {
@@ -199,7 +198,7 @@ fn trace(
                         Field {
                             offset: r.aux,
                             ty: field,
-                            alias: r.alias,
+                            alias: f.memory_access_alias(r),
                             result_ty: ty,
                         },
                         u8::try_from(bits(r.b)?).ok()?,
@@ -282,7 +281,8 @@ fn plan(f: &Function) -> Option<Vec<(Field, Vec<u8>)>> {
     let [_, key] = *f.param_values.as_slice() else {
         return None;
     };
-    if !f.has_loops
+    if !cfg!(target_endian = "little")
+        || !f.has_loops
         || f.num_insts() > 512
         || f.blocks.len() > 128
         || !matches!(width(f, f.ty(key)), Some(16 | 32 | 64))
@@ -327,6 +327,12 @@ pub(crate) fn run(f: &mut Function) -> bool {
     let slow = f.new_block();
     let fast = f.new_block();
     f.blocks.swap(entry.index(), slow.index());
+    // Both arms execute in the original entry's feature environment.
+    // The slow block retains the original instructions and terminator.
+    for bb in [entry, fast] {
+        f.blocks[bb.index()].required_features = f.blocks[slow.index()].required_features;
+        f.blocks[bb.index()].cold_path_hint = f.blocks[slow.index()].cold_path_hint;
+    }
     let boolean = intern_bool(f);
     let byte = intern_u8(f);
     let ptr = intern_ptr_u8(f);

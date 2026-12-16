@@ -116,9 +116,7 @@ fn rows(f: &Function, bb: BlockId, row: ValueId) -> Option<&[u8]> {
 
 fn table_bytes(f: &Function, base: ValueId, max: u64, stride: u32) -> Option<&[u8]> {
     let (sym, offset) = crate::module_opt::symbol_addr_of(f, base)?;
-    let mut objects = f.data_objects.iter().filter(|o| o.symbol == sym);
-    let data = objects.next()?;
-    if !data.shareable_table() || objects.next().is_some() || max == 0 {
+    if max == 0 {
         return None;
     }
     let start = usize::try_from(offset).ok()?;
@@ -127,7 +125,7 @@ fn table_bytes(f: &Function, base: ValueId, max: u64, stride: u32) -> Option<&[u
     if bytes > 256 * 1024 {
         return None;
     }
-    data.bytes.get(start..start.checked_add(bytes)?)
+    f.readonly_table(&sym)?.get(start..start.checked_add(bytes)?)
 }
 
 fn read_at(f: &Function, v: ValueId) -> Option<(ValueId, usize)> {
@@ -194,13 +192,13 @@ pub(super) mod low_keys;
 
 // Handle both the diamond and the branchless form of the same test.
 pub(super) fn fold(f: &mut Function) {
-    if f.data_objects.is_empty() || !f.has_loops {
+    if !cfg!(target_endian = "little") || f.data_objects.is_empty() || !f.has_loops {
         return;
     }
     let mut preds = None;
     for bi in 0..f.blocks.len() {
         let bb = BlockId(bi as u32);
-        if f.blocks[bi].loop_depth == 0 {
+        if f.blocks[bi].loop_depth == 0 || f.blocks[bi].is_feature_guard {
             continue;
         }
         for i in 0..f.blocks[bi].insts.len() {
@@ -239,6 +237,9 @@ pub(super) fn fold(f: &mut Function) {
             continue;
         }
         let mi = miss.block.index();
+        if f.blocks[mi].is_feature_guard || f.blocks[mi].required_features != f.blocks[bi].required_features {
+            continue;
+        }
         for i in 0..f.blocks[mi].insts.len() {
             let v = f.blocks[mi].insts[i];
             if let Some((hi, k)) = op(f, v, BinaryOp::Ge)
@@ -339,7 +340,7 @@ mod tests {
     #[test]
     fn only_with_certified_indices_and_every_row_ordered() {
         let (mut f, sel, assume) = sample();
-        for mutation in 0..7 {
+        for mutation in 0..9 {
             let mut g = f.clone();
             let data = &mut g.data_objects[0];
             match mutation {
@@ -349,7 +350,9 @@ mod tests {
                 3 => std::sync::Arc::make_mut(&mut data.bytes)[8] = 5,
                 4 => std::sync::Arc::make_mut(&mut data.bytes).truncate(23),
                 5 => g.mark_dead(assume),
-                _ => g.data_objects.push(f.data_objects[0].clone()),
+                6 => g.data_objects.push(f.data_objects[0].clone()),
+                7 => { g.weak_extern_symbols.insert("records".into()); }
+                _ => g.blocks[0].is_feature_guard = true,
             }
             fold(&mut g);
             assert_eq!(g.inst(sel).op, Opcode::Select, "mutation {mutation}");

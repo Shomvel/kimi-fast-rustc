@@ -232,7 +232,7 @@ fn bypass(
 }
 
 fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Option<()> {
-    if !isolated(f, bb, plan) {
+    if f.blocks[bb.index()].is_feature_guard || !isolated(f, bb, plan) {
         return None;
     }
     // Only reachable predecessors have a dominance guarantee for the key.
@@ -258,7 +258,11 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
         || !word(f, n)
         || entries
             .iter()
-            .any(|&(_, args)| f.edge_arg_slice(args) != [n, z])
+            .any(|&(p, args)| {
+                let b = &f.blocks[p.index()];
+                b.is_feature_guard || b.required_features != f.blocks[bb.index()].required_features
+                    || f.edge_arg_slice(args) != [n, z]
+            })
     {
         return None;
     }
@@ -314,7 +318,7 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
 }
 
 pub(in crate::lowering) fn run(f: &mut Function) {
-    if !f.has_loops || f.data_objects.is_empty() {
+    if !cfg!(target_endian = "little") || !f.has_loops || f.data_objects.is_empty() {
         return;
     }
     let mut order = None;

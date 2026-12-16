@@ -138,7 +138,7 @@ fn project(f: &mut Function, bb: BlockId) -> Option<()> {
 }
 
 pub(super) fn fold(f: &mut Function) -> bool {
-    if f.slots.is_empty() {
+    if !cfg!(target_endian = "little") || f.slots.is_empty() {
         return false;
     }
     let mut changed = false;

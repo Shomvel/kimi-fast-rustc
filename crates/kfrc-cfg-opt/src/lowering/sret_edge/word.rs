@@ -59,6 +59,9 @@ fn offset(f: &Function, after: &[ValueId], v: ValueId, bits: u8) -> Option<u32> 
 }
 
 pub(super) fn fold(f: &mut Function) {
+    if !cfg!(target_endian = "little") {
+        return;
+    }
     let mut preds = None;
     for bi in 0..f.blocks.len() {
         let head = BlockId(bi as u32);

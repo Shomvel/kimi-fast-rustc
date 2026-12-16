@@ -160,7 +160,7 @@ fn rewrite(
 }
 
 pub(super) fn fold(f: &mut Function) -> bool {
-    if !f.slots.iter().any(|s| s.size >= 24) {
+    if !cfg!(target_endian = "little") || !f.slots.iter().any(|s| s.size >= 24) {
         return false;
     }
     let mut cfg = None;

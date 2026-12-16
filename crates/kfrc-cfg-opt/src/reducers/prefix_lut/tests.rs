@@ -145,11 +145,39 @@ fn preserves_padding_and_large_keys() {
 }
 
 #[test]
+fn entry_requirements_and_frequency_survive_both_paths() {
+    let mut f = search();
+    let avx2 = kfrc_cfg_ir::TargetFeatureSet::AVX2;
+    f.target_features = f.target_features.with_known_bits(avx2);
+    f.blocks[0].required_features = avx2;
+    f.blocks[0].cold_path_hint = true;
+    let old = f.clone();
+    assert!(run(&mut f));
+    let Terminator::Branch { then_target, else_target, .. } = f.blocks[0].term else {
+        unreachable!()
+    };
+    for bb in [BlockId(0), then_target.block, else_target.block] {
+        let b = &f.blocks[bb.index()];
+        assert_eq!(b.required_features, avx2);
+        assert!(b.cold_path_hint);
+        assert!(!b.is_feature_guard);
+    }
+    verify_function(&f).unwrap();
+    for k in [0, 127, 128, 255] {
+        assert_eq!(execute(&old, k).0, execute(&f, k).0);
+    }
+}
+
+#[test]
 fn rejects_unsafe_or_incomplete_traces_before_rewriting() {
     let base = search();
     for mutate in [
         (|f: &mut Function| f.data_objects[0].writable = true) as fn(&mut Function),
         |f| f.data_objects[0].thread_local = true,
+        |f| f.data_objects.push(f.data_objects[0].clone()),
+        |f| f.blocks[0].is_feature_guard = true,
+        |f| f.blocks[1].is_feature_guard = true,
+        |f| f.blocks[1].required_features = kfrc_cfg_ir::TargetFeatureSet::AVX2,
         |f| {
             f.weak_extern_symbols.insert("permutation".into());
         },
@@ -167,9 +195,9 @@ fn rejects_unsafe_or_incomplete_traces_before_rewriting() {
     ] {
         let mut f = base.clone();
         mutate(&mut f);
+        let counts = |f: &Function| (f.blocks.len(), f.num_insts(), f.data_objects.len());
+        let before = counts(&f);
         assert!(!run(&mut f));
-        assert_eq!(f.blocks.len(), base.blocks.len());
-        assert_eq!(f.num_insts(), base.num_insts());
-        assert_eq!(f.data_objects.len(), base.data_objects.len());
+        assert_eq!(counts(&f), before);
     }
 }

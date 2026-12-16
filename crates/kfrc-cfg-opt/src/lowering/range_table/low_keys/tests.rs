@@ -126,7 +126,7 @@ fn shortcut_only_below_the_first_possible_nonzero_index() {
 
 #[test]
 fn dynamic_storage_and_other_observed_results_are_not_shortened() {
-    for mutation in 0..6 {
+    for mutation in 0..9 {
         let mut f = fixture(false, u64::from(mutation == 0));
         match mutation {
             0 => {}
@@ -139,10 +139,13 @@ fn dynamic_storage_and_other_observed_results_are_not_shortened() {
                 let v = f.blocks[1].insts[3];
                 f.inst_mut(v).alias = AliasDomain::SHARED_UNKNOWN;
             }
-            _ => {
+            5 => {
                 let v = f.blocks[1].insts[4];
                 f.inst_mut(v).flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
             }
+            6 => f.blocks[0].is_feature_guard = true,
+            7 => f.blocks[1].is_feature_guard = true,
+            _ => f.blocks[1].required_features = kfrc_cfg_ir::TargetFeatureSet::AVX2,
         }
         let n = f.num_insts();
         run(&mut f);

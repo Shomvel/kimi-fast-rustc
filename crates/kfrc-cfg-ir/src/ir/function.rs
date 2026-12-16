@@ -1079,6 +1079,17 @@ impl Function {
             .is_some_and(|name| self.weak_extern_symbols.contains(name))
     }
 
+    /// Bytes safe for compile-time table evaluation. A symbol must denote a
+    /// single, non-interposable definition without relocations or TLS.
+    pub fn readonly_table(&self, name: &str) -> Option<&[u8]> {
+        if !cfg!(target_endian = "little") || self.weak_extern_symbols.contains(name) {
+            return None;
+        }
+        let mut defs = self.data_objects.iter().filter(|o| o.symbol == name);
+        let data = defs.next()?;
+        (data.shareable_table() && defs.next().is_none()).then_some(data.bytes.as_slice())
+    }
+
     /// A constant address is not proof of immutable storage. Only known local
     /// data can establish this domain; other symbols may alias writable memory.
     pub fn symbol_alias(&self, sid: SymbolId) -> AliasDomain {
