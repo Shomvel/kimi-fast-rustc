@@ -23,6 +23,7 @@ mod ordered_scan;
 mod ordering_join;
 mod scan_range;
 mod loop_offset;
+mod loop_step;
 mod step_join;
 mod pair_guard;
 mod byte_scan;
