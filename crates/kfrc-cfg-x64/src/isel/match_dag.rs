@@ -17,7 +17,7 @@
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, write_may_clobber_read};
-use kfrc_cfg_ir::ir::{BlockData, ConstData, Function, Opcode, ValueId, decode_binop, decode_cast};
+use kfrc_cfg_ir::ir::{BlockData, ConstData, Function, InstRec, Opcode, ValueId, decode_binop, decode_cast};
 
 use crate::mir::{AluOp, MInst, MemOp, PReg, Reg};
 
@@ -94,280 +94,117 @@ fn match_scaled_index(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     }
 }
 
-/// Unwrap loop-invariant / constant-offset pointer chains (`FieldAddr`, `Add`/`Sub`/`Offset`,
-/// constant-index `IndexAddr`, `Copy`, `PtrToPtr`/`Transmute`, and negative-offset `SlotAddr`)
-/// out of a SIB base pointer `base_v` so `t = p + C` folds directly into `[p + idx*scale + C]`
-/// (Wave 7C `x64_rebase`), freeing the GPR holding `t` across hot loops.
-fn rebase_const_base(
-    func: &Function,
-    slot_offsets: &[i32],
-    mut base: ValueId,
-    mut disp: i32,
-    absorbed: &mut Vec<ValueId>,
-) -> (ResolvedMemBase, i32) {
-    if kfrc_cfg_ir::PassEnv::get().is_disabled("x64_rebase") {
-        return (ResolvedMemBase::VReg(base), disp);
-    }
-    for _ in 0..6 {
-        let rec = func.inst(base);
-        if rec.is_pinned() {
-            break;
+/// Peel one address contribution only when both the byte offset and the
+/// accumulated displacement fit the signed 32-bit x86 addressing field.
+fn constant_step(f: &Function, r: InstRec, disp: i32, rebasing: bool) -> Option<(ValueId, i32)> {
+    let a = ValueId(r.a);
+    let b = ValueId(r.b);
+    let (base, delta) = match r.op {
+        Opcode::Copy => (a, 0),
+        Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => (a, 0),
+        Opcode::FieldAddr => (a, i32::try_from(r.aux).ok()?),
+        // The original address walk accepts arbitrary constant strides only
+        // under wave6_algebra. Rebasing a SIB base always accepts them.
+        Opcode::IndexAddr if rebasing || matches!(r.aux, 1 | 2 | 4 | 8)
+            || !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra") =>
+        {
+            let scaled = i64::from(const_i32_of(f, b)?) * i64::from(r.aux);
+            (a, i32::try_from(scaled).ok()?)
         }
-        match rec.op {
-            Opcode::Copy => {
-                absorbed.push(base);
-                base = ValueId(rec.a);
+        Opcode::BinOp => match decode_binop(r.aux) {
+            BinaryOp::Add | BinaryOp::AddUnchecked => {
+                if let Some(k) = const_i32_of(f, b) { (a, k) } else { (b, const_i32_of(f, a)?) }
             }
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                absorbed.push(base);
-                base = ValueId(rec.a);
-            }
-            Opcode::FieldAddr => {
-                if let Ok(aux_i32) = i32::try_from(rec.aux)
-                    && let Some(next_disp) = disp.checked_add(aux_i32)
-                {
-                    absorbed.push(base);
-                    disp = next_disp;
-                    base = ValueId(rec.a);
-                } else {
-                    break;
-                }
-            }
-            Opcode::IndexAddr => {
-                let stride = rec.aux;
-                if let Some(k) = const_i32_of(func, ValueId(rec.b))
-                    && let Some(scaled64) = i64::from(k).checked_mul(i64::from(stride))
-                    && let Ok(scaled) = i32::try_from(scaled64)
-                    && let Some(next_disp) = disp.checked_add(scaled)
-                {
-                    absorbed.push(base);
-                    disp = next_disp;
-                    base = ValueId(rec.a);
-                } else {
-                    break;
-                }
-            }
-            Opcode::BinOp => {
-                let bop = decode_binop(rec.aux);
-                let delta_and_base = match bop {
-                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
-                        if let Some(k) = const_i32_of(func, ValueId(rec.b)) {
-                            Some((k, ValueId(rec.a)))
-                        } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
-                            && let Some(k) = const_i32_of(func, ValueId(rec.a))
-                        {
-                            Some((k, ValueId(rec.b)))
-                        } else {
-                            None
-                        }
-                    }
-                    BinaryOp::Sub | BinaryOp::SubUnchecked => const_i32_of(func, ValueId(rec.b))
-                        .and_then(|k| k.checked_neg().map(|nk| (nk, ValueId(rec.a)))),
-                    _ => None,
-                };
-                if let Some((d, inner)) = delta_and_base
-                    && let Some(next_disp) = disp.checked_add(d)
-                {
-                    absorbed.push(base);
-                    disp = next_disp;
-                    base = inner;
-                } else {
-                    break;
-                }
-            }
-            Opcode::SlotAddr => {
-                // Keep `slot_disp < 0` so `rewrite_neg_rbp_to_rsp` recognizes it as a local slot.
-                let off = slot_offsets[rec.aux as usize];
-                if let Some(slot_disp) = off.checked_add(disp)
-                    && slot_disp < 0
-                {
-                    absorbed.push(base);
-                    return (ResolvedMemBase::RbpSlot(slot_disp), 0);
-                }
-                break;
-            }
-            _ => break,
-        }
-    }
-    (ResolvedMemBase::VReg(base), disp)
+            BinaryOp::Offset => (a, const_i32_of(f, b)?),
+            BinaryOp::Sub | BinaryOp::SubUnchecked => (a, const_i32_of(f, b)?.checked_neg()?),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((base, disp.checked_add(delta)?))
 }
 
-/// Single source of truth for folding an address `ValueId` + `extra_disp` into native
-/// x86-64 `[base + idx*scale + disp]` SIB form, recording the exact traversed chain in
-/// `absorbed` (outermost-first).
+
+/// Prefer a scaled term in the right operand. Only addition can exchange
+/// base and index; the left operand of Offset is always the base.
+fn add_index(
+    f: &Function,
+    addr: ValueId,
+    r: InstRec,
+    absorbed: &mut Vec<ValueId>,
+) -> Option<(ValueId, ValueId, u8)> {
+    let word = |v| f.types.size_align(f.ty(v)).is_some_and(|sa| sa.size == 8);
+    let op = decode_binop(r.aux);
+    if !matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset) || !word(addr) {
+        return None;
+    }
+    let (a, b) = (ValueId(r.a), ValueId(r.b));
+    for (base, term) in [(a, b), (b, a)] {
+        if let Some((index, scale)) = match_scaled_index(f, term) {
+            absorbed.extend([addr, term]);
+            return Some((base, index, scale));
+        }
+        if op == BinaryOp::Offset {
+            break;
+        }
+    }
+    if const_i32_of(f, a).is_none() && const_i32_of(f, b).is_none() && word(a) && word(b) {
+        absorbed.push(addr);
+        return Some((a, b, 1));
+    }
+    None
+}
+
+
+/// Fold [base + index * scale + disp] in consumer-to-producer order.
+/// Once an index is selected, the remaining walk can only rebase it:
+/// it must not introduce another index or absorb a non-local RBP slot.
 pub(super) fn resolve_mem_addr(
     func: &Function,
     slot_offsets: &[i32],
     mut addr: ValueId,
     mut extra_disp: i32,
 ) -> ResolvedMemAddr {
-    let mut absorbed: Vec<ValueId> = Vec::new();
-    for _ in 0..8 {
+    let mut absorbed = Vec::new();
+    let mut index = None;
+    let mut remaining = 8;
+    while remaining != 0 {
+        remaining -= 1;
         let arec = func.inst(addr);
         if arec.is_pinned() {
             break;
         }
-        match arec.op {
-            Opcode::Copy => {
-                absorbed.push(addr);
-                addr = ValueId(arec.a);
-            }
-            Opcode::Cast
-                if matches!(
-                    decode_cast(arec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
+        if let Some((base, disp)) = constant_step(func, arec, extra_disp, index.is_some()) {
+            absorbed.push(addr);
+            addr = base;
+            extra_disp = disp;
+            continue;
+        }
+        if arec.op == Opcode::SlotAddr {
+            if let Some(slot) = slot_offsets[arec.aux as usize].checked_add(extra_disp)
+                && (index.is_none() || slot < 0)
             {
                 absorbed.push(addr);
-                addr = ValueId(arec.a);
-            }
-            Opcode::FieldAddr => {
-                if let Ok(aux_i32) = i32::try_from(arec.aux)
-                    && let Some(next_disp) = extra_disp.checked_add(aux_i32)
-                {
-                    absorbed.push(addr);
-                    extra_disp = next_disp;
-                    addr = ValueId(arec.a);
-                } else {
-                    break;
-                }
-            }
-            Opcode::BinOp => {
-                let bop = decode_binop(arec.aux);
-                let delta_and_base = match bop {
-                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset => {
-                        if let Some(k) = const_i32_of(func, ValueId(arec.b)) {
-                            Some((k, ValueId(arec.a)))
-                        } else if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
-                            && let Some(k) = const_i32_of(func, ValueId(arec.a))
-                        {
-                            Some((k, ValueId(arec.b)))
-                        } else {
-                            None
-                        }
-                    }
-                    BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                        const_i32_of(func, ValueId(arec.b))
-                            .and_then(|k| k.checked_neg().map(|nk| (nk, ValueId(arec.a))))
-                    }
-                    _ => None,
+                return ResolvedMemAddr {
+                    base: ResolvedMemBase::RbpSlot(slot),
+                    index,
+                    disp: 0,
+                    absorbed,
                 };
-                if let Some((d, base_v)) = delta_and_base
-                    && let Some(next_disp) = extra_disp.checked_add(d)
-                {
-                    absorbed.push(addr);
-                    extra_disp = next_disp;
-                    addr = base_v;
-                    continue;
-                }
-                // Complex SIB: `Add(base, Shl(idx, 1..=3))` / `Add(base, Mul(idx, 2|4|8))` / `Add(base, idx)`.
-                if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset)
-                    && func
-                        .types
-                        .size_align(func.ty(addr))
-                        .is_some_and(|sa| sa.size == 8)
-                {
-                    let a_id = ValueId(arec.a);
-                    let b_id = ValueId(arec.b);
-                    if let Some((idx_v, scale)) = match_scaled_index(func, b_id) {
-                        absorbed.push(addr);
-                        absorbed.push(b_id);
-                        let (base, disp) =
-                            rebase_const_base(func, slot_offsets, a_id, extra_disp, &mut absorbed);
-                        return ResolvedMemAddr {
-                            base,
-                            index: Some((idx_v, scale)),
-                            disp,
-                            absorbed,
-                        };
-                    }
-                    if matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked)
-                        && let Some((idx_v, scale)) = match_scaled_index(func, a_id)
-                    {
-                        absorbed.push(addr);
-                        absorbed.push(a_id);
-                        let (base, disp) =
-                            rebase_const_base(func, slot_offsets, b_id, extra_disp, &mut absorbed);
-                        return ResolvedMemAddr {
-                            base,
-                            index: Some((idx_v, scale)),
-                            disp,
-                            absorbed,
-                        };
-                    }
-                    // Plain `Add(base, idx)` -> `[base + idx*1 + disp]` when both are 64-bit non-const.
-                    if const_i32_of(func, a_id).is_none()
-                        && const_i32_of(func, b_id).is_none()
-                        && func
-                            .types
-                            .size_align(func.ty(a_id))
-                            .is_some_and(|sa| sa.size == 8)
-                        && func
-                            .types
-                            .size_align(func.ty(b_id))
-                            .is_some_and(|sa| sa.size == 8)
-                    {
-                        absorbed.push(addr);
-                        let (base, disp) =
-                            rebase_const_base(func, slot_offsets, a_id, extra_disp, &mut absorbed);
-                        return ResolvedMemAddr {
-                            base,
-                            index: Some((b_id, 1)),
-                            disp,
-                            absorbed,
-                        };
-                    }
-                }
-                break;
             }
-            Opcode::SlotAddr => {
-                let off = slot_offsets[arec.aux as usize];
-                if let Some(disp) = off.checked_add(extra_disp) {
-                    absorbed.push(addr);
-                    return ResolvedMemAddr {
-                        base: ResolvedMemBase::RbpSlot(disp),
-                        index: None,
-                        disp: 0,
-                        absorbed,
-                    };
-                }
-                break;
+            break;
+        }
+        if index.is_some() {
+            break;
+        }
+        let (base, idx, scale) = match arec.op {
+            Opcode::BinOp => {
+                let Some(parts) = add_index(func, addr, arec, &mut absorbed) else { break };
+                parts
             }
-            Opcode::IndexAddr => {
-                let stride = arec.aux;
+            Opcode::IndexAddr if matches!(arec.aux, 1 | 2 | 4 | 8) => {
+                let stride = arec.aux as i32;
                 let idx_id = ValueId(arec.b);
-                // Wave 6C (`wave6_algebra`): Fold ANY constant-index `IndexAddr` (including
-                // negative offsets like `hashbrown::Bucket::as_ptr` `idx = -1, stride = 16`)
-                // directly into `[base + disp]` whenever `idx * stride` fits in `i32`!
-                if !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra")
-                    && let Some(k) = const_i32_of(func, idx_id)
-                    && let Some(scaled64) = i64::from(k).checked_mul(i64::from(stride))
-                    && let Ok(scaled) = i32::try_from(scaled64)
-                    && let Some(next_disp) = extra_disp.checked_add(scaled)
-                {
-                    absorbed.push(addr);
-                    extra_disp = next_disp;
-                    addr = ValueId(arec.a);
-                    continue;
-                }
-                if !matches!(stride, 1 | 2 | 4 | 8) {
-                    break;
-                }
-                let stride = stride as i32;
-                if let Some(k) = const_i32_of(func, idx_id)
-                    && let Some(scaled) = k.checked_mul(stride)
-                    && let Some(next_disp) = extra_disp.checked_add(scaled)
-                {
-                    absorbed.push(addr);
-                    extra_disp = next_disp;
-                    addr = ValueId(arec.a);
-                    continue;
-                }
                 absorbed.push(addr);
                 let irec = func.inst(idx_id);
                 let mut final_idx = idx_id;
@@ -402,30 +239,20 @@ pub(super) fn resolve_mem_addr(
                     final_idx = index;
                     scale *= factor;
                 }
-                let (base, disp) = rebase_const_base(
-                    func,
-                    slot_offsets,
-                    ValueId(arec.a),
-                    extra_disp,
-                    &mut absorbed,
-                );
-                return ResolvedMemAddr {
-                    base,
-                    index: Some((final_idx, scale)),
-                    disp,
-                    absorbed,
-                };
+                (ValueId(arec.a), final_idx, scale)
             }
             _ => break,
+        };
+        addr = base;
+        index = Some((idx, scale));
+        if kfrc_cfg_ir::PassEnv::get().is_disabled("x64_rebase") {
+            break;
         }
+        remaining = 6;
     }
-    ResolvedMemAddr {
-        base: ResolvedMemBase::VReg(addr),
-        index: None,
-        disp: extra_disp,
-        absorbed,
-    }
+    ResolvedMemAddr { base: ResolvedMemBase::VReg(addr), index, disp: extra_disp, absorbed }
 }
+
 
 /// Block-local memory effect epoch and 1B `AliasDomain` writer table (Backend v3 S4).
 pub(super) struct BlockEffectMap<'a> {
