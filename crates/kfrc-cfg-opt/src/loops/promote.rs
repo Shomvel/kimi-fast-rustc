@@ -648,10 +648,8 @@ pub(super) fn run_loop_scalar_promote(
                     let mut new_args = func.edge_arg_slice(t.args).to_vec();
                     new_args.extend_from_slice(&pre_init_vals);
                     let nr = func.push_edge_args(&new_args);
-                    func.blocks[preheader.index()].term = Terminator::Goto(JumpTarget {
-                        block: t.block,
-                        args: nr,
-                    });
+                    func.blocks[preheader.index()].term =
+                        Terminator::Goto(JumpTarget::new(t.block, nr));
                 }
 
                 // Track per-field value after writer (starts at `merge_bp` if `merge_bb.is_some()` else `bp`).
@@ -892,10 +890,7 @@ pub(super) fn run_loop_scalar_promote(
                                 );
                             }
                             func.blocks[wb_bb.index()].term = Terminator::Goto(orig);
-                            *t = JumpTarget {
-                                block: wb_bb,
-                                args: RangeU32::EMPTY,
-                            };
+                            *t = JumpTarget::empty(wb_bb);
                             changed_term = true;
                         }
                     };
@@ -984,10 +979,7 @@ pub(super) fn run_loop_scalar_promote(
             let mut new_args = func.edge_arg_slice(t.args).to_vec();
             new_args.extend_from_slice(&pre_init_vals);
             let nr = func.push_edge_args(&new_args);
-            func.blocks[preheader.index()].term = Terminator::Goto(JumpTarget {
-                block: t.block,
-                args: nr,
-            });
+            func.blocks[preheader.index()].term = Terminator::Goto(JumpTarget::new(t.block, nr));
         }
 
         // 2. Rewrite matching `Load`s -> `Copy(cur)` and `Store`s -> update `after_writer[ci]` & mark dead!
@@ -1153,10 +1145,7 @@ pub(super) fn run_loop_scalar_promote(
                         func.emit_store(wb_bb, cand.domain, cand.root, cand.offset as u32, cv, unit_ty);
                     }
                     func.blocks[wb_bb.index()].term = Terminator::Goto(orig);
-                    *t = JumpTarget {
-                        block: wb_bb,
-                        args: RangeU32::EMPTY,
-                    };
+                    *t = JumpTarget::empty(wb_bb);
                     changed_term = true;
                 }
             };

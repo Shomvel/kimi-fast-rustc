@@ -73,14 +73,7 @@ pub(super) fn fold(f: &mut Function) {
         } else {
             (else_target, then_target)
         };
-        f.set_term(
-            BlockId(i as u32),
-            Terminator::Branch {
-                cond: guard,
-                then_target: yes,
-                else_target: no,
-            },
-        );
+        f.set_term(BlockId(i as u32), Terminator::branch(guard, yes, no));
         guards.push((BlockId(i as u32), guard, yes.block, no.block));
     }
     if guards.is_empty() {

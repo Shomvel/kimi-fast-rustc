@@ -115,8 +115,12 @@ pub struct JumpTarget {
 }
 
 impl JumpTarget {
+    pub const fn new(block: BlockId, args: RangeU32) -> Self {
+        Self { block, args }
+    }
+
     pub const fn empty(block: BlockId) -> Self {
-        Self { block, args: RangeU32::EMPTY }
+        Self::new(block, RangeU32::EMPTY)
     }
 }
 
@@ -180,6 +184,21 @@ pub enum TrapKind {
 }
 
 impl Terminator {
+    #[inline]
+    pub fn branch(cond: ValueId, then_target: JumpTarget, else_target: JumpTarget) -> Self {
+        Self::Branch { cond, then_target, else_target }
+    }
+
+    /// Take `hit` when the condition has the expected polarity.
+    #[inline]
+    pub fn branch_on(cond: ValueId, expected: bool, hit: JumpTarget, miss: JumpTarget) -> Self {
+        if expected {
+            Self::branch(cond, hit, miss)
+        } else {
+            Self::branch(cond, miss, hit)
+        }
+    }
+
     /// Successors in execution encoding order, including parallel edges.
     #[inline]
     pub fn targets(&self) -> impl Iterator<Item = JumpTarget> + '_ {
@@ -1082,6 +1101,12 @@ impl Function {
         self.edge_args.extend_from_slice(args);
         self.bump_cfg_epoch();
         RangeU32::new(start, args.len() as u32)
+    }
+
+    /// Allocate a fresh argument range for this edge, including its CFG epoch update.
+    #[inline]
+    pub fn edge(&mut self, block: BlockId, args: &[ValueId]) -> JumpTarget {
+        JumpTarget::new(block, self.push_edge_args(args))
     }
 
     /// Remap a copied edge without rewriting other users of its argument range.

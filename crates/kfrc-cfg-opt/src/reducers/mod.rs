@@ -51,10 +51,7 @@ pub struct ScalarExtStats {
 pub(crate) use crate::util::const_scalar_of as scalar_const_u64;
 
 pub(crate) fn plain_target(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    }
+    JumpTarget::empty(block)
 }
 
 pub(crate) fn emit_scalar_const(func: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {

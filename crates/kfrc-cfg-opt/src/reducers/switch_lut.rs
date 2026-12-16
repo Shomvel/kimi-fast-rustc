@@ -227,11 +227,8 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
 
                                 let bb_lut = func.new_block();
                                 func.blocks[bb_lut.index()].loop_depth = func.blocks[bi].loop_depth;
-                                func.blocks[bi].term = Terminator::Branch {
-                                    cond: in_range,
-                                    then_target: plain_target(bb_lut),
-                                    else_target: otherwise,
-                                };
+                                func.blocks[bi].term =
+                                    Terminator::branch(in_range, plain_target(bb_lut), otherwise);
 
                                 let out_val = if is_linear {
                                     // Zero `.rodata` linear fold: `res = cast(idx + base_val)`!
@@ -295,7 +292,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                     None => Terminator::Return(Some(out_val)),
                                     Some(m) => {
                                         let ea = func.push_edge_args(&[out_val]);
-                                        Terminator::Goto(JumpTarget { block: m, args: ea })
+                                        Terminator::Goto(JumpTarget::new(m, ea))
                                     }
                                 };
                                 lowered += 1;
@@ -381,11 +378,8 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                 };
                                 let c_span = emit_scalar_const(func, bb, span as u64, u64_ty);
                                 let in_range = func.emit_binop(bb, BinaryOp::Lt, idx, c_span, bool_ty);
-                                func.blocks[bi].term = Terminator::Branch {
-                                    cond: in_range,
-                                    then_target: plain_target(bb_lut),
-                                    else_target: otherwise,
-                                };
+                                func.blocks[bi].term =
+                                    Terminator::branch(in_range, plain_target(bb_lut), otherwise);
 
                                 let psid = func.intern_symbol(&ptr_sym);
                                 let pbase = func.append_inst(
@@ -440,8 +434,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                 func.blocks[bb_lut.index()].term = match merge_kind {
                                     None => Terminator::Return(Some(slice_v)),
                                     Some(m) => {
-                                        let ea = func.push_edge_args(&[slice_v]);
-                                        Terminator::Goto(JumpTarget { block: m, args: ea })
+                                        Terminator::Goto(func.edge(m, &[slice_v]))
                                     }
                                 };
                                 lowered += 1;
@@ -509,11 +502,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                         let (rk, rt) = residual[0];
                         let c_rk = emit_scalar_const(func, bb_res, rk, disc_ty);
                         let is_rk = func.emit_binop(bb_res, BinaryOp::Eq, discriminant, c_rk, bool_ty);
-                        func.blocks[bb_res.index()].term = Terminator::Branch {
-                            cond: is_rk,
-                            then_target: rt,
-                            else_target: otherwise,
-                        };
+                        func.blocks[bb_res.index()].term = Terminator::branch(is_rk, rt, otherwise);
                     } else {
                         func.blocks[bb_res.index()].term = Terminator::Switch {
                             discriminant,
@@ -540,11 +529,8 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                 };
                 let c64 = emit_scalar_const(func, bb, 64, u64_ty);
                 let in_64 = func.emit_binop(bb, BinaryOp::Lt, idx, c64, bool_ty);
-                func.blocks[bi].term = Terminator::Branch {
-                    cond: in_64,
-                    then_target: plain_target(bb_mask),
-                    else_target: fallback_target,
-                };
+                func.blocks[bi].term =
+                    Terminator::branch(in_64, plain_target(bb_mask), fallback_target);
 
                 let c_mask = emit_scalar_const(func, bb_mask, mask, u64_ty);
                 let shifted = func.emit_binop(bb_mask, BinaryOp::Shr, c_mask, idx, u64_ty);
@@ -552,11 +538,8 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                 let bit = func.emit_binop(bb_mask, BinaryOp::BitAnd, shifted, c1, u64_ty);
                 let c0 = emit_scalar_const(func, bb_mask, 0, u64_ty);
                 let matched = func.emit_binop(bb_mask, BinaryOp::Ne, bit, c0, bool_ty);
-                func.blocks[bb_mask.index()].term = Terminator::Branch {
-                    cond: matched,
-                    then_target: hit_target,
-                    else_target: fallback_target,
-                };
+                func.blocks[bb_mask.index()].term =
+                    Terminator::branch(matched, hit_target, fallback_target);
 
                 lowered += 1;
             }

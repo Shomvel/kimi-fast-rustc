@@ -399,13 +399,10 @@ fn encode_jump_target(w: &mut BinWriter, t: JumpTarget) {
 }
 
 fn decode_jump_target(r: &mut BinReader<'_>) -> Result<JumpTarget, String> {
-    Ok(JumpTarget {
-        block: BlockId(r.read_u32()?),
-        args: RangeU32 {
-            start: r.read_u32()?,
-            len: r.read_u32()?,
-        },
-    })
+    Ok(JumpTarget::new(
+        BlockId(r.read_u32()?),
+        RangeU32 { start: r.read_u32()?, len: r.read_u32()?, },
+    ))
 }
 
 fn encode_escape_state(w: &mut BinWriter, e: EscapeState) {
@@ -485,11 +482,9 @@ fn encode_terminator(w: &mut BinWriter, term: &Terminator) {
 fn decode_terminator(r: &mut BinReader<'_>) -> Result<Terminator, String> {
     match r.read_u8()? {
         0 => Ok(Terminator::Goto(decode_jump_target(r)?)),
-        1 => Ok(Terminator::Branch {
-            cond: ValueId(r.read_u32()?),
-            then_target: decode_jump_target(r)?,
-            else_target: decode_jump_target(r)?,
-        }),
+        1 => Ok(
+            Terminator::branch(ValueId(r.read_u32()?), decode_jump_target(r)?, decode_jump_target(r)?),
+        ),
         2 => {
             let discriminant = ValueId(r.read_u32()?);
             let n = r.read_usize()?;

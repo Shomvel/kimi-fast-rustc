@@ -93,26 +93,10 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     f.blocks[pred.index()].insts.retain(|&v| v != advance);
     f.blocks[step.index()].insts.push(advance);
     let args = f.push_edge_args(&[advance]);
-    f.set_term(
-        step,
-        Terminator::Goto(JumpTarget {
-            block: yes.block,
-            args,
-        }),
-    );
+    f.set_term(step, Terminator::Goto(JumpTarget::new(yes.block, args)));
     let args = f.edge_arg_slice(no.args).to_vec();
-    let mismatch = JumpTarget {
-        block: no.block,
-        args: f.push_edge_args(&args),
-    };
-    f.set_term(
-        pred,
-        Terminator::Branch {
-            cond: match_item,
-            then_target: plain_target(step),
-            else_target: mismatch,
-        },
-    );
+    let mismatch = f.edge(no.block, &args);
+    f.set_term(pred, Terminator::branch(match_item, plain_target(step), mismatch));
     f.recompute_uses();
     Some(())
 }

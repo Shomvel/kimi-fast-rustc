@@ -3,7 +3,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, IntegerWidth, TypeOracle};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
+    BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, Terminator,
     ValueFact, ValueId, decode_binop, encode_binop,
 };
 
@@ -389,14 +389,8 @@ pub fn run_bump(func: &mut Function) -> u32 {
                         .map(|a| if a == param { q } else { a })
                         .collect();
                     let r = func.push_edge_args(&new_args);
-                    func.blocks[tramp.index()].term = Terminator::Goto(JumpTarget {
-                        block: t.block,
-                        args: r,
-                    });
-                    *t = JumpTarget {
-                        block: tramp,
-                        args: RangeU32::EMPTY,
-                    };
+                    func.blocks[tramp.index()].term = Terminator::Goto(JumpTarget::new(t.block, r));
+                    *t = JumpTarget::empty(tramp);
                     split_happened = true;
                 };
                 term.for_each_target_mut(|t| split_target(t, func));

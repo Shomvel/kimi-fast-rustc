@@ -740,27 +740,11 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         entry_args_vec.extend_from_slice(&h_params);
         entry_args_vec.extend_from_slice(&body_hinsts);
         let entry_body_args = func.push_edge_args(&entry_args_vec);
-        func.blocks[rot_preheader.index()].term = Terminator::Goto(JumpTarget {
-            block: body,
-            args: entry_body_args,
-        });
-        let guard_to_pre = JumpTarget {
-            block: rot_preheader,
-            args: RangeU32::EMPTY,
-        };
-        func.blocks[header.index()].term = if body_is_then {
-            Terminator::Branch {
-                cond,
-                then_target: guard_to_pre,
-                else_target: exit_edge,
-            }
-        } else {
-            Terminator::Branch {
-                cond,
-                then_target: exit_edge,
-                else_target: guard_to_pre,
-            }
-        };
+        func.blocks[rot_preheader.index()].term =
+            Terminator::Goto(JumpTarget::new(body, entry_body_args));
+        let guard_to_pre = JumpTarget::empty(rot_preheader);
+        func.blocks[header.index()].term =
+            Terminator::branch_on(cond, body_is_then, guard_to_pre, exit_edge);
 
         // 3. Clone `header_live` into `latch`, remapping `h_params[i] -> back_args_remapped[i]`.
         let back_args_remapped: Vec<ValueId> = back_args
@@ -783,10 +767,7 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             latch_body_args_vec.push(*latch_map.get(&hv).unwrap_or(&hv));
         }
         let latch_body_args = func.push_edge_args(&latch_body_args_vec);
-        let latch_body_target = JumpTarget {
-            block: body,
-            args: latch_body_args,
-        };
+        let latch_body_target = JumpTarget::new(body, latch_body_args);
         let exit_args_orig = func.edge_arg_slice(exit_edge.args).to_vec();
         let latch_exit_args = if exit_args_orig.is_empty() {
             RangeU32::EMPTY
@@ -797,23 +778,9 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
                 .collect();
             func.push_edge_args(&mapped)
         };
-        let latch_exit_target = JumpTarget {
-            block: exit_edge.block,
-            args: latch_exit_args,
-        };
-        func.blocks[latch.index()].term = if body_is_then {
-            Terminator::Branch {
-                cond: latch_cond,
-                then_target: latch_body_target,
-                else_target: latch_exit_target,
-            }
-        } else {
-            Terminator::Branch {
-                cond: latch_cond,
-                then_target: latch_exit_target,
-                else_target: latch_body_target,
-            }
-        };
+        let latch_exit_target = JumpTarget::new(exit_edge.block, latch_exit_args);
+        func.blocks[latch.index()].term =
+            Terminator::branch_on(latch_cond, body_is_then, latch_body_target, latch_exit_target);
 
         for &lb in &loop_blocks {
             rotated_any.insert(lb);

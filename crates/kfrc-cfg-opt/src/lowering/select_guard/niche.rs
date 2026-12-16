@@ -215,14 +215,7 @@ pub(crate) fn fold(f: &mut Function) -> bool {
         let parent = BlockId(i as u32);
         if g.can_bypass {
             let (then_target, else_target) = if g.present_if { (yes, no) } else { (no, yes) };
-            f.set_term(
-                parent,
-                Terminator::Branch {
-                    cond: g.predicate,
-                    then_target,
-                    else_target,
-                },
-            );
+            f.set_term(parent, Terminator::branch(g.predicate, then_target, else_target));
             changed = true;
         }
 

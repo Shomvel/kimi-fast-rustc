@@ -4,7 +4,7 @@ use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet};
 use kfrc_body::{FunctionAbi, PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
     Terminator, ValueFact, ValueId,
 };
 
@@ -558,22 +558,13 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     if let (Some(dbb), Some(sel_p)) = (dispatch_bb, sel_param) {
         let mut cases = Vec::with_capacity(targets.len() - 1);
         for (k, &t) in targets.iter().take(targets.len() - 1).enumerate() {
-            cases.push((
-                k as u64,
-                JumpTarget {
-                    block: bmap[&t],
-                    args: RangeU32::EMPTY,
-                },
-            ));
+            cases.push((k as u64, JumpTarget::empty(bmap[&t])));
         }
         let last_t = *targets.last().unwrap();
         slow.blocks[dbb.index()].term = Terminator::Switch {
             discriminant: sel_p,
             cases,
-            otherwise: JumpTarget {
-                block: bmap[&last_t],
-                args: RangeU32::EMPTY,
-            },
+            otherwise: JumpTarget::empty(bmap[&last_t]),
         };
     }
 

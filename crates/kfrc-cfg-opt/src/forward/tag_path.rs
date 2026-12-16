@@ -438,10 +438,7 @@ pub(super) fn sink_pack(
     f.set_term(split, Terminator::Goto(selected));
     f.blocks[bb.index()].term.for_each_target_mut(|t| {
         if t.block == selected.block {
-            *t = JumpTarget {
-                block: split,
-                args: RangeU32::EMPTY,
-            };
+            *t = JumpTarget::empty(split);
         }
     });
     f.bump_def_epoch();

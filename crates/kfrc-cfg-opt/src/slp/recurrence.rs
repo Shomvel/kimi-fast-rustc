@@ -299,19 +299,15 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
     entry_args.extend(seeds);
     back_args.extend([new_a, new_b]);
     let args = f.push_edge_args(&entry_args);
-    f.blocks[pre.index()].term = Terminator::Goto(JumpTarget { block: head, args });
+    f.blocks[pre.index()].term = Terminator::Goto(JumpTarget::new(head, args));
     let args = f.push_edge_args(&back_args);
-    let self_edge = JumpTarget { block: head, args };
+    let self_edge = JumpTarget::new(head, args);
     let (then_target, else_target) = if self_on_true {
         (self_edge, exit)
     } else {
         (exit, self_edge)
     };
-    f.blocks[head.index()].term = Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    };
+    f.blocks[head.index()].term = Terminator::branch(cond, then_target, else_target);
     if let Some(wide) = wide {
         wide.add_prefix(f, head, pre, &entry_args, zero);
         true

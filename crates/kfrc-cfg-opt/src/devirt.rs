@@ -750,10 +750,8 @@ pub fn run_devirt_with_cha(
             } else {
                 RangeU32::EMPTY
             };
-            func.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget {
-                block: bb_cont,
-                args: fb_args,
-            });
+            func.blocks[bb_fallback.index()].term =
+                Terminator::Goto(JumpTarget::new(bb_cont, fb_args));
 
             // Build check chain: `bb` -> check_0 -> arm_0 / check_1 -> arm_1 / ... -> bb_fallback
             let mut cur_check = bb;
@@ -772,17 +770,8 @@ pub fn run_devirt_with_cha(
                 let sym_v = func.alloc_symbol_address(&cmp_sym, 0, cmp_ty);
                 func.blocks[cur_check.index()].insts.push(sym_v);
                 let eq = func.emit_binop(cur_check, BinaryOp::Eq, cmp_val, sym_v, bool_ty);
-                func.blocks[cur_check.index()].term = Terminator::Branch {
-                    cond: eq,
-                    then_target: JumpTarget {
-                        block: bb_arm,
-                        args: RangeU32::EMPTY,
-                    },
-                    else_target: JumpTarget {
-                        block: bb_next,
-                        args: RangeU32::EMPTY,
-                    },
-                };
+                func.blocks[cur_check.index()].term =
+                    Terminator::branch(eq, JumpTarget::empty(bb_arm), JumpTarget::empty(bb_next));
 
                 let cid = func.add_callee(CalleeDecl {
                     symbol: method_sym,
@@ -802,10 +791,8 @@ pub fn run_devirt_with_cha(
                 } else {
                     RangeU32::EMPTY
                 };
-                func.blocks[bb_arm.index()].term = Terminator::Goto(JumpTarget {
-                    block: bb_cont,
-                    args: arm_args,
-                });
+                func.blocks[bb_arm.index()].term =
+                    Terminator::Goto(JumpTarget::new(bb_cont, arm_args));
 
                 cur_check = bb_next;
             }

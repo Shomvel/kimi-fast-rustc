@@ -23,7 +23,7 @@ use kfrc_body::{
 
 use crate::alias::AliasDomain;
 use crate::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
     SlotId, StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_binop, encode_cast,
     encode_unop, inst_flags,
 };
@@ -370,10 +370,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             let dst_cfg = mir_to_cfg[dst_mir.index()].expect("reachable successor");
             let needed = &block_param_locals[dst_cfg.index()];
             if needed.is_empty() {
-                return JumpTarget {
-                    block: dst_cfg,
-                    args: RangeU32::EMPTY,
-                };
+                return JumpTarget::empty(dst_cfg);
             }
             let mut args = Vec::with_capacity(needed.len());
             for &local in needed {
@@ -383,11 +380,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 });
                 args.push(val);
             }
-            let range = func.push_edge_args(&args);
-            JumpTarget {
-                block: dst_cfg,
-                args: range,
-            }
+            func.edge(dst_cfg, &args)
         };
 
         let term = match mterm {
@@ -516,74 +509,29 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         _ => val as u64,
                     }
                 };
+                let mut edge = |f: &mut Function, dst| make_target(f, &mut env, pt.src_cfg, dst);
                 if matches!(disc_int, Some((128, _))) {
-                    wide_switch(&mut func, pt.src_cfg, disc_val, usize_ty, targets, |f, dst| {
-                        make_target(f, &mut env, pt.src_cfg, dst)
-                    })
-                } else if targets.cases.len() == 2 && otherwise_is_unreachable {
-                    let (k0, d0) = targets.cases[0];
-                    let (k1, d1) = targets.cases[1];
-                    if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
-                        let (else_m, then_m) = if k0 == 0 { (d0, d1) } else { (d1, d0) };
-                        let else_t = make_target(&mut func, &mut env, pt.src_cfg, else_m);
-                        let then_t = make_target(&mut func, &mut env, pt.src_cfg, then_m);
-                        Terminator::Branch {
-                            cond: disc_val,
-                            then_target: then_t,
-                            else_target: else_t,
-                        }
-                    } else {
-                        let cases = targets
-                            .cases
-                            .iter()
-                            .map(|&(val, dst)| {
-                                (
-                                    norm_case_key(val),
-                                    make_target(&mut func, &mut env, pt.src_cfg, dst),
-                                )
-                            })
-                            .collect();
-                        let otherwise =
-                            make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);
-                        Terminator::Switch {
-                            discriminant: disc_val,
-                            cases,
-                            otherwise,
-                        }
-                    }
-                } else if targets.cases.len() == 1 && targets.cases[0].0 == 0 {
-                    // `switch cond { 0 => else_bb, _ => then_bb }` -> `br cond ? then_bb : else_bb`
-                    let else_t = make_target(&mut func, &mut env, pt.src_cfg, targets.cases[0].1);
-                    let then_t = make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);
-                    Terminator::Branch {
-                        cond: disc_val,
-                        then_target: then_t,
-                        else_target: else_t,
-                    }
-                } else if disc_is_bool && targets.cases.len() == 1 && targets.cases[0].0 == 1 {
-                    let then_t = make_target(&mut func, &mut env, pt.src_cfg, targets.cases[0].1);
-                    let else_t = make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);
-                    Terminator::Branch {
-                        cond: disc_val,
-                        then_target: then_t,
-                        else_target: else_t,
-                    }
+                    wide_switch(&mut func, pt.src_cfg, disc_val, usize_ty, targets, edge)
                 } else {
-                    let cases = targets
-                        .cases
-                        .iter()
-                        .map(|&(val, dst)| {
-                            (
-                                norm_case_key(val),
-                                make_target(&mut func, &mut env, pt.src_cfg, dst),
-                            )
-                        })
-                        .collect();
-                    let otherwise = make_target(&mut func, &mut env, pt.src_cfg, targets.otherwise);
-                    Terminator::Switch {
-                        discriminant: disc_val,
-                        cases,
-                        otherwise,
+                    // Keep the allocation order of the original MIR edges. For the two
+                    // exhaustive keys the false edge is always built first.
+                    match targets.cases.as_slice() {
+                        &[(0, no), (1, yes)] | &[(1, yes), (0, no)] if otherwise_is_unreachable => {
+                            let on_false = edge(&mut func, no);
+                            Terminator::branch(disc_val, edge(&mut func, yes), on_false)
+                        }
+                        &[(key, dst)] if key == 0 || (disc_is_bool && key == 1) => {
+                            let hit = edge(&mut func, dst);
+                            let miss = edge(&mut func, targets.otherwise);
+                            Terminator::branch_on(disc_val, key == 1, hit, miss)
+                        }
+                        cases => Terminator::Switch {
+                            discriminant: disc_val,
+                            cases: cases.iter()
+                                .map(|&(val, dst)| (norm_case_key(val), edge(&mut func, dst)))
+                                .collect(),
+                            otherwise: edge(&mut func, targets.otherwise),
+                        },
                     }
                 }
             }
@@ -657,23 +605,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     };
                     func.blocks[trap_bb.index()].term = Terminator::Trap { reason };
                     func.blocks[trap_bb.index()].is_cold = true;
-                    let trap_target = JumpTarget {
-                        block: trap_bb,
-                        args: RangeU32::EMPTY,
-                    };
-                    if *expected {
-                        Terminator::Branch {
-                            cond: cond_val,
-                            then_target: ok_target,
-                            else_target: trap_target,
-                        }
-                    } else {
-                        Terminator::Branch {
-                            cond: cond_val,
-                            then_target: trap_target,
-                            else_target: ok_target,
-                        }
-                    }
+                    let trap_target = JumpTarget::empty(trap_bb);
+                    Terminator::branch_on(cond_val, *expected, ok_target, trap_target)
                 }
             }
             BodyTerm::Drop { target, .. } => {
@@ -803,7 +736,7 @@ fn wide_switch(
             cases: lows,
             otherwise,
         });
-        cases.push((high, JumpTarget { block, args: RangeU32::EMPTY }));
+        cases.push((high, JumpTarget::empty(block)));
     }
     Terminator::Switch {
         discriminant: hi,

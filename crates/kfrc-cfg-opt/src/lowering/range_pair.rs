@@ -129,14 +129,7 @@ pub(super) fn fold(f: &mut Function) {
         let x = f.emit_binop(bb, BinaryOp::BitAnd, a.x, key, ty);
         let off = f.emit_binop(bb, BinaryOp::Sub, x, base, ty);
         let cond = f.emit_binop(bb, BinaryOp::Le, off, a.length, f.ty(a.test));
-        f.set_term(
-            bb,
-            Terminator::Branch {
-                cond,
-                then_target: a.hit,
-                else_target: a.miss,
-            },
-        );
+        f.set_term(bb, Terminator::branch(cond, a.hit, a.miss));
     }
 }
 

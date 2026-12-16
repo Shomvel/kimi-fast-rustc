@@ -215,10 +215,7 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
                 })
                 .collect();
             let range = func.push_edge_args(&mapped);
-            JumpTarget {
-                block: target.block,
-                args: range,
-            }
+            JumpTarget::new(target.block, range)
         };
         let cond_arg = args[cond_pi];
         if let Some(cv) = const_scalar_of(func, cond_arg) {
@@ -229,11 +226,7 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
         } else {
             let new_then = subst_target(func, then_t);
             let new_else = subst_target(func, else_t);
-            func.blocks[bb.index()].term = Terminator::Branch {
-                cond: cond_arg,
-                then_target: new_then,
-                else_target: new_else,
-            };
+            func.blocks[bb.index()].term = Terminator::branch(cond_arg, new_then, new_else);
             stats.branches_folded += 1;
         }
     }
@@ -1010,10 +1003,8 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     (target == orig_chosen.block).then_some(pred_args[pi])
                 }));
                 let range = func.push_edge_args(&mapped);
-                func.blocks[p_bb.index()].term = Terminator::Goto(JumpTarget {
-                    block: orig_chosen.block,
-                    args: range,
-                });
+                func.blocks[p_bb.index()].term =
+                    Terminator::Goto(JumpTarget::new(orig_chosen.block, range));
                 stats.branches_folded += 1;
             }
             threaded_any = true;
@@ -1411,10 +1402,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
             merged_args.push(sel);
         }
         let range = func.push_edge_args(&merged_args);
-        func.blocks[bb.index()].term = Terminator::Goto(JumpTarget {
-            block: t_join,
-            args: range,
-        });
+        func.blocks[bb.index()].term = Terminator::Goto(JumpTarget::new(t_join, range));
         stats.branches_folded += 1;
     }
 }
@@ -1585,11 +1573,7 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
                     if cases.is_empty() {
                         term = Terminator::Goto(*otherwise);
                     } else if cases.len() == 1 && cases[0].0 == 0 {
-                        term = Terminator::Branch {
-                            cond: *discriminant,
-                            then_target: *otherwise,
-                            else_target: cases[0].1,
-                        };
+                        term = Terminator::branch(*discriminant, *otherwise, cases[0].1);
                     }
                 }
             }
@@ -1996,11 +1980,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
                 ValueFact::Const(span),
             );
             let new_cond = func.emit_binop(bb_a, BinaryOp::Le, diff, c_span, bool_ty);
-            func.blocks[bb_a.index()].term = Terminator::Branch {
-                cond: new_cond,
-                then_target: final_pass_t,
-                else_target: fail_t,
-            };
+            func.blocks[bb_a.index()].term = Terminator::branch(new_cond, final_pass_t, fail_t);
             stats.branches_folded += 1;
             folded_any = true;
             break;
@@ -2361,21 +2341,18 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                         return t;
                     }
                     let mapped: Vec<ValueId> = old_a.iter().map(|&a| sub(a)).collect();
-                    JumpTarget {
-                        block: t.block,
-                        args: func.push_edge_args(&mapped),
-                    }
+                    func.edge(t.block, &mapped)
                 };
                 let new_term = match join_term.clone() {
                     Terminator::Branch {
                         cond,
                         then_target,
                         else_target,
-                    } => Terminator::Branch {
-                        cond: sub(cond),
-                        then_target: map_target(func, then_target),
-                        else_target: map_target(func, else_target),
-                    },
+                    } => Terminator::branch(
+                        sub(cond),
+                        map_target(func, then_target),
+                        map_target(func, else_target),
+                    ),
                     Terminator::Switch {
                         discriminant,
                         cases,
@@ -2414,10 +2391,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                         func.blocks[edge_bb.index()].required_features =
                             func.blocks[pred_bb.index()].required_features;
                         clone_into(func, edge_bb, &args);
-                        let new_jt = JumpTarget {
-                            block: edge_bb,
-                            args: RangeU32::EMPTY,
-                        };
+                        let new_jt = JumpTarget::empty(edge_bb);
                         match &mut func.blocks[pred_bb.index()].term {
                             Terminator::Branch {
                                 then_target,

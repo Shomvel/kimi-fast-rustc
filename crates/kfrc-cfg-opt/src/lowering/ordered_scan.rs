@@ -159,22 +159,8 @@ fn rewrite(f: &mut Function, start: BlockId, incoming: &[u8]) -> Option<()> {
     *f.inst_mut(second) = InstRec::binop(BinaryOp::Gt, false, lo.0, hi.0);
     f.set_fact(first, ValueFact::Unknown);
     f.set_fact(second, ValueFact::Unknown);
-    f.set_term(
-        start,
-        Terminator::Branch {
-            cond: first,
-            then_target: fast,
-            else_target: order,
-        },
-    );
-    f.set_term(
-        order.block,
-        Terminator::Branch {
-            cond: second,
-            then_target: exit,
-            else_target: tie,
-        },
-    );
+    f.set_term(start, Terminator::branch(first, fast, order));
+    f.set_term(order.block, Terminator::branch(second, exit, tie));
     f.bump_def_epoch();
     Some(())
 }

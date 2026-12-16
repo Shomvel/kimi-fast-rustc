@@ -241,11 +241,7 @@ fn select_branch(f: &Function, v: ValueId, yes: JumpTarget, no: JumpTarget) -> O
     match (truth(ValueId(s.a), true)?, truth(ValueId(s.b), false)?) {
         (true, true) => Some(Terminator::Goto(yes)),
         (false, false) => Some(Terminator::Goto(no)),
-        (t, _) => Some(Terminator::Branch {
-            cond: guard,
-            then_target: if t { yes } else { no },
-            else_target: if t { no } else { yes },
-        }),
+        (t, _) => Some(Terminator::branch_on(guard, t, yes, no)),
     }
 }
 
@@ -1008,7 +1004,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     } else {
                         (*otherwise, *target)
                     };
-                    Some(Terminator::Branch { cond: d, then_target, else_target })
+                    Some(Terminator::branch(d, then_target, else_target))
                 } else {
                     let other_blk = &func.blocks[otherwise.block.index()];
                     let other_is_unreach = other_blk.insts.iter().all(|&v| func.inst(v).is_dead())
@@ -1018,11 +1014,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         let (k1, t1) = cases[1];
                         if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
                             let (else_t, then_t) = if k0 == 0 { (t0, t1) } else { (t1, t0) };
-                            Some(Terminator::Branch {
-                                cond: d,
-                                then_target: then_t,
-                                else_target: else_t,
-                            })
+                            Some(Terminator::branch(d, then_t, else_t))
                         } else {
                             None
                         }

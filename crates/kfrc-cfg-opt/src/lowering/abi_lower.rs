@@ -21,7 +21,7 @@ use kfrc_cfg_ir::abi::{
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_cast,
 };
 
@@ -1952,17 +1952,11 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                         ValueFact::UnsignedRange { min: 0, max: 1 },
                     );
                     new_insts.push(cond);
-                    func.blocks[bi].term = Terminator::Branch {
+                    func.blocks[bi].term = Terminator::branch(
                         cond,
-                        then_target: JumpTarget {
-                            block: cont_bb,
-                            args: RangeU32::EMPTY,
-                        },
-                        else_target: JumpTarget {
-                            block: trap_bb,
-                            args: RangeU32::EMPTY,
-                        },
-                    };
+                        JumpTarget::empty(cont_bb),
+                        JumpTarget::empty(trap_bb),
+                    );
                     did_split_block = true;
                     break;
                 }

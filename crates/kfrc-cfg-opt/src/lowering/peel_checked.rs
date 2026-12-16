@@ -285,14 +285,7 @@ fn peel(f: &mut Function) -> Option<()> {
     // Keep the length test ahead of the only new memory access. The
     // element is read exactly once even when it fails the range check.
     let first = f.new_block();
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: len,
-            then_target: plain_target(first),
-            else_target: plain_target(empty),
-        },
-    );
+    f.set_term(entry, Terminator::branch(len, plain_target(first), plain_target(empty)));
     let clone = |f: &mut Function, old, a: ValueId| {
         let mut r = f.inst(old);
         r.a = a.0;
@@ -304,14 +297,7 @@ fn peel(f: &mut Function) -> Option<()> {
     let valid = clone(f, ok, item);
     let widened = clone(f, wide, item);
     let args = f.push_edge_args(&[one, widened]);
-    f.set_term(
-        first,
-        Terminator::Branch {
-            cond: valid,
-            then_target: JumpTarget { block: head, args },
-            else_target: plain_target(empty),
-        },
-    );
+    f.set_term(first, Terminator::branch(valid, JumpTarget::new(head, args), plain_target(empty)));
 
     // Every remaining index is positive: the original unsigned i<len
     // dominates each unit increment, so even len=MAX cannot wrap it.

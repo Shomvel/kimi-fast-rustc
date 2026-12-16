@@ -223,14 +223,7 @@ fn apply(f: &mut Function, a: Test, b: Test) -> bool {
         f.set_fact(y, ValueFact::Unknown);
     }
     for (old, new) in [(a, b), (b, a)] {
-        f.set_term(
-            old.block,
-            Terminator::Branch {
-                cond: old.cmp,
-                then_target: new.hit,
-                else_target: old.miss,
-            },
-        );
+        f.set_term(old.block, Terminator::branch(old.cmp, new.hit, old.miss));
     }
     f.bump_def_epoch();
     true

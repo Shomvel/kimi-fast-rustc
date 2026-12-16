@@ -830,36 +830,18 @@ pub fn run_loop_carried_perceus(
         let cur_cap = func.add_block_param(bb_cont, usize_ty);
 
         let fits = func.emit_binop(alloc_bb, BinaryOp::Le, sz_v, bp_cap, bool_ty);
-        func.blocks[alloc_bb.index()].term = Terminator::Branch {
-            cond: fits,
-            then_target: JumpTarget {
-                block: bb_reuse,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb_grow,
-                args: RangeU32::EMPTY,
-            },
-        };
+        func.blocks[alloc_bb.index()].term =
+            Terminator::branch(fits, JumpTarget::empty(bb_reuse), JumpTarget::empty(bb_grow));
 
         let reuse_args = func.push_edge_args(&[bp_ptr, bp_cap]);
-        func.blocks[bb_reuse.index()].term = Terminator::Goto(JumpTarget {
-            block: bb_cont,
-            args: reuse_args,
-        });
+        func.blocks[bb_reuse.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, reuse_args));
 
         let is_heap = func.emit_binop(bb_grow, BinaryOp::Ne, bp_ptr, raw_slot_ptr, bool_ty);
-        func.blocks[bb_grow.index()].term = Terminator::Branch {
-            cond: is_heap,
-            then_target: JumpTarget {
-                block: bb_free_old,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb_do_alloc,
-                args: RangeU32::EMPTY,
-            },
-        };
+        func.blocks[bb_grow.index()].term = Terminator::branch(
+            is_heap,
+            JumpTarget::empty(bb_free_old),
+            JumpTarget::empty(bb_do_alloc),
+        );
 
         let (fo_s, fo_l) = func.push_extra(&[bp_ptr.0, bp_cap.0, al_const.0]);
         let unit_ty_pre = func.types.intern_unit();
@@ -868,10 +850,7 @@ pub fn run_loop_carried_perceus(
             InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, dealloc_aux, fo_s, fo_l),
             unit_ty_pre,
         );
-        func.blocks[bb_free_old.index()].term = Terminator::Goto(JumpTarget {
-            block: bb_do_alloc,
-            args: RangeU32::EMPTY,
-        });
+        func.blocks[bb_free_old.index()].term = Terminator::Goto(JumpTarget::empty(bb_do_alloc));
 
         let new_ptr = func.emit(
             bb_do_alloc,
@@ -879,10 +858,7 @@ pub fn run_loop_carried_perceus(
             alloc_ty,
         );
         let grow_args = func.push_edge_args(&[new_ptr, sz_v]);
-        func.blocks[bb_do_alloc.index()].term = Terminator::Goto(JumpTarget {
-            block: bb_cont,
-            args: grow_args,
-        });
+        func.blocks[bb_do_alloc.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, grow_args));
 
         // Rewrite `alloc_v` in-place to `Copy(cur_ptr)` at the start of `bb_cont`, followed by `tail_insts`.
         *func.inst_mut(alloc_v) = InstRec::new(
@@ -951,17 +927,11 @@ pub fn run_loop_carried_perceus(
 
                 let need_free = func.emit_binop(bb_clean, BinaryOp::Ne, exit_ptr, raw_slot_ptr, bool_ty);
                 let else_args = func.push_edge_args(&orig_args);
-                func.blocks[bb_clean.index()].term = Terminator::Branch {
-                    cond: need_free,
-                    then_target: JumpTarget {
-                        block: bb_clean_free,
-                        args: RangeU32::EMPTY,
-                    },
-                    else_target: JumpTarget {
-                        block: jt.block,
-                        args: else_args,
-                    },
-                };
+                func.blocks[bb_clean.index()].term = Terminator::branch(
+                    need_free,
+                    JumpTarget::empty(bb_clean_free),
+                    JumpTarget::new(jt.block, else_args),
+                );
 
                 let (ef_s, ef_l) = func.push_extra(&[exit_ptr.0, exit_cap.0, al_const.0]);
                 func.emit(
@@ -970,10 +940,8 @@ pub fn run_loop_carried_perceus(
                     unit_ty,
                 );
                 let free_goto_args = func.push_edge_args(&orig_args);
-                func.blocks[bb_clean_free.index()].term = Terminator::Goto(JumpTarget {
-                    block: jt.block,
-                    args: free_goto_args,
-                });
+                func.blocks[bb_clean_free.index()].term =
+                    Terminator::Goto(JumpTarget::new(jt.block, free_goto_args));
 
                 target_remap.insert(jt.block, bb_clean);
             }

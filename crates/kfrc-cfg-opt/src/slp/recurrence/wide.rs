@@ -154,17 +154,7 @@ impl Countdown {
             let tail_args = f.push_edge_args(args);
             f.set_term(
                 src,
-                Terminator::Branch {
-                    cond,
-                    then_target: JumpTarget {
-                        block: wide,
-                        args: wide_args,
-                    },
-                    else_target: JumpTarget {
-                        block: tail,
-                        args: tail_args,
-                    },
-                },
+                Terminator::branch(cond, JumpTarget::new(wide, wide_args), JumpTarget::new(tail, tail_args)),
             );
         }
     }

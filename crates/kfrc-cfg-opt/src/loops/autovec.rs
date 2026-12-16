@@ -237,10 +237,8 @@ pub(super) fn run_guardless_simd_autovec(
                         vec16_ty,
                     );
                     let vpre_args = func.push_edge_args(&[iv0, zero_v]);
-                    func.blocks[vec_pre_bb.index()].term = Terminator::Goto(JumpTarget {
-                        block: vec_bb,
-                        args: vpre_args,
-                    });
+                    func.blocks[vec_pre_bb.index()].term =
+                        Terminator::Goto(JumpTarget::new(vec_bb, vpre_args));
 
                     // `vec_bb(v_iv, v_acc)`:
                     let v_iv = func.add_block_param(vec_bb, iv_ty);
@@ -282,17 +280,11 @@ pub(super) fn run_guardless_simd_autovec(
                     let again16 = func.emit_binop(vec_bb, BinaryOp::Ge, rem_v, c16_cmp, bool_ty);
                     let vback_args = func.push_edge_args(&[v_iv_next, v_acc_next]);
                     let vexit_args = func.push_edge_args(&[v_iv_next, v_acc_next]);
-                    func.blocks[vec_bb.index()].term = Terminator::Branch {
-                        cond: again16,
-                        then_target: JumpTarget {
-                            block: vec_bb,
-                            args: vback_args,
-                        },
-                        else_target: JumpTarget {
-                            block: vec_exit_bb,
-                            args: vexit_args,
-                        },
-                    };
+                    func.blocks[vec_bb.index()].term = Terminator::branch(
+                        again16,
+                        JumpTarget::new(vec_bb, vback_args),
+                        JumpTarget::new(vec_exit_bb, vexit_args),
+                    );
 
                     // `vec_exit_bb(fin_iv, fin_vacc)`: horizontal sum + tail check.
                     let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
@@ -333,17 +325,11 @@ pub(super) fn run_guardless_simd_autovec(
                             .collect();
                         func.push_edge_args(&mapped)
                     };
-                    func.blocks[vec_exit_bb.index()].term = Terminator::Branch {
-                        cond: need_tail,
-                        then_target: JumpTarget {
-                            block: bb,
-                            args: tail_args,
-                        },
-                        else_target: JumpTarget {
-                            block: exit_t.block,
-                            args: vec_exit_mapped,
-                        },
-                    };
+                    func.blocks[vec_exit_bb.index()].term = Terminator::branch(
+                        need_tail,
+                        JumpTarget::new(bb, tail_args),
+                        JumpTarget::new(exit_t.block, vec_exit_mapped),
+                    );
 
                     let guard = shape.guard(func, iv_idx, limit, 16, u64_ty, bool_ty);
                     shape.connect(func, guard, vec_pre_bb);
@@ -473,10 +459,8 @@ pub(super) fn run_guardless_simd_autovec(
                     _ => None,
                 };
                 let vpre_args = func.push_edge_args(&[iv0]);
-                func.blocks[vec_pre_bb.index()].term = Terminator::Goto(JumpTarget {
-                    block: vec_bb,
-                    args: vpre_args,
-                });
+                func.blocks[vec_pre_bb.index()].term =
+                    Terminator::Goto(JumpTarget::new(vec_bb, vpre_args));
 
                 let v_iv = func.add_block_param(vec_bb, iv_ty);
                 let va = match op_a {
@@ -518,17 +502,11 @@ pub(super) fn run_guardless_simd_autovec(
                 let again_v = func.emit_binop(vec_bb, BinaryOp::Ge, rem_v, cl_cmp, bool_ty);
                 let vback_args = func.push_edge_args(&[v_iv_next]);
                 let vexit_args = func.push_edge_args(&[v_iv_next]);
-                func.blocks[vec_bb.index()].term = Terminator::Branch {
-                    cond: again_v,
-                    then_target: JumpTarget {
-                        block: vec_bb,
-                        args: vback_args,
-                    },
-                    else_target: JumpTarget {
-                        block: vec_exit_bb,
-                        args: vexit_args,
-                    },
-                };
+                func.blocks[vec_bb.index()].term = Terminator::branch(
+                    again_v,
+                    JumpTarget::new(vec_bb, vback_args),
+                    JumpTarget::new(vec_exit_bb, vexit_args),
+                );
 
                 let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
                 let fin_iv_u64 = as_word(func, vec_exit_bb, fin_iv, u64_ty);
@@ -536,14 +514,8 @@ pub(super) fn run_guardless_simd_autovec(
                 let need_tail =
                     func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
                 let tail_args = func.push_edge_args(&[fin_iv]);
-                func.blocks[vec_exit_bb.index()].term = Terminator::Branch {
-                    cond: need_tail,
-                    then_target: JumpTarget {
-                        block: bb,
-                        args: tail_args,
-                    },
-                    else_target: exit_t,
-                };
+                func.blocks[vec_exit_bb.index()].term =
+                    Terminator::branch(need_tail, JumpTarget::new(bb, tail_args), exit_t);
 
                 let guard = shape.guard(func, iv_idx, limit, lanes, u64_ty, bool_ty);
                 shape.connect(func, guard, vec_pre_bb);

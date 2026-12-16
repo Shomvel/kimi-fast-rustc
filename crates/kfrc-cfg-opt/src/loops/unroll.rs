@@ -131,44 +131,12 @@ pub(super) fn run_tiny_self_loop_unroll(
                 .collect();
             func.push_edge_args(&mapped)
         };
-        let bb2_back = JumpTarget {
-            block: bb,
-            args: func.push_edge_args(&back_args2),
-        };
-        let bb2_exit = JumpTarget {
-            block: exit_t.block,
-            args: exit_args2,
-        };
-        func.blocks[bb2.index()].term = if back_is_then {
-            Terminator::Branch {
-                cond: cond2,
-                then_target: bb2_back,
-                else_target: bb2_exit,
-            }
-        } else {
-            Terminator::Branch {
-                cond: cond2,
-                then_target: bb2_exit,
-                else_target: bb2_back,
-            }
-        };
-        let bb_to_bb2 = JumpTarget {
-            block: bb2,
-            args: RangeU32::EMPTY,
-        };
-        func.blocks[bb.index()].term = if back_is_then {
-            Terminator::Branch {
-                cond,
-                then_target: bb_to_bb2,
-                else_target: exit_t,
-            }
-        } else {
-            Terminator::Branch {
-                cond,
-                then_target: exit_t,
-                else_target: bb_to_bb2,
-            }
-        };
+        let bb2_back = func.edge(bb, &back_args2);
+        let bb2_exit = JumpTarget::new(exit_t.block, exit_args2);
+        func.blocks[bb2.index()].term =
+            Terminator::branch_on(cond2, back_is_then, bb2_back, bb2_exit);
+        let bb_to_bb2 = JumpTarget::empty(bb2);
+        func.blocks[bb.index()].term = Terminator::branch_on(cond, back_is_then, bb_to_bb2, exit_t);
         stats.loops_unrolled += 1;
     }
 }
@@ -818,12 +786,14 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                     func.blocks[body.index()].loop_depth = func.blocks[header.index()].loop_depth.saturating_sub(1);
                     let args: Vec<_> = func.edge_arg_slice(exit_t.args).iter()
                         .map(|a| *map.get(a).unwrap_or(a)).collect();
-                    let leave = JumpTarget { block: exit_t.block, args: func.push_edge_args(&args) };
-                    let enter = JumpTarget { block: body, args: RangeU32::EMPTY };
+                    let leave = func.edge(exit_t.block, &args);
+                    let enter = JumpTarget::empty(body);
                     let (then_target, else_target) = if back_is_then { (enter, leave) } else { (leave, enter) };
-                    func.blocks[cur_entry_bb.index()].term = Terminator::Branch {
-                        cond: *map.get(&cond).unwrap_or(&cond), then_target, else_target,
-                    };
+                    func.blocks[cur_entry_bb.index()].term = Terminator::branch(
+                        *map.get(&cond).unwrap_or(&cond),
+                        then_target,
+                        else_target,
+                    );
                     cur_entry_bb = body;
                 }
                 let (latch_bb, iter_map) =
@@ -833,13 +803,14 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                     func.blocks[next.index()].loop_depth = func.blocks[header.index()].loop_depth.saturating_sub(1);
                     let args: Vec<_> = func.edge_arg_slice(side.args).iter()
                         .map(|v| *iter_map.get(v).unwrap_or(v)).collect();
-                    let side = JumpTarget { block: side.block, args: func.push_edge_args(&args) };
-                    let next_t = JumpTarget { block: next, args: RangeU32::EMPTY };
+                    let side = func.edge(side.block, &args);
+                    let next_t = JumpTarget::empty(next);
                     let (then_target, else_target) = if next_is_then { (next_t, side) } else { (side, next_t) };
-                    func.blocks[latch_bb.index()].term = Terminator::Branch {
-                        cond: *iter_map.get(&side_cond).unwrap_or(&side_cond),
-                        then_target, else_target,
-                    };
+                    func.blocks[latch_bb.index()].term = Terminator::branch(
+                        *iter_map.get(&side_cond).unwrap_or(&side_cond),
+                        then_target,
+                        else_target,
+                    );
                     next
                 } else { latch_bb };
                 cur_in = back_args
@@ -856,10 +827,8 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                         func.blocks[next_iter_bb.index()].loop_depth =
                             func.blocks[header.index()].loop_depth.saturating_sub(1);
                         func.blocks[next_iter_bb.index()].is_cold = false;
-                        func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget {
-                            block: next_iter_bb,
-                            args: RangeU32::EMPTY,
-                        });
+                        func.blocks[latch_bb.index()].term =
+                            Terminator::Goto(JumpTarget::empty(next_iter_bb));
                         cur_entry_bb = next_iter_bb;
                     }
                 } else {
@@ -909,10 +878,8 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                     .collect();
                 func.push_edge_args(&mapped)
             };
-            func.blocks[cur_entry_bb.index()].term = Terminator::Goto(JumpTarget {
-                block: exit_t.block,
-                args: new_exit_args,
-            });
+            func.blocks[cur_entry_bb.index()].term =
+                Terminator::Goto(JumpTarget::new(exit_t.block, new_exit_args));
             for bi in 0..orig_n_blocks {
                 let ob = BlockId(bi as u32);
                 if !loop_blocks.contains(&ob) && ob != cur_entry_bb {
@@ -1258,27 +1225,10 @@ pub(super) fn run_bounded_div_loop_unroll(
                         .collect();
                     func.push_edge_args(&mapped)
                 };
-                let body_t = JumpTarget {
-                    block: body_entry,
-                    args: RangeU32::EMPTY,
-                };
-                let iter_exit_t = JumpTarget {
-                    block: exit_t.block,
-                    args: iter_exit_args,
-                };
-                func.blocks[cur_hdr_bb.index()].term = if back_is_then {
-                    Terminator::Branch {
-                        cond: iter_cond,
-                        then_target: body_t,
-                        else_target: iter_exit_t,
-                    }
-                } else {
-                    Terminator::Branch {
-                        cond: iter_cond,
-                        then_target: iter_exit_t,
-                        else_target: body_t,
-                    }
-                };
+                let body_t = JumpTarget::empty(body_entry);
+                let iter_exit_t = JumpTarget::new(exit_t.block, iter_exit_args);
+                func.blocks[cur_hdr_bb.index()].term =
+                    Terminator::branch_on(iter_cond, back_is_then, body_t, iter_exit_t);
 
                 let (latch_bb, body_map) =
                     clone_spine_iteration(func, &cs, body_entry, None, hdr_map);
@@ -1291,10 +1241,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                     let next_hdr = func.new_block();
                     func.blocks[next_hdr.index()].loop_depth = outer_depth;
                     func.blocks[next_hdr.index()].is_cold = false;
-                    func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget {
-                        block: next_hdr,
-                        args: RangeU32::EMPTY,
-                    });
+                    func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget::empty(next_hdr));
                     cur_hdr_bb = next_hdr;
                 } else {
                     // Final iteration: `cur_max` proved loop condition CANNOT hold again -> exit unconditionally!
@@ -1311,10 +1258,8 @@ pub(super) fn run_bounded_div_loop_unroll(
                             .collect();
                         func.push_edge_args(&mapped)
                     };
-                    func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget {
-                        block: exit_t.block,
-                        args: final_exit_args,
-                    });
+                    func.blocks[latch_bb.index()].term =
+                        Terminator::Goto(JumpTarget::new(exit_t.block, final_exit_args));
                 }
             }
 
@@ -1595,37 +1540,23 @@ pub(super) fn run_runtime_unroll_4x(
                 let from_fast = *last_map.get(&v).unwrap_or(&v);
                 *tail_val_map.get(&from_fast).unwrap_or(&from_fast)
             });
-            func.blocks[check_tail_bb.index()].term = Terminator::Branch {
-                cond: need_tail,
-                then_target: JumpTarget {
-                    block: bb,
-                    args: tail_args,
-                },
-                else_target: JumpTarget {
-                    block: exit_t.block,
-                    args: exit_args3,
-                },
-            };
+            func.blocks[check_tail_bb.index()].term = Terminator::branch(
+                need_tail,
+                JumpTarget::new(bb, tail_args),
+                JumpTarget::new(exit_t.block, exit_args3),
+            );
 
             let fast_back_args = func.push_edge_args(&cur_in);
             let fast_exit_args = func.push_edge_args(&cur_in);
-            func.blocks[fast_bb.index()].term = Terminator::Branch {
-                cond: again4,
-                then_target: JumpTarget {
-                    block: fast_bb,
-                    args: fast_back_args,
-                },
-                else_target: JumpTarget {
-                    block: check_tail_bb,
-                    args: fast_exit_args,
-                },
-            };
+            func.blocks[fast_bb.index()].term = Terminator::branch(
+                again4,
+                JumpTarget::new(fast_bb, fast_back_args),
+                JumpTarget::new(check_tail_bb, fast_exit_args),
+            );
 
             let pre_fast_args = func.push_edge_args(&shape.initial);
-            func.blocks[fast_pre_bb.index()].term = Terminator::Goto(JumpTarget {
-                block: fast_bb,
-                args: pre_fast_args,
-            });
+            func.blocks[fast_pre_bb.index()].term =
+                Terminator::Goto(JumpTarget::new(fast_bb, pre_fast_args));
             shape.connect(func, guard, fast_pre_bb);
 
             runrolled_headers.insert(bb);

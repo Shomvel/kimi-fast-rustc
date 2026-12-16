@@ -306,11 +306,7 @@ pub(crate) fn run(f: &mut Function) -> bool {
     let word = intern_u64(f);
     let limit = emit_scalar_const(f, entry, KEYS as u64, key_ty);
     let cond = f.emit_binop(entry, BinaryOp::Lt, key, limit, boolean);
-    f.blocks[0].term = Terminator::Branch {
-        cond,
-        then_target: plain_target(fast),
-        else_target: plain_target(slow),
-    };
+    f.blocks[0].term = Terminator::branch(cond, plain_target(fast), plain_target(slow));
     let index = f.emit_cast(fast, CastKind::IntToInt, key, word);
     let symbol = format!(".Lkfrc_prefix_{}_{}", f.symbol, f.data_objects.len());
     let id = f.intern_symbol(&symbol);

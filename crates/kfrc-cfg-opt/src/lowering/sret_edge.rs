@@ -4,7 +4,7 @@
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::ir::{
-    BlockId, Function, JumpTarget, Opcode, RangeU32, SlotId, Terminator, ValueId, decode_binop,
+    BlockId, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId, decode_binop,
 };
 
 mod retest;
@@ -157,18 +157,8 @@ pub(super) fn sink_result_lanes(f: &mut Function) {
         f.blocks[bi].insts.retain(|v| !lanes.contains(v));
         f.blocks[edge.index()].insts = lanes;
         f.set_term(edge, Terminator::Goto(*payload_edge));
-        *payload_edge = JumpTarget {
-            block: edge,
-            args: RangeU32::EMPTY,
-        };
-        f.set_term(
-            bb,
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            },
-        );
+        *payload_edge = JumpTarget::empty(edge);
+        f.set_term(bb, Terminator::branch(cond, then_target, else_target));
     }
 }
 

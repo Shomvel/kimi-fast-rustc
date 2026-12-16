@@ -201,14 +201,11 @@ impl SingleBlock {
 
     pub fn connect(&self, func: &mut Function, guard: ChunkGuard, fast: BlockId) {
         let args = func.push_edge_args(&self.initial);
-        func.blocks[guard.block.index()].term = Terminator::Branch {
-            cond: guard.cond,
-            then_target: JumpTarget::empty(fast),
-            else_target: JumpTarget {
-                block: self.latch.back.block,
-                args,
-            },
-        };
+        func.blocks[guard.block.index()].term = Terminator::branch(
+            guard.cond,
+            JumpTarget::empty(fast),
+            JumpTarget::new(self.latch.back.block, args),
+        );
     }
 }
 

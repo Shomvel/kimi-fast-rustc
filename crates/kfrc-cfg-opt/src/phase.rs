@@ -86,10 +86,7 @@ impl<'a> CopyCtx<'a> {
             .expect("reachable terminator targets a reachable block");
         let args = self.input.edge_arg_slice(jt.args);
         let values = &self.val_map;
-        JumpTarget {
-            block: out_blk,
-            args: self.output.import_edge_args(args, |v| Self::mapped(values, v)),
-        }
+        JumpTarget::new(out_blk, self.output.import_edge_args(args, |v| Self::mapped(values, v)))
     }
 
     /// Allocate a fresh output block inheriting `loop_depth` and `is_cold` from `cur_out_blk`.
@@ -470,14 +467,8 @@ impl Reducer for SliceCmpReducer {
         let zero32 = ctx.emit_scalar_const(cur, 0, i32_ty);
         let nonempty = ctx.output.emit_binop(cur, BinaryOp::Ne, len64, zero64, bool_ty);
         let e_empty = ctx.output.push_edge_args(&[zero32]);
-        ctx.output.blocks[cur.index()].term = Terminator::Branch {
-            cond: nonempty,
-            then_target: plain_target(bb_first),
-            else_target: JumpTarget {
-                block: bb_cont,
-                args: e_empty,
-            },
-        };
+        ctx.output.blocks[cur.index()].term =
+            Terminator::branch(nonempty, plain_target(bb_first), JumpTarget::new(bb_cont, e_empty));
 
         // `bb_first`: compare first unsigned byte; return `diff` if `diff != 0 || len == 1`.
         let xa = ctx.output.emit_load(bb_first, AliasDomain::SHARED_UNKNOWN, a, 0, u8_ty);
@@ -491,14 +482,8 @@ impl Reducer for SliceCmpReducer {
         let is_len1 = ctx.output.emit_binop(bb_first, BinaryOp::Eq, len64, one64, bool_ty);
         let done = ctx.output.emit_binop(bb_first, BinaryOp::BitOr, is_ne, is_len1, bool_ty);
         let e_diff = ctx.output.push_edge_args(&[diff]);
-        ctx.output.blocks[bb_first.index()].term = Terminator::Branch {
-            cond: done,
-            then_target: JumpTarget {
-                block: bb_cont,
-                args: e_diff,
-            },
-            else_target: plain_target(bb_fallback),
-        };
+        ctx.output.blocks[bb_first.index()].term =
+            Terminator::branch(done, JumpTarget::new(bb_cont, e_diff), plain_target(bb_fallback));
 
         // `bb_fallback`: invoke original `memcmp`/`bcmp` and forward result to `bb_cont`.
         let (es, el) = ctx.output.push_extra(&[a.0, b.0, len.0]);
@@ -509,10 +494,8 @@ impl Reducer for SliceCmpReducer {
             ctx.input.fact(in_v),
         );
         let e_call = ctx.output.push_edge_args(&[call_out]);
-        ctx.output.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget {
-            block: bb_cont,
-            args: e_call,
-        });
+        ctx.output.blocks[bb_fallback.index()].term =
+            Terminator::Goto(JumpTarget::new(bb_cont, e_call));
 
         ctx.cur_out_blk = bb_cont;
         self.slice_cmps_inlined += 1;
@@ -647,11 +630,8 @@ impl Reducer for SmallCopyReducer {
         // `cur`: if len > 16 -> bb_call else bb_le16
         let c16 = ctx.emit_scalar_const(cur, 16, u64_ty);
         let gt16 = ctx.output.emit_binop(cur, BinaryOp::Gt, len64, c16, bool_ty);
-        ctx.output.blocks[cur.index()].term = Terminator::Branch {
-            cond: gt16,
-            then_target: plain_target(bb_call),
-            else_target: plain_target(bb_le16),
-        };
+        ctx.output.blocks[cur.index()].term =
+            Terminator::branch(gt16, plain_target(bb_call), plain_target(bb_le16));
 
         // `bb_call`: original CopyBytes -> bb_cont
         let mapped_copy = ctx.remap_inst(rec);
@@ -677,11 +657,8 @@ impl Reducer for SmallCopyReducer {
             let (op, limit) = if bytes { (BinaryOp::Ne, 0) } else { (BinaryOp::Ge, width) };
             let bound = ctx.emit_scalar_const(test, limit, u64_ty);
             let cond = ctx.output.emit_binop(test, op, len64, bound, bool_ty);
-            ctx.output.blocks[test.index()].term = Terminator::Branch {
-                cond,
-                then_target: plain_target(body),
-                else_target: plain_target(next),
-            };
+            ctx.output.blocks[test.index()].term =
+                Terminator::branch(cond, plain_target(body), plain_target(next));
 
             let size = ctx.emit_scalar_const(body, width, u64_ty);
             let f = &mut ctx.output;

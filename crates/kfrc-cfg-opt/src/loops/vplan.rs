@@ -23,7 +23,7 @@ use kfrc_body::{
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode,
     Terminator, ValueFact, ValueId, decode_binop, encode_binop, encode_cast,
     encode_simd_op as encode_simd,
 };
@@ -58,14 +58,7 @@ pub(crate) fn branch_on_avx2(f: &mut Function, b: BlockId, yes: JumpTarget, no: 
     let zero = emit_scalar_const(f, b, 0, byte);
     let cond = f.emit_binop(b, BinaryOp::Ne, test, zero, flag);
     f.blocks[b.index()].is_feature_guard = true;
-    f.set_term(
-        b,
-        Terminator::Branch {
-            cond,
-            then_target: yes,
-            else_target: no,
-        },
-    );
+    f.set_term(b, Terminator::branch(cond, yes, no));
 }
 
 /// Minimum scalar -> 128-bit speedup ratio (`1.25x`) in fixed-point hundredths.
@@ -413,17 +406,11 @@ fn try_vectorize_loop(
         let l_v = func.emit_scalar(bb_dispatch, u128::from(lanes256), usize_ty);
         let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
-        func.blocks[bb_dispatch.index()].term = Terminator::Branch {
-            cond: enough,
-            then_target: JumpTarget {
-                block: bb_v256_pre,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb,
-                args: tail_args,
-            },
-        };
+        func.blocks[bb_dispatch.index()].term = Terminator::branch(
+            enough,
+            JumpTarget::empty(bb_v256_pre),
+            JumpTarget::new(bb, tail_args),
+        );
     } else if can_cpuid_mv {
         // S6 CPUID Multi-Versioning:
         // bb_dispatch: if bound_v >= lanes256 -> bb_guard else bb_chk128
@@ -474,17 +461,8 @@ fn try_vectorize_loop(
         let lanes256 = 32 / elem_bytes;
         let l256_v = func.emit_scalar(bb_dispatch, u128::from(lanes256), usize_ty);
         let ge256 = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l256_v, bool_ty);
-        func.blocks[bb_dispatch.index()].term = Terminator::Branch {
-            cond: ge256,
-            then_target: JumpTarget {
-                block: bb_guard,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb_chk128,
-                args: RangeU32::EMPTY,
-            },
-        };
+        func.blocks[bb_dispatch.index()].term =
+            Terminator::branch(ge256, JumpTarget::empty(bb_guard), JumpTarget::empty(bb_chk128));
 
         branch_on_avx2(
             func,
@@ -498,17 +476,11 @@ fn try_vectorize_loop(
         let l128_v = func.emit_scalar(bb_chk128, u128::from(lanes128), usize_ty);
         let ge128 = func.emit_binop(bb_chk128, BinaryOp::Ge, bound_v, l128_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
-        func.blocks[bb_chk128.index()].term = Terminator::Branch {
-            cond: ge128,
-            then_target: JumpTarget {
-                block: bb_v128_pre,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb,
-                args: tail_args,
-            },
-        };
+        func.blocks[bb_chk128.index()].term = Terminator::branch(
+            ge128,
+            JumpTarget::empty(bb_v128_pre),
+            JumpTarget::new(bb, tail_args),
+        );
     } else {
         // Baseline 128-bit SSE2 VPlan loop.
         let (bb_v128_pre, v128_hdr) = emit_vplan_loop(
@@ -533,17 +505,11 @@ fn try_vectorize_loop(
         let l128_v = func.emit_scalar(bb_dispatch, u128::from(lanes128), usize_ty);
         let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l128_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
-        func.blocks[bb_dispatch.index()].term = Terminator::Branch {
-            cond: enough,
-            then_target: JumpTarget {
-                block: bb_v128_pre,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb,
-                args: tail_args,
-            },
-        };
+        func.blocks[bb_dispatch.index()].term = Terminator::branch(
+            enough,
+            JumpTarget::empty(bb_v128_pre),
+            JumpTarget::new(bb, tail_args),
+        );
     }
 
     vectorized_headers.insert(bb);
@@ -617,10 +583,7 @@ fn emit_vplan_loop(
 
             let viv = func.add_block_param(bb_hdr, usize_ty);
             let pre_args = func.push_edge_args(&[zero_iv]);
-            func.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget {
-                block: bb_hdr,
-                args: pre_args,
-            });
+            func.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget::new(bb_hdr, pre_args));
 
             // Load src0 vector
             let p0 = emit_vec_elem_ptr(func, bb_hdr, src0.base_ptr, viv, elem_bytes, src0.alias, vec_ptr_const);
@@ -644,17 +607,11 @@ fn emit_vplan_loop(
             let viv_next = func.emit_binop(bb_hdr, BinaryOp::Add, viv, step_v, usize_ty);
             let cont = func.emit_binop(bb_hdr, BinaryOp::Lt, viv_next, vec_end, bool_ty);
             let back_args = func.push_edge_args(&[viv_next]);
-            func.blocks[bb_hdr.index()].term = Terminator::Branch {
-                cond: cont,
-                then_target: JumpTarget {
-                    block: bb_hdr,
-                    args: back_args,
-                },
-                else_target: JumpTarget {
-                    block: bb_epi,
-                    args: RangeU32::EMPTY,
-                },
-            };
+            func.blocks[bb_hdr.index()].term = Terminator::branch(
+                cont,
+                JumpTarget::new(bb_hdr, back_args),
+                JumpTarget::empty(bb_epi),
+            );
 
             // Epilogue: if viv_next < bound_v -> scalar tail, else -> exit_bb!
             let has_tail = func.emit_binop(bb_epi, BinaryOp::Lt, viv_next, bound_v, bool_ty);
@@ -662,17 +619,11 @@ fn emit_vplan_loop(
             tail_args_v[iv_param_idx] = viv_next;
             let tail_args = func.push_edge_args(&tail_args_v);
             let exit_args = func.push_edge_args(exit_edge_args);
-            func.blocks[bb_epi.index()].term = Terminator::Branch {
-                cond: has_tail,
-                then_target: JumpTarget {
-                    block: scalar_bb,
-                    args: tail_args,
-                },
-                else_target: JumpTarget {
-                    block: exit_bb,
-                    args: exit_args,
-                },
-            };
+            func.blocks[bb_epi.index()].term = Terminator::branch(
+                has_tail,
+                JumpTarget::new(scalar_bb, tail_args),
+                JumpTarget::new(exit_bb, exit_args),
+            );
         }
         VPlanKernel::IntReduction {
             op,
@@ -700,10 +651,7 @@ fn emit_vplan_loop(
             let viv = func.add_block_param(bb_hdr, usize_ty);
             let vacc = func.add_block_param(bb_hdr, vec_ty);
             let pre_args = func.push_edge_args(&[zero_iv, init_vacc]);
-            func.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget {
-                block: bb_hdr,
-                args: pre_args,
-            });
+            func.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget::new(bb_hdr, pre_args));
 
             let p0 = emit_vec_elem_ptr(func, bb_hdr, src.base_ptr, viv, elem_bytes, src.alias, vec_ptr_const);
             let vload = func.emit_load(bb_hdr, src.alias, p0, 0, vec_ty);
@@ -715,17 +663,11 @@ fn emit_vplan_loop(
             let viv_next = func.emit_binop(bb_hdr, BinaryOp::Add, viv, step_v, usize_ty);
             let cont = func.emit_binop(bb_hdr, BinaryOp::Lt, viv_next, vec_end, bool_ty);
             let back_args = func.push_edge_args(&[viv_next, vacc_next]);
-            func.blocks[bb_hdr.index()].term = Terminator::Branch {
-                cond: cont,
-                then_target: JumpTarget {
-                    block: bb_hdr,
-                    args: back_args,
-                },
-                else_target: JumpTarget {
-                    block: bb_epi,
-                    args: RangeU32::EMPTY,
-                },
-            };
+            func.blocks[bb_hdr.index()].term = Terminator::branch(
+                cont,
+                JumpTarget::new(bb_hdr, back_args),
+                JumpTarget::empty(bb_epi),
+            );
 
             // Horizontal reduction of `vacc_next` in `bb_epi` -> `acc_after = acc_init op reduced`.
             let vec128_ty = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
@@ -794,17 +736,11 @@ fn emit_vplan_loop(
                 exit_args_v[pos] = acc_after;
             }
             let exit_args = func.push_edge_args(&exit_args_v);
-            func.blocks[bb_epi.index()].term = Terminator::Branch {
-                cond: has_tail,
-                then_target: JumpTarget {
-                    block: scalar_bb,
-                    args: tail_args,
-                },
-                else_target: JumpTarget {
-                    block: exit_bb,
-                    args: exit_args,
-                },
-            };
+            func.blocks[bb_epi.index()].term = Terminator::branch(
+                has_tail,
+                JumpTarget::new(scalar_bb, tail_args),
+                JumpTarget::new(exit_bb, exit_args),
+            );
         }
     }
 

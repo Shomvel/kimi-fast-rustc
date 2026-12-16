@@ -6,7 +6,7 @@
 //! sweeps and whole-function rollback, incompatible with linear `ColdTrapSpine`.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueId};
+use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueId};
 
 use super::clone_inst_into_block;
 
@@ -271,32 +271,18 @@ impl LoopSpineCloner {
                             local_map.insert(v, nv);
                         }
                         func.blocks[bb.index()].term = func.blocks[orig.index()].term.clone();
-                        JumpTarget { block: bb, args: RangeU32::EMPTY }
+                        JumpTarget::empty(bb)
                     }
                     Exit::Shared(target) => {
                         let args = func.edge_arg_slice(target.args).iter()
                             .map(|a| *map.get(a).unwrap_or(a)).collect::<Vec<_>>();
-                        JumpTarget { block: target.block, args: func.push_edge_args(&args) }
+                        func.edge(target.block, &args)
                     }
                 };
                 let mapped_cond = *map.get(side_cond).unwrap_or(side_cond);
-                let next_t = JumpTarget {
-                    block: next_bb,
-                    args: RangeU32::EMPTY,
-                };
-                func.blocks[cur_bb.index()].term = if *next_is_then {
-                    Terminator::Branch {
-                        cond: mapped_cond,
-                        then_target: next_t,
-                        else_target: side_target,
-                    }
-                } else {
-                    Terminator::Branch {
-                        cond: mapped_cond,
-                        then_target: side_target,
-                        else_target: next_t,
-                    }
-                };
+                let next_t = JumpTarget::empty(next_bb);
+                func.blocks[cur_bb.index()].term =
+                    Terminator::branch_on(mapped_cond, *next_is_then, next_t, side_target);
                 cur_bb = next_bb;
             }
         }

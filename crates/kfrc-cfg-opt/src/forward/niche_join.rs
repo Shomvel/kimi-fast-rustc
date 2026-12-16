@@ -169,10 +169,7 @@ pub(super) fn fold(
                             ty,
                             ValueFact::UnsignedRange { min: 0, max: 1 },
                         );
-                        term = Terminator::Goto(JumpTarget {
-                            block: a,
-                            args: f.push_edge_args(&[v]),
-                        });
+                        term = Terminator::Goto(f.edge(a, &[v]));
                         stats.branches_folded += 1;
                         None
                     }

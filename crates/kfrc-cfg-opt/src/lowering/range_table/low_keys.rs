@@ -128,7 +128,7 @@ fn bypass(
     min: u64,
     zero: ValueId,
 ) -> bool {
-    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32};
+    use kfrc_cfg_ir::ir::JumpTarget;
 
     let dispatch = &f.blocks[pred.index()];
     let Terminator::Switch {
@@ -193,32 +193,16 @@ fn bypass(
     let fast = f.push_edge_args(&[zero]);
     f.set_term(
         head,
-        Terminator::Branch {
+        Terminator::branch(
             cond,
-            then_target: JumpTarget {
-                args: back,
-                ..then_target
-            },
-            else_target: JumpTarget {
-                block: exit,
-                args: normal,
-            },
-        },
+            JumpTarget { args: back, ..then_target },
+            JumpTarget::new(exit, normal),
+        ),
     );
     let slow = f.new_block();
     let old = std::mem::replace(
         &mut f.blocks[pred.index()].term,
-        Terminator::Branch {
-            cond: small,
-            then_target: JumpTarget {
-                block: exit,
-                args: fast,
-            },
-            else_target: JumpTarget {
-                block: slow,
-                args: RangeU32::EMPTY,
-            },
-        },
+        Terminator::branch(small, JumpTarget::new(exit, fast), JumpTarget::empty(slow)),
     );
     f.blocks[slow.index()].required_features = features;
     f.set_term(slow, old);

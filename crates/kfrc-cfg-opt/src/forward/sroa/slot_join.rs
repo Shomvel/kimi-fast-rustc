@@ -340,19 +340,9 @@ fn specialize(f: &mut Function, mut region: Vec<BlockId>, choice: Choice) {
             });
         }
     }
-    let [yes, no] = targets.map(|block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    });
+    let [yes, no] = targets.map(|block| JumpTarget::empty(block));
     match choice {
-        Choice::Select { cond, .. } => f.set_term(
-            join,
-            Terminator::Branch {
-                cond,
-                then_target: yes,
-                else_target: no,
-            },
-        ),
+        Choice::Select { cond, .. } => f.set_term(join, Terminator::branch(cond, yes, no)),
         Choice::Tuple { param, edges } => {
             for ((pred, pack), target) in edges.into_iter().zip([yes, no]) {
                 let mut term = f.blocks[pred.index()].term.clone();

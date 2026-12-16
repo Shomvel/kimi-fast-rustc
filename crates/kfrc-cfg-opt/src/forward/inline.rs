@@ -549,15 +549,12 @@ pub(super) fn inline_callee_partial_eval(
              -> JumpTarget {
                 let slice = callee.edge_arg_slice(old_args);
                 if slice.is_empty() {
-                    JumpTarget {
-                        block: dst,
-                        args: RangeU32::EMPTY,
-                    }
+                    JumpTarget::empty(dst)
                 } else {
                     let mapped: Vec<ValueId> =
                         slice.iter().map(|&a| resolve_val(cmap, a)).collect();
                     let r = out.push_edge_args(&mapped);
-                    JumpTarget { block: dst, args: r }
+                    JumpTarget::new(dst, r)
                 }
             };
 
@@ -583,11 +580,11 @@ pub(super) fn inline_callee_partial_eval(
                     } else {
                         let td = ensure_block(out, &mut cmap, &mut ty_cache, then_target.block);
                         let ed = ensure_block(out, &mut cmap, &mut ty_cache, else_target.block);
-                        Terminator::Branch {
-                            cond: c,
-                            then_target: make_edge(out, &cmap, td, then_target.args),
-                            else_target: make_edge(out, &cmap, ed, else_target.args),
-                        }
+                        Terminator::branch(
+                            c,
+                            make_edge(out, &cmap, td, then_target.args),
+                            make_edge(out, &cmap, ed, else_target.args),
+                        )
                     }
                 }
                 Terminator::Switch {
@@ -627,11 +624,7 @@ pub(super) fn inline_callee_partial_eval(
                         }
                         None => emit_const_scalar(out, out_bb, 0, ret_ty, &mut local_gvn),
                     };
-                    let r = out.push_edge_args(&[val]);
-                    Terminator::Goto(JumpTarget {
-                        block: cont_bb,
-                        args: r,
-                    })
+                    Terminator::Goto(out.edge(cont_bb, &[val]))
                 }
                 Terminator::Trap { reason } => Terminator::Trap { reason: *reason },
                 Terminator::Unreachable => Terminator::Unreachable,

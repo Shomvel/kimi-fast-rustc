@@ -22,7 +22,7 @@ use kfrc_body::{
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, HeapAllocDecl, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, ConstData, DomTree, Function, HeapAllocDecl, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop, decode_cast,
 };
 
@@ -1355,17 +1355,11 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 let orig_eb_insts = std::mem::take(&mut func.blocks[eb.index()].insts);
                 let orig_eb_term = std::mem::replace(
                     &mut func.blocks[eb.index()].term,
-                    Terminator::Branch {
-                        cond: is_null,
-                        then_target: JumpTarget {
-                            block: oom_bb,
-                            args: RangeU32::EMPTY,
-                        },
-                        else_target: JumpTarget {
-                            block: bb_after_oom,
-                            args: RangeU32::EMPTY,
-                        },
-                    },
+                    Terminator::branch(
+                        is_null,
+                        JumpTarget::empty(oom_bb),
+                        JumpTarget::empty(bb_after_oom),
+                    ),
                 );
                 // `prefix_insts[0]` is `new_alloc`; emit `[new_alloc, zero_ptr, is_null]` in `eb`,
                 // and the field writebacks + original `eb` body in `bb_after_oom`.

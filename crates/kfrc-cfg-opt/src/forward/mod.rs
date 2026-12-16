@@ -929,20 +929,14 @@ fn fused_forward_reduce_impl(
             let dst = block_map[t.block.index()].expect("live target block mapped");
             let old_args = input.edge_arg_slice(t.args);
             let mapped_t = if old_args.is_empty() || out.blocks[dst.index()].params.is_empty() {
-                JumpTarget {
-                    block: dst,
-                    args: RangeU32::EMPTY,
-                }
+                JumpTarget::empty(dst)
             } else {
                 let mapped: Vec<ValueId> = old_args
                     .iter()
                     .map(|&a| resolve_val(&val_map, a))
                     .collect();
                 let range = out.push_edge_args(&mapped);
-                JumpTarget {
-                    block: dst,
-                    args: range,
-                }
+                JumpTarget::new(dst, range)
             };
             let final_t = if merge_trap {
                 maybe_merge_cold_trap_input(
@@ -968,15 +962,9 @@ fn fused_forward_reduce_impl(
         let new_term = match &input.blocks[old_bb.index()].term {
             Terminator::Goto(t) => {
                 if block_map[t.block.index()].is_some() {
-                    Terminator::Goto(map_and_mark(
-                        &mut out,
-                        *t,
-                        false,
-                        &mut cold_trap_blocks,
-                        &mut reachable,
-                        &mut live_fwd_preds,
-                        &mut stats,
-                    ))
+                    Terminator::Goto(
+                        map_and_mark(&mut out, *t, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
+                    )
                 } else {
                     Terminator::Unreachable
                 }
@@ -997,40 +985,22 @@ fn fused_forward_reduce_impl(
                     stats.branches_folded += 1;
                     let chosen = if cv != 0 { *then_target } else { *else_target };
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(map_and_mark(
-                            &mut out,
-                            chosen,
-                            false,
-                            &mut cold_trap_blocks,
-                            &mut reachable,
-                            &mut live_fwd_preds,
-                            &mut stats,
-                        ))
+                        Terminator::Goto(
+                            map_and_mark(&mut out, chosen, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
+                        )
                     } else {
                         Terminator::Unreachable
                     }
                 } else if t_live && !e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_and_mark(
-                        &mut out,
-                        *then_target,
-                        false,
-                        &mut cold_trap_blocks,
-                        &mut reachable,
-                        &mut live_fwd_preds,
-                        &mut stats,
-                    ))
+                    Terminator::Goto(
+                        map_and_mark(&mut out, *then_target, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
+                    )
                 } else if !t_live && e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_and_mark(
-                        &mut out,
-                        *else_target,
-                        false,
-                        &mut cold_trap_blocks,
-                        &mut reachable,
-                        &mut live_fwd_preds,
-                        &mut stats,
-                    ))
+                    Terminator::Goto(
+                        map_and_mark(&mut out, *else_target, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
+                    )
                 } else if !t_live && !e_live {
                     stats.branches_folded += 1;
                     Terminator::Unreachable
@@ -1039,15 +1009,9 @@ fn fused_forward_reduce_impl(
                         == input.edge_arg_slice(else_target.args)
                 {
                     stats.branches_folded += 1;
-                    Terminator::Goto(map_and_mark(
-                        &mut out,
-                        *then_target,
-                        false,
-                        &mut cold_trap_blocks,
-                        &mut reachable,
-                        &mut live_fwd_preds,
-                        &mut stats,
-                    ))
+                    Terminator::Goto(
+                        map_and_mark(&mut out, *then_target, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
+                    )
                 } else {
                     let tt = map_and_mark(
                         &mut out,
@@ -1110,11 +1074,7 @@ fn fused_forward_reduce_impl(
                     } else {
                         c_unwrapped
                     };
-                    Terminator::Branch {
-                        cond: final_cond,
-                        then_target: tt,
-                        else_target: et,
-                    }
+                    Terminator::branch(final_cond, tt, et)
                 }
             }
             Terminator::Switch {
@@ -1133,15 +1093,9 @@ fn fused_forward_reduce_impl(
                         .find(|&&(k, _)| k == dv)
                         .map_or(*otherwise, |&(_, t)| t);
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(map_and_mark(
-                            &mut out,
-                            chosen,
-                            false,
-                            &mut cold_trap_blocks,
-                            &mut reachable,
-                            &mut live_fwd_preds,
-                            &mut stats,
-                        ))
+                        Terminator::Goto(
+                            map_and_mark(&mut out, chosen, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
+                        )
                     } else {
                         Terminator::Unreachable
                     }
@@ -1360,28 +1314,16 @@ fn fused_forward_reduce_impl(
                         }
                         let cond_v = out.emit(cur_bb, nrec, bool_ty);
                         stats.branches_folded += 1;
-                        Terminator::Branch {
-                            cond: cond_v,
-                            then_target: then_t,
-                            else_target: mo,
-                        }
+                        Terminator::branch(cond_v, then_t, mo)
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {
                         stats.branches_folded += 1;
-                        Terminator::Branch {
-                            cond: d,
-                            then_target: mo,
-                            else_target: mapped_cases[0].1,
-                        }
+                        Terminator::branch(d, mo, mapped_cases[0].1)
                     } else if mapped_cases.len() == 1
                         && mapped_cases[0].0 == 1
                         && is_zero_or_one_val(&out, d)
                     {
                         stats.branches_folded += 1;
-                        Terminator::Branch {
-                            cond: d,
-                            then_target: mapped_cases[0].1,
-                            else_target: mo,
-                        }
+                        Terminator::branch(d, mapped_cases[0].1, mo)
                     } else {
                         let _ = &mut mo;
                         Terminator::Switch {
@@ -1648,10 +1590,7 @@ fn maybe_merge_cold_trap_input(
         if let Some(&canon_bb) = canonical.get(&reason) {
             if canon_bb != target.block {
                 stats.cold_tails_merged += 1;
-                return JumpTarget {
-                    block: canon_bb,
-                    args: RangeU32::EMPTY,
-                };
+                return JumpTarget::empty(canon_bb);
             }
         } else {
             out.blocks[target.block.index()].term = Terminator::Trap { reason };
