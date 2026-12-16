@@ -485,9 +485,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         if func.inst(cand.alloc_v).is_dead() || func.inst(cand.alloc_v).op != Opcode::HeapAlloc {
             continue;
         }
-        let dom = DomTree::build(func);
-        let rpo = func.compute_rpo();
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let n_blks = func.blocks.len();
         let alloc_depth = func.blocks[cand.alloc_bb.index()].loop_depth;
 
@@ -502,7 +500,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             let mut grew = true;
             while grew {
                 grew = false;
-                for &bb in &rpo {
+                for &bb in &dom.rpo {
                     if !dom.dominates(cand.alloc_bb, bb) {
                         continue;
                     }
@@ -621,7 +619,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             any_ptr_in_edge_args = false;
             let mut backedge_changed = false;
 
-            for &bb in &rpo {
+            for &bb in &dom.rpo {
                 let bi = bb.index();
                 if !dom.dominates(cand.alloc_bb, bb) {
                     continue;
@@ -1078,7 +1076,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         // Require at least one block reachable from `alloc_bb` that is NOT in any sink subtree
         // (either a hot return or a hot `HeapFree`) so sinking actually saves allocations on a path!
         let has_hot_non_escape_path = frees.iter().any(|&(fbb, _)| !in_any_sink_subtree(fbb))
-            || rpo.iter().any(|&bb| {
+            || dom.rpo.iter().any(|&bb| {
                 dom.dominates(cand.alloc_bb, bb)
                     && !in_any_sink_subtree(bb)
                     && matches!(func.blocks[bb.index()].term, Terminator::Return(_))

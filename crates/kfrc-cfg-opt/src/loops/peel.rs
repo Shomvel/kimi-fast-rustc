@@ -117,8 +117,7 @@ fn strip_ptr_const_offset(func: &Function, mut v: ValueId) -> ValueId {
     v
 }
 
-fn count_loop_headers(func: &Function) -> usize {
-    let (dom, preds) = DomTree::build_with_predecessors(func);
+fn count_loop_headers(dom: &DomTree, preds: &[Vec<BlockId>]) -> usize {
     dom.rpo
         .iter()
         .filter(|&&h| preds[h.index()].iter().any(|&p| dom.dominates(h, p)))
@@ -135,19 +134,22 @@ struct RodataLoopCand {
     lcssa_fixes: Vec<(BlockId, ValueId)>,
 }
 
-fn find_rodata_loop(func: &Function) -> Option<RodataLoopCand> {
+fn find_rodata_loop(
+    func: &Function,
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+) -> Option<RodataLoopCand> {
     const MAX_LOOP_INSTS: usize = 160;
     if func.data_objects.is_empty() || !func.has_loops {
         return None;
     }
-    let (dom, preds) = DomTree::build_with_predecessors(func);
 
     // Innermost loops first (reverse RPO).
     for &h in dom.rpo.iter().rev() {
         if !preds[h.index()].iter().any(|&p| dom.dominates(h, p)) {
             continue;
         }
-        let in_loop = natural_loop_blocks(func, &dom, &preds, h);
+        let in_loop = natural_loop_blocks(func, dom, preds, h);
         let size: usize = in_loop
             .iter()
             .map(|&b| func.blocks[b.index()].insts.len())
@@ -431,18 +433,18 @@ pub fn run_peel(func: &mut Function) -> u32 {
     }
 
     let mut peeled = 0u32;
+    // Each snapshot lasts until the next clone/fold. Reuse the post-fold
+    // snapshot both to check progress and to find the next candidate.
+    let (mut dom, mut preds) = DomTree::build_with_predecessors(func);
     for _ in 0..MAX_LOOPS {
-        if find_rodata_loop(func).is_none() {
+        let Some(mut cand) = find_rodata_loop(func, &dom, &preds) else {
             break;
-        }
-        let orig_loops = count_loop_headers(func);
+        };
+        let orig_loops = count_loop_headers(&dom, &preds);
         let backup = func.clone();
         let mut eliminated = false;
 
-        for _step in 0..MAX_PEELS {
-            let Some(cand) = find_rodata_loop(func) else {
-                break;
-            };
+        for step in 0..MAX_PEELS {
             clone_loop_iteration(func, &cand);
             func.analyze_cfg_and_uses();
 
@@ -466,9 +468,16 @@ pub fn run_peel(func: &mut Function) -> u32 {
                     break;
                 }
             }
-            if count_loop_headers(func) < orig_loops {
+            (dom, preds) = DomTree::build_with_predecessors(func);
+            if count_loop_headers(&dom, &preds) < orig_loops {
                 eliminated = true;
                 break;
+            }
+            if step + 1 < MAX_PEELS {
+                let Some(next) = find_rodata_loop(func, &dom, &preds) else {
+                    break;
+                };
+                cand = next;
             }
         }
 
