@@ -758,10 +758,9 @@ fn run_one_round(
                     ElideDest::LocalSlot { sid, off } => {
                         let dom = func.slots[sid.index()].alias;
                         if rw.move_storage_live.is_some() {
-                            let sl = func.alloc_inst(
+                            let sl = func.alloc_value(
                                 InstRec::new(Opcode::StorageLive, AliasDomain::NONE, sid.0, 0, 0),
                                 unit_ty,
-                                ValueFact::Unknown,
                             );
                             new_insts.push(sl);
                         }
@@ -791,7 +790,7 @@ fn run_one_round(
                     base_v
                 } else {
                     let fa = func.alloc_inst(
-                        InstRec::new(Opcode::FieldAddr, base_dom, off as u32, base_v.0, 0),
+                        InstRec::field_addr(base_dom, base_v, off as u32),
                         ptr_u8_ty,
                         ValueFact::NonNull,
                     );
@@ -802,13 +801,7 @@ fn run_one_round(
                     ptr_v
                 } else {
                     let cast = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            base_dom,
-                            encode_cast(CastKind::PtrToPtr),
-                            ptr_v.0,
-                            0,
-                        ),
+                        InstRec::new(Opcode::Cast, base_dom, encode_cast(CastKind::PtrToPtr), ptr_v.0, 0),
                         old_arg0_ty,
                         ValueFact::NonNull,
                     );

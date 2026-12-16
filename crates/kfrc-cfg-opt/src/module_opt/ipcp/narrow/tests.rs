@@ -1,4 +1,5 @@
 use super::*;
+use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv, JumpTarget};

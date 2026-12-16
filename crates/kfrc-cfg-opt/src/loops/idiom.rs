@@ -350,13 +350,7 @@ pub(super) fn emit_fill(
     let dst_ty = func.ty(dst_base);
     let val_u32 = func.append_inst(
         bb,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::IntToInt),
-            st_val.0,
-            0,
-        ),
+        InstRec::cast(kfrc_body::CastKind::IntToInt, st_val),
         u32_ty,
         ValueFact::UnsignedRange { min: 0, max: 255 },
     );

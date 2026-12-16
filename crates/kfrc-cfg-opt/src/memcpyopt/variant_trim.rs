@@ -441,12 +441,7 @@ pub(super) fn run_variant_copy_trim(
     // Process in reverse instruction order per block so earlier insertion indices stay exact.
     trims.sort_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| b.1.cmp(&a.1)));
     for (bb, pos, copy_v, trimmed_len, len_ty) in trims {
-        let cid = func.add_const(ConstData::Scalar(u128::from(trimmed_len)));
-        let new_len_v = func.alloc_inst(
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            len_ty,
-            ValueFact::Const(trimmed_len),
-        );
+        let new_len_v = func.alloc_scalar(u128::from(trimmed_len), len_ty);
         func.blocks[bb.index()].insts.insert(pos, new_len_v);
         let rec = func.inst(copy_v);
         let start = rec.a as usize;

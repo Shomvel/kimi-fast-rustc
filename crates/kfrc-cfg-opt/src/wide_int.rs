@@ -2,7 +2,6 @@
 #[cfg(test)]
 mod tests;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape, fx_hash::HashMap};
-use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
 };
@@ -148,7 +147,7 @@ pub(crate) fn reuse_low_products(f: &mut Function) -> bool {
                 && let (Some(x), Some(y)) = (word(f, a), word(f, b))
                 && let Some(&wide) = products.get(&(x.min(y), x.max(y)))
             {
-                *f.inst_mut(v) = InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, wide.0, 0);
+                *f.inst_mut(v) = InstRec::extract_word(wide, 0);
                 f.set_fact(v, ValueFact::Unknown);
                 changed = true;
             }

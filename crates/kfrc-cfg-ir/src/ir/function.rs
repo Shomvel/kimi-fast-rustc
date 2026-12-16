@@ -1311,11 +1311,7 @@ impl Function {
     #[inline]
     pub fn add_param(&mut self, ty: TyId, fact: ValueFact, deref_bytes: u32) -> ValueId {
         let idx = self.param_values.len() as u32;
-        let id = self.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
-            ty,
-            fact,
-        );
+        let id = self.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0), ty, fact);
         self.param_values.push(id);
         self.param_tys.push(ty);
         if !self.deref_args.is_empty() || deref_bytes > 0 {

@@ -410,13 +410,7 @@ fn try_vectorize_loop(
         vectorized_headers.insert(v256_hdr);
 
         let lanes256 = 32 / elem_bytes;
-        let c_l = func.add_const(ConstData::Scalar(u128::from(lanes256)));
-        let l_v = func.append_inst(
-            bb_dispatch,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c_l.0, 0, 0),
-            usize_ty,
-            ValueFact::Const(u64::from(lanes256)),
-        );
+        let l_v = func.emit_scalar(bb_dispatch, u128::from(lanes256), usize_ty);
         let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
         func.blocks[bb_dispatch.index()].term = Terminator::Branch {
@@ -478,13 +472,7 @@ fn try_vectorize_loop(
 
         // bb_dispatch: bound_v >= lanes256
         let lanes256 = 32 / elem_bytes;
-        let c256 = func.add_const(ConstData::Scalar(u128::from(lanes256)));
-        let l256_v = func.append_inst(
-            bb_dispatch,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c256.0, 0, 0),
-            usize_ty,
-            ValueFact::Const(u64::from(lanes256)),
-        );
+        let l256_v = func.emit_scalar(bb_dispatch, u128::from(lanes256), usize_ty);
         let ge256 = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l256_v, bool_ty);
         func.blocks[bb_dispatch.index()].term = Terminator::Branch {
             cond: ge256,
@@ -507,13 +495,7 @@ fn try_vectorize_loop(
 
         // bb_chk128: bound_v >= lanes128
         let lanes128 = 16 / elem_bytes;
-        let c128 = func.add_const(ConstData::Scalar(u128::from(lanes128)));
-        let l128_v = func.append_inst(
-            bb_chk128,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c128.0, 0, 0),
-            usize_ty,
-            ValueFact::Const(u64::from(lanes128)),
-        );
+        let l128_v = func.emit_scalar(bb_chk128, u128::from(lanes128), usize_ty);
         let ge128 = func.emit_binop(bb_chk128, BinaryOp::Ge, bound_v, l128_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
         func.blocks[bb_chk128.index()].term = Terminator::Branch {
@@ -548,13 +530,7 @@ fn try_vectorize_loop(
         vectorized_headers.insert(v128_hdr);
 
         let lanes128 = 16 / elem_bytes;
-        let c128 = func.add_const(ConstData::Scalar(u128::from(lanes128)));
-        let l128_v = func.append_inst(
-            bb_dispatch,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c128.0, 0, 0),
-            usize_ty,
-            ValueFact::Const(u64::from(lanes128)),
-        );
+        let l128_v = func.emit_scalar(bb_dispatch, u128::from(lanes128), usize_ty);
         let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l128_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
         func.blocks[bb_dispatch.index()].term = Terminator::Branch {
@@ -622,13 +598,7 @@ fn emit_vplan_loop(
     let mask_v = func.emit_scalar(bb_pre, u128::from(mask_val), usize_ty);
     let vec_end = func.emit_binop(bb_pre, BinaryOp::BitAnd, bound_v, mask_v, usize_ty);
     let zero_iv = func.emit_scalar(bb_pre, 0, usize_ty);
-    let c_step = func.add_const(ConstData::Scalar(u128::from(lanes)));
-    let step_v = func.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c_step.0, 0, 0),
-        usize_ty,
-        ValueFact::Const(u64::from(lanes)),
-    );
+    let step_v = func.emit_scalar(bb_pre, u128::from(lanes), usize_ty);
 
     match kernel {
         VPlanKernel::ElementwiseMap {
@@ -852,19 +822,13 @@ fn emit_vec_elem_ptr(
 ) -> ValueId {
     let elem_ptr = func.append_inst(
         bb,
-        InstRec::new(Opcode::IndexAddr, alias, elem_bytes, base_ptr.0, idx.0),
+        InstRec::index_addr(alias, base_ptr, idx, elem_bytes),
         func.ty(base_ptr),
         ValueFact::NonNull,
     );
     func.append_inst(
         bb,
-        InstRec::new(
-            Opcode::Cast,
-            alias,
-            encode_cast(CastKind::PtrToPtr),
-            elem_ptr.0,
-            0,
-        ),
+        InstRec::new(Opcode::Cast, alias, encode_cast(CastKind::PtrToPtr), elem_ptr.0, 0),
         vec_ptr_ty,
         ValueFact::NonNull,
     )

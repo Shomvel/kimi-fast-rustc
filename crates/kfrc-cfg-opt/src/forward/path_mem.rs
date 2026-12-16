@@ -561,7 +561,7 @@ pub(super) fn fold_rodata_bytes(
                 ValueFact::NonNull,
             );
             let len_v = emit_const_scalar(out, bb, len, u64_ty, gvn);
-            let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, ptr_v.0, len_v.0);
+            let nrec = InstRec::pack_words(ptr_v, len_v);
             stats.constants_folded += 1;
             Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats))
         }
@@ -572,7 +572,7 @@ pub(super) fn fold_rodata_bytes(
             });
             let c0 = emit_const_scalar(out, bb, w0, u64_ty, gvn);
             let c1 = emit_const_scalar(out, bb, w1, u64_ty, gvn);
-            let nrec = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, c0.0, c1.0);
+            let nrec = InstRec::pack_words(c0, c1);
             stats.constants_folded += 1;
             Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats))
         }
@@ -611,13 +611,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
         } else {
             out.append_inst(
                 bb,
-                InstRec::new(
-                    Opcode::Cast,
-                    out.value_ptr_alias(dst),
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                    dst.0,
-                    0,
-                ),
+                InstRec::new(Opcode::Cast, out.value_ptr_alias(dst), kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute), dst.0, 0),
                 ret_ty,
                 out.fact(dst),
             )
@@ -773,13 +767,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                 let byte64 = emit_gvn_inst(
                     out,
                     bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(BinaryOp::BitAnd),
-                        val64.0,
-                        c_ff.0,
-                    ),
+                    InstRec::binop(BinaryOp::BitAnd, false, val64.0, c_ff.0),
                     u64_ty,
                     ValueFact::UnsignedRange { min: 0, max: 255 },
                     gvn,
@@ -790,13 +778,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                     emit_gvn_inst(
                         out,
                         bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::Mul),
-                            byte64.0,
-                            c_rep.0,
-                        ),
+                        InstRec::binop(BinaryOp::Mul, false, byte64.0, c_rep.0),
                         u64_ty,
                         ValueFact::Unknown,
                         gvn,

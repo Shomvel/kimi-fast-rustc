@@ -329,23 +329,14 @@ pub(crate) fn run(f: &mut Function) -> bool {
         relocations: vec![],
     });
     let ro = AliasDomain::READONLY_CONST;
-    let base = f.append_inst(
-        fast,
-        InstRec::new(Opcode::SymbolAddr, ro, id.0, 0, 0),
-        ptr,
-        ValueFact::NonNull,
-    );
-    let addr = f.append_inst(
-        fast,
-        InstRec::new(Opcode::IndexAddr, ro, 1, base.0, index.0),
-        ptr,
-        ValueFact::NonNull,
-    );
+    let base =
+        f.append_inst(fast, InstRec::new(Opcode::SymbolAddr, ro, id.0, 0, 0), ptr, ValueFact::NonNull);
+    let addr = f.append_inst(fast, InstRec::index_addr(ro, base, index, 1), ptr, ValueFact::NonNull);
     for (i, (field, _)) in fields.into_iter().enumerate() {
         let narrow = width(f, field.ty).is_some_and(|n| n > 8);
         let mut v = f.emit(
             fast,
-            InstRec::new(Opcode::Load, ro, (KEYS * i) as u32, addr.0, 0),
+            InstRec::load(ro, addr, (KEYS * i) as u32),
             if narrow { byte } else { field.ty },
         );
         if narrow {

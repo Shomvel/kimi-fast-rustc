@@ -22,7 +22,7 @@ use kfrc_cfg_ir::abi::{
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_binop, encode_cast,
+    StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_cast,
 };
 
 /// True if `ty` is a scalar integer, bool, char, pointer, or reference (Bank-0 GPR value).
@@ -115,48 +115,16 @@ fn store_value_to_slot(
         } else {
             (u64_ty, 0, u64_ty, 8)
         };
-        let w0 = func.alloc_inst(
-            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, val.0, 0),
-            f0_ty,
-            ValueFact::Unknown,
-        );
-        let st0 = func.alloc_inst(
-            InstRec::new(
-                Opcode::Store,
-                slot_alias,
-                base_off + f0_off,
-                slot_addr.0,
-                w0.0,
-            ),
-            unit_ty,
-            ValueFact::Unknown,
-        );
-        let w1 = func.alloc_inst(
-            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, val.0, 0),
-            f1_ty,
-            ValueFact::Unknown,
-        );
-        let st1 = func.alloc_inst(
-            InstRec::new(
-                Opcode::Store,
-                slot_alias,
-                base_off + f1_off,
-                slot_addr.0,
-                w1.0,
-            ),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        let w0 = func.alloc_value(InstRec::extract_word(val, 0), f0_ty);
+        let st0 = func.alloc_value(InstRec::store(slot_alias, slot_addr, base_off + f0_off, w0), unit_ty);
+        let w1 = func.alloc_value(InstRec::extract_word(val, 1), f1_ty);
+        let st1 = func.alloc_value(InstRec::store(slot_alias, slot_addr, base_off + f1_off, w1), unit_ty);
         new_insts.push(w0);
         new_insts.push(st0);
         new_insts.push(w1);
         new_insts.push(st1);
     } else if sa.is_none_or(|s| s.size > 0) {
-        let st = func.alloc_inst(
-            InstRec::new(Opcode::Store, slot_alias, base_off, slot_addr.0, val.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        let st = func.alloc_value(InstRec::store(slot_alias, slot_addr, base_off, val), unit_ty);
         new_insts.push(st);
     }
 }
@@ -181,21 +149,13 @@ fn load_value_from_slot_into(
         } else {
             (u64_ty, 0, u64_ty, 8)
         };
-        let w0 = func.alloc_inst(
-            InstRec::new(Opcode::Load, slot_alias, f0_off, slot_addr.0, 0),
-            f0_ty,
-            ValueFact::Unknown,
-        );
-        let w1 = func.alloc_inst(
-            InstRec::new(Opcode::Load, slot_alias, f1_off, slot_addr.0, 0),
-            f1_ty,
-            ValueFact::Unknown,
-        );
+        let w0 = func.alloc_value(InstRec::load(slot_alias, slot_addr, f0_off), f0_ty);
+        let w1 = func.alloc_value(InstRec::load(slot_alias, slot_addr, f1_off), f1_ty);
         new_insts.push(w0);
         new_insts.push(w1);
-        *func.inst_mut(v) = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0);
+        *func.inst_mut(v) = InstRec::pack_words(w0, w1);
     } else {
-        *func.inst_mut(v) = InstRec::new(Opcode::Load, slot_alias, 0, slot_addr.0, 0);
+        *func.inst_mut(v) = InstRec::load(slot_alias, slot_addr, 0);
     }
 }
 
@@ -323,20 +283,14 @@ fn lower_aggregate_into(
                 }
             }
             if let (Some(a), Some(b)) = (w0_val, w1_val) {
-                *func.inst_mut(v) = InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, a.0, b.0);
+                *func.inst_mut(v) = InstRec::pack_words(a, b);
                 return;
             }
         } else if types.aggregate(dst_ty).is_none()
             && dst_sa.is_none_or(|sa| sa.size > 8 && sa.size <= 16)
         {
             // Synthetic hand-constructed IR without recorded AggregateLayout.
-            *func.inst_mut(v) = InstRec::new(
-                Opcode::PackWords,
-                AliasDomain::NONE,
-                0,
-                non_zst[0].1.0,
-                non_zst[1].1.0,
-            );
+            *func.inst_mut(v) = InstRec::pack_words(non_zst[0].1, non_zst[1].1);
             return;
         }
     }
@@ -347,20 +301,11 @@ fn lower_aggregate_into(
     let (slot_addr, slot_alias) = alloc_temp_slot(func, types, dst_ty, raw_ptr_u8_ty, new_insts);
     // Zero-initialize the temp slot first so padding / uninitialized high bytes are deterministic.
     let total_sz = func.slots[func.slots.len() - 1].size;
-    let zero_c = func.add_const(ConstData::Scalar(0));
-    let zero_v = func.alloc_inst(
-        InstRec::new(Opcode::Const, AliasDomain::NONE, zero_c.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
+    let zero_v = func.alloc_scalar(0, u64_ty);
     new_insts.push(zero_v);
     let mut zoff = 0u32;
     while zoff + 8 <= total_sz {
-        let zst = func.alloc_inst(
-            InstRec::new(Opcode::Store, slot_alias, zoff, slot_addr.0, zero_v.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        let zst = func.alloc_value(InstRec::store(slot_alias, slot_addr, zoff, zero_v), unit_ty);
         new_insts.push(zst);
         zoff += 8;
     }
@@ -427,11 +372,11 @@ fn lower_field_extract_at_offset(
         let f0_sz = types.size_align(f0.ty).map_or(8, |s| s.size);
         let f1_sz = types.size_align(f1.ty).map_or(8, |s| s.size);
         if off == f0.offset && dst_sz == f0_sz && !dst_is_vec {
-            *func.inst_mut(v) = InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, src.0, 0);
+            *func.inst_mut(v) = InstRec::extract_word(src, 0);
             return;
         }
         if off == f1.offset && dst_sz == f1_sz && !dst_is_vec {
-            *func.inst_mut(v) = InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, src.0, 0);
+            *func.inst_mut(v) = InstRec::extract_word(src, 1);
             return;
         }
     }
@@ -447,47 +392,22 @@ fn lower_field_extract_at_offset(
         let mut cur = if off == 0 && is_gpr_scalar_or_ptr(types, src_ty) {
             src
         } else {
-            let w0 = func.alloc_inst(
-                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, src.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            let w0 = func.alloc_value(InstRec::extract_word(src, 0), u64_ty);
             new_insts.push(w0);
             w0
         };
         if off > 0 {
             let sh_bits = off * 8;
-            let sc = func.add_const(ConstData::Scalar(u128::from(sh_bits)));
-            let sv = func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::NONE, sc.0, 0, 0),
-                u64_ty,
-                ValueFact::Const(sh_bits),
-            );
+            let sv = func.alloc_scalar(u128::from(sh_bits), u64_ty);
             new_insts.push(sv);
-            let shifted = func.alloc_inst(
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Shr),
-                    cur.0,
-                    sv.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            let shifted = func.alloc_value(InstRec::binop(BinaryOp::Shr, false, cur.0, sv.0), u64_ty);
             new_insts.push(shifted);
             cur = shifted;
         }
         if func.ty(cur) == dst_ty {
             *func.inst_mut(v) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cur.0, 0);
         } else {
-            *func.inst_mut(v) = InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                cur.0,
-                0,
-            );
+            *func.inst_mut(v) = InstRec::cast(CastKind::IntToInt, cur);
         }
         return;
     }
@@ -498,7 +418,7 @@ fn lower_field_extract_at_offset(
     store_value_to_slot(
         func, types, slot_addr, slot_alias, 0, src, src_ty, u64_ty, unit_ty, new_insts,
     );
-    *func.inst_mut(v) = InstRec::new(Opcode::Load, slot_alias, off as u32, slot_addr.0, 0);
+    *func.inst_mut(v) = InstRec::load(slot_alias, slot_addr, off as u32);
 }
 
 /// Erase `StorageLive`/`StorageDead` markers for slots that are NOT single-block paired
@@ -1293,19 +1213,8 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                             ((tag_off / 8) as u32, (tag_off % 8) * 8)
                                         };
                                     let shifted_tag = (niche_bits as u64) << tag_shift;
-                                    let tc =
-                                        func.add_const(ConstData::Scalar(u128::from(shifted_tag)));
-                                    let tv = func.alloc_inst(
-                                        InstRec::new(Opcode::Const, AliasDomain::NONE, tc.0, 0, 0),
-                                        u64_ty,
-                                        ValueFact::Const(shifted_tag),
-                                    );
-                                    let zc = func.add_const(ConstData::Scalar(0));
-                                    let zv = func.alloc_inst(
-                                        InstRec::new(Opcode::Const, AliasDomain::NONE, zc.0, 0, 0),
-                                        u64_ty,
-                                        ValueFact::Const(0),
-                                    );
+                                    let tv = func.alloc_scalar(u128::from(shifted_tag), u64_ty);
+                                    let zv = func.alloc_scalar(0, u64_ty);
                                     new_insts.push(tv);
                                     new_insts.push(zv);
                                     let (w0, w1) = if tag_word_idx == 0 {
@@ -1313,13 +1222,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                     } else {
                                         (zv, tv)
                                     };
-                                    *func.inst_mut(v) = InstRec::new(
-                                        Opcode::PackWords,
-                                        AliasDomain::NONE,
-                                        0,
-                                        w0.0,
-                                        w1.0,
-                                    );
+                                    *func.inst_mut(v) = InstRec::pack_words(w0, w1);
                                     new_insts.push(v);
                                     continue;
                                 }
@@ -1332,12 +1235,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                     &mut new_insts,
                                 );
                                 let tag_ty = el.tag.map_or(u64_ty, |t| t.ty);
-                                let tc = func.add_const(ConstData::Scalar(niche_bits));
-                                let tv = func.alloc_inst(
-                                    InstRec::new(Opcode::Const, AliasDomain::NONE, tc.0, 0, 0),
-                                    tag_ty,
-                                    ValueFact::from_scalar(niche_bits),
-                                );
+                                let tv = func.alloc_scalar(niche_bits, tag_ty);
                                 new_insts.push(tv);
                                 store_value_to_slot(
                                     func,
@@ -1424,27 +1322,9 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                     let (fi, fv) = non_zst_fields[0];
                                     let foff = field_byte_offset_in(&types, enum_ty, Some(variant), fi);
                                     if foff.is_none_or(|o| o == 8) {
-                                        let tc =
-                                            func.add_const(ConstData::Scalar(u128::from(tag_val)));
-                                        let tv = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::Const,
-                                                AliasDomain::NONE,
-                                                tc.0,
-                                                0,
-                                                0,
-                                            ),
-                                            u64_ty,
-                                            ValueFact::Const(tag_val),
-                                        );
+                                        let tv = func.alloc_scalar(u128::from(tag_val), u64_ty);
                                         new_insts.push(tv);
-                                        *func.inst_mut(v) = InstRec::new(
-                                            Opcode::PackWords,
-                                            AliasDomain::NONE,
-                                            0,
-                                            tv.0,
-                                            fv.0,
-                                        );
+                                        *func.inst_mut(v) = InstRec::pack_words(tv, fv);
                                         new_insts.push(v);
                                         continue;
                                     }
@@ -1458,36 +1338,19 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                     raw_ptr_u8_ty,
                                     &mut new_insts,
                                 );
-                                let zero_c = func.add_const(ConstData::Scalar(0));
-                                let zero_v = func.alloc_inst(
-                                    InstRec::new(Opcode::Const, AliasDomain::NONE, zero_c.0, 0, 0),
-                                    u64_ty,
-                                    ValueFact::Const(0),
-                                );
+                                let zero_v = func.alloc_scalar(0, u64_ty);
                                 new_insts.push(zero_v);
                                 let total_sz = func.slots[func.slots.len() - 1].size;
                                 let mut zoff = 0u32;
                                 while zoff + 8 <= total_sz {
-                                    let zst = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::Store,
-                                            slot_alias,
-                                            zoff,
-                                            slot_addr.0,
-                                            zero_v.0,
-                                        ),
+                                    let zst = func.alloc_value(
+                                        InstRec::store(slot_alias, slot_addr, zoff, zero_v),
                                         unit_ty,
-                                        ValueFact::Unknown,
                                     );
                                     new_insts.push(zst);
                                     zoff += 8;
                                 }
-                                let tc = func.add_const(ConstData::Scalar(u128::from(tag_val)));
-                                let tv = func.alloc_inst(
-                                    InstRec::new(Opcode::Const, AliasDomain::NONE, tc.0, 0, 0),
-                                    tag_ty,
-                                    ValueFact::Const(tag_val),
-                                );
+                                let tv = func.alloc_scalar(u128::from(tag_val), tag_ty);
                                 new_insts.push(tv);
                                 store_value_to_slot(
                                     func,
@@ -1546,12 +1409,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
 
                     // Synthetic enum without recorded EnumLayout: tag in word 0, payload in word 1.
                     let tag_val = encode_variant_tag(&types, enum_ty, variant);
-                    let tag_cid = func.add_const(ConstData::Scalar(u128::from(tag_val)));
-                    let tag_v = func.alloc_inst(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, tag_cid.0, 0, 0),
-                        u64_ty,
-                        ValueFact::Const(tag_val),
-                    );
+                    let tag_v = func.alloc_scalar(u128::from(tag_val), u64_ty);
                     new_insts.push(tag_v);
                     if fields.is_empty() {
                         *func.inst_mut(v) =
@@ -1641,57 +1499,24 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                     } else {
                                         ((tag_off / 8) as u32, (tag_off % 8) * 8)
                                     };
-                                let mut w0 = func.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::ExtractWord,
-                                        AliasDomain::NONE,
-                                        tag_word_idx,
-                                        src.0,
-                                        0,
-                                    ),
-                                    u64_ty,
-                                    ValueFact::Unknown,
-                                );
+                                let mut w0 =
+                                    func.alloc_value(InstRec::extract_word(src, tag_word_idx), u64_ty);
                                 new_insts.push(w0);
                                 if tag_bit_shift > 0 {
-                                    let sc = func
-                                        .add_const(ConstData::Scalar(u128::from(tag_bit_shift)));
-                                    let sv = func.alloc_inst(
-                                        InstRec::new(Opcode::Const, AliasDomain::NONE, sc.0, 0, 0),
-                                        u64_ty,
-                                        ValueFact::Const(u64::from(tag_bit_shift)),
-                                    );
+                                    let sv = func.alloc_scalar(u128::from(tag_bit_shift), u64_ty);
                                     new_insts.push(sv);
-                                    let shifted = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shr),
-                                            w0.0,
-                                            sv.0,
-                                        ),
+                                    let shifted = func.alloc_value(
+                                        InstRec::binop(BinaryOp::Shr, false, w0.0, sv.0),
                                         u64_ty,
-                                        ValueFact::Unknown,
                                     );
                                     new_insts.push(shifted);
                                     w0 = shifted;
                                 }
                                 if tag_mask != u64::MAX {
-                                    let mc = func.add_const(ConstData::Scalar(u128::from(tag_mask)));
-                                    let mv = func.alloc_inst(
-                                        InstRec::new(Opcode::Const, AliasDomain::NONE, mc.0, 0, 0),
-                                        u64_ty,
-                                        ValueFact::Const(tag_mask),
-                                    );
+                                    let mv = func.alloc_scalar(u128::from(tag_mask), u64_ty);
                                     new_insts.push(mv);
                                     let masked = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::BitAnd),
-                                            w0.0,
-                                            mv.0,
-                                        ),
+                                        InstRec::binop(BinaryOp::BitAnd, false, w0.0, mv.0),
                                         u64_ty,
                                         ValueFact::UnsignedRange {
                                             min: 0,
@@ -1743,24 +1568,11 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                     && tag_mask == u64::MAX
                                     && tag_signed_ty.is_none()
                                 {
-                                    *func.inst_mut(v) = InstRec::new(
-                                        Opcode::ExtractWord,
-                                        AliasDomain::NONE,
-                                        tag_word_idx,
-                                        src.0,
-                                        0,
-                                    );
+                                    *func.inst_mut(v) = InstRec::extract_word(src, tag_word_idx);
                                 } else {
-                                    let mut w0 = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::ExtractWord,
-                                            AliasDomain::NONE,
-                                            tag_word_idx,
-                                            src.0,
-                                            0,
-                                        ),
+                                    let mut w0 = func.alloc_value(
+                                        InstRec::extract_word(src, tag_word_idx),
                                         u64_ty,
-                                        ValueFact::Unknown,
                                     );
                                     new_insts.push(w0);
                                     if tag_bit_shift > 0 {
@@ -1768,70 +1580,32 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                             tag_bit_shift,
                                         )));
                                         let sv = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::Const,
-                                                AliasDomain::NONE,
-                                                sc.0,
-                                                0,
-                                                0,
-                                            ),
+                                            InstRec::new(Opcode::Const, AliasDomain::NONE, sc.0, 0, 0),
                                             u64_ty,
                                             ValueFact::Const(u64::from(tag_bit_shift)),
                                         );
                                         new_insts.push(sv);
-                                        let shifted = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::BinOp,
-                                                AliasDomain::NONE,
-                                                encode_binop(BinaryOp::Shr),
-                                                w0.0,
-                                                sv.0,
-                                            ),
+                                        let shifted = func.alloc_value(
+                                            InstRec::binop(BinaryOp::Shr, false, w0.0, sv.0),
                                             u64_ty,
-                                            ValueFact::Unknown,
                                         );
                                         new_insts.push(shifted);
                                         w0 = shifted;
                                     }
                                     if let Some(st_ty) = tag_signed_ty {
                                         // L30: Cast leaves `inst_flags::SIGNED` cleared.
-                                        let sext = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::Cast,
-                                                AliasDomain::NONE,
-                                                encode_cast(CastKind::IntToInt),
-                                                w0.0,
-                                                0,
-                                            ),
+                                        let sext = func.alloc_value(
+                                            InstRec::cast(CastKind::IntToInt, w0),
                                             st_ty,
-                                            ValueFact::Unknown,
                                         );
                                         new_insts.push(sext);
                                         *func.inst_mut(v) =
                                             copy_or_bitcast_rec(func, &types, sext, dst_ty);
                                     } else if tag_mask != u64::MAX {
-                                        let mc =
-                                            func.add_const(ConstData::Scalar(u128::from(tag_mask)));
-                                        let mv = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::Const,
-                                                AliasDomain::NONE,
-                                                mc.0,
-                                                0,
-                                                0,
-                                            ),
-                                            u64_ty,
-                                            ValueFact::Const(tag_mask),
-                                        );
+                                        let mv = func.alloc_scalar(u128::from(tag_mask), u64_ty);
                                         new_insts.push(mv);
                                         let masked = func.alloc_inst(
-                                            InstRec::new(
-                                                Opcode::BinOp,
-                                                AliasDomain::NONE,
-                                                encode_binop(BinaryOp::BitAnd),
-                                                w0.0,
-                                                mv.0,
-                                            ),
+                                            InstRec::binop(BinaryOp::BitAnd, false, w0.0, mv.0),
                                             u64_ty,
                                             ValueFact::UnsignedRange {
                                                 min: 0,
@@ -1855,13 +1629,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                                 },
                                             );
                                         } else {
-                                            *func.inst_mut(v) = InstRec::new(
-                                                Opcode::Cast,
-                                                AliasDomain::NONE,
-                                                encode_cast(CastKind::IntToInt),
-                                                masked.0,
-                                                0,
-                                            );
+                                            *func.inst_mut(v) = InstRec::cast(CastKind::IntToInt, masked);
                                             func.set_fact(
                                                 v,
                                                 ValueFact::UnsignedRange {
@@ -1877,18 +1645,12 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                 }
                             }
                             _ => {
-                                *func.inst_mut(v) = InstRec::new(
-                                    Opcode::ExtractWord,
-                                    AliasDomain::NONE,
-                                    0,
-                                    src.0,
-                                    0,
-                                );
+                                *func.inst_mut(v) = InstRec::extract_word(src, 0);
                             }
                         }
                     } else {
                         *func.inst_mut(v) =
-                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, src.0, 0);
+                            InstRec::extract_word(src, 0);
                     }
                     new_insts.push(v);
                 }
@@ -1932,23 +1694,11 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                         {
                             *func.inst_mut(v) = copy_or_bitcast_rec(func, &types, src, dst_ty);
                         } else {
-                            *func.inst_mut(v) = InstRec::new(
-                                Opcode::ExtractWord,
-                                AliasDomain::NONE,
-                                rec.b,
-                                src.0,
-                                0,
-                            );
+                            *func.inst_mut(v) = InstRec::extract_word(src, rec.b);
                         }
                     } else {
                         // Synthetic enum without recorded EnumLayout: tag in word 0, payload `b` in word `b + 1`.
-                        *func.inst_mut(v) = InstRec::new(
-                            Opcode::ExtractWord,
-                            AliasDomain::NONE,
-                            rec.b + 1,
-                            src.0,
-                            0,
-                        );
+                        *func.inst_mut(v) = InstRec::extract_word(src, rec.b + 1);
                     }
                     new_insts.push(v);
                 }
@@ -1967,7 +1717,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
 
                 Opcode::SliceLen => {
                     *func.inst_mut(v) =
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, rec.a, 0);
+                        InstRec::extract_word(ValueId(rec.a), 1);
                     new_insts.push(v);
                 }
 
@@ -2008,20 +1758,11 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                 raw_ptr_u8_ty,
                                 ValueFact::NonNull,
                             );
-                            let st_v = func.alloc_inst(
-                                InstRec::new(Opcode::Store, slot_alias, 0, addr_v.0, src.0),
-                                unit_ty,
-                                ValueFact::Unknown,
-                            );
+                            let st_v =
+                                func.alloc_value(InstRec::store(slot_alias, addr_v, 0, src), unit_ty);
                             new_insts.push(addr_v);
                             new_insts.push(st_v);
-                            *func.inst_mut(v) = InstRec::new(
-                                Opcode::Load,
-                                slot_alias,
-                                lane_off as u32,
-                                addr_v.0,
-                                0,
-                            );
+                            *func.inst_mut(v) = InstRec::load(slot_alias, addr_v, lane_off as u32);
                         }
                     } else if let Some(off) = off_opt {
                         // L15: Exact recorded field byte offset (handles reordered structs,
@@ -2046,13 +1787,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                         *func.inst_mut(v) = copy_or_bitcast_rec(func, &types, src, dst_ty);
                     } else {
                         // Synthetic IR test without recorded AggregateLayout: word index = field index.
-                        *func.inst_mut(v) = InstRec::new(
-                            Opcode::ExtractWord,
-                            AliasDomain::NONE,
-                            rec.aux,
-                            rec.a,
-                            0,
-                        );
+                        *func.inst_mut(v) = InstRec::extract_word(ValueId(rec.a), rec.aux);
                     }
                     new_insts.push(v);
                 }
@@ -2108,34 +1843,14 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                         let f1_sz = types.size_align(f1.ty).map(|s| s.size);
                         let new_sz = new_sa.map(|s| s.size);
                         if off == 0 && (f0_sz.is_none() || new_sz == f0_sz) {
-                            let old_w1 = func.alloc_inst(
-                                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, base.0, 0),
-                                f1.ty,
-                                ValueFact::Unknown,
-                            );
+                            let old_w1 = func.alloc_value(InstRec::extract_word(base, 1), f1.ty);
                             new_insts.push(old_w1);
-                            *func.inst_mut(v) = InstRec::new(
-                                Opcode::PackWords,
-                                AliasDomain::NONE,
-                                0,
-                                new_val.0,
-                                old_w1.0,
-                            );
+                            *func.inst_mut(v) = InstRec::pack_words(new_val, old_w1);
                             fast_paired = true;
                         } else if off == 8 && (f1_sz.is_none() || new_sz == f1_sz) {
-                            let old_w0 = func.alloc_inst(
-                                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, base.0, 0),
-                                f0.ty,
-                                ValueFact::Unknown,
-                            );
+                            let old_w0 = func.alloc_value(InstRec::extract_word(base, 0), f0.ty);
                             new_insts.push(old_w0);
-                            *func.inst_mut(v) = InstRec::new(
-                                Opcode::PackWords,
-                                AliasDomain::NONE,
-                                0,
-                                old_w0.0,
-                                new_val.0,
-                            );
+                            *func.inst_mut(v) = InstRec::pack_words(old_w0, new_val);
                             fast_paired = true;
                         }
                     } else if !dst_is_vec
@@ -2144,17 +1859,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                         && rec.aux <= 1
                     {
                         let other_word = 1 - rec.aux;
-                        let other = func.alloc_inst(
-                            InstRec::new(
-                                Opcode::ExtractWord,
-                                AliasDomain::NONE,
-                                other_word,
-                                base.0,
-                                0,
-                            ),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
+                        let other = func.alloc_value(InstRec::extract_word(base, other_word), u64_ty);
                         new_insts.push(other);
                         let (w0, w1) = if rec.aux == 0 {
                             (new_val, other)
@@ -2162,7 +1867,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                             (other, new_val)
                         };
                         *func.inst_mut(v) =
-                            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0);
+                            InstRec::pack_words(w0, w1);
                         fast_paired = true;
                     }
 
@@ -2242,13 +1947,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     // Rewrite `v` dead and emit unsigned `cond = Lt(idx, len)` in `bi`.
                     func.inst_mut(v).mark_dead();
                     let cond = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::Lt),
-                            idx.0,
-                            len.0,
-                        ),
+                        InstRec::binop(BinaryOp::Lt, false, idx.0, len.0),
                         bool_ty,
                         ValueFact::UnsignedRange { min: 0, max: 1 },
                     );
@@ -2314,12 +2013,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     let (ptr_raw, size_raw, align_raw) = if ops.len() >= 3 {
                         (ops[0], ops[1], ops[2])
                     } else {
-                        let cid = func.add_const(ConstData::Scalar(1));
-                        let align_v = func.alloc_inst(
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                            usize_ty,
-                            ValueFact::Const(1),
-                        );
+                        let align_v = func.alloc_scalar(1, usize_ty);
                         new_insts.push(align_v);
                         (
                             ops.first().copied().unwrap_or(0),

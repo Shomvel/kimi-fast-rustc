@@ -273,25 +273,13 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                     let sym_id = func.intern_symbol(&lut_sym);
                                     let base = func.append_inst(
                                         bb_lut,
-                                        InstRec::new(
-                                            Opcode::SymbolAddr,
-                                            AliasDomain::READONLY_CONST,
-                                            sym_id.0,
-                                            0,
-                                            0,
-                                        ),
+                                        InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sym_id.0, 0, 0),
                                         ptr_ty,
                                         ValueFact::NonNull,
                                     );
                                     let elem_ptr = func.append_inst(
                                         bb_lut,
-                                        InstRec::new(
-                                            Opcode::IndexAddr,
-                                            AliasDomain::READONLY_CONST,
-                                            elem_bytes,
-                                            base.0,
-                                            idx.0,
-                                        ),
+                                        InstRec::index_addr(AliasDomain::READONLY_CONST, base, idx, elem_bytes),
                                         ptr_ty,
                                         ValueFact::NonNull,
                                     );
@@ -408,13 +396,13 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                 );
                                 let pptr = func.append_inst(
                                     bb_lut,
-                                    InstRec::new(Opcode::IndexAddr, AliasDomain::READONLY_CONST, 8, pbase.0, idx.0),
+                                    InstRec::index_addr(AliasDomain::READONLY_CONST, pbase, idx, 8),
                                     ptr_ty,
                                     ValueFact::NonNull,
                                 );
                                 let loaded_ptr = func.append_inst(
                                     bb_lut,
-                                    InstRec::new(Opcode::Load, AliasDomain::READONLY_CONST, 0, pptr.0, 0),
+                                    InstRec::load(AliasDomain::READONLY_CONST, pptr, 0),
                                     ptr_ty,
                                     ValueFact::NonNull,
                                 );
@@ -428,7 +416,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                 );
                                 let lptr = func.append_inst(
                                     bb_lut,
-                                    InstRec::new(Opcode::IndexAddr, AliasDomain::READONLY_CONST, len_bytes, lbase.0, idx.0),
+                                    InstRec::index_addr(AliasDomain::READONLY_CONST, lbase, idx, len_bytes),
                                     ptr_ty,
                                     ValueFact::NonNull,
                                 );

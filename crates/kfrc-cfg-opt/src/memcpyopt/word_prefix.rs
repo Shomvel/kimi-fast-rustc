@@ -98,11 +98,7 @@ pub(crate) fn forward_word_prefixes(f: &mut Function) {
                         ty,
                         ValueFact::Const(off * 8),
                     );
-                    let hi = f.alloc_inst(
-                        InstRec::binop(BinaryOp::Shr, false, value.0, shift.0),
-                        ty,
-                        ValueFact::Unknown,
-                    );
+                    let hi = f.alloc_value(InstRec::binop(BinaryOp::Shr, false, value.0, shift.0), ty);
                     out.extend([shift, hi]);
                     hi
                 };
@@ -116,22 +112,8 @@ pub(crate) fn forward_word_prefixes(f: &mut Function) {
                         align: bytes,
                     }),
                 );
-                let lane = f.alloc_inst(
-                    InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        encode_cast(CastKind::IntToInt),
-                        part.0,
-                        0,
-                    ),
-                    narrow,
-                    ValueFact::Unknown,
-                );
-                let st = f.alloc_inst(
-                    InstRec::new(Opcode::Store, domain, off as u32, dst.0, lane.0),
-                    unit,
-                    ValueFact::Unknown,
-                );
+                let lane = f.alloc_value(InstRec::cast(CastKind::IntToInt, part), narrow);
+                let st = f.alloc_value(InstRec::store(domain, dst, off as u32, lane), unit);
                 out.extend([lane, st]);
                 off += bytes;
             }

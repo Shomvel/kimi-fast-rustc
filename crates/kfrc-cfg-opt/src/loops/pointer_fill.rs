@@ -178,7 +178,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     let mut args = Vec::new();
     for (base, ty) in exit_values {
         let r = if base == dst {
-            InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, base.0, count.0)
+            InstRec::index_addr(AliasDomain::NONE, base, count, 1)
         } else {
             InstRec::binop(BinaryOp::Add, false, base.0, count.0)
         };

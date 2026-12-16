@@ -15,7 +15,6 @@ use std::collections::BTreeSet;
 
 use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet, HashSet as FxHashSet};
 use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, TypeOracle, TypeShape};
-use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable, LtoScope};
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
@@ -573,12 +572,7 @@ pub fn run_module_ipsccp(
                             };
                             // Narrow literals already have canonical sign/zero extension.
                             let c = if narrow { c } else { c & mask };
-                            let cid = f.add_const(ConstData::Scalar(u128::from(c)));
-                            let cv = f.alloc_inst(
-                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                                pty,
-                                ValueFact::Const(c),
-                            );
+                            let cv = f.alloc_scalar(u128::from(c), pty);
                             if replace_all_uses(f, pv, cv) {
                                 f.blocks[0].insts.insert(0, cv);
                                 stats.const_args_propagated += 1;
@@ -667,12 +661,7 @@ pub fn run_module_ipsccp(
                             }
                             for (bb, u) in sites {
                                 let ty = f.ty(u);
-                                let cid = f.add_const(ConstData::Scalar(u128::from(c)));
-                                let cv = f.alloc_inst(
-                                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                                    ty,
-                                    ValueFact::Const(c),
-                                );
+                                let cv = f.alloc_scalar(u128::from(c), ty);
                                 if let Some(pos) =
                                     f.blocks[bb.index()].insts.iter().position(|&x| x == u)
                                 {
@@ -871,12 +860,7 @@ pub fn run_module_ipsccp(
                             (1u64 << bits) - 1
                         };
                         let c = c & mask;
-                        let cid = f.add_const(ConstData::Scalar(u128::from(c)));
-                        let cv = f.alloc_inst(
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                            ty,
-                            ValueFact::Const(c),
-                        );
+                        let cv = f.alloc_scalar(u128::from(c), ty);
                         if replace_all_uses(f, call_v, cv) {
                             if let Some(pos) =
                                 f.blocks[bb.index()].insts.iter().position(|&x| x == call_v)

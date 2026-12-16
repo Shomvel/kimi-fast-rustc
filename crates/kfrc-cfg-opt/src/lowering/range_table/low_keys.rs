@@ -279,11 +279,7 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
         let limit = lit(min, key_ty);
         let one = lit(1, size_ty);
         let small = f.emit_binop(pred, BinaryOp::Lt, plan.key, limit, bit);
-        let len = f.emit(
-            pred,
-            InstRec::new(Opcode::Select, AliasDomain::NONE, small.0, one.0, n.0),
-            size_ty,
-        );
+        let len = f.emit(pred, InstRec::select(small, one, n), size_ty);
         let args = f.push_edge_args(&[len, z]);
         f.blocks[pred.index()].term.for_each_target_mut(|t| {
             if t.block == bb {

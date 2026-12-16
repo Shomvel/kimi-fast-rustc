@@ -57,85 +57,24 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                 let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
                 let vec_val = if kfrc_cfg_ir::pointer::scalar_const_u64(func, val) == Some(0) {
                     let zcid = func.add_const(ConstData::VecZero);
-                    func.alloc_inst(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
-                        vec_ty,
-                        ValueFact::Unknown,
-                    )
+                    func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0), vec_ty)
                 } else {
-                    func.alloc_inst(
-                        InstRec::new(
-                            Opcode::VecUnary,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
-                            val.0,
-                            0,
-                        ),
-                        vec_ty,
-                        ValueFact::Unknown,
-                    )
+                    func.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::Splat8, val), vec_ty)
                 };
-                let st = func.alloc_inst(
-                    InstRec::new(Opcode::Store, alias, chunks[0], base_ptr.0, vec_val.0),
-                    unit_ty,
-                    ValueFact::Unknown,
-                );
+                let st = func.alloc_value(InstRec::store(alias, base_ptr, chunks[0], vec_val), unit_ty);
                 entry.extend([vec_val, st]);
                 stats.narrow_or_inplace_copies += 1;
                 continue;
             }
-            let widened = func.alloc_inst(
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    val.0,
-                    0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let mcid = func.add_const(ConstData::Scalar(0xff));
-            let mask_c = func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::NONE, mcid.0, 0, 0),
-                u64_ty,
-                ValueFact::Const(0xff),
-            );
-            let masked = func.alloc_inst(
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::BitAnd),
-                    widened.0,
-                    mask_c.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let mult_cid = func.add_const(ConstData::Scalar(0x0101_0101_0101_0101));
-            let mult_c = func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::NONE, mult_cid.0, 0, 0),
-                u64_ty,
-                ValueFact::Const(0x0101_0101_0101_0101),
-            );
-            let word = func.alloc_inst(
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Mul),
-                    masked.0,
-                    mult_c.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            let widened = func.alloc_value(InstRec::cast(CastKind::IntToInt, val), u64_ty);
+            let mask_c = func.alloc_scalar(0xff, u64_ty);
+            let masked =
+                func.alloc_value(InstRec::binop(BinaryOp::BitAnd, false, widened.0, mask_c.0), u64_ty);
+            let mult_c = func.alloc_scalar(0x0101_0101_0101_0101, u64_ty);
+            let word = func.alloc_value(InstRec::binop(BinaryOp::Mul, false, masked.0, mult_c.0), u64_ty);
             entry.extend([widened, mask_c, masked, mult_c, word]);
             for off in chunks {
-                let st = func.alloc_inst(
-                    InstRec::new(Opcode::Store, alias, off, base_ptr.0, word.0),
-                    unit_ty,
-                    ValueFact::Unknown,
-                );
+                let st = func.alloc_value(InstRec::store(alias, base_ptr, off, word), unit_ty);
                 entry.push(st);
                 stats.narrow_or_inplace_copies += 1;
             }
@@ -383,17 +322,8 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                         func.insts_mut()[dv.index()].mark_dead();
                     }
                     let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
-                    let cid = func.add_const(ConstData::Scalar(u128::from(p.packed)));
-                    let cv = func.alloc_inst(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        int_ty,
-                        ValueFact::Const(p.packed),
-                    );
-                    let st = func.alloc_inst(
-                        InstRec::new(Opcode::Store, p.alias, p.off, p.base_ptr.0, cv.0),
-                        unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    let cv = func.alloc_scalar(u128::from(p.packed), int_ty);
+                    let st = func.alloc_value(InstRec::store(p.alias, p.base_ptr, p.off, cv), unit_ty);
                     insert_at.entry(p.last_pos).or_default().extend([cv, st]);
                     merged_total += 1;
                 }
@@ -637,15 +567,10 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                         func.insts_mut()[dv.index()].mark_dead();
                     }
                     let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
-                    let ld = func.alloc_inst(
-                        InstRec::new(Opcode::Load, p.src_alias, p.src_aux, p.src_ptr_v.0, 0),
-                        int_ty,
-                        ValueFact::Unknown,
-                    );
-                    let st = func.alloc_inst(
-                        InstRec::new(Opcode::Store, p.dst_alias, p.dst_aux, p.dst_ptr_v.0, ld.0),
+                    let ld = func.alloc_value(InstRec::load(p.src_alias, p.src_ptr_v, p.src_aux), int_ty);
+                    let st = func.alloc_value(
+                        InstRec::store(p.dst_alias, p.dst_ptr_v, p.dst_aux, ld),
                         unit_ty,
-                        ValueFact::Unknown,
                     );
                     insert_at.entry(p.last_pos).or_default().extend([ld, st]);
                     merged_total += 1;
@@ -683,7 +608,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
 /// Broadcast the first constant directly, without widening any memory access.
 fn broadcast_repeated_halves(f: &mut Function) -> u32 {
     use kfrc_body::Simd128Op;
-    use kfrc_cfg_ir::ir::encode_simd_op;
+
 
     if !f.slots.iter().any(|s| s.size == 32 && s.align >= 32 && !s.is_indirect_ret) {
         return 0;
@@ -761,9 +686,7 @@ fn broadcast_repeated_halves(f: &mut Function) -> u32 {
         {
             continue;
         }
-        *f.inst_mut(load) = InstRec::new(
-            Opcode::VecUnary, AliasDomain::NONE, encode_simd_op(Simd128Op::Broadcast128), half.0, 0,
-        );
+        *f.inst_mut(load) = InstRec::vec_unary(Simd128Op::Broadcast128, half);
         f.set_fact(load, ValueFact::Unknown);
         f.mark_dead(lo);
         f.mark_dead(hi);
@@ -836,61 +759,30 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
             let vec_val = match plan.src {
                 ByteSplatSrc::Zero => {
                     let zcid = func.add_const(ConstData::VecZero);
-                    let zv = func.alloc_inst(
+                    let zv = func.alloc_value(
                         InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
                         vec_ty,
-                        ValueFact::Unknown,
                     );
                     entry.push(zv);
                     zv
                 }
                 ByteSplatSrc::ConstByte(b) => {
-                    let bcid = func.add_const(ConstData::Scalar(u128::from(b)));
-                    let bv = func.alloc_inst(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, bcid.0, 0, 0),
-                        u8_ty,
-                        ValueFact::Const(u64::from(b)),
-                    );
-                    let sp = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::VecUnary,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
-                            bv.0,
-                            0,
-                        ),
-                        vec_ty,
-                        ValueFact::Unknown,
-                    );
+                    let bv = func.alloc_scalar(u128::from(b), u8_ty);
+                    let sp =
+                        func.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::Splat8, bv), vec_ty);
                     entry.extend([bv, sp]);
                     sp
                 }
                 ByteSplatSrc::DynamicByte(bv) => {
-                    let sp = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::VecUnary,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Splat8),
-                            bv.0,
-                            0,
-                        ),
-                        vec_ty,
-                        ValueFact::Unknown,
-                    );
+                    let sp =
+                        func.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::Splat8, bv), vec_ty);
                     entry.push(sp);
                     sp
                 }
             };
-            let st = func.alloc_inst(
-                InstRec::new(
-                    Opcode::Store,
-                    plan.alias,
-                    plan.start_off,
-                    plan.base_ptr.0,
-                    vec_val.0,
-                ),
+            let st = func.alloc_value(
+                InstRec::store(plan.alias, plan.base_ptr, plan.start_off, vec_val),
                 unit_ty,
-                ValueFact::Unknown,
             );
             entry.push(st);
             promoted += 1;
@@ -1151,50 +1043,34 @@ fn run_simd_lane0_and_const_vec_promote(func: &mut Function) -> u32 {
             let vec_val = match plan.kind {
                 Vec16Kind::Const(0) => {
                     let zcid = func.add_const(ConstData::VecZero);
-                    let zv = func.alloc_inst(
+                    let zv = func.alloc_value(
                         InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
                         vec_ty,
-                        ValueFact::Unknown,
                     );
                     entry.push(zv);
                     zv
                 }
                 Vec16Kind::Const(packed) => {
                     let cid = func.add_const(ConstData::Scalar(packed));
-                    let cv = func.alloc_inst(
+                    let cv = func.alloc_value(
                         InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                         vec_ty,
-                        ValueFact::Unknown,
                     );
                     entry.push(cv);
                     cv
                 }
                 Vec16Kind::Lane0Zero(scalar_v) => {
-                    let sv = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::VecUnary,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::ScalarToVecZero),
-                            scalar_v.0,
-                            0,
-                        ),
+                    let sv = func.alloc_value(
+                        InstRec::vec_unary(kfrc_body::Simd128Op::ScalarToVecZero, scalar_v),
                         vec_ty,
-                        ValueFact::Unknown,
                     );
                     entry.push(sv);
                     sv
                 }
             };
-            let st = func.alloc_inst(
-                InstRec::new(
-                    Opcode::Store,
-                    plan.alias,
-                    plan.start_off,
-                    plan.base_ptr.0,
-                    vec_val.0,
-                ),
+            let st = func.alloc_value(
+                InstRec::store(plan.alias, plan.base_ptr, plan.start_off, vec_val),
                 unit_ty,
-                ValueFact::Unknown,
             );
             entry.push(st);
             promoted += 1;

@@ -76,7 +76,7 @@ pub(super) fn reuse_checked_word(f: &mut Function) -> bool {
             let v = f.blocks[dst.index()].insts[j];
             let r = f.inst(v);
             if matches_low_word(check, r) && word_sign(f, v) == Some(signed) {
-                *f.inst_mut(v) = InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, pair.0, 0);
+                *f.inst_mut(v) = InstRec::extract_word(pair, 0);
                 f.set_fact(v, ValueFact::Unknown);
                 changed = true;
             }
@@ -106,11 +106,7 @@ pub(super) fn materialize_compact_results(f: &mut Function) {
         }
         let raw = f.alloc_inst(rec, ty, ValueFact::Unknown);
         let [lo, overflow] = [(0, value.ty), (1, flag.ty)].map(|(index, field_ty)| {
-            f.alloc_inst(
-                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, index, raw.0, 0),
-                field_ty,
-                ValueFact::Unknown,
-            )
+            f.alloc_value(InstRec::extract_word(raw, index), field_ty)
         });
         let (start, len) = f.push_extra(&[lo.0, overflow.0]);
         *f.inst_mut(v) = InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len);
@@ -230,7 +226,7 @@ fn forward_private_fields(f: &mut Function, defs: &HashMap<ValueId, [ValueId; 3]
                 continue;
             };
             *f.inst_mut(load) =
-                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, index, raw.0, 0);
+                InstRec::extract_word(raw, index);
             f.set_fact(load, ValueFact::Unknown);
             // A checked operation may be followed by its unchecked
             // equivalent feeding a select. The low word is identical
@@ -243,7 +239,7 @@ fn forward_private_fields(f: &mut Function, defs: &HashMap<ValueId, [ValueId; 3]
                     let r = f.inst(val);
                     if matches_low_word(check, r) && f.ty(val) == result_ty {
                         *f.inst_mut(val) =
-                            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, raw.0, 0);
+                            InstRec::extract_word(raw, 0);
                         f.set_fact(val, ValueFact::Unknown);
                     }
                 }

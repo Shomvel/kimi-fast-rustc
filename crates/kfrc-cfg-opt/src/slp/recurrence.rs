@@ -5,7 +5,7 @@ use kfrc_body::{BinaryOp, CastKind, Simd128Op as S, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueId,
-    decode_binop, decode_cast, encode_simd_op,
+    decode_binop, decode_cast,
 };
 
 use super::simd;
@@ -266,7 +266,7 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
     let a = f.add_block_param(head, vector);
     let b = f.add_block_param(head, vector);
     let lr = f.inst(lanes[0].load);
-    let four = f.emit(head, InstRec::new(Opcode::Load, lr.alias, lr.aux, lr.a, 0), word);
+    let four = f.emit(head, InstRec::load(lr.alias, ValueId(lr.a), lr.aux), word);
     let bytes = simd(f, head, vector, S::ScalarToVecZero, four, None);
     let halves = simd(f, head, vector, S::UnpackLo8, bytes, Some(zero));
     let words = simd(f, head, vector, S::UnpackLo16, halves, Some(zero));
@@ -291,13 +291,7 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
                     None,
                 )
             };
-            *f.inst_mut(v) = InstRec::new(
-                Opcode::VecUnary,
-                AliasDomain::NONE,
-                encode_simd_op(S::ExtractLane0),
-                low.0,
-                0,
-            );
+            *f.inst_mut(v) = InstRec::vec_unary(S::ExtractLane0, low);
             f.blocks[exit.block.index()].insts.push(v);
         }
     }

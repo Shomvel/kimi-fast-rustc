@@ -198,16 +198,8 @@ pub(crate) fn fold(f: &mut Function) -> bool {
             if let Some((src, k)) = bounded_case(f, tag, key)
                 && let Some(pos) = block.insts.iter().position(|&v| v == cond)
             {
-                use kfrc_cfg_ir::{
-                    alias::AliasDomain,
-                    ir::{ConstData, InstRec},
-                };
-                let c = f.add_const(ConstData::Scalar(k.into()));
-                let literal = f.alloc_inst(
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-                    f.ty(src),
-                    ValueFact::Const(k),
-                );
+                use kfrc_cfg_ir::ir::InstRec;
+                let literal = f.alloc_scalar(k.into(), f.ty(src));
                 f.blocks[i].insts.insert(pos, literal);
                 let op = if ne { BinaryOp::Ne } else { BinaryOp::Eq };
                 *f.inst_mut(cond) = InstRec::binop(op, false, src.0, literal.0);

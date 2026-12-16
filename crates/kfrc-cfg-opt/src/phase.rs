@@ -13,7 +13,7 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode,
-    Terminator, ValueFact, ValueId, encode_cast,
+    Terminator, ValueFact, ValueId,
 };
 
 use crate::reducers::{intern_bool, intern_u8, intern_u32, intern_u64, plain_target, switch_lut};
@@ -689,7 +689,7 @@ impl Reducer for SmallCopyReducer {
             let last = f.emit_binop(body, BinaryOp::Sub, len64, size, u64_ty);
             let mut addresses = |base: ValueId| {
                 let mut at = |i: ValueId| {
-                    f.emit(body, InstRec::new(Opcode::IndexAddr, alias, 1, base.0, i.0), ptr_ty)
+                    f.emit(body, InstRec::index_addr(alias, base, i, 1), ptr_ty)
                 };
                 (middle.map(&mut at), at(last))
             };

@@ -180,13 +180,7 @@ impl Builder<'_> {
             return v;
         }
         self.emit(
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_cast(kind),
-                v.0,
-                0,
-            ),
+            InstRec::cast(kind, v),
             ty,
         )
     }
@@ -216,7 +210,7 @@ impl Builder<'_> {
                 this.reinterpret(value, word)
             } else {
                 this.emit(
-                    InstRec::new(Opcode::Load, rec.alias, a.disp, a.addr.0, 0),
+                    InstRec::load(rec.alias, a.addr, a.disp),
                     word,
                 )
             }
@@ -247,7 +241,7 @@ impl Builder<'_> {
                 let kept = self.bin(BinaryOp::BitAnd, original, mask, word);
                 val = self.bin(BinaryOp::BitOr, kept, val, word);
             }
-            *self.f.inst_mut(v) = InstRec::new(Opcode::Store, rec.alias, a.disp, a.addr.0, val.0);
+            *self.f.inst_mut(v) = InstRec::store(rec.alias, a.addr, a.disp, val);
         }
     }
 }

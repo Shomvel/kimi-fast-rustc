@@ -382,13 +382,7 @@ fn emit_slot_zero_init(
         let ptr_ty = func.types.intern_thin_ptr(chunk_ty, Mutability::Mut);
         let addr_v = if off == 0 {
             let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::Cast,
-                    slot_alias,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
-                    slot_addr.0,
-                    0,
-                ),
+                InstRec::new(Opcode::Cast, slot_alias, kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr), slot_addr.0, 0),
                 ptr_ty,
                 ValueFact::NonNull,
             );
@@ -396,25 +390,16 @@ fn emit_slot_zero_init(
             v
         } else {
             let v = func.alloc_inst(
-                InstRec::new(Opcode::FieldAddr, slot_alias, off, slot_addr.0, 0),
+                InstRec::field_addr(slot_alias, slot_addr, off),
                 ptr_ty,
                 ValueFact::NonNull,
             );
             added.push(v);
             v
         };
-        let cid = func.add_const(ConstData::Scalar(0));
-        let zero_v = func.alloc_inst(
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            chunk_ty,
-            ValueFact::Const(0),
-        );
+        let zero_v = func.alloc_scalar(0, chunk_ty);
         added.push(zero_v);
-        let st_v = func.alloc_inst(
-            InstRec::new(Opcode::Store, slot_alias, 0, addr_v.0, zero_v.0),
-            chunk_ty,
-            ValueFact::Unknown,
-        );
+        let st_v = func.alloc_value(InstRec::store(slot_alias, addr_v, 0, zero_v), chunk_ty);
         added.push(st_v);
         off += chunk;
     }
@@ -1184,16 +1169,9 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 continue;
             };
             let mut prefix_insts = Vec::new();
-            let new_alloc = func.alloc_inst(
-                InstRec::new(
-                    Opcode::HeapAlloc,
-                    orig_alias,
-                    orig_aux,
-                    orig_sz_val.0,
-                    orig_al_val.0,
-                ),
+            let new_alloc = func.alloc_value(
+                InstRec::new(Opcode::HeapAlloc, orig_alias, orig_aux, orig_sz_val.0, orig_al_val.0),
                 orig_ty,
-                ValueFact::Unknown,
             );
             prefix_insts.push(new_alloc);
 
@@ -1203,33 +1181,18 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             for f in sorted_fields {
                 let ptr_ty = func.types.intern_thin_ptr(f.ty, Mutability::Mut);
                 let dst_ptr = if f.off == 0 {
-                    let v = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            orig_alias,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
-                            new_alloc.0,
-                            0,
-                        ),
+                    let v = func.alloc_value(
+                        InstRec::new(Opcode::Cast, orig_alias, kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr), new_alloc.0, 0),
                         ptr_ty,
-                        ValueFact::Unknown,
                     );
                     prefix_insts.push(v);
                     v
                 } else {
-                    let v = func.alloc_inst(
-                        InstRec::new(Opcode::FieldAddr, orig_alias, f.off, new_alloc.0, 0),
-                        ptr_ty,
-                        ValueFact::Unknown,
-                    );
+                    let v = func.alloc_value(InstRec::field_addr(orig_alias, new_alloc, f.off), ptr_ty);
                     prefix_insts.push(v);
                     v
                 };
-                let st = func.alloc_inst(
-                    InstRec::new(Opcode::Store, orig_alias, 0, dst_ptr.0, f.val.0),
-                    f.ty,
-                    ValueFact::Unknown,
-                );
+                let st = func.alloc_value(InstRec::store(orig_alias, dst_ptr, 0, f.val), f.ty);
                 prefix_insts.push(st);
             }
 
@@ -1311,52 +1274,24 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     CastKind::Transmute
                 };
                 let new_dv = if dp.offset == Some(0) || dp.offset.is_none() {
-                    func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            orig_alias,
-                            kfrc_cfg_ir::ir::encode_cast(cast_kind),
-                            new_alloc.0,
-                            0,
-                        ),
+                    func.alloc_value(
+                        InstRec::new(Opcode::Cast, orig_alias, kfrc_cfg_ir::ir::encode_cast(cast_kind), new_alloc.0, 0),
                         dp.ty,
-                        ValueFact::Unknown,
                     )
                 } else if is_ptr_ty {
-                    func.alloc_inst(
-                        InstRec::new(
-                            Opcode::FieldAddr,
-                            orig_alias,
-                            dp.offset.unwrap_or(0),
-                            new_alloc.0,
-                            0,
-                        ),
+                    func.alloc_value(
+                        InstRec::field_addr(orig_alias, new_alloc, dp.offset.unwrap_or(0)),
                         dp.ty,
-                        ValueFact::Unknown,
                     )
                 } else {
-                    let fa = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::FieldAddr,
-                            orig_alias,
-                            dp.offset.unwrap_or(0),
-                            new_alloc.0,
-                            0,
-                        ),
+                    let fa = func.alloc_value(
+                        InstRec::field_addr(orig_alias, new_alloc, dp.offset.unwrap_or(0)),
                         orig_ty,
-                        ValueFact::Unknown,
                     );
                     prefix_insts.push(fa);
-                    func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            orig_alias,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                            fa.0,
-                            0,
-                        ),
+                    func.alloc_value(
+                        InstRec::new(Opcode::Cast, orig_alias, kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute), fa.0, 0),
                         dp.ty,
-                        ValueFact::Unknown,
                     )
                 };
                 prefix_insts.push(new_dv);
@@ -1379,11 +1314,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                             .map(|&raw| remap.get(&ValueId(raw)).map_or(raw, |nv| nv.0))
                             .collect();
                         let (s, l) = func.push_extra(&ops);
-                        func.alloc_inst(
-                            InstRec::new(wrec.op, wrec.alias, wrec.aux, s, l),
-                            wty,
-                            wfact,
-                        )
+                        func.alloc_inst(InstRec::new(wrec.op, wrec.alias, wrec.aux, s, l), wty, wfact)
                     }
                     Opcode::PackWords => {
                         let a = remap.get(&ValueId(wrec.a)).map_or(wrec.a, |nv| nv.0);
@@ -1413,22 +1344,10 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             // `new_alloc` so `if new_alloc == 0 { goto oom_bb }` preserves exact OOM semantics!
             if let Some(oom_bb) = oom_guard_target {
                 let bool_ty = func.types.intern_bool();
-                let c0_id = func.add_const(ConstData::Scalar(0));
-                let zero_ptr = func.alloc_inst(
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0),
-                    orig_ty,
-                    ValueFact::Const(0),
-                );
-                let is_null = func.alloc_inst(
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Eq),
-                        new_alloc.0,
-                        zero_ptr.0,
-                    ),
+                let zero_ptr = func.alloc_scalar(0, orig_ty);
+                let is_null = func.alloc_value(
+                    InstRec::binop(BinaryOp::Eq, false, new_alloc.0, zero_ptr.0),
                     bool_ty,
-                    ValueFact::Unknown,
                 );
                 let bb_after_oom = func.new_block();
                 func.blocks[bb_after_oom.index()].loop_depth = func.blocks[eb.index()].loop_depth;

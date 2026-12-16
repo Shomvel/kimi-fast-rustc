@@ -111,7 +111,7 @@ pub(super) fn fold(f: &mut Function) {
             if let Some((_, pos, v, start)) = best {
                 // Read at entry, before even a StorageDead or an aliasing store
                 // in the successor. No new bytes are accessed on either edge.
-                let load = InstRec::new(Opcode::Load, slot.alias, start, addr.0, 0);
+                let load = InstRec::load(slot.alias, addr, start);
                 *f.inst_mut(v) = load;
                 f.set_fact(v, ValueFact::Unknown);
                 f.blocks[dst.index()].insts[..=pos].rotate_right(1);

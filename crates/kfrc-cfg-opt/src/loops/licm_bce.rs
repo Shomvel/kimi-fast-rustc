@@ -153,12 +153,7 @@ pub(super) fn run_semantic_bce(
                 let mut insert_before: HashMap<usize, ValueId> = HashMap::default();
                 for (first_pos, first_v, max_k, to_kill) in coalesces {
                     let idx_ty = func.ty(ValueId(func.inst(first_v).a));
-                    let cid = func.add_const(ConstData::Scalar(u128::from(max_k)));
-                    let k_val = func.alloc_inst(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        idx_ty,
-                        ValueFact::Const(max_k),
-                    );
+                    let k_val = func.alloc_scalar(u128::from(max_k), idx_ty);
                     func.inst_table.get_mut(first_v).a = k_val.0;
                     insert_before.insert(first_pos, k_val);
                     for kv in to_kill {

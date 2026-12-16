@@ -377,36 +377,22 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                     let mut extra = Vec::with_capacity(3);
                     let mut store_val = p.src_int;
                     if func.ty(store_val) != int_ty {
-                        let c = func.alloc_inst(
-                            InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                store_val.0,
-                                0,
-                            ),
-                            int_ty,
-                            ValueFact::Unknown,
-                        );
+                        let c = func.alloc_value(InstRec::cast(CastKind::IntToInt, store_val), int_ty);
                         extra.push(c);
                         store_val = c;
                     }
                     if p.big_endian {
                         let bs_id = func.add_intrinsic(IntegerIntrinsic::ByteSwap);
                         let (es, el) = func.push_extra(&[store_val.0]);
-                        let swapped = func.alloc_inst(
+                        let swapped = func.alloc_value(
                             InstRec::new(Opcode::IntIntrinsic, AliasDomain::NONE, bs_id, es, el),
                             int_ty,
-                            ValueFact::Unknown,
                         );
                         extra.push(swapped);
                         store_val = swapped;
                     }
-                    let st = func.alloc_inst(
-                        InstRec::new(Opcode::Store, p.alias, p.off, p.base_ptr.0, store_val.0),
-                        unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    let st =
+                        func.alloc_value(InstRec::store(p.alias, p.base_ptr, p.off, store_val), unit_ty);
                     extra.push(st);
                     insert_at.entry(p.last_pos).or_default().extend(extra);
                     stats.endian_stores_combined += 1;
@@ -570,20 +556,15 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                 for p in plans {
                     let load_ty = get_int_ty(func, &mut ty_cache, p.bytes);
                     let mut pre = Vec::with_capacity(2);
-                    let ld = func.alloc_inst(
-                        InstRec::new(Opcode::Load, p.alias, p.off, p.base_ptr.0, 0),
-                        load_ty,
-                        ValueFact::Unknown,
-                    );
+                    let ld = func.alloc_value(InstRec::load(p.alias, p.base_ptr, p.off), load_ty);
                     pre.push(ld);
                     let mut res_v = ld;
                     if p.big_endian {
                         let bs_id = func.add_intrinsic(IntegerIntrinsic::ByteSwap);
                         let (es, el) = func.push_extra(&[res_v.0]);
-                        let swapped = func.alloc_inst(
+                        let swapped = func.alloc_value(
                             InstRec::new(Opcode::IntIntrinsic, AliasDomain::NONE, bs_id, es, el),
                             load_ty,
-                            ValueFact::Unknown,
                         );
                         pre.push(swapped);
                         res_v = swapped;
@@ -593,13 +574,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                         func.insts_mut()[p.root_v.index()] =
                             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, res_v.0, 0);
                     } else {
-                        func.insts_mut()[p.root_v.index()] = InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                            res_v.0,
-                            0,
-                        );
+                        func.insts_mut()[p.root_v.index()] = InstRec::cast(CastKind::IntToInt, res_v);
                     }
                     insert_before.entry(p.root_pos).or_default().extend(pre);
                     stats.endian_loads_combined += 1;

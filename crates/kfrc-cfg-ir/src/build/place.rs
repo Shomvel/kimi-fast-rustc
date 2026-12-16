@@ -71,7 +71,7 @@ impl<'a> BlockLowerCtx<'a> {
             .intern_shape(TypeShape::PlaceAddress { pointee });
         self.func.append_inst(
             self.bb,
-            InstRec::new(Opcode::FieldAddr, alias, offset as u32, base.0, 0),
+            InstRec::field_addr(alias, base, offset as u32),
             addr_ty,
             ValueFact::NonNull,
         )
@@ -189,13 +189,7 @@ impl<'a> BlockLowerCtx<'a> {
                     raw
                 } else {
                     // L30: `Opcode::Cast` leaves `inst_flags::SIGNED` cleared.
-                    let rec = InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        encode_cast(kfrc_body::CastKind::IntToInt),
-                        raw.0,
-                        0,
-                    );
+                    let rec = InstRec::cast(kfrc_body::CastKind::IntToInt, raw);
                     self.func.emit(self.bb, rec, dst_ty)
                 }
             }
@@ -562,7 +556,7 @@ impl<'a> BlockLowerCtx<'a> {
                     if offset != 0 {
                         addr = self.func.append_inst(
                             self.bb,
-                            InstRec::new(Opcode::FieldAddr, alias, offset as u32, addr.0, 0),
+                            InstRec::field_addr(alias, addr, offset as u32),
                             addr_ty,
                             ValueFact::NonNull,
                         );
@@ -592,7 +586,7 @@ impl<'a> BlockLowerCtx<'a> {
                             .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                         addr = self.func.append_inst(
                             self.bb,
-                            InstRec::new(Opcode::IndexAddr, alias, stride as u32, addr.0, idx_val.0),
+                            InstRec::index_addr(alias, addr, idx_val, stride as u32),
                             addr_ty,
                             ValueFact::NonNull,
                         );
@@ -626,7 +620,7 @@ impl<'a> BlockLowerCtx<'a> {
                                         .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                                     addr = self.func.append_inst(
                                         self.bb,
-                                        InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                                        InstRec::field_addr(alias, addr, byte_off),
                                         addr_ty,
                                         ValueFact::NonNull,
                                     );
@@ -653,13 +647,7 @@ impl<'a> BlockLowerCtx<'a> {
                                     .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                                 addr = self.func.append_inst(
                                     self.bb,
-                                    InstRec::new(
-                                        Opcode::IndexAddr,
-                                        alias,
-                                        stride as u32,
-                                        addr.0,
-                                        idx_val.0,
-                                    ),
+                                    InstRec::index_addr(alias, addr, idx_val, stride as u32),
                                     addr_ty,
                                     ValueFact::NonNull,
                                 );
@@ -673,7 +661,7 @@ impl<'a> BlockLowerCtx<'a> {
                                     .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                                 addr = self.func.append_inst(
                                     self.bb,
-                                    InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                                    InstRec::field_addr(alias, addr, byte_off),
                                     addr_ty,
                                     ValueFact::NonNull,
                                 );
@@ -705,7 +693,7 @@ impl<'a> BlockLowerCtx<'a> {
                         });
                         addr = self.func.append_inst(
                             self.bb,
-                            InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                            InstRec::field_addr(alias, addr, byte_off),
                             addr_ty,
                             ValueFact::NonNull,
                         );

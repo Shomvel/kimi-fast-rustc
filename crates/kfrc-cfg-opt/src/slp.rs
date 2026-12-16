@@ -23,8 +23,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, TypeOracle};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
 use kfrc_cfg_ir::ir::{
-    BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,
-    encode_simd128,
+    BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueId, decode_binop,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -347,49 +346,23 @@ fn emit_tree(
     match node {
         SlpNode::Const(0) => {
             let cid = func.add_const(ConstData::VecZero);
-            let v = func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let v =
+                func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), vec16_ty);
             emitted.push(v);
             v
         }
         SlpNode::Const(raw) => {
             let u128_ty = func.types.intern_int(IntegerWidth::W128, false);
             let cid = func.add_const(ConstData::Scalar(*raw));
-            let cv = func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                u128_ty,
-                ValueFact::Unknown,
-            );
-            let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                    cv.0,
-                    0,
-                ),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let cv =
+                func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u128_ty);
+            let v = func.alloc_value(InstRec::cast(CastKind::Transmute, cv), vec16_ty);
             emitted.push(cv);
             emitted.push(v);
             v
         }
         SlpNode::Splat(scalar) => {
-            let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::VecUnary,
-                    AliasDomain::NONE,
-                    encode_simd128(splat_op_for(elem_bytes)),
-                    scalar.0,
-                    0,
-                ),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let v = func.alloc_value(InstRec::vec_unary(splat_op_for(elem_bytes), *scalar), vec16_ty);
             emitted.push(v);
             v
         }
@@ -399,28 +372,14 @@ fn emit_tree(
             alias,
             ..
         } => {
-            let v = func.alloc_inst(
-                InstRec::new(Opcode::Load, *alias, *lane0_off, lane0_addr.0, 0),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let v = func.alloc_value(InstRec::load(*alias, *lane0_addr, *lane0_off), vec16_ty);
             emitted.push(v);
             v
         }
         SlpNode::BinOp { simd_op, lhs, rhs } => {
             let lv = emit_tree(func, lhs, elem_bytes, vec16_ty, emitted);
             let rv = emit_tree(func, rhs, elem_bytes, vec16_ty, emitted);
-            let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::VecBinOp,
-                    AliasDomain::NONE,
-                    encode_simd128(*simd_op),
-                    lv.0,
-                    rv.0,
-                ),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let v = func.alloc_value(InstRec::vec_binary(*simd_op, lv, rv), vec16_ty);
             emitted.push(v);
             v
         }
@@ -435,22 +394,11 @@ fn simd(
     a: ValueId,
     rhs: Option<ValueId>,
 ) -> ValueId {
-    f.append_inst(
-        b,
-        InstRec::new(
-            if rhs.is_some() {
-                Opcode::VecBinOp
-            } else {
-                Opcode::VecUnary
-            },
-            AliasDomain::NONE,
-            encode_simd128(op),
-            a.0,
-            rhs.map_or(0, |v| v.0),
-        ),
-        ty,
-        ValueFact::Unknown,
-    )
+    let rec = match rhs {
+        Some(rhs) => InstRec::vec_binary(op, a, rhs),
+        None => InstRec::vec_unary(op, a),
+    };
+    f.emit(b, rec, ty)
 }
 
 fn intern_vec16(func: &mut Function) -> kfrc_body::TyId {
@@ -631,16 +579,9 @@ fn vectorize_block(
         let vec16_ty = intern_vec16(func);
         let mut emitted = Vec::new();
         let vec_val = emit_tree(func, &tree, elem_bytes, vec16_ty, &mut emitted);
-        let vec_store = func.alloc_inst(
-            InstRec::new(
-                Opcode::Store,
-                win[0].alias,
-                win[0].raw_aux,
-                win[0].addr.0,
-                vec_val.0,
-            ),
+        let vec_store = func.alloc_value(
+            InstRec::store(win[0].alias, win[0].addr, win[0].raw_aux, vec_val),
             vec16_ty,
-            ValueFact::Unknown,
         );
         emitted.push(vec_store);
 
@@ -718,7 +659,7 @@ mod tests {
     use super::*;
     use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::eval_function;
-    use kfrc_cfg_ir::ir::{StackSlotDecl, Terminator, encode_binop};
+    use kfrc_cfg_ir::ir::{StackSlotDecl, Terminator, ValueFact, encode_binop};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {

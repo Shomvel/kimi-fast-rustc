@@ -519,13 +519,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         dst_v
                     } else {
                         let fa = func.alloc_inst(
-                            InstRec::new(
-                                Opcode::FieldAddr,
-                                copy_alias,
-                                sc.offset as u32,
-                                dst_v.0,
-                                0,
-                            ),
+                            InstRec::field_addr(copy_alias, dst_v, sc.offset as u32),
                             ptr_u8_ty,
                             ValueFact::NonNull,
                         );
@@ -533,10 +527,9 @@ pub(super) fn run_narrow_and_inplace_copies(
                         fa
                     };
                     let (ea, eb) = func.push_extra(&[sub_dst.0, sc.src.0, sc.len_v.0]);
-                    let cv = func.alloc_inst(
+                    let cv = func.alloc_value(
                         InstRec::new(Opcode::CopyBytes, copy_alias, sc.align, ea, eb),
                         unit_ty,
-                        ValueFact::Unknown,
                     );
                     new_insts.push(cv);
                 }
@@ -544,11 +537,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                     let off_u32 = st.offset as u32;
                     // Store directly at `dst_v + off_u32` (no FieldAddr needed for small offsets,
                     // or use `Store`'s built-in `aux` byte offset!).
-                    let sv = func.alloc_inst(
-                        InstRec::new(Opcode::Store, copy_alias, off_u32, dst_v.0, st.val.0),
-                        unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    let sv = func.alloc_value(InstRec::store(copy_alias, dst_v, off_u32, st.val), unit_ty);
                     new_insts.push(sv);
                 }
                 stats.narrow_or_inplace_copies += 1;

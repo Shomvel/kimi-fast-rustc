@@ -304,12 +304,8 @@ fn emit(f: &mut Function, b: BlockId, pack: &Pack) {
         relocations: vec![],
     });
     let ro = AliasDomain::READONLY_CONST;
-    let constants = f.append_inst(
-        b,
-        InstRec::new(Opcode::SymbolAddr, ro, id.0, 0, 0),
-        ptr,
-        ValueFact::NonNull,
-    );
+    let constants =
+        f.append_inst(b, InstRec::new(Opcode::SymbolAddr, ro, id.0, 0, 0), ptr, ValueFact::NonNull);
 
     let read = |f: &mut Function, base: ValueId, off, ty| {
         let alias = if base == constants {

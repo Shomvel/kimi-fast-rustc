@@ -108,11 +108,7 @@ impl Countdown {
         n: ValueId,
         step: ValueId,
     ) -> [ValueId; 2] {
-        let p = f.emit(
-            block,
-            InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, STEP, ptr.0, 0),
-            self.ptr_ty,
-        );
+        let p = f.emit(block, InstRec::field_addr(AliasDomain::NONE, ptr, STEP), self.ptr_ty);
         let rem = f.emit_binop(block, BinaryOp::Sub, n, step, f.ty(n));
         if self.ptr == 0 { [p, rem] } else { [rem, p] }
     }

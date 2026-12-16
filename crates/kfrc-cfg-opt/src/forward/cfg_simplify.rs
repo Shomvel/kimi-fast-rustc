@@ -1407,11 +1407,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 merged_args.push(cond);
                 continue;
             }
-            let sel = func.emit(
-                bb,
-                InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, ta.0, ea.0),
-                pty,
-            );
+            let sel = func.emit(bb, InstRec::select(cond, ta, ea), pty);
             merged_args.push(sel);
         }
         let range = func.push_edge_args(&merged_args);

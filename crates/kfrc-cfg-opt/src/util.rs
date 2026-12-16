@@ -66,13 +66,7 @@ pub(crate) fn unsigned_word(f: &Function, v: ValueId) -> bool {
 }
 
 pub(crate) fn alloc_scalar_const_in(func: &mut Function, val: u64, ty: kfrc_body::TyId) -> ValueId {
-    use kfrc_cfg_ir::{alias::AliasDomain, ir::{ConstData, InstRec, Opcode}};
-    let cid = func.add_const(ConstData::Scalar(u128::from(val)));
-    func.alloc_inst(
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-        ty,
-        ValueFact::Const(val),
-    )
+    func.alloc_scalar(u128::from(val), ty)
 }
 
 /// A known scalar that fits in a word. Unlike a literal, this may come

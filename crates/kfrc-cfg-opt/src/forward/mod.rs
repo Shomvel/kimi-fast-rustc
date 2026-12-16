@@ -1101,13 +1101,7 @@ fn fused_forward_reduce_impl(
                     };
                     let final_cond = if let Some((ca, cb, csigned)) = three_way_branch {
                         let bool_ty = out.types.intern_bool();
-                        let mut nrec = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::Ne),
-                            ca.0,
-                            cb.0,
-                        );
+                        let mut nrec = InstRec::binop(BinaryOp::Ne, false, ca.0, cb.0);
                         if csigned {
                             nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
                         }

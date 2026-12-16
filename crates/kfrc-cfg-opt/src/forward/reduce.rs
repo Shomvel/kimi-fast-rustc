@@ -359,13 +359,7 @@ pub(super) fn reduce_single_inst(
             let dst_vec = out.vec_width_bits(ty);
             let src_vec = out.vec_width_bits(out.ty(src));
             if dst_is_float != src_is_float || dst_vec != src_vec {
-                let nrec = InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                    src.0,
-                    0,
-                );
+                let nrec = InstRec::cast(CastKind::Transmute, src);
                 out.emit(bb, nrec, ty)
             } else {
                 src
@@ -429,12 +423,7 @@ pub(super) fn reduce_single_inst(
                     gvn.insert(key, v);
                     v
                 } else {
-                    out.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
-                        ty,
-                        fact,
-                    )
+                    out.append_inst(bb, InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0), ty, fact)
                 }
             }
         }
@@ -544,13 +533,7 @@ pub(super) fn reduce_single_inst(
                     && out.scalar_int_info(tag.ty) == Some((8, true))
                 {
                     let cast = |src: ValueId| {
-                        InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                            src.0,
-                            0,
-                        )
+                        InstRec::cast(CastKind::IntToInt, src)
                     };
                     let signed =
                         emit_gvn_inst(out, bb, cast(base), tag.ty, ValueFact::Unknown, gvn, stats);
@@ -812,13 +795,7 @@ pub(super) fn reduce_single_inst(
                 if let Some(recip) = recip_bits {
                     let recip_v = emit_const_scalar(out, bb, recip, ty, gvn);
                     stats.constants_folded += 1;
-                    let mut mul_rec = InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(BinaryOp::Mul),
-                        l.0,
-                        recip_v.0,
-                    );
+                    let mut mul_rec = InstRec::binop(BinaryOp::Mul, false, l.0, recip_v.0);
                     mul_rec.flags = rec.flags;
                     return emit_gvn_inst(out, bb, mul_rec, ty, ValueFact::Unknown, gvn, stats);
                 }
@@ -959,13 +936,7 @@ pub(super) fn reduce_single_inst(
                         if t_eq == want_eq {
                             return cond;
                         }
-                        let inv = InstRec::new(
-                            Opcode::UnaryOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_unop(UnaryOp::Not),
-                            cond.0,
-                            0,
-                        );
+                        let inv = InstRec::unary(UnaryOp::Not, cond);
                         return emit_gvn_inst(out, bb, inv, ty, ValueFact::Unknown, gvn, stats);
                     }
                 }
@@ -1090,13 +1061,7 @@ pub(super) fn reduce_single_inst(
                                 if bt && !be {
                                     return sel_cond;
                                 }
-                                let inv = InstRec::new(
-                                    Opcode::UnaryOp,
-                                    AliasDomain::NONE,
-                                    kfrc_cfg_ir::ir::encode_unop(UnaryOp::Not),
-                                    sel_cond.0,
-                                    0,
-                                );
+                                let inv = InstRec::unary(UnaryOp::Not, sel_cond);
                                 return emit_gvn_inst(out, bb, inv, ty, fact, gvn, stats);
                             }
                         }
@@ -1133,13 +1098,7 @@ pub(super) fn reduce_single_inst(
                         if vt == ve {
                             return vt;
                         }
-                        let sel = InstRec::new(
-                            Opcode::Select,
-                            AliasDomain::NONE,
-                            sel_cond.0,
-                            vt.0,
-                            ve.0,
-                        );
+                        let sel = InstRec::select(sel_cond, vt, ve);
                         return emit_gvn_inst(out, bb, sel, ty, fact, gvn, stats);
                     }
                 }
@@ -1285,13 +1244,7 @@ pub(super) fn reduce_single_inst(
                     {
                         let shift = rc.trailing_zeros() as u64;
                         let sh_val = emit_const_scalar(out, bb, shift, ty, gvn);
-                        let mut nrec = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::Shl),
-                            l.0,
-                            sh_val.0,
-                        );
+                        let mut nrec = InstRec::binop(BinaryOp::Shl, false, l.0, sh_val.0);
                         nrec.flags = rec.flags;
                         stats.constants_folded += 1;
                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
@@ -1304,13 +1257,7 @@ pub(super) fn reduce_single_inst(
                     {
                         let shift = rc.trailing_zeros() as u64;
                         let sh_val = emit_const_scalar(out, bb, shift, ty, gvn);
-                        let nrec = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::Shr),
-                            l.0,
-                            sh_val.0,
-                        );
+                        let nrec = InstRec::binop(BinaryOp::Shr, false, l.0, sh_val.0);
                         stats.constants_folded += 1;
                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                     }
@@ -1449,13 +1396,7 @@ pub(super) fn reduce_single_inst(
                                 return ValueId(lrec.a);
                             }
                             let c_val = emit_const_scalar(out, bb, sum, ty, gvn);
-                            let nrec = InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(BinaryOp::Add),
-                                lrec.a,
-                                c_val.0,
-                            );
+                            let nrec = InstRec::binop(BinaryOp::Add, false, lrec.a, c_val.0);
                             return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                         }
                     }
@@ -1467,13 +1408,7 @@ pub(super) fn reduce_single_inst(
                     // Unsigned `x % 2^k` -> `x & (2^k - 1)` (eliminates hardware `divq`!)
                     BinaryOp::Rem if !rec.is_signed() && rc.is_power_of_two() => {
                         let mask_val = emit_const_scalar(out, bb, rc - 1, ty, gvn);
-                        let nrec = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::BitAnd),
-                            l.0,
-                            mask_val.0,
-                        );
+                        let nrec = InstRec::binop(BinaryOp::BitAnd, false, l.0, mask_val.0);
                         stats.constants_folded += 1;
                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                     }
@@ -1555,13 +1490,7 @@ pub(super) fn reduce_single_inst(
                                 && prev_c.saturating_add(rc) < bits
                             {
                                 let sh_val = emit_const_scalar(out, bb, prev_c + rc, ty, gvn);
-                                let nrec = InstRec::new(
-                                    Opcode::BinOp,
-                                    AliasDomain::NONE,
-                                    encode_binop(BinaryOp::Shr),
-                                    lrec.a,
-                                    sh_val.0,
-                                );
+                                let nrec = InstRec::binop(BinaryOp::Shr, false, lrec.a, sh_val.0);
                                 stats.constants_folded += 1;
                                 return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                             }
@@ -1589,24 +1518,12 @@ pub(super) fn reduce_single_inst(
                                     } else if prev_c > rc {
                                         let sh_val =
                                             emit_const_scalar(out, bb, prev_c - rc, ty, gvn);
-                                        let nrec = InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shl),
-                                            base.0,
-                                            sh_val.0,
-                                        );
+                                        let nrec = InstRec::binop(BinaryOp::Shl, false, base.0, sh_val.0);
                                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                                     } else {
                                         let sh_val =
                                             emit_const_scalar(out, bb, rc - prev_c, ty, gvn);
-                                        let nrec = InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shr),
-                                            base.0,
-                                            sh_val.0,
-                                        );
+                                        let nrec = InstRec::binop(BinaryOp::Shr, false, base.0, sh_val.0);
                                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                                     }
                                 }
@@ -1625,13 +1542,7 @@ pub(super) fn reduce_single_inst(
                             && prev_c.saturating_add(rc) < bits
                         {
                             let sh_val = emit_const_scalar(out, bb, prev_c + rc, ty, gvn);
-                            let nrec = InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(BinaryOp::Shl),
-                                lrec.a,
-                                sh_val.0,
-                            );
+                            let nrec = InstRec::binop(BinaryOp::Shl, false, lrec.a, sh_val.0);
                             stats.constants_folded += 1;
                             return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                         }
@@ -1732,13 +1643,7 @@ pub(super) fn reduce_single_inst(
                                 return l;
                             }
                             let mask_val = emit_const_scalar(out, bb, combined, ty, gvn);
-                            let nrec = InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(BinaryOp::BitAnd),
-                                lrec.a,
-                                mask_val.0,
-                            );
+                            let nrec = InstRec::binop(BinaryOp::BitAnd, false, lrec.a, mask_val.0);
                             stats.constants_folded += 1;
                             return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                         }
@@ -1801,13 +1706,7 @@ pub(super) fn reduce_single_inst(
                                     let masked = emit_gvn_inst(
                                         out,
                                         bb,
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::BitAnd),
-                                            x_val.0,
-                                            bit_mask.0,
-                                        ),
+                                        InstRec::binop(BinaryOp::BitAnd, false, x_val.0, bit_mask.0),
                                         x_ty,
                                         ValueFact::Unknown,
                                         gvn,
@@ -1838,13 +1737,7 @@ pub(super) fn reduce_single_inst(
                             {
                                 return ValueId(lrec.a);
                             }
-                            let nrec = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                l.0,
-                                0,
-                            );
+                            let nrec = InstRec::cast(CastKind::IntToInt, l);
                             return emit_gvn_inst(
                                 out,
                                 bb,
@@ -1869,13 +1762,7 @@ pub(super) fn reduce_single_inst(
                             {
                                 return ValueId(lrec.a);
                             }
-                            let nrec = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                l.0,
-                                0,
-                            );
+                            let nrec = InstRec::cast(CastKind::IntToInt, l);
                             return emit_gvn_inst(
                                 out,
                                 bb,
@@ -1964,13 +1851,7 @@ pub(super) fn reduce_single_inst(
                                 let diff = emit_gvn_inst(
                                     out,
                                     bb,
-                                    InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(BinaryOp::Sub),
-                                        x1.0,
-                                        lo_v.0,
-                                    ),
+                                    InstRec::binop(BinaryOp::Sub, false, x1.0, lo_v.0),
                                     x_ty,
                                     ValueFact::Unknown,
                                     gvn,
@@ -2002,13 +1883,7 @@ pub(super) fn reduce_single_inst(
                     // `0 - x` -> `UnaryOp::Neg(x)` (3B `neg` vs 12B `xor + mov + sub`!)
                     BinaryOp::Sub | BinaryOp::SubUnchecked if lc == 0 => {
                         stats.constants_folded += 1;
-                        let nrec = InstRec::new(
-                            Opcode::UnaryOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_unop(UnaryOp::Neg),
-                            r.0,
-                            0,
-                        );
+                        let nrec = InstRec::unary(UnaryOp::Neg, r);
                         return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                     }
                     BinaryOp::Mul | BinaryOp::MulUnchecked if lc == 1 => {
@@ -2495,13 +2370,7 @@ pub(super) fn reduce_single_inst(
                     if out.ty(c) == ty {
                         return c;
                     }
-                    let nrec = InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                        c.0,
-                        0,
-                    );
+                    let nrec = InstRec::cast(CastKind::IntToInt, c);
                     return emit_gvn_inst(out, bb, nrec, ty, ValueFact::UnsignedRange { min: 0, max: 1 }, gvn, stats);
                 }
                 if tc == 0 && ec == 1 {
@@ -2544,13 +2413,7 @@ pub(super) fn reduce_single_inst(
                         if bool_ty == ty {
                             return inv_v;
                         }
-                        let nrec = InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                            inv_v.0,
-                            0,
-                        );
+                        let nrec = InstRec::cast(CastKind::IntToInt, inv_v);
                         return emit_gvn_inst(
                             out,
                             bb,
@@ -2563,7 +2426,7 @@ pub(super) fn reduce_single_inst(
                     }
                 }
             }
-            let nrec = InstRec::new(Opcode::Select, AliasDomain::NONE, c.0, t.0, e.0);
+            let nrec = InstRec::select(c, t, e);
             emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats)
         }
 
@@ -2596,13 +2459,7 @@ pub(super) fn reduce_single_inst(
                     if out.ty(cval) == ty {
                         return cval;
                     }
-                    let nrec = InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                        cval.0,
-                        0,
-                    );
+                    let nrec = InstRec::cast(CastKind::Transmute, cval);
                     return emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats);
                 }
             }
@@ -2633,13 +2490,7 @@ pub(super) fn reduce_single_inst(
                     {
                         return ValueId(crec.a);
                     }
-                    let nrec = InstRec::new(
-                        Opcode::VecUnary,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::ExtractLane0),
-                        cval.0,
-                        0,
-                    );
+                    let nrec = InstRec::vec_unary(kfrc_body::Simd128Op::ExtractLane0, cval);
                     return emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats);
                 }
             }
@@ -2754,13 +2605,7 @@ pub(super) fn reduce_single_inst(
                 }
                 if let Some(sval) = found_same_size {
                     stats.loads_forwarded += 1;
-                    let cast_rec = InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                        sval.0,
-                        0,
-                    );
+                    let cast_rec = InstRec::cast(CastKind::IntToInt, sval);
                     return emit_gvn_inst(out, bb, cast_rec, ty, ValueFact::Unknown, gvn, stats);
                 }
                 if let Some((wval, shift)) = found_wider {
@@ -2801,13 +2646,7 @@ pub(super) fn reduce_single_inst(
                                 if out.ty(picked) == ty {
                                     return picked;
                                 }
-                                let crec = InstRec::new(
-                                    Opcode::Cast,
-                                    AliasDomain::NONE,
-                                    kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                    picked.0,
-                                    0,
-                                );
+                                let crec = InstRec::cast(CastKind::IntToInt, picked);
                                 return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
                             }
                         }
@@ -2820,32 +2659,14 @@ pub(super) fn reduce_single_inst(
                         let src_u64 = if out.scalar_int_info(out.ty(wval)) == Some((64, false)) {
                             wval
                         } else {
-                            let zrec = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                wval.0,
-                                0,
-                            );
+                            let zrec = InstRec::cast(CastKind::IntToInt, wval);
                             emit_gvn_inst(out, bb, zrec, u64_ty, ValueFact::Unknown, gvn, stats)
                         };
                         let sh_c = emit_const_scalar(out, bb, u64::from(shift), u64_ty, gvn);
-                        let srec = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::Shr),
-                            src_u64.0,
-                            sh_c.0,
-                        );
+                        let srec = InstRec::binop(BinaryOp::Shr, false, src_u64.0, sh_c.0);
                         emit_gvn_inst(out, bb, srec, u64_ty, ValueFact::Unknown, gvn, stats)
                     };
-                    let crec = InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                        shifted.0,
-                        0,
-                    );
+                    let crec = InstRec::cast(CastKind::IntToInt, shifted);
                     stats.loads_forwarded += 1;
                     return emit_gvn_inst(out, bb, crec, ty, fact, gvn, stats);
                 }
@@ -2873,37 +2694,19 @@ pub(super) fn reduce_single_inst(
                         let lu32 = if out.scalar_int_info(out.ty(l4)) == Some((32, false)) {
                             l4
                         } else {
-                            let r = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                l4.0,
-                                0,
-                            );
+                            let r = InstRec::cast(CastKind::IntToInt, l4);
                             emit_gvn_inst(out, bb, r, u32_ty, ValueFact::Unknown, gvn, stats)
                         };
                         let hu32 = if out.scalar_int_info(out.ty(h4)) == Some((32, false)) {
                             h4
                         } else {
-                            let r = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                h4.0,
-                                0,
-                            );
+                            let r = InstRec::cast(CastKind::IntToInt, h4);
                             emit_gvn_inst(out, bb, r, u32_ty, ValueFact::Unknown, gvn, stats)
                         };
                         let lo64 = emit_gvn_inst(
                             out,
                             bb,
-                            InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                lu32.0,
-                                0,
-                            ),
+                            InstRec::cast(CastKind::IntToInt, lu32),
                             u64_ty,
                             ValueFact::Unknown,
                             gvn,
@@ -2912,13 +2715,7 @@ pub(super) fn reduce_single_inst(
                         let hi64 = emit_gvn_inst(
                             out,
                             bb,
-                            InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                hu32.0,
-                                0,
-                            ),
+                            InstRec::cast(CastKind::IntToInt, hu32),
                             u64_ty,
                             ValueFact::Unknown,
                             gvn,
@@ -2928,13 +2725,7 @@ pub(super) fn reduce_single_inst(
                         let hi_sh = emit_gvn_inst(
                             out,
                             bb,
-                            InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(BinaryOp::Shl),
-                                hi64.0,
-                                c32.0,
-                            ),
+                            InstRec::binop(BinaryOp::Shl, false, hi64.0, c32.0),
                             u64_ty,
                             ValueFact::Unknown,
                             gvn,
@@ -2943,13 +2734,7 @@ pub(super) fn reduce_single_inst(
                         let combined = emit_gvn_inst(
                             out,
                             bb,
-                            InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(BinaryOp::BitOr),
-                                lo64.0,
-                                hi_sh.0,
-                            ),
+                            InstRec::binop(BinaryOp::BitOr, false, lo64.0, hi_sh.0),
                             ty,
                             fact,
                             gvn,
@@ -2980,7 +2765,7 @@ pub(super) fn reduce_single_inst(
             } else {
                 type_value_fact(out, ty)
             };
-            let nrec = InstRec::new(Opcode::Load, reader_dom, rec.aux, addr.0, 0);
+            let nrec = InstRec::load(reader_dom, addr, rec.aux);
             let loaded = out.append_inst(bb, nrec, ty, load_fact);
             mem_cache.insert(
                 key,
@@ -3035,7 +2820,7 @@ pub(super) fn reduce_single_inst(
                     domain: writer_dom,
                 },
             );
-            let nrec = InstRec::new(Opcode::Store, writer_dom, rec.aux, addr.0, val.0);
+            let nrec = InstRec::store(writer_dom, addr, rec.aux, val);
             out.append_inst(bb, nrec, ty, fact)
         }
 
@@ -3106,11 +2891,7 @@ pub(super) fn reduce_single_inst(
                 {
                     let zcid = out.add_const(ConstData::VecZero);
                     stats.constants_folded += 1;
-                    return out.emit(
-                        bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
-                        ty,
-                    );
+                    return out.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0), ty);
                 }
             }
             // Algebraic fold (all widths 128/256/512): `Bitmask8(CmpLtS8(x, 0))` /
@@ -3541,13 +3322,7 @@ pub(super) fn reduce_single_inst(
                                     let (amin, _) = unsigned_range_of(out, a_v, ac, mask);
                                     let (_, bmax) = unsigned_range_of(out, b_v, bc, mask);
                                     if amin >= bmax {
-                                        let sub_rec = InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Sub),
-                                            a_v.0,
-                                            b_v.0,
-                                        );
+                                        let sub_rec = InstRec::binop(BinaryOp::Sub, false, a_v.0, b_v.0);
                                         stats.constants_folded += 1;
                                         return emit_gvn_inst(out, bb, sub_rec, ty, fact, gvn, stats);
                                     }
@@ -3575,13 +3350,7 @@ pub(super) fn reduce_single_inst(
                                     let (_, amax) = unsigned_range_of(out, a_v, ac, mask);
                                     let (_, bmax) = unsigned_range_of(out, b_v, bc, mask);
                                     if u128::from(amax) + u128::from(bmax) <= u128::from(mask) {
-                                        let add_rec = InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Add),
-                                            a_v.0,
-                                            b_v.0,
-                                        );
+                                        let add_rec = InstRec::binop(BinaryOp::Add, false, a_v.0, b_v.0);
                                         stats.constants_folded += 1;
                                         return emit_gvn_inst(out, bb, add_rec, ty, fact, gvn, stats);
                                     }
@@ -4112,13 +3881,7 @@ pub(super) fn coerce_extracted_value(
             return Some(chosen);
         }
         if db <= 64 && sb <= 64 {
-            let nrec = InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                chosen.0,
-                0,
-            );
+            let nrec = InstRec::cast(CastKind::IntToInt, chosen);
             return Some(emit_gvn_inst(
                 out,
                 bb,

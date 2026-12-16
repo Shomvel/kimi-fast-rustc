@@ -165,7 +165,7 @@ pub(super) fn fold(
                         let no = emit_scalar_const(f, bb, y, ty);
                         let v = f.append_inst(
                             bb,
-                            InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, yes.0, no.0),
+                            InstRec::select(cond, yes, no),
                             ty,
                             ValueFact::UnsignedRange { min: 0, max: 1 },
                         );

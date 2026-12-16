@@ -626,7 +626,7 @@ pub(super) fn run_loop_scalar_promote(
                     let fact = crate::forward::type_value_fact(func, cand.ty);
                     let init_v = func.append_inst(
                         preheader,
-                        InstRec::new(Opcode::Load, cand.domain, cand.offset as u32, cand.root.0, 0),
+                        InstRec::load(cand.domain, cand.root, cand.offset as u32),
                         cand.ty,
                         fact,
                     );
@@ -685,13 +685,7 @@ pub(super) fn run_loop_scalar_promote(
                                 *func.inst_mut(v) =
                                     InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                             } else {
-                                *func.inst_mut(v) = InstRec::new(
-                                    Opcode::Cast,
-                                    AliasDomain::NONE,
-                                    kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                    cv.0,
-                                    0,
-                                );
+                                *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
                             }
                         } else {
                             let sv = ValueId(rec.b);
@@ -700,13 +694,7 @@ pub(super) fn run_loop_scalar_promote(
                                 after_writer[ci] = sv;
                                 func.inst_mut(v).mark_dead();
                             } else {
-                                *func.inst_mut(v) = InstRec::new(
-                                    Opcode::Cast,
-                                    AliasDomain::NONE,
-                                    kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                    sv.0,
-                                    0,
-                                );
+                                *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
                                 func.set_ty(v, cand_ty);
                                 after_writer[ci] = v;
                             }
@@ -742,13 +730,7 @@ pub(super) fn run_loop_scalar_promote(
                                     *func.inst_mut(v) =
                                         InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                                 } else {
-                                    *func.inst_mut(v) = InstRec::new(
-                                        Opcode::Cast,
-                                        AliasDomain::NONE,
-                                        kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                        cv.0,
-                                        0,
-                                    );
+                                    *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
                                 }
                             } else {
                                 let sv = ValueId(rec.b);
@@ -757,13 +739,7 @@ pub(super) fn run_loop_scalar_promote(
                                     after_writer[ci] = sv;
                                     func.inst_mut(v).mark_dead();
                                 } else {
-                                    *func.inst_mut(v) = InstRec::new(
-                                        Opcode::Cast,
-                                        AliasDomain::NONE,
-                                        kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                        sv.0,
-                                        0,
-                                    );
+                                    *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
                                     func.set_ty(v, cand_ty);
                                     after_writer[ci] = v;
                                 }
@@ -813,13 +789,7 @@ pub(super) fn run_loop_scalar_promote(
                                 *func.inst_mut(v) =
                                     InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                             } else {
-                                *func.inst_mut(v) = InstRec::new(
-                                    Opcode::Cast,
-                                    AliasDomain::NONE,
-                                    kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                    cv.0,
-                                    0,
-                                );
+                                *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
                             }
                         }
                     }
@@ -851,16 +821,9 @@ pub(super) fn run_loop_scalar_promote(
                     let mut flush_insts = Vec::with_capacity(cold_fields.len());
                     for (ci, (cand, _)) in cold_fields.iter().enumerate() {
                         let fv = hot_val_at_end(first_pred, ci);
-                        let st = func.alloc_inst(
-                            InstRec::new(
-                                Opcode::Store,
-                                cand.domain,
-                                cand.offset as u32,
-                                cand.root.0,
-                                fv.0,
-                            ),
+                        let st = func.alloc_value(
+                            InstRec::store(cand.domain, cand.root, cand.offset as u32, fv),
                             unit_ty,
-                            ValueFact::Unknown,
                         );
                         flush_insts.push(st);
                     }
@@ -882,13 +845,7 @@ pub(super) fn run_loop_scalar_promote(
                             let fact = crate::forward::type_value_fact(func, cand.ty);
                             let lv = func.append_inst(
                                 cb,
-                                InstRec::new(
-                                    Opcode::Load,
-                                    cand.domain,
-                                    cand.offset as u32,
-                                    cand.root.0,
-                                    0,
-                                ),
+                                InstRec::load(cand.domain, cand.root, cand.offset as u32),
                                 cand.ty,
                                 fact,
                             );
@@ -970,7 +927,7 @@ pub(super) fn run_loop_scalar_promote(
             let fact = crate::forward::type_value_fact(func, cand.ty);
             let init_v = func.append_inst(
                 preheader,
-                InstRec::new(Opcode::Load, cand.domain, cand.offset as u32, cand.root.0, 0),
+                InstRec::load(cand.domain, cand.root, cand.offset as u32),
                 cand.ty,
                 fact,
             );
@@ -988,13 +945,7 @@ pub(super) fn run_loop_scalar_promote(
                             func.insts_mut()[v.index()] =
                                 InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, init_v.0, 0);
                         } else {
-                            let crec = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                init_v.0,
-                                0,
-                            );
+                            let crec = InstRec::cast(kfrc_body::CastKind::Transmute, init_v);
                             *func.inst_mut(v) = crec;
                         }
                     }
@@ -1018,7 +969,7 @@ pub(super) fn run_loop_scalar_promote(
             let fact = crate::forward::type_value_fact(func, cand.ty);
             let init_v = func.append_inst(
                 preheader,
-                InstRec::new(Opcode::Load, cand.domain, cand.offset as u32, cand.root.0, 0),
+                InstRec::load(cand.domain, cand.root, cand.offset as u32),
                 cand.ty,
                 fact,
             );
@@ -1064,13 +1015,7 @@ pub(super) fn run_loop_scalar_promote(
                         *func.inst_mut(v) =
                             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                     } else {
-                        let crec = InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                            cv.0,
-                            0,
-                        );
+                        let crec = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
                         *func.inst_mut(v) = crec;
                     }
                 } else {
@@ -1080,13 +1025,7 @@ pub(super) fn run_loop_scalar_promote(
                         after_writer[ci] = sv;
                         func.inst_mut(v).mark_dead();
                     } else {
-                        let crec = InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                            sv.0,
-                            0,
-                        );
+                        let crec = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
                         *func.inst_mut(v) = crec;
                         func.set_ty(v, cand_ty);
                         after_writer[ci] = v;
@@ -1122,13 +1061,7 @@ pub(super) fn run_loop_scalar_promote(
                             *func.inst_mut(v) =
                                 InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                         } else {
-                            let crec = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                cv.0,
-                                0,
-                            );
+                            let crec = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
                             *func.inst_mut(v) = crec;
                         }
                     } else {
@@ -1138,13 +1071,7 @@ pub(super) fn run_loop_scalar_promote(
                             after_writer[ci] = sv;
                             func.inst_mut(v).mark_dead();
                         } else {
-                            let crec = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                                sv.0,
-                                0,
-                            );
+                            let crec = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
                             *func.inst_mut(v) = crec;
                             func.set_ty(v, cand_ty);
                             after_writer[ci] = v;
@@ -1178,13 +1105,7 @@ pub(super) fn run_loop_scalar_promote(
                         *func.inst_mut(v) =
                             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
                     } else {
-                        let crec = InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                            cv.0,
-                            0,
-                        );
+                        let crec = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
                         *func.inst_mut(v) = crec;
                     }
                 }

@@ -1,4 +1,5 @@
 use super::*;
+use kfrc_cfg_ir::ir::encode_unop;
 use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::verify::verify_function;

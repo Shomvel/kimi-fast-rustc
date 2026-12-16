@@ -242,11 +242,7 @@ pub(super) fn emit(
             if let Some(k) = literal_word(&ctx.output, ptr, off, bytes) {
                 return ctx.emit_scalar_const(bb, k, ty);
             }
-            ctx.output.emit(
-                bb,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, off.into(), ptr.0, 0),
-                ty,
-            )
+            ctx.output.emit(bb, InstRec::load(AliasDomain::SHARED_UNKNOWN, ptr, off.into()), ty)
         });
         ctx.output.emit_binop(bb, BinaryOp::BitXor, x, y, ty)
     };
@@ -275,13 +271,7 @@ pub(super) fn emit(
     );
     ctx.output.append_inst(
         bb,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            neq.0,
-            0,
-        ),
+        InstRec::cast(CastKind::IntToInt, neq),
         ret_ty,
         ValueFact::UnsignedRange { min: 0, max: 1 },
     )

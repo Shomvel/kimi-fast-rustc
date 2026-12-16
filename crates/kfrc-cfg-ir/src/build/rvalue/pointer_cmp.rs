@@ -37,13 +37,7 @@ pub(super) fn emit(
         _ => {
             let boolean = f.types.intern_shape(TypeShape::Bool);
             let tie = f.emit_binop(bb, BinaryOp::Eq, a, b, boolean);
-            InstRec::new(
-                Opcode::Select,
-                AliasDomain::NONE,
-                tie.0,
-                metadata.0,
-                address.0,
-            )
+            InstRec::select(tie, metadata, address)
         }
     };
     f.emit(bb, rec, result)

@@ -23,11 +23,7 @@ impl<'a> BlockLowerCtx<'a> {
                     self.func.fact(lhs),
                 );
             }
-            return self.func.emit(
-                self.bb,
-                InstRec::new(Opcode::IndexAddr, alias, stride, lhs.0, rhs.0),
-                ty,
-            );
+            return self.func.emit(self.bb, InstRec::index_addr(alias, lhs, rhs, stride), ty);
         }
         let mut rec = InstRec::new(
             if matches!(
@@ -264,11 +260,7 @@ impl<'a> BlockLowerCtx<'a> {
                         };
                         if let Some(sop) = splat_op {
                             let elem_val = self.lower_operand(&ops[0])?;
-                            return Ok(self.func.emit(
-                                self.bb,
-                                InstRec::new(Opcode::VecUnary, AliasDomain::NONE, crate::ir::encode_simd_op(sop), elem_val.0, 0),
-                                dst_ty,
-                            ));
+                            return Ok(self.func.emit(self.bb, InstRec::vec_unary(sop, elem_val), dst_ty));
                         }
                     }
                     // Non-uniform SIMD literal (e.g. `_mm256_setr_epi8`): materialize lanes into
@@ -308,13 +300,7 @@ impl<'a> BlockLowerCtx<'a> {
                     AggregateKind::Adt { ty, variant } if self.func.types.semantic().is_enum(*ty) => {
                         Ok(self.func.append_inst(
                             self.bb,
-                            InstRec::new(
-                                Opcode::MakeVariant,
-                                AliasDomain::NONE,
-                                variant.0,
-                                start,
-                                len,
-                            ),
+                            InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, variant.0, start, len),
                             *ty,
                             ValueFact::KnownVariant(variant.0),
                         ))
@@ -367,11 +353,7 @@ impl<'a> BlockLowerCtx<'a> {
                         _ => None,
                     } {
                         let elem = self.lower_operand(op)?;
-                        return Ok(self.func.emit(
-                            self.bb,
-                            InstRec::new(Opcode::VecUnary, AliasDomain::NONE, crate::ir::encode_simd_op(sop), elem.0, 0),
-                            dst_ty,
-                        ));
+                        return Ok(self.func.emit(self.bb, InstRec::vec_unary(sop, elem), dst_ty));
                     }
                 }
                 let elem = self.lower_operand(op)?;

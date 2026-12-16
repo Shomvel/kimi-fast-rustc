@@ -307,29 +307,13 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     if let Some(pos) = func.blocks[ub.index()].insts.iter().position(|&x| x == u) {
                         func.blocks[ub.index()].insts.insert(pos, c_delta);
                     }
-                    func.insts_mut()[u.index()] = InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(BinaryOp::Sub),
-                        n.0,
-                        c_delta.0,
-                    );
+                    func.insts_mut()[u.index()] = InstRec::binop(BinaryOp::Sub, false, n.0, c_delta.0);
                 } else {
                     // Negative offset on Load/Store: insert `adj = Sub(n, (-new_off))` immediately before `u`.
                     // `select_mem_op` folds `BinOp(Sub, n, Const(k))` directly into `[n - k]`!
                     let delta = (-new_off) as u64;
                     let c_delta = alloc_scalar_const_in(func, delta, u64_ty);
-                    let adj = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(BinaryOp::Sub),
-                            n.0,
-                            c_delta.0,
-                        ),
-                        n_ty,
-                        ValueFact::Unknown,
-                    );
+                    let adj = func.alloc_value(InstRec::binop(BinaryOp::Sub, false, n.0, c_delta.0), n_ty);
                     if let Some(pos) = func.blocks[ub.index()].insts.iter().position(|&x| x == u) {
                         func.blocks[ub.index()].insts.insert(pos, adj);
                         func.blocks[ub.index()].insts.insert(pos, c_delta);
@@ -351,10 +335,9 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     (BinaryOp::Add, (-c) as u64)
                 };
                 let cv = alloc_scalar_const_in(func, imm, u64_ty);
-                let q = func.alloc_inst(
+                let q = func.alloc_value(
                     InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), n.0, cv.0),
                     n_ty,
-                    ValueFact::Unknown,
                 );
                 func.blocks[ub.index()].insts.insert(0, q);
                 func.blocks[ub.index()].insts.insert(0, cv);
@@ -395,10 +378,9 @@ pub fn run_bump(func: &mut Function) -> u32 {
                         (BinaryOp::Add, (-c) as u64)
                     };
                     let cv = alloc_scalar_const_in(func, imm, u64_ty);
-                    let q = func.alloc_inst(
+                    let q = func.alloc_value(
                         InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), n.0, cv.0),
                         n_ty,
-                        ValueFact::Unknown,
                     );
                     func.blocks[tramp.index()].insts.push(cv);
                     func.blocks[tramp.index()].insts.push(q);

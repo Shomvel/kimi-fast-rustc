@@ -43,11 +43,7 @@ impl<'a> BlockLowerCtx<'a> {
                     let w0 = self.func.emit_load(self.bb, alias, a0, 0, f0.ty);
                     let a1 = self.field_addr(addr, alias, f1.offset, f1.ty);
                     let w1 = self.func.emit_load(self.bb, alias, a1, 0, f1.ty);
-                    return Ok(self.func.emit(
-                        self.bb,
-                        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0),
-                        ty,
-                    ));
+                    return Ok(self.func.emit(self.bb, InstRec::pack_words(w0, w1), ty));
                 }
                 self.lower_operand(op)
             }
@@ -71,18 +67,10 @@ impl<'a> BlockLowerCtx<'a> {
             && let Some([f0, f1]) = self.func.types.abi_pair(dst_ty)
         {
             let (addr, alias) = self.place_address(destination)?;
-            let w0 = self.func.emit(
-                self.bb,
-                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, res.0, 0),
-                f0.ty,
-            );
+            let w0 = self.func.emit(self.bb, InstRec::extract_word(res, 0), f0.ty);
             let a0 = self.field_addr(addr, alias, f0.offset, f0.ty);
             self.func.emit_store(self.bb, alias, a0, 0, w0, self.unit_ty);
-            let w1 = self.func.emit(
-                self.bb,
-                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, res.0, 0),
-                f1.ty,
-            );
+            let w1 = self.func.emit(self.bb, InstRec::extract_word(res, 1), f1.ty);
             let a1 = self.field_addr(addr, alias, f1.offset, f1.ty);
             self.func.emit_store(self.bb, alias, a1, 0, w1, self.unit_ty);
             return Ok(());
@@ -722,13 +710,7 @@ impl<'a> BlockLowerCtx<'a> {
                     this.func.emit_store(this.bb, alias, slot_addr, 0, v, this.unit_ty);
                 } else if let Operand::Copy(p) | Operand::Move(p) = val {
                     let (src_addr, _) = this.place_address(*p)?;
-                    let c_sz = this.func.add_const(ConstData::Scalar(u128::from(bytes)));
-                    let sz_v = this.func.append_inst(
-                        this.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, c_sz.0, 0, 0),
-                        this.usize_ty,
-                        ValueFact::Const(u64::from(bytes)),
-                    );
+                    let sz_v = this.func.emit_scalar(this.bb, u128::from(bytes), this.usize_ty);
                     let (es, el) = this.func.push_extra(&[slot_addr.0, src_addr.0, sz_v.0]);
                     this.func.emit(
                         this.bb,
@@ -858,11 +840,7 @@ impl<'a> BlockLowerCtx<'a> {
         } else {
             AliasDomain::SHARED_UNKNOWN
         };
-        self.func.emit(
-            self.bb,
-            InstRec::new(Opcode::InlineAsm, alias, asm_idx, start, len),
-            self.unit_ty,
-        );
+        self.func.emit(self.bb, InstRec::new(Opcode::InlineAsm, alias, asm_idx, start, len), self.unit_ty);
 
         for (out_place, out_ty, slot_addr, slot_alias, bytes, is_128_int) in pending_outs {
             if bytes <= 8 || is_128_int {
@@ -870,13 +848,7 @@ impl<'a> BlockLowerCtx<'a> {
                 self.write_place(out_place, loaded)?;
             } else {
                 let (dst_addr, dst_alias) = self.place_address(out_place)?;
-                let c_sz = self.func.add_const(ConstData::Scalar(u128::from(bytes)));
-                let sz_v = self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, c_sz.0, 0, 0),
-                    self.usize_ty,
-                    ValueFact::Const(u64::from(bytes)),
-                );
+                let sz_v = self.func.emit_scalar(self.bb, u128::from(bytes), self.usize_ty);
                 let (es, el) = self.func.push_extra(&[dst_addr.0, slot_addr.0, sz_v.0]);
                 self.func.emit(
                     self.bb,

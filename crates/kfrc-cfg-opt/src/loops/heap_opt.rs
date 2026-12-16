@@ -667,13 +667,7 @@ pub fn run_loop_carried_perceus(
         let alloc_ty = func.ty(alloc_v);
         let usize_ty = func.ty(sz_v);
         let bool_ty = func.types.intern_bool();
-        let al_cid = func.add_const(ConstData::Scalar(u128::from(al)));
-        let al_const = func.append_inst(
-            preheader,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, al_cid.0, 0, 0),
-            usize_ty,
-            ValueFact::Const(u64::from(al)),
-        );
+        let al_const = func.emit_scalar(preheader, u128::from(al), usize_ty);
 
         // Pillar 3 (`owned_move_params`): check if `preheader` frees an exclusively-owned
         // incoming heap buffer (`HeapFree([owned_ptr, owned_sz, owned_al])`) with matching
@@ -760,13 +754,7 @@ pub fn run_loop_carried_perceus(
             } else {
                 func.append_inst(
                     preheader,
-                    InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::SHARED_UNKNOWN,
-                        encode_cast(CastKind::PtrToPtr),
-                        owned_ptr.0,
-                        0,
-                    ),
+                    InstRec::new(Opcode::Cast, AliasDomain::SHARED_UNKNOWN, encode_cast(CastKind::PtrToPtr), owned_ptr.0, 0),
                     alloc_ty,
                     ValueFact::NonNull,
                 )
@@ -795,13 +783,7 @@ pub fn run_loop_carried_perceus(
                 is_indirect_ret: false,
             });
             let slot_ptr = func.emit_slot_addr(preheader, scratch_slot, slot_alias, alloc_ty);
-            let cap_cid = func.add_const(ConstData::Scalar(u128::from(LOOP_PERCEUS_SCRATCH_BYTES)));
-            let cap_val = func.append_inst(
-                preheader,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cap_cid.0, 0, 0),
-                usize_ty,
-                ValueFact::Const(u64::from(LOOP_PERCEUS_SCRATCH_BYTES)),
-            );
+            let cap_val = func.emit_scalar(preheader, u128::from(LOOP_PERCEUS_SCRATCH_BYTES), usize_ty);
             (slot_ptr, cap_val, slot_ptr)
         };
 

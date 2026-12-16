@@ -21,7 +21,6 @@ use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::fx_hash::HashMap as FxHashMap;
 use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, TypeOracle, TypeShape};
-use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable};
 use kfrc_cfg_ir::ir::{
     BlockId, CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, JumpTarget,
@@ -678,12 +677,7 @@ pub fn run_devirt_with_cha(
         let replacement = match slot {
             RodataSlot::Addr(sym, addend) => func.alloc_symbol_address(&sym, addend, ty),
             RodataSlot::Bits(bits) => {
-                let cid = func.add_const(ConstData::Scalar(u128::from(bits)));
-                func.alloc_inst(
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                    ty,
-                    ValueFact::Const(bits),
-                )
+                func.alloc_scalar(u128::from(bits), ty)
             }
         };
         if let Some(pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == v) {
@@ -838,6 +832,7 @@ pub fn run_devirt_with_cha(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kfrc_cfg_ir::alias::AliasDomain;
     use kfrc_body::{
         DataBinding, DataRelocation, FunctionAbi, IntegerWidth, Mutability, PassMode,
         RecordedTypes, SizeAlign, TypeShape,

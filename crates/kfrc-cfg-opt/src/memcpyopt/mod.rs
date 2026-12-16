@@ -43,7 +43,7 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeSha
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, FuncFlags, Function, InstRec, Opcode, SlotId, Terminator, ValueFact,
-    ValueId, decode_binop, decode_cast, encode_binop, encode_cast,
+    ValueId, decode_binop, decode_cast, encode_cast,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

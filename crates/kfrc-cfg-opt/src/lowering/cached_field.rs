@@ -5,7 +5,6 @@ use kfrc_body::{BinaryOp, CastKind, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-    encode_cast,
 };
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
@@ -185,18 +184,7 @@ pub(super) fn fold(f: &mut Function) -> bool {
         let new = if f.ty(val) == ty {
             val
         } else {
-            f.append_inst(
-                init,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::Transmute),
-                    val.0,
-                    0,
-                ),
-                ty,
-                f.fact(val),
-            )
+            f.append_inst(init, InstRec::cast(CastKind::Transmute, val), ty, f.fact(val))
         };
         let param = f.add_block_param(join, ty);
         for (src, word) in [(from, probe.load), (init, new)] {

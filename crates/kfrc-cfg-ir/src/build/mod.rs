@@ -251,35 +251,27 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             } else if matches!(orig_mode, PassMode::ScalarPair(_) | PassMode::Pair)
                 && let Some([f0, f1]) = func.types.abi_pair(arg_ty)
             {
-                let w0 = func.emit(
-                    entry_bb,
-                    InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, pval.0, 0),
-                    f0.ty,
-                );
+                let w0 = func.emit(entry_bb, InstRec::extract_word(pval, 0), f0.ty);
                 let a0 = if f0.offset == 0 {
                     addr
                 } else {
                     let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f0.ty });
                     func.append_inst(
                         entry_bb,
-                        InstRec::new(Opcode::FieldAddr, alias, f0.offset as u32, addr.0, 0),
+                        InstRec::field_addr(alias, addr, f0.offset as u32),
                         pty,
                         ValueFact::NonNull,
                     )
                 };
                 func.emit_store(entry_bb, alias, a0, 0, w0, unit_ty);
-                let w1 = func.emit(
-                    entry_bb,
-                    InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, pval.0, 0),
-                    f1.ty,
-                );
+                let w1 = func.emit(entry_bb, InstRec::extract_word(pval, 1), f1.ty);
                 let a1 = if f1.offset == 0 {
                     addr
                 } else {
                     let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f1.ty });
                     func.append_inst(
                         entry_bb,
-                        InstRec::new(Opcode::FieldAddr, alias, f1.offset as u32, addr.0, 0),
+                        InstRec::field_addr(alias, addr, f1.offset as u32),
                         pty,
                         ValueFact::NonNull,
                     )
@@ -448,7 +440,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                             let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f0.ty });
                             func.append_inst(
                                 pt.src_cfg,
-                                InstRec::new(Opcode::FieldAddr, alias, f0.offset as u32, addr.0, 0),
+                                InstRec::field_addr(alias, addr, f0.offset as u32),
                                 pty,
                                 ValueFact::NonNull,
                             )
@@ -460,17 +452,13 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                             let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f1.ty });
                             func.append_inst(
                                 pt.src_cfg,
-                                InstRec::new(Opcode::FieldAddr, alias, f1.offset as u32, addr.0, 0),
+                                InstRec::field_addr(alias, addr, f1.offset as u32),
                                 pty,
                                 ValueFact::NonNull,
                             )
                         };
                         let w1 = func.emit_load(pt.src_cfg, alias, a1, 0, f1.ty);
-                        let packed = func.emit(
-                            pt.src_cfg,
-                            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0),
-                            return_ty,
-                        );
+                        let packed = func.emit(pt.src_cfg, InstRec::pack_words(w0, w1), return_ty);
                         Some(packed)
                     } else {
                         let load = func.emit_load(pt.src_cfg, alias, addr, 0, return_ty);
@@ -798,7 +786,7 @@ fn wide_switch(
         return Terminator::Goto(edge(f, targets.otherwise));
     }
     let [lo, hi] = [0, 1].map(|lane| {
-        f.emit(src, InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, lane, disc.0, 0), word)
+        f.emit(src, InstRec::extract_word(disc, lane), word)
     });
     let mut groups = std::collections::BTreeMap::new();
     for &(key, dst) in &targets.cases {

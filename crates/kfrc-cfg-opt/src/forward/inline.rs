@@ -672,13 +672,7 @@ fn coerce_inlined_return(
     let dst_sz = out.types.size_align(ret_ty).map(|s| s.size);
     let src_sz = out.types.size_align(src_ty).map(|s| s.size);
     if dst_sz.is_some() && dst_sz == src_sz {
-        let nrec = InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-            raw.0,
-            0,
-        );
+        let nrec = InstRec::cast(CastKind::Transmute, raw);
         return emit_gvn_inst(out, bb, nrec, ret_ty, ValueFact::Unknown, gvn, stats);
     }
     raw

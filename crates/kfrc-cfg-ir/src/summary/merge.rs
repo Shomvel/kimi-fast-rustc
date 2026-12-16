@@ -1143,16 +1143,9 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
 
             let mut call_args: Vec<u32> = Vec::with_capacity(orig.param_values.len() + num_holes);
             for (pi, &pty) in orig.param_tys.iter().enumerate() {
-                let pv = w.alloc_inst(
-                    crate::ir::InstRec::new(
-                        Opcode::Param,
-                        crate::alias::AliasDomain::NONE,
-                        pi as u32,
-                        0,
-                        0,
-                    ),
+                let pv = w.alloc_value(
+                    crate::ir::InstRec::new(Opcode::Param, crate::alias::AliasDomain::NONE, pi as u32, 0, 0),
                     pty,
-                    ValueFact::Unknown,
                 );
                 w.param_values.push(pv);
                 w.param_tys.push(pty);
@@ -1189,13 +1182,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 });
                 let desc_v = w.append_inst(
                     entry,
-                    crate::ir::InstRec::new(
-                        Opcode::SymbolAddr,
-                        crate::alias::AliasDomain::NONE,
-                        sid.0,
-                        0,
-                        0,
-                    ),
+                    crate::ir::InstRec::new(Opcode::SymbolAddr, crate::alias::AliasDomain::NONE, sid.0, 0, 0),
                     ptr_ty,
                     ValueFact::NonNull,
                 );
@@ -1219,13 +1206,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                             let cid = w.add_const(crate::ir::ConstData::Scalar(*c));
                             w.append_inst(
                                 entry,
-                                crate::ir::InstRec::new(
-                                    Opcode::Const,
-                                    crate::alias::AliasDomain::NONE,
-                                    cid.0,
-                                    0,
-                                    0,
-                                ),
+                                crate::ir::InstRec::new(Opcode::Const, crate::alias::AliasDomain::NONE, cid.0, 0, 0),
                                 hole_ty,
                                 ValueFact::from_scalar(*c),
                             )
@@ -1235,13 +1216,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                             if *addend == 0 {
                                 w.append_inst(
                                     entry,
-                                    crate::ir::InstRec::new(
-                                        Opcode::SymbolAddr,
-                                        crate::alias::AliasDomain::NONE,
-                                        sid.0,
-                                        0,
-                                        0,
-                                    ),
+                                    crate::ir::InstRec::new(Opcode::SymbolAddr, crate::alias::AliasDomain::NONE, sid.0, 0, 0),
                                     hole_ty,
                                     ValueFact::NonNull,
                                 )
@@ -1252,13 +1227,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                                 });
                                 w.append_inst(
                                     entry,
-                                    crate::ir::InstRec::new(
-                                        Opcode::Const,
-                                        crate::alias::AliasDomain::NONE,
-                                        cid.0,
-                                        0,
-                                        0,
-                                    ),
+                                    crate::ir::InstRec::new(Opcode::Const, crate::alias::AliasDomain::NONE, cid.0, 0, 0),
                                     hole_ty,
                                     ValueFact::NonNull,
                                 )

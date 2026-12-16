@@ -9,7 +9,7 @@ use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     ConstData, Function, InstRec, JumpTarget, Opcode, SymbolId, Terminator, ValueFact, ValueId, decode_binop,
-    decode_cast, decode_unop, encode_binop, encode_unop,
+    decode_cast, decode_unop, encode_binop,
 };
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
@@ -766,13 +766,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                         {
                                             alias_map[v.index()] = c;
                                         } else if t_eq != want_eq {
-                                            *func.inst_mut(v) = InstRec::new(
-                                                Opcode::UnaryOp,
-                                                AliasDomain::NONE,
-                                                encode_unop(UnaryOp::Not),
-                                                c.0,
-                                                0,
-                                            );
+                                            *func.inst_mut(v) = InstRec::unary(UnaryOp::Not, c);
                                         }
                                         folded_any = true;
                                         select_folded = true;
@@ -1174,10 +1168,9 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
             let other = if let Some(bit @ 0..=1) = scalar_const_u64(func, condition) {
                 arm(bit)
             } else if is_compare(condition) {
-                let conditional = func.alloc_inst(
-                    InstRec::new(Opcode::Select, AliasDomain::NONE, condition.0, sel.a, sel.b),
+                let conditional = func.alloc_value(
+                    InstRec::select(condition, ValueId(sel.a), ValueId(sel.b)),
                     func.ty(v),
-                    ValueFact::Unknown,
                 );
                 func.blocks[bi].insts.insert(pos - 1, conditional);
                 pos += 1;

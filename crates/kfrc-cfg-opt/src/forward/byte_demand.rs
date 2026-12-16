@@ -164,17 +164,9 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                     align: w.into(),
                 }),
             );
-            let read = f.alloc_inst(
-                InstRec::new(Opcode::Load, src_alias, at, src.0, 0),
-                ty,
-                ValueFact::Unknown,
-            );
+            let read = f.alloc_value(InstRec::load(src_alias, src, at), ty);
             insts.push(read);
-            stores.push(f.alloc_inst(
-                InstRec::new(Opcode::Store, dst_alias, at, dst.0, read.0),
-                f.ty(v),
-                ValueFact::Unknown,
-            ));
+            stores.push(f.alloc_value(InstRec::store(dst_alias, dst, at, read), f.ty(v)));
         }
         insts.extend(stores);
         let block = &mut f.blocks[bb.index()].insts;

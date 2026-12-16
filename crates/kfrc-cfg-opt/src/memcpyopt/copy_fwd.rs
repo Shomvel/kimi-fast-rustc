@@ -349,16 +349,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                                 ac.src_ptr
                             } else {
                                 let src_ty = func.ty(src_v);
-                                let fa_id = func.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::FieldAddr,
-                                        ac.src_dom,
-                                        delta as u32,
-                                        ac.src_ptr.0,
-                                        0,
-                                    ),
+                                let fa_id = func.alloc_value(
+                                    InstRec::field_addr(ac.src_dom, ac.src_ptr, delta as u32),
                                     src_ty,
-                                    ValueFact::Unknown,
                                 );
                                 if fa_id.index() >= def_block.len() {
                                     def_block.resize(fa_id.index() + 1, None);

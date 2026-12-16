@@ -1,4 +1,5 @@
 use super::*;
+use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
 use kfrc_cfg_ir::ir::{Terminator, encode_cast};
 

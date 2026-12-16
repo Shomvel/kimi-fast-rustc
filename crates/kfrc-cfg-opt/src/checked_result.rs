@@ -341,7 +341,7 @@ pub(super) fn specialize(
             f.set_ty(value, f.ty(load));
             f.set_fact(value, ValueFact::Const(tag));
             let alias = f.ptr_access_alias(out);
-            *f.inst_mut(call) = InstRec::new(Opcode::Store, alias, 0, out.0, value.0);
+            *f.inst_mut(call) = InstRec::store(alias, out, 0, value);
             f.set_ty(call, f.ty(load));
             f.set_fact(call, ValueFact::Unknown);
             f.inst_mut(site.producer).mark_dead();

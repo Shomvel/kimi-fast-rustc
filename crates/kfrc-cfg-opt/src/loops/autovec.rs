@@ -249,25 +249,25 @@ pub(super) fn run_guardless_simd_autovec(
                         AddrForm::PtrStepping => v_iv,
                         AddrForm::Indexed { base } => func.emit(
                             vec_bb,
-                            InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, base.0, v_iv.0),
+                            InstRec::index_addr(AliasDomain::NONE, base, v_iv, 1),
                             func.ty(ValueId(ld_rec.a)),
                         ),
                     };
                     let chunk = func.emit_load(vec_bb, load_alias, load_ptr, 0, vec16_ty);
                     let psad = func.emit(
                         vec_bb,
-                        InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::PsadBw), chunk.0, zero_v.0),
+                        InstRec::vec_binary(kfrc_body::Simd128Op::PsadBw, chunk, zero_v),
                         vec16_ty,
                     );
                     let v_acc_next = func.emit(
                         vec_bb,
-                        InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Add64), v_acc.0, psad.0),
+                        InstRec::vec_binary(kfrc_body::Simd128Op::Add64, v_acc, psad),
                         vec16_ty,
                     );
                     let v_iv_next = match addr_form {
                         AddrForm::PtrStepping => func.emit(
                             vec_bb,
-                            InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, 16, v_iv.0, 0),
+                            InstRec::field_addr(AliasDomain::NONE, v_iv, 16),
                             iv_ty,
                         ),
                         AddrForm::Indexed { .. } => {
@@ -303,16 +303,8 @@ pub(super) fn run_guardless_simd_autovec(
                         fin_vacc,
                         pair_u64_ty,
                     );
-                    let lo64 = func.emit(
-                        vec_exit_bb,
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, fin_pair.0, 0),
-                        acc_ty,
-                    );
-                    let hi64 = func.emit(
-                        vec_exit_bb,
-                        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, fin_pair.0, 0),
-                        acc_ty,
-                    );
+                    let lo64 = func.emit(vec_exit_bb, InstRec::extract_word(fin_pair, 0), acc_ty);
+                    let hi64 = func.emit(vec_exit_bb, InstRec::extract_word(fin_pair, 1), acc_ty);
                     let hsum = func.emit_binop(vec_exit_bb, BinaryOp::Add, lo64, hi64, acc_ty);
                     let acc_after = func.emit_binop(vec_exit_bb, BinaryOp::Add, acc0, hsum, acc_ty);
                     let fin_iv_u64 = as_word(func, vec_exit_bb, fin_iv, u64_ty);
@@ -467,7 +459,7 @@ pub(super) fn run_guardless_simd_autovec(
                 let splat_a = match op_a {
                     MapOperand::InvScalar(sv) => Some(func.emit(
                         vec_pre_bb,
-                        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(splat_op), sv.0, 0),
+                        InstRec::vec_unary(splat_op, sv),
                         vec16_ty,
                     )),
                     _ => None,
@@ -475,7 +467,7 @@ pub(super) fn run_guardless_simd_autovec(
                 let splat_b = match op_b {
                     MapOperand::InvScalar(sv) => Some(func.emit(
                         vec_pre_bb,
-                        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(splat_op), sv.0, 0),
+                        InstRec::vec_unary(splat_op, sv),
                         vec16_ty,
                     )),
                     _ => None,
@@ -491,7 +483,7 @@ pub(super) fn run_guardless_simd_autovec(
                     MapOperand::Load { base, alias, ptr_ty } => {
                         let p = func.emit(
                             vec_bb,
-                            InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, elem_bytes, base.0, v_iv.0),
+                            InstRec::index_addr(AliasDomain::NONE, base, v_iv, elem_bytes),
                             ptr_ty,
                         );
                         func.emit_load(vec_bb, alias, p, 0, vec16_ty)
@@ -502,21 +494,17 @@ pub(super) fn run_guardless_simd_autovec(
                     MapOperand::Load { base, alias, ptr_ty } => {
                         let p = func.emit(
                             vec_bb,
-                            InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, elem_bytes, base.0, v_iv.0),
+                            InstRec::index_addr(AliasDomain::NONE, base, v_iv, elem_bytes),
                             ptr_ty,
                         );
                         func.emit_load(vec_bb, alias, p, 0, vec16_ty)
                     }
                     MapOperand::InvScalar(_) => splat_b.unwrap(),
                 };
-                let vres = func.emit(
-                    vec_bb,
-                    InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(simd_op), va.0, vb.0),
-                    vec16_ty,
-                );
+                let vres = func.emit(vec_bb, InstRec::vec_binary(simd_op, va, vb), vec16_ty);
                 let dst_p = func.emit(
                     vec_bb,
-                    InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, elem_bytes, dst_base.0, v_iv.0),
+                    InstRec::index_addr(AliasDomain::NONE, dst_base, v_iv, elem_bytes),
                     dst_ptr_ty,
                 );
                 let unit_ty = func.types.intern_unit();
