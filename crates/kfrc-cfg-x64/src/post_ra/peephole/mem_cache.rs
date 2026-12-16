@@ -402,6 +402,8 @@ pub(super) fn run_mem_cache_pass(
                 cached_out.push(MInst::MFence);
             }
             MInst::VZeroUpper => {
+                // The low 128 bits survive, wider register snapshots do not.
+                xmm_cache.retain(|&(_, bytes, _)| bytes <= 16);
                 cached_out.push(MInst::VZeroUpper);
             }
             MInst::InlineAsm {

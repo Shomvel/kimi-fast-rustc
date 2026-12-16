@@ -164,6 +164,26 @@ mod tests {
         assert_eq!(matched(&f, insert), Some(XmmIntLoad::Dword));
         f.target_features.enable("sse4.1");
         assert_eq!(matched(&f, lanes), Some(XmmIntLoad::BytesToDwords));
+        for op in [
+            Opcode::Opaque,
+            Opcode::BoundsCheck,
+            Opcode::StorageDead,
+            Opcode::Load,
+        ] {
+            let mut g = f.clone();
+            let mut r = InstRec::new(op, AliasDomain::NONE, 0, arg.0, arg.0);
+            r.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+            let v = g.alloc_inst(r, word, ValueFact::Unknown);
+            g.blocks[b.index()].insts.insert(2, v);
+            assert_eq!(matched(&g, lanes), None, "{op:?}");
+        }
+        let mut g = f.clone();
+        g.inst_mut(load).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        let effects = BlockEffectMap::build(&g, &g.blocks[b.index()]);
+        assert!(!effects.mem_safe_between(&g, 1, 2, g.inst(load)));
+        let mut covered = Default::default();
+        super::super::cover_absorbed_chain(&g, &effects, &[load], &mut covered);
+        assert!(covered.is_empty());
         let c = f.add_const(ConstData::Scalar(7));
         let val = v(&mut f, Opcode::Const, c.0, 0, 0, word);
         let st = f.append_inst(

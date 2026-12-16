@@ -97,6 +97,33 @@ fn sample(reader: AliasDomain, writer: AliasDomain, same_slot: bool) -> Function
 }
 
 #[test]
+fn byte_reads_respect_ordering_and_slot_lifetimes() {
+    let f = sample(AliasDomain::NONE, AliasDomain::NONE, false);
+    let loads: Vec<_> = f.blocks[0]
+        .insts
+        .iter()
+        .copied()
+        .filter(|&v| f.inst(v).op == Opcode::Load)
+        .collect();
+    assert_eq!(loads.len(), 2);
+    for v in loads.iter().copied() {
+        let mut pinned = f.clone();
+        pinned.inst_mut(v).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        assert_eq!(run_endian_combine(&mut pinned).endian_loads_combined, 0);
+    }
+    for op in [Opcode::StorageDead, Opcode::StorageLive, Opcode::Opaque] {
+        let mut g = f.clone();
+        let r = InstRec::new(op, AliasDomain::NONE, 0, g.inst(loads[0]).a, 0);
+        let unit = g.types.intern_shape(TypeShape::Unit);
+        let barrier = g.alloc_inst(r, unit, ValueFact::Unknown);
+        let block = &mut g.blocks[0].insts;
+        let mid = block.iter().position(|v| *v == loads[1]).unwrap();
+        block.insert(mid, barrier);
+        assert_eq!(run_endian_combine(&mut g).endian_loads_combined, 0);
+    }
+}
+
+#[test]
 fn preserve_reads_between_overwrites_after_pointer_substitution() {
     let local = AliasDomain::local(0);
     for raw in [AliasDomain::SHARED_UNKNOWN, AliasDomain::NONE] {

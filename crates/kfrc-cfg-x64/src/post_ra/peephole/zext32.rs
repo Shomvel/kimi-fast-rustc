@@ -35,10 +35,19 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
     };
     let caller_saved_mask: u16 = PReg::CALLER_SAVED_MASK;
 
+    // Successors are not available during allocation. Treat live-out as
+    // unknown until a definite overwrite, including across intervening moves.
+    let mut live = true;
+    let mut flags_after = vec![false; insts.len()];
+    for (i, inst) in insts.iter().enumerate().rev() {
+        flags_after[i] = live;
+        live = inst.flags_live_before(live);
+    }
+
     let mut narrowed = Vec::with_capacity(insts.len());
-    let mut iter = insts.drain(..).peekable();
-    while let Some(mut cur) = iter.next() {
-        let next_cc = iter.peek().and_then(|ni| match *ni {
+    let mut iter = insts.drain(..).enumerate().peekable();
+    while let Some((i, mut cur)) = iter.next() {
+        let next_cc = iter.peek().and_then(|(_, ni)| match *ni {
             MInst::Jcc { cc, .. } | MInst::SetCc { cc, .. } | MInst::CMov { cc, .. } => Some(cc),
             _ => None,
         });
@@ -109,23 +118,9 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
             }
         }
 
-        let next_reads_flags = iter.peek().is_none_or(|ni| {
-            matches!(
-                ni,
-                MInst::Jcc { .. }
-                    | MInst::SetCc { .. }
-                    | MInst::CMov { .. }
-                    | MInst::AdcRR { .. }
-                    | MInst::AdcRI { .. }
-                    | MInst::InlineAsm { .. }
-                    | MInst::InlineAsmRendered(_)
-            )
-        });
-        // Wave 6C (`wave6_algebra`): Elide redundant `and $0xff, %r` / `and $0xffff, %r` when
-        // `%r` is already provably zero-extended from 8 or 16 bits (`movzbl`, `movzwl`, `setcc`,
-        // `pmovmskb`, small imm, or prior mask) and the following instruction does not read flags!
+        // The value may already be narrow while the mask still sets live flags.
         if allow_narrow_and
-            && !next_reads_flags
+            && !flags_after[i]
             && let MInst::AluRI {
                 op: crate::isel::AluOp::And,
                 dst,

@@ -96,6 +96,29 @@ fn program(op: Operation, width: IntegerWidth, signed: bool) -> Function {
 }
 
 #[test]
+fn cache_tracks_parameter_type_even_without_typed_intermediates() {
+    let make = |signed| {
+        let mut types = RecordedTypes::new();
+        let arg = types.intern_shape(TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed,
+        });
+        let ret = types.intern_shape(TypeShape::Unit);
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct],
+            ret: PassMode::Ignore,
+            c_variadic: false,
+        };
+        let mut f = Function::new("ignore", abi, ret, types);
+        f.add_param(arg, ValueFact::Unknown, 0);
+        let bb = f.new_block();
+        f.set_term(bb, Terminator::Return(None));
+        ShapeKey::compute(&f)
+    };
+    assert_ne!(make(false), make(true));
+}
+
+#[test]
 fn merging_distinguishes_machine_inputs_and_results() {
     use IntegerWidth::*;
     for op in [Operation::Saturate, Operation::Checked, Operation::Convert] {

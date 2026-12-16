@@ -338,6 +338,13 @@ impl InstRec {
         (self.flags & inst_flags::PINNED) != 0
     }
 
+    /// A load cannot move across a lifetime boundary, trap or other
+    /// ordered effect. Stores are checked separately by alias domain.
+    #[inline]
+    pub const fn blocks_load_motion(self) -> bool {
+        !matches!(self.op, Opcode::Store) && (self.is_pinned() || self.op.has_side_effects())
+    }
+
     #[inline]
     pub const fn is_signed(self) -> bool {
         (self.flags & inst_flags::SIGNED) != 0

@@ -152,6 +152,7 @@ fn match_shifted_byte_load(
     }
     let lrec = func.inst(load_v);
     if lrec.is_dead()
+        || lrec.is_pinned()
         || lrec.op != Opcode::Load
         || kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(load_v)) != 1
     {
@@ -522,13 +523,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                                 break;
                             }
                         }
-                        Opcode::Call
-                        | Opcode::CallIndirect
-                        | Opcode::InlineAsm
-                        | Opcode::CopyBytes
-                        | Opcode::HeapAlloc
-                        | Opcode::HeapFree
-                        | Opcode::BoundsCheck => {
+                        _ if mr.blocks_load_motion() => {
                             clobbered = true;
                             break;
                         }

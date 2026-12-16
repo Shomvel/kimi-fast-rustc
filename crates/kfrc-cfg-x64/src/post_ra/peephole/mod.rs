@@ -134,6 +134,55 @@ mod tests {
     }
 
     #[test]
+    fn redundant_masks_still_produce_flags_across_moves() {
+        use crate::mir::CondCode;
+        let [x, y, z] = [PReg::Rax, PReg::Rbx, PReg::Rdi].map(Reg::Phys);
+        for imm in [255, 65535] {
+            let mask = MInst::AluRI { op: AluOp::And, dst: x, lhs: x, imm, is_32: true };
+            let mem = MemOp::base_disp(z, 0);
+            let prefix = vec![
+                MInst::MovImm { dst: x, imm: 7 },
+                mask.clone(),
+                MInst::Mov { dst: y, src: z },
+                MInst::Lea { dst: y, mem },
+                MInst::Load { dst: y, mem, bytes: 8 },
+                MInst::Store { mem, src: y, bytes: 8 },
+            ];
+            for consumer in [
+                MInst::Jcc { cc: CondCode::Ne, target: 1 },
+                MInst::SetCc { dst: y, cc: CondCode::E },
+                MInst::CMov { dst: y, src: x, fallback: z, cc: CondCode::E, is_32: false },
+                MInst::AdcRR { dst: y, lhs: y, rhs: x },
+            ] {
+                let mut seq = prefix.clone();
+                seq.push(consumer.clone());
+                zext32::run_zext32_pass(&mut seq);
+                assert!(seq.contains(&mask));
+                let mut seq = prefix.clone();
+                seq.push(MInst::CmpRI { lhs: z, imm: 7, is_32: false });
+                seq.push(consumer);
+                zext32::run_zext32_pass(&mut seq);
+                assert!(!seq.contains(&mask));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_upper_invalidates_only_wide_reloads() {
+        let mem = MemOp::base_disp(Reg::Phys(PReg::Rdi), 0);
+        let reg = crate::mir::XmmOperand::phys(2);
+        for load in [
+            MInst::LoadXmm128 { xmm: reg, mem },
+            MInst::LoadVecWide { reg, mem, is_512: false },
+            MInst::LoadVecWide { reg, mem, is_512: true },
+        ] {
+            let mut seq = vec![load.clone(), MInst::VZeroUpper, load.clone()];
+            mem_cache::run_mem_cache_pass(&mut seq, None, (0, 0));
+            assert_eq!(seq.len(), if matches!(load, MInst::LoadXmm128 { .. }) { 2 } else { 3 });
+        }
+    }
+
+    #[test]
     fn peephole_store4_load4_preserves_zero_extension() {
         // Store low 32 bits of `rdi` (whose upper 32 bits are non-zero!) to `[rbp - 8]`,
         // then load 4 bytes into `rax` (or back into `rdi`) — MUST zero-extend via `Mov32`!

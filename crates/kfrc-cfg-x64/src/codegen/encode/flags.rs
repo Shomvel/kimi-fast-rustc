@@ -73,78 +73,6 @@ pub(super) fn analyze_flow(
     mfunc: &MFunc,
     sw_bb0_insts: Option<&[MInst]>,
 ) -> (Vec<Vec<bool>>, Option<Vec<bool>>) {
-    // L32 + L45: Compute exact inter-block backward EFLAGS liveness fixpoint across all
-    // physical blocks so `MovImm(0)` (`xor`) and `MovImm(-1)` (`or -1`) NEVER clobber
-    // live EFLAGS — even when `post_cfg` tail-merges a shared `SetCc`/`CMov`/`Adc`/`Jcc`
-    // consumer into a separate successor block!
-    let step_flags_live = |inst: &MInst, mut live_f: bool| -> bool {
-        // L32: Only clear `live_f` when the encoded instruction is GUARANTEED to overwrite
-        // ALL condition flags (CF, ZF, SF, OF, PF). In particular:
-        // - `AluRR`/`AluRI` emitted as `lea`, `inc`/`dec` (preserves CF!), `imul`, or shift-by-0 do NOT overwrite all flags.
-        // - `RotateImm`/`RotateCl`/`ShrdImm`/`BitOp`/`MulHi`/`MulWide`/`InlineAsm` may preserve some or all flags!
-        match *inst {
-            MInst::CMov { .. }
-            | MInst::SetCc { .. }
-            | MInst::Jcc { .. }
-            | MInst::AdcRR { .. }
-            | MInst::AdcRI { .. } => {
-                live_f = true;
-            }
-            MInst::CmpRR { .. }
-            | MInst::CmpRI { .. }
-            | MInst::TestRI { .. }
-            | MInst::CmpRM { .. } | MInst::TestRM { .. }
-            | MInst::CmpMI { .. } | MInst::TestMI { .. }
-            | MInst::AluRM { .. }
-            | MInst::AluMI { .. }
-            | MInst::AluMR { .. }
-            | MInst::AddCarry { .. }
-            | MInst::AddCarryImm { .. }
-            | MInst::AluOverflow { .. }
-            | MInst::UnaryNeg { .. }
-            | MInst::CallDirect { .. }
-            | MInst::CallIndirect { .. } => {
-                live_f = false;
-            }
-            MInst::AluRR {
-                op, dst, lhs, rhs, ..
-            } => {
-                let uses_lea = op == AluOp::Add
-                    && dst != lhs
-                    && dst != rhs
-                    && lhs != Reg::Phys(PReg::Rsp)
-                    && rhs != Reg::Phys(PReg::Rsp);
-                if !uses_lea
-                    && matches!(
-                        op,
-                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                    )
-                {
-                    live_f = false;
-                }
-            }
-            MInst::AluRI {
-                op, dst, lhs, imm, ..
-            } => {
-                let uses_lea = (op == AluOp::Add && dst != lhs && imm != 0)
-                    || (op == AluOp::Sub && dst != lhs && imm != i32::MIN && imm != 0);
-                let uses_inc_dec =
-                    matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
-                if !uses_lea
-                    && !uses_inc_dec
-                    && matches!(
-                        op,
-                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                    )
-                {
-                    live_f = false;
-                }
-            }
-            _ => {}
-        }
-        live_f
-    };
-
     let n_mblocks = mfunc.blocks.len();
     let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
     for (bi, b) in mfunc.blocks.iter().enumerate() {
@@ -202,7 +130,7 @@ pub(super) fn analyze_flow(
             let out_f = phys_succs[bi].iter().any(|&s| flags_live_in[s]);
             let mut cur_f = out_f;
             for inst in block_insts_of(bi).iter().rev() {
-                cur_f = step_flags_live(inst, cur_f);
+                cur_f = inst.flags_live_before(cur_f);
             }
             if cur_f != flags_live_in[bi] || out_f != flags_live_out[bi] {
                 flags_live_in[bi] = cur_f;
@@ -226,7 +154,7 @@ pub(super) fn analyze_flow(
                     MInst::Jcc { target, .. }
                         if lbl_to_bi.get(&target).is_some_and(|&t| flags_live_in[t])
                 );
-                live_f = step_flags_live(&block_insts[i], live_f);
+                live_f = block_insts[i].flags_live_before(live_f);
             }
             flags_live
         })

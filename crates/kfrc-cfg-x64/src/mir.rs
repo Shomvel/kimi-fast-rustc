@@ -586,6 +586,78 @@ pub enum MInst {
 }
 
 impl MInst {
+    /// Backward EFLAGS transfer shared by peepholes and the encoder.
+    pub(crate) fn flags_live_before(&self, mut live_f: bool) -> bool {
+        // L32: Only clear `live_f` when the encoded instruction is GUARANTEED to overwrite
+        // ALL condition flags (CF, ZF, SF, OF, PF). In particular:
+        // - `AluRR`/`AluRI` emitted as `lea`, `inc`/`dec` (preserves CF!), `imul`, or shift-by-0 do NOT overwrite all flags.
+        // - `RotateImm`/`RotateCl`/`ShrdImm`/`BitOp`/`MulHi`/`MulWide`/`InlineAsm` may preserve some or all flags!
+        match *self {
+            MInst::InlineAsm { .. }
+            | MInst::InlineAsmRendered(_)
+            | MInst::CMov { .. }
+            | MInst::SetCc { .. }
+            | MInst::Jcc { .. }
+            | MInst::AdcRR { .. }
+            | MInst::AdcRI { .. } => {
+                live_f = true;
+            }
+            MInst::CmpRR { .. }
+            | MInst::CmpRI { .. }
+            | MInst::TestRI { .. }
+            | MInst::CmpRM { .. } | MInst::TestRM { .. }
+            | MInst::CmpMI { .. } | MInst::TestMI { .. }
+            | MInst::AluRM { .. }
+            | MInst::AluMI { .. }
+            | MInst::AluMR { .. }
+            | MInst::AddCarry { .. }
+            | MInst::AddCarryImm { .. }
+            | MInst::AluOverflow { .. }
+            | MInst::UnaryNeg { .. }
+            | MInst::Ret { .. }
+            | MInst::CallDirect { .. }
+            | MInst::CallIndirect { .. } => {
+                live_f = false;
+            }
+            MInst::AluRR {
+                op, dst, lhs, rhs, ..
+            } => {
+                let uses_lea = op == AluOp::Add
+                    && dst != lhs
+                    && dst != rhs
+                    && lhs != Reg::Phys(PReg::Rsp)
+                    && rhs != Reg::Phys(PReg::Rsp);
+                if !uses_lea
+                    && matches!(
+                        op,
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                    )
+                {
+                    live_f = false;
+                }
+            }
+            MInst::AluRI {
+                op, dst, lhs, imm, ..
+            } => {
+                let uses_lea = (op == AluOp::Add && dst != lhs && imm != 0)
+                    || (op == AluOp::Sub && dst != lhs && imm != i32::MIN && imm != 0);
+                let uses_inc_dec =
+                    matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
+                if !uses_lea
+                    && !uses_inc_dec
+                    && matches!(
+                        op,
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                    )
+                {
+                    live_f = false;
+                }
+            }
+            _ => {}
+        }
+        live_f
+    }
+
     /// Visit every `MemOp` operand referenced by this instruction (single source of truth).
     pub fn for_each_mem_op(&self, mut f: impl FnMut(&MemOp)) {
         match self {

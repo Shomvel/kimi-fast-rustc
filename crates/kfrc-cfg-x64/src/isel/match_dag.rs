@@ -61,7 +61,7 @@ fn const_i32_of(func: &Function, v: ValueId) -> Option<i32> {
 #[inline]
 fn match_scaled_index(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     let rec = func.inst(v);
-    if rec.is_dead() || rec.op != Opcode::BinOp {
+    if rec.is_dead() || rec.is_pinned() || rec.op != Opcode::BinOp {
         return None;
     }
     let (bits, _) = func.scalar_int_info(func.ty(v))?;
@@ -110,6 +110,9 @@ fn rebase_const_base(
     }
     for _ in 0..6 {
         let rec = func.inst(base);
+        if rec.is_pinned() {
+            break;
+        }
         match rec.op {
             Opcode::Copy => {
                 absorbed.push(base);
@@ -206,6 +209,9 @@ pub(super) fn resolve_mem_addr(
     let mut absorbed: Vec<ValueId> = Vec::new();
     for _ in 0..8 {
         let arec = func.inst(addr);
+        if arec.is_pinned() {
+            break;
+        }
         match arec.op {
             Opcode::Copy => {
                 absorbed.push(addr);
@@ -452,14 +458,7 @@ impl BlockEffectMap {
                     cur_epoch += 1;
                     writers.push((pi, func.memory_access_alias(rec), false));
                 }
-                Opcode::Call
-                | Opcode::CallIndirect
-                | Opcode::InlineAsm
-                | Opcode::CopyBytes
-                | Opcode::HeapAlloc
-                | Opcode::HeapFree
-                | Opcode::StorageLive
-                | Opcode::StorageDead => {
+                _ if rec.blocks_load_motion() => {
                     cur_epoch += 1;
                     writers.push((pi, AliasDomain::SHARED_UNKNOWN, true));
                 }
@@ -492,6 +491,9 @@ impl BlockEffectMap {
         load: kfrc_cfg_ir::ir::InstRec,
     ) -> bool {
         debug_assert!(load_pos < consumer_pos);
+        if load.is_pinned() {
+            return false;
+        }
         if self.epoch[load_pos + 1] == self.epoch[consumer_pos] {
             return true;
         }
@@ -589,7 +591,8 @@ fn cover_absorbed_chain(
     covered: &mut HashSet<ValueId>,
 ) {
     for &node in absorbed {
-        if effects.inst_pos.contains_key(&node) && func.inst(node).uses == 1 {
+        let rec = func.inst(node);
+        if effects.inst_pos.contains_key(&node) && rec.uses == 1 && !rec.is_pinned() {
             covered.insert(node);
         } else {
             // Stop at the first multi-use or cross-block node: its inputs are still needed
@@ -668,7 +671,7 @@ pub(super) fn match_block_dag(
                         plan.covered.insert(val_id);
                         plan.matches.insert(v, DagMatch::StoreLow { src, bytes: bits / 8 });
                     }
-                    if !brec.is_dead()
+                    if !brec.is_dead() && !brec.is_pinned()
                         && brec.op == Opcode::BinOp
                         && brec.uses == 1
                         && !pre_skipped.contains(&val_id)
@@ -901,6 +904,7 @@ fn try_match_lea_3op(
             .inst_pos
             .get(&cand)
             .is_some_and(|&pos| pos < outer_pos)
+            && !func.inst(cand).is_pinned()
             && func.inst(cand).uses == 1
             && !pre_skipped.contains(&cand)
             && !covered.contains(&cand)
