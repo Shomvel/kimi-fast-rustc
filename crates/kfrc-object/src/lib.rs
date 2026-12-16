@@ -189,33 +189,7 @@ pub fn write_object_with_options(
             ));
         }
     }
-    // Fold identical immutable `unnamed_address` `.rodata` blobs without relocations.
-    let mut rodata_canonical: HashMap<&[u8], (usize, u64)> = HashMap::default();
-    let mut rodata_folded: Vec<Option<usize>> = vec![None; data.len()];
-    for (idx, datum) in data.iter().enumerate() {
-        if datum.unnamed_address
-            && !datum.writable
-            && !datum.thread_local
-            && datum.relocations.is_empty()
-            && !datum.bytes.is_empty()
-        {
-            let align = datum.align.max(1);
-            if let Some(&mut (canon, ref mut max_align)) =
-                rodata_canonical.get_mut(datum.bytes.as_slice())
-            {
-                if align > *max_align {
-                    *max_align = align;
-                }
-                rodata_folded[idx] = Some(canon);
-            } else {
-                rodata_canonical.insert(datum.bytes.as_slice(), (idx, align));
-            }
-        }
-    }
-    let mut rodata_align: Vec<u64> = data.iter().map(|d| d.align.max(1)).collect();
-    for &(canon, max_align) in rodata_canonical.values() {
-        rodata_align[canon] = max_align;
-    }
+    let layout = data_layout(data);
     let mut emitted_data_sections: Vec<Option<(object::write::SectionId, u64)>> =
         vec![None; data.len()];
     for (idx, datum) in data.iter().enumerate() {
@@ -229,13 +203,15 @@ pub fn write_object_with_options(
         // Only internal, address-insignificant constants can use a section
         // symbol. Each blob owns the start of its section, so both PC-relative
         // references and pointers in initializers keep their original addends.
-        let private = datum.binding == DataBinding::Local
+        let owner = layout[idx].owner;
+        let merge_string = layout[owner].merge_string;
+        let private = !merge_string && datum.binding == DataBinding::Local
             && datum.unnamed_address
             && !datum.writable
             && !datum.thread_local
             && datum.symbol.starts_with(".Lkfrc_");
-        let (section, offset) = if let Some(canon) = rodata_folded[idx] {
-            emitted_data_sections[canon].expect("canonical data precedes alias")
+        let (section, offset) = if owner != idx {
+            emitted_data_sections[owner].expect("canonical data precedes alias")
         } else {
             let all_zero =
                 datum.relocations.is_empty() && datum.bytes.iter().all(|byte| *byte == 0);
@@ -256,17 +232,19 @@ pub fn write_object_with_options(
             };
             let section = object.add_section(
                 Vec::new(),
-                if private {
+                if merge_string {
+                    b".rodata.str1.1".to_vec()
+                } else if private {
                     format!("{prefix}.c{idx:x}").into_bytes()
                 } else {
                     format!("{prefix}.{}", datum.symbol).into_bytes()
                 },
-                kind.kind(),
+                if merge_string { object::SectionKind::ReadOnlyString } else { kind.kind() },
             );
             let offset = if zero_tls || zero_bss {
-                object.append_section_bss(section, datum.bytes.len() as u64, rodata_align[idx])
+                object.append_section_bss(section, datum.bytes.len() as u64, layout[idx].align)
             } else {
-                object.append_section_data(section, &datum.bytes, rodata_align[idx])
+                object.append_section_data(section, &datum.bytes, layout[idx].align)
             };
             emitted_data_sections[idx] = Some((section, offset));
             (section, offset)
@@ -291,6 +269,9 @@ pub fn write_object_with_options(
             })
         };
         sym_ids.insert(datum.symbol.as_str(), sid);
+        if owner != idx {
+            continue; // Emit the shared initializer's relocations exactly once.
+        }
         for relocation in &datum.relocations {
             pending_relocations.push((
                 section,
@@ -380,6 +361,39 @@ pub fn write_object_with_options(
             .map_err(ObjectError::Write)?;
     }
     object.write().map_err(ObjectError::Write)
+}
+
+struct DataLayout {
+    owner: usize,
+    align: u64,
+    merge_string: bool,
+}
+
+fn data_layout(data: &[DataObject]) -> Vec<DataLayout> {
+    // Initializers always use absolute 64-bit relocations. Offsets, target
+    // symbols and addends are all part of the value.
+    let mut owners = HashMap::default();
+    let mut layout: Vec<DataLayout> = Vec::with_capacity(data.len());
+    for (idx, d) in data.iter().enumerate() {
+        let local = d.binding == DataBinding::Local;
+        let fold = d.unnamed_address && !d.writable && !d.thread_local
+            && !d.bytes.is_empty() && (local || d.relocations.is_empty());
+        let owner = if fold {
+            *owners.entry((d.bytes.as_slice(), d.relocations.as_slice())).or_insert(idx)
+        } else {
+            idx
+        };
+        // ELF may split at *every* NUL or fold a suffix. Never split a
+        // byte slice, relax stronger alignment, or merge a named definition.
+        let merge_string = fold && local && d.relocations.is_empty() && d.align <= 1
+            && d.bytes.split_last().is_some_and(|(&end, rest)| end == 0 && !rest.contains(&0));
+        layout.push(DataLayout { owner, align: d.align.max(1), merge_string });
+        if owner != idx {
+            layout[owner].align = layout[owner].align.max(d.align);
+            layout[owner].merge_string &= merge_string;
+        }
+    }
+    layout
 }
 
 /// The object-file relocation of one code reference, and whether its target

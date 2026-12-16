@@ -78,3 +78,70 @@ fn private_constant_graph_preserves_section_targets_and_addends() {
     let named = file.symbol_by_name(".Lkfrc_named").unwrap();
     assert_ne!(named.section_index(), Some(data.index()));
 }
+
+#[test]
+fn shared_relocated_initializers_keep_one_fixup_per_location() {
+    let init = |name: &str, target: &str, offset, addend, align| DataObject {
+        symbol: name.into(),
+        bytes: vec![0; 16].into(),
+        align,
+        unnamed_address: true,
+        relocations: vec![DataRelocation { offset, target: target.into(), addend }],
+        ..Default::default()
+    };
+    let mut named = init("named", "x", 0, 3, 8);
+    named.unnamed_address = false;
+    let data = [
+        init("a", "x", 0, 3, 8),
+        init("b", "x", 0, 3, 32),
+        init("offset", "x", 8, 3, 8),
+        init("target", "y", 0, 3, 8),
+        init("addend", "x", 0, 4, 8),
+        named,
+    ];
+    let elf = write_object_with_data(&[], &data).unwrap();
+    let file = object::File::parse(&*elf).unwrap();
+    let section = |name| file.symbol_by_name(name).unwrap().section_index().unwrap();
+    assert_eq!(section("a"), section("b"));
+    let first = file.section_by_index(section("a")).unwrap();
+    assert_eq!(first.align(), 32);
+    let relocs = first.relocations().collect::<Vec<_>>();
+    assert_eq!(relocs.len(), 1);
+    assert_eq!(relocs[0].0, 0);
+    assert_eq!(relocs[0].1.addend(), 3);
+    for other in ["offset", "target", "addend", "named"] {
+        assert_ne!(section(other), section("a"));
+    }
+}
+
+#[test]
+fn only_single_terminated_anonymous_byte_strings_are_mergeable() {
+    let literal = |name: &str, bytes: &[u8]| DataObject {
+        symbol: name.into(),
+        bytes: bytes.to_vec().into(),
+        align: 1,
+        unnamed_address: true,
+        ..Default::default()
+    };
+    let data = [
+        literal("single", b"tail\0"),
+        literal("interior", b"a\0b\0"),
+        literal("slice", b"plain"),
+        literal("weak_align", b"wide\0"),
+        DataObject { align: 8, ..literal("strong_align", b"wide\0") },
+        DataObject { writable: true, ..literal("writable", b"tail\0") },
+        DataObject { unnamed_address: false, ..literal("addressed", b"tail\0") },
+        DataObject { thread_local: true, ..literal("tls", b"tail\0") },
+        DataObject { binding: DataBinding::Global { hidden: false }, ..literal("global", b"named\0") },
+    ];
+    let elf = write_object_with_data(&[], &data).unwrap();
+    let file = object::File::parse(&*elf).unwrap();
+    let flags = u64::from(object::elf::SHF_STRINGS | object::elf::SHF_MERGE);
+    for d in &data {
+        let sym = file.symbol_by_name(&d.symbol).unwrap();
+        let s = file.section_by_index(sym.section_index().unwrap()).unwrap();
+        let object::SectionFlags::Elf { sh_flags } = s.flags() else { unreachable!() };
+        assert_eq!(sh_flags & flags, if d.symbol == "single" { flags } else { 0 }, "{}", d.symbol);
+        assert_eq!(s.data().unwrap(), d.bytes.as_slice());
+    }
+}

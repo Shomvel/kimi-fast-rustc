@@ -115,7 +115,7 @@ pub enum ConstantKind {
     Function(Callee),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DataRelocation {
     pub offset: u64,
     pub target: String,
