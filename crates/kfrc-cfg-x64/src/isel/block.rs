@@ -42,8 +42,7 @@ impl<'a> IselCtx<'a> {
                 }
                 let mode = self.func.abi.args.get(i).copied().unwrap_or(PassMode::Direct);
                 let live = self.func.inst(pv).uses > 0;
-                let wide = mode == PassMode::Direct && self.is_128_int(self.func.ty(pv)).is_some();
-                let locs = args.assign(mode, wide);
+                let locs = self.assign_param(&mut args, mode, pv);
                 let lo = self.val_to_vreg[pv.index()].expect("preallocated entry parameter");
                 let hi = self.val_to_vreg_hi[pv.index()];
                 match mode {

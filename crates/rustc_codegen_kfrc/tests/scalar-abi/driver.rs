@@ -53,6 +53,10 @@ fn main() {
         }};
     }
     for v in [0u64, 0xfeed_1234, u64::MAX] {
+        let y = ((v as i128) << 64) | 0x1234_5678_9abc_def0;
+        record(&mut checks, &mut digest, candidate::padded_wide(1, 2, 3, 4, 5, 6, 7, y, 9), v);
+        let callback = |_, _, _, _, _, _, _, y: i128, _| (y >> 64) as u64;
+        record(&mut checks, &mut digest, candidate::call_padded_wide(black_box(callback), y), v);
         let first = v.wrapping_mul(31).wrapping_add(3);
         record(&mut checks, &mut digest,
             candidate::outgoing_calls(black_box(foreign::read_stack_args), v),

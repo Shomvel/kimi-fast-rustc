@@ -1069,6 +1069,36 @@ fn dense_value_switches_select_default_and_preserve_signed_constants() {
 }
 
 #[test]
+fn unused_stack_i128_aligns_before_the_next_live_word() {
+    use kfrc_body::{CastExtension, ScalarAbi};
+    use kfrc_cfg_x64::mir::{MInst, PReg, Reg};
+
+    let wide = PassMode::DirectScalar(ScalarAbi {
+        bits: 128, is_float: false, extension: CastExtension::None,
+    });
+    for (mode, signed) in [(PassMode::Direct, false), (PassMode::Direct, true), (wide, true)] {
+        let (mut types, word, _, _) = make_u64_types();
+        let wide_ty = types.intern_int(IntegerWidth::W128, signed);
+        let mut abi = FunctionAbi::direct(9);
+        abi.args[7] = mode;
+        let mut f = Function::new("wide_slot", abi, word, types);
+        let entry = f.new_block();
+        for _ in 0..7 {
+            f.add_param(word, ValueFact::Unknown, 0);
+        }
+        f.add_param(wide_ty, ValueFact::Unknown, 0);
+        let tail = f.add_param(word, ValueFact::Unknown, 0);
+        f.blocks[entry.index()].term = Terminator::Return(Some(tail));
+        f.recompute_uses();
+        let lir = kfrc_cfg::LirFunction::try_seal(f).unwrap();
+        let m = kfrc_cfg_x64::isel::select_instructions(&lir);
+        // Saved RBP + return address + word + padding + wide integer.
+        assert!(m.blocks[0].insts.iter().any(|i| matches!(i, MInst::Load { mem, .. }
+            if mem.base == Reg::Phys(PReg::Rbp) && mem.disp == 48)));
+    }
+}
+
+#[test]
 fn stack_calls_share_one_outgoing_area_and_keep_rbp_allocatable() {
     use kfrc_cfg::ir::CalleeDecl;
     use kfrc_cfg_x64::mir::{MInst, PReg, Reg};

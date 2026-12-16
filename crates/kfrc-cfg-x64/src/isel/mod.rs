@@ -85,7 +85,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         } else {
             func.abi.args.get(i).copied().unwrap_or(PassMode::Direct)
         };
-        let locations = args.assign(mode, mode == PassMode::Direct && isel.is_128_int(func.ty(pv)).is_some());
+        let locations = isel.assign_param(&mut args, mode, pv);
         let class = match mode {
             PassMode::DirectScalar(s) if s.is_float && isel.is_float_val(pv) => Some(RegClass::Float),
             PassMode::Vector { bytes } => isel.vec_class_of_ty(func.ty(pv)).or_else(|| match bytes {

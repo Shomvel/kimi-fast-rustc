@@ -38,8 +38,12 @@ impl ArgCursor {
         ArgLoc::Stack
     }
 
-    pub(super) fn assign(&mut self, mode: PassMode, wide_integer: bool) -> [Option<ArgLoc>; 2] {
+    fn assign(&mut self, mode: PassMode, wide_align: Option<u32>) -> [Option<ArgLoc>; 2] {
         let mut trial = *self;
+        let wide_align = match mode {
+            PassMode::DirectScalar(ScalarAbi { bits: 128, is_float: false, .. }) => Some(16),
+            _ => wide_align,
+        };
         let words = match mode {
             PassMode::Ignore | PassMode::IndirectOnStack => return [None; 2],
             PassMode::Vector { .. } => return [Some(self.lane(true, false)), None],
@@ -54,15 +58,15 @@ impl ArgCursor {
             PassMode::Cast(cast) => cast.lanes.map(|lane| {
                 lane.map(|l| trial.lane(l.is_float, l.bytes <= 4))
             }),
-            PassMode::DirectScalar(ScalarAbi { bits: 128, .. }) => {
-                [(); 2].map(|_| Some(trial.lane(false, false)))
-            }
-            _ if wide_integer => [(); 2].map(|_| Some(trial.lane(false, false))),
+            _ if wide_align.is_some() => [(); 2].map(|_| Some(trial.lane(false, false))),
             _ => return [Some(self.lane(false, false)), None],
         };
         // A single Cast or i128 must fit in its entirety. A failed trial
         // consumes no registers, including those of the other register class.
         if words.iter().any(|loc| matches!(loc, Some(ArgLoc::Stack))) {
+            // SysV §3.2.3 requires a 16-byte boundary for a spilled i128,
+            // even following an odd number of stack words.
+            self.stack = align_up(self.stack, wide_align.unwrap_or(8));
             words.map(|lane| lane.map(|_| ArgLoc::Stack))
         } else {
             *self = trial;
@@ -99,7 +103,6 @@ pub(super) fn float_return(mode: PassMode) -> Option<[Option<ReturnLane>; 2]> {
     (index != 0).then_some(lanes)
 }
 
-
 /// Result of expanding call arguments according to the target ABI.
 pub(super) struct ExpandedCallArgs {
     /// Register-passed GPR arguments (`<= 6`, mapped to `rdi, rsi, rdx, rcx, r8, r9`).
@@ -114,6 +117,13 @@ pub(super) struct ExpandedCallArgs {
 }
 
 impl<'a> IselCtx<'a> {
+    pub(super) fn assign_param(
+        &self, args: &mut ArgCursor, mode: PassMode, param: ValueId,
+    ) -> [Option<ArgLoc>; 2] {
+        let wide = mode == PassMode::Direct && self.is_128_int(self.func.ty(param)).is_some();
+        args.assign(mode, wide.then_some(16))
+    }
+
     pub(super) fn alloc_synth_label(&mut self) -> u32 {
         let lbl = self.next_synth_label;
         self.next_synth_label += 1;
@@ -609,18 +619,20 @@ impl<'a> IselCtx<'a> {
             }
             // Unguided calls and indirect arguments use the physical value
             // width. A declared Direct only expands an actual i128.
-            let wide = match mode {
-                Some(PassMode::Direct) => self.is_128_int(ty).is_some(),
-                Some(PassMode::DirectScalar(s)) if s.is_float || (1..=64).contains(&s.bits) || s.bits == 128 => false,
-                None | Some(PassMode::Indirect | PassMode::DirectScalar(_)) => {
-                    self.func.types.size_align(ty).is_none_or(|sa| sa.size > 8)
+            let wide_align = match mode {
+                Some(PassMode::Direct) => self.is_128_int(ty).map(|_| 16),
+                Some(PassMode::DirectScalar(s)) if s.is_float || (1..=64).contains(&s.bits) || s.bits == 128 => None,
+                None | Some(PassMode::Indirect | PassMode::DirectScalar(_))
+                    if self.func.types.size_align(ty).is_none_or(|sa| sa.size > 8)
                         && (self.val_to_vreg_hi[av.index()].is_some()
-                            || self.vec_class_of_ty(ty) == Some(RegClass::Vec128))
+                            || self.vec_class_of_ty(ty) == Some(RegClass::Vec128)) =>
+                {
+                    Some(if self.is_128_int(ty).is_some() { 16 } else { 8 })
                 }
-                _ => false,
+                _ => None,
             };
             let mode = mode.unwrap_or(PassMode::Direct);
-            let locations = regs.assign(mode, wide);
+            let locations = regs.assign(mode, wide_align);
             if let PassMode::Vector { bytes } = mode {
                 let val = XmmOperand::Virt(self.ensure_vec_vreg(av, u16::from(bytes) * 8, out));
                 if let Some(ArgLoc::Xmm(index, _)) = locations[0] {
