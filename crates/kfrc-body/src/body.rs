@@ -532,213 +532,68 @@ pub enum Simd128Op {
     PermD,
 }
 
-impl Simd128Op {
-    pub const ALL: [Self; 81] = [
-        Self::BitAnd,
-        Self::BitOr,
-        Self::BitXor,
-        Self::Add8,
-        Self::Add16,
-        Self::Add32,
-        Self::Add64,
-        Self::Sub8,
-        Self::Sub16,
-        Self::Sub32,
-        Self::Sub64,
-        Self::CmpEq8,
-        Self::CmpEq16,
-        Self::CmpEq32,
-        Self::CmpEq64,
-        Self::CmpGtS8,
-        Self::CmpGtS16,
-        Self::CmpGtS32,
-        Self::CmpLtS8,
-        Self::CmpLtS16,
-        Self::CmpLtS32,
-        Self::CmpGtU8,
-        Self::CmpGtU16,
-        Self::CmpGtU32,
-        Self::CmpLtU8,
-        Self::CmpLtU16,
-        Self::CmpLtU32,
-        Self::MinU8,
-        Self::MaxU8,
-        Self::MinS8,
-        Self::MaxS8,
-        Self::Bitmask8,
-        Self::Bitmask16,
-        Self::Bitmask32,
-        Self::Bitmask64,
-        Self::Pshufb,
-        Self::Pclmul00,
-        Self::Pclmul01,
-        Self::Pclmul10,
-        Self::Pclmul11,
-        Self::PsadBw,
-        Self::PmaddUbSw,
-        Self::PmaddWd,
-        Self::Shl32,
-        Self::Splat8,
-        Self::Splat16,
-        Self::Splat32,
-        Self::Splat64,
-        Self::Sha1NextE,
-        Self::Sha1Msg1,
-        Self::Sha1Msg2,
-        Self::Sha256Rnds2,
-        Self::Sha256Msg1,
-        Self::Sha256Msg2,
-        Self::AesImc,
-        Self::AesEnc,
-        Self::AesEncLast,
-        Self::AesDec,
-        Self::AesDecLast,
-        Self::VcvtPh2Ps,
-        Self::PackSsDw,
-        Self::PackSsWb,
-        Self::PackUsWb,
-        Self::PackUsDw,
-        Self::PunpcklQdq,
-        Self::PunpckhQdq,
-        Self::ScalarToVecZero,
-        Self::ExtractLane0,
-        Self::ZeroExt128To256,
-        Self::UnpackLo8,
-        Self::UnpackLo16,
-        Self::UnpackHi8,
-        Self::UnpackHi16,
-        Self::Broadcast128,
-        Self::MulLo16,
-        Self::MulHiU16,
-        Self::SatSubU8,
-        Self::SatSubU16,
-        Self::SatSubS8,
-        Self::SatSubS16,
-        Self::PermD,
-    ];
+// Fixed operations use one byte; an immediate operation stores its tag
+// above the low byte. These numbers are IR payloads, not enum discriminants.
+macro_rules! simd_payloads {
+    (fixed { $($op:ident = $id:literal),+ $(,)? }
+     imm8 { $($imm:ident = $tag:literal),+ $(,)? }) => {
+        pub const ALL: [Self; 81] = [$(Self::$op,)+];
 
-    pub fn to_payload(self) -> u32 {
-        match self {
-            Self::BitAnd => 0,
-            Self::BitOr => 1,
-            Self::BitXor => 2,
-            Self::Add8 => 3,
-            Self::Add16 => 4,
-            Self::Add32 => 5,
-            Self::Add64 => 6,
-            Self::Sub8 => 7,
-            Self::Sub16 => 8,
-            Self::Sub32 => 9,
-            Self::Sub64 => 10,
-            Self::CmpEq8 => 11,
-            Self::CmpEq16 => 12,
-            Self::CmpEq32 => 13,
-            Self::CmpEq64 => 14,
-            Self::CmpGtS8 => 15,
-            Self::CmpGtS16 => 16,
-            Self::CmpGtS32 => 17,
-            Self::CmpLtS8 => 18,
-            Self::CmpLtS16 => 19,
-            Self::CmpLtS32 => 20,
-            Self::CmpGtU8 => 21,
-            Self::CmpGtU16 => 22,
-            Self::CmpGtU32 => 23,
-            Self::CmpLtU8 => 24,
-            Self::CmpLtU16 => 25,
-            Self::CmpLtU32 => 26,
-            Self::MinU8 => 27,
-            Self::MaxU8 => 28,
-            Self::MinS8 => 29,
-            Self::MaxS8 => 30,
-            Self::Bitmask8 => 31,
-            Self::Bitmask16 => 32,
-            Self::Bitmask32 => 33,
-            Self::Bitmask64 => 34,
-            Self::Pshufb => 35,
-            Self::Pclmul00 => 36,
-            Self::Pclmul01 => 37,
-            Self::Pclmul10 => 38,
-            Self::Pclmul11 => 39,
-            Self::PsadBw => 40,
-            Self::PmaddUbSw => 41,
-            Self::PmaddWd => 42,
-            Self::Shl32 => 43,
-            Self::Splat8 => 44,
-            Self::Splat16 => 45,
-            Self::Splat32 => 46,
-            Self::Splat64 => 47,
-            Self::Sha1NextE => 48,
-            Self::Sha1Msg1 => 49,
-            Self::Sha1Msg2 => 50,
-            Self::Sha256Rnds2 => 51,
-            Self::Sha256Msg1 => 52,
-            Self::Sha256Msg2 => 53,
-            Self::AesImc => 54,
-            Self::AesEnc => 55,
-            Self::AesEncLast => 56,
-            Self::AesDec => 57,
-            Self::AesDecLast => 58,
-            Self::VcvtPh2Ps => 59,
-            Self::PackSsDw => 60,
-            Self::PackSsWb => 61,
-            Self::PackUsWb => 62,
-            Self::PackUsDw => 63,
-            Self::PunpcklQdq => 64,
-            Self::PunpckhQdq => 65,
-            Self::ScalarToVecZero => 66,
-            Self::ExtractLane0 => 67,
-            Self::ZeroExt128To256 => 68,
-            Self::UnpackLo8 => 69,
-            Self::UnpackLo16 => 70,
-            Self::UnpackHi8 => 71,
-            Self::UnpackHi16 => 72,
-            Self::Broadcast128 => 73,
-            Self::MulLo16 => 74,
-            Self::MulHiU16 => 75,
-            Self::SatSubU8 => 76,
-            Self::SatSubU16 => 77,
-            Self::SatSubS8 => 78,
-            Self::SatSubS16 => 79,
-            Self::PermD => 80,
-            Self::Palignr(imm) => 0x0100 | u32::from(imm),
-            Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
-            Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),
-            Self::Shl16Imm(imm) => 0x0400 | u32::from(imm),
-            Self::ShrU32Imm(imm) => 0x0500 | u32::from(imm),
-            Self::ShrU64Imm(imm) => 0x0600 | u32::from(imm),
-            Self::Sha1Rnds4(imm) => 0x0700 | u32::from(imm),
-            Self::AesKeygenAssist(imm) => 0x0800 | u32::from(imm),
-            Self::VcvtPs2Ph(imm) => 0x0900 | u32::from(imm),
-            Self::Pshufd(imm) => 0x0A00 | u32::from(imm),
-            Self::Pslldq(imm) => 0x0B00 | u32::from(imm),
-            Self::Psrldq(imm) => 0x0C00 | u32::from(imm),
-            Self::Shl32Imm(imm) => 0x0D00 | u32::from(imm),
-            Self::Shl64Imm(imm) => 0x0E00 | u32::from(imm),
-            Self::Insert128(imm) => 0x0F00 | u32::from(imm),
-            Self::Extract128(imm) => 0x1000 | u32::from(imm),
+        pub fn to_payload(self) -> u32 {
+            match self {
+                $(Self::$op => $id,)+
+                $(Self::$imm(x) => ($tag << 8) | u32::from(x),)+
+            }
         }
-    }
 
-    pub fn from_payload(payload: u32) -> Option<Self> {
-        match payload >> 8 {
-            0 => Self::ALL.get((payload & 0xFF) as usize).copied(),
-            1 => Some(Self::Palignr((payload & 0xFF) as u8)),
-            2 => Some(Self::Perm2x128((payload & 0xFF) as u8)),
-            3 => Some(Self::ShrU16Imm((payload & 0xFF) as u8)),
-            4 => Some(Self::Shl16Imm((payload & 0xFF) as u8)),
-            5 => Some(Self::ShrU32Imm((payload & 0xFF) as u8)),
-            6 => Some(Self::ShrU64Imm((payload & 0xFF) as u8)),
-            7 => Some(Self::Sha1Rnds4((payload & 0xFF) as u8)),
-            8 => Some(Self::AesKeygenAssist((payload & 0xFF) as u8)),
-            9 => Some(Self::VcvtPs2Ph((payload & 0xFF) as u8)),
-            10 => Some(Self::Pshufd((payload & 0xFF) as u8)),
-            11 => Some(Self::Pslldq((payload & 0xFF) as u8)),
-            12 => Some(Self::Psrldq((payload & 0xFF) as u8)),
-            13 => Some(Self::Shl32Imm((payload & 0xFF) as u8)),
-            14 => Some(Self::Shl64Imm((payload & 0xFF) as u8)),
-            15 => Some(Self::Insert128((payload & 0xFF) as u8)),
-            16 => Some(Self::Extract128((payload & 0xFF) as u8)),
-            _ => None,
+        pub fn from_payload(payload: u32) -> Option<Self> {
+            match payload >> 8 {
+                0 => Self::ALL.get(payload as usize).copied(),
+                $($tag => Some(Self::$imm(payload as u8)),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+impl Simd128Op {
+    simd_payloads! {
+        fixed {
+            BitAnd = 0, BitOr = 1, BitXor = 2,
+            Add8 = 3, Add16 = 4, Add32 = 5, Add64 = 6,
+            Sub8 = 7, Sub16 = 8, Sub32 = 9, Sub64 = 10,
+            CmpEq8 = 11, CmpEq16 = 12, CmpEq32 = 13, CmpEq64 = 14,
+            CmpGtS8 = 15, CmpGtS16 = 16, CmpGtS32 = 17,
+            CmpLtS8 = 18, CmpLtS16 = 19, CmpLtS32 = 20,
+            CmpGtU8 = 21, CmpGtU16 = 22, CmpGtU32 = 23,
+            CmpLtU8 = 24, CmpLtU16 = 25, CmpLtU32 = 26,
+            MinU8 = 27, MaxU8 = 28, MinS8 = 29, MaxS8 = 30,
+            Bitmask8 = 31, Bitmask16 = 32, Bitmask32 = 33, Bitmask64 = 34,
+            Pshufb = 35,
+            Pclmul00 = 36, Pclmul01 = 37, Pclmul10 = 38, Pclmul11 = 39,
+            PsadBw = 40, PmaddUbSw = 41, PmaddWd = 42, Shl32 = 43,
+            Splat8 = 44, Splat16 = 45, Splat32 = 46, Splat64 = 47,
+            Sha1NextE = 48, Sha1Msg1 = 49, Sha1Msg2 = 50,
+            Sha256Rnds2 = 51, Sha256Msg1 = 52, Sha256Msg2 = 53,
+            AesImc = 54, AesEnc = 55, AesEncLast = 56, AesDec = 57, AesDecLast = 58,
+            VcvtPh2Ps = 59,
+            PackSsDw = 60, PackSsWb = 61, PackUsWb = 62, PackUsDw = 63,
+            PunpcklQdq = 64, PunpckhQdq = 65,
+            ScalarToVecZero = 66, ExtractLane0 = 67,
+            ZeroExt128To256 = 68,
+            UnpackLo8 = 69, UnpackLo16 = 70, UnpackHi8 = 71, UnpackHi16 = 72,
+            Broadcast128 = 73,
+            MulLo16 = 74, MulHiU16 = 75,
+            SatSubU8 = 76, SatSubU16 = 77, SatSubS8 = 78, SatSubS16 = 79,
+            PermD = 80,
+        }
+        imm8 {
+            Palignr = 1, Perm2x128 = 2,
+            ShrU16Imm = 3, Shl16Imm = 4, ShrU32Imm = 5, ShrU64Imm = 6,
+            Sha1Rnds4 = 7, AesKeygenAssist = 8, VcvtPs2Ph = 9,
+            Pshufd = 10, Pslldq = 11, Psrldq = 12,
+            Shl32Imm = 13, Shl64Imm = 14,
+            Insert128 = 15, Extract128 = 16,
         }
     }
 
@@ -755,35 +610,12 @@ impl Simd128Op {
     }
 
     pub fn arity(self) -> usize {
-        match self {
-            Self::Bitmask8
-            | Self::Bitmask16
-            | Self::Bitmask32
-            | Self::Bitmask64
-            | Self::Splat8
-            | Self::Splat16
-            | Self::Splat32
-            | Self::Splat64
-            | Self::ShrU16Imm(_)
-            | Self::Shl16Imm(_)
-            | Self::ShrU32Imm(_)
-            | Self::ShrU64Imm(_)
-            | Self::AesImc
-            | Self::AesKeygenAssist(_)
-            | Self::VcvtPh2Ps
-            | Self::VcvtPs2Ph(_)
-            | Self::Pshufd(_)
-            | Self::Pslldq(_)
-            | Self::Psrldq(_)
-            | Self::ScalarToVecZero
-            | Self::ExtractLane0
-            | Self::Shl32Imm(_)
-            | Self::Shl64Imm(_)
-            | Self::Extract128(_)
-            | Self::ZeroExt128To256
-            | Self::Broadcast128 => 1,
-            Self::Sha256Rnds2 => 3,
-            _ => 2,
+        if self.is_unary() || self.is_bitmask() {
+            1
+        } else if self == Self::Sha256Rnds2 {
+            3
+        } else {
+            2
         }
     }
 
@@ -833,8 +665,8 @@ impl Simd128Op {
         matches!(self, Self::Shl32)
     }
 
-    /// Returns `true` for 1-vector-input ops (`Splat*`, immediate lane shifts, `AesImc`,
-    /// `AesKeygenAssist`, `VcvtPh2Ps`, `VcvtPs2Ph`) that ignore `rhs`.
+    /// Operations that ignore `rhs` in vector lowering. Bitmasks also have
+    /// arity one, but their scalar result is lowered separately.
     pub const fn is_unary(self) -> bool {
         matches!(
             self,
@@ -861,6 +693,31 @@ impl Simd128Op {
                 | Self::ZeroExt128To256
                 | Self::Broadcast128
         )
+    }
+}
+
+#[test]
+fn simd_payload_space() {
+    use Simd128Op::*;
+    for (id, op) in Simd128Op::ALL.into_iter().enumerate() {
+        assert_eq!(op.to_payload(), id as u32);
+        assert_eq!(Simd128Op::from_payload(id as u32), Some(op));
+    }
+    for imm in 0..=u8::MAX {
+        let variants = [
+            Palignr(imm), Perm2x128(imm), ShrU16Imm(imm), Shl16Imm(imm),
+            ShrU32Imm(imm), ShrU64Imm(imm), Sha1Rnds4(imm), AesKeygenAssist(imm),
+            VcvtPs2Ph(imm), Pshufd(imm), Pslldq(imm), Psrldq(imm),
+            Shl32Imm(imm), Shl64Imm(imm), Insert128(imm), Extract128(imm),
+        ];
+        for (index, op) in variants.into_iter().enumerate() {
+            let raw = (index as u32 + 1) * 256 + u32::from(imm);
+            assert_eq!(Simd128Op::from_payload(raw), Some(op));
+            assert_eq!(op.to_payload(), raw);
+        }
+    }
+    for invalid in [81, 255, 0x1100, 0x1_0000, u32::MAX] {
+        assert_eq!(Simd128Op::from_payload(invalid), None);
     }
 }
 
