@@ -778,3 +778,121 @@ fn three_way_ordering_preserves_signedness_and_each_edges_arguments() {
         }
     }
 }
+
+#[test]
+fn transmuted_integer_discriminants_respect_the_enum_encoding() {
+    use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    // Model the direct alignment tag in an inlined allocator, the signed
+    // byte in Ordering::Less, and a niche whose payload is not a tag.
+    for (width, signed, raw, niche, expected) in [
+        (IntegerWidth::W64, false, 8u64, false, 8u64),
+        (IntegerWidth::W8, true, 255, false, u64::MAX),
+        (IntegerWidth::W8, false, 255, false, 255),
+        (IntegerWidth::W16, true, 0x8000, false, i16::MIN as u64),
+        (IntegerWidth::W32, true, 0x8000_0000, false, i32::MIN as u64),
+        (IntegerWidth::W8, false, 8, true, 1),
+    ] {
+        let mut types = RecordedTypes::new();
+        let size = u64::from(width.bits(64) / 8);
+        let layout = Some(SizeAlign { size, align: size });
+        let src_ty = types.intern(
+            TypeShape::Int {
+                width,
+                signed: false,
+            },
+            layout,
+        );
+        let tag = types.intern(TypeShape::Int { width, signed }, layout);
+        let dst = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let enumeration = types.intern(TypeShape::Adt { name: "Tag".into() }, layout);
+        let discs = vec![0, if niche { 1 } else { u128::from(raw) }];
+        let encoding = if niche {
+            TagEncoding::Niche {
+                untagged_variant: 1,
+                niche_variants: 0..=0,
+                niche_start: 0,
+            }
+        } else {
+            TagEncoding::Direct {
+                discriminants: discs.clone(),
+            }
+        };
+        types.enums.insert(
+            enumeration,
+            EnumLayout {
+                tag: Some(FieldLayout { ty: tag, offset: 0 }),
+                encoding,
+            },
+        );
+        types.record_semantic_enum(enumeration, discs);
+        let abi = FunctionAbi {
+            args: vec![],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("constant_tag", abi, dst, types);
+        let bb = f.new_block();
+        let c = f.add_const(ConstData::Scalar(u128::from(raw)));
+        let value = f.append_inst(
+            bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            src_ty,
+            ValueFact::Const(raw),
+        );
+        let cast = f.append_inst(
+            bb,
+            InstRec::new(
+                Opcode::Cast,
+                AliasDomain::NONE,
+                encode_cast(CastKind::Transmute),
+                value.0,
+                0,
+            ),
+            enumeration,
+            ValueFact::Unknown,
+        );
+        let disc = f.append_inst(
+            bb,
+            InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, cast.0, 0),
+            dst,
+            ValueFact::Unknown,
+        );
+        f.set_term(bb, Terminator::Return(Some(disc)));
+        let check = |func: &Function| {
+            let actual = eval_function(func, &[], &Default::default()).unwrap().value;
+            assert_eq!(
+                actual,
+                EvalValue::Scalar(expected),
+                "{width:?} {signed} {niche}"
+            );
+        };
+        check(&f);
+        let (forward, _) =
+            kfrc_cfg_opt::forward::fused_forward_reduce(f.clone(), None, &NoCallees, false);
+        check(&forward);
+        let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+        kfrc_cfg::verify::verify_function_strict(&opt).unwrap();
+        check(&opt);
+        if !niche {
+            assert!(
+                !opt.insts()
+                    .iter()
+                    .any(|r| !r.is_dead() && r.op == Opcode::Discriminant)
+            );
+        }
+        let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
+        let m = lower_to_x86_64(&lir).mfunc;
+        assert_eq!(
+            eval_machine(&m, &[]).unwrap().0,
+            expected,
+            "{width:?} {signed} {niche}"
+        );
+    }
+}

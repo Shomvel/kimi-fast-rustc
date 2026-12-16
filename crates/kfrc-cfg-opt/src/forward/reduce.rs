@@ -186,6 +186,30 @@ pub(super) fn unwrap_three_way_cmp(
     Some((ValueId(r.a), ValueId(r.b), r.is_signed(), rep))
 }
 
+/// Inlining can expose e.g. a constant alignment transmuted to a fieldless
+/// enum. Only look through the cast when the direct tag occupies the entire
+/// integer. Let the ABI decoder interpret signed tags before widening.
+pub(super) fn constant_discriminant(f: &Function, base: ValueId, dst: TyId) -> Option<u64> {
+    let ty = f.ty(base);
+    let raw = const_scalar_of(f, base).or_else(|| {
+        let cast = f.inst(base);
+        if cast.op != Opcode::Cast || decode_cast(cast.aux) != CastKind::Transmute {
+            return None;
+        }
+        let src = ValueId(cast.a);
+        let raw = const_scalar_of(f, src)?;
+        let (_, kfrc_body::TagEncoding::Direct { .. }) = super::sroa::whole_integer_tag(f, ty)?
+        else {
+            return None;
+        };
+        super::sroa::integer_word(f, f.ty(src), f.types.size_align(ty)?.size).then_some(raw)
+    })?;
+    if f.types.enum_layout(ty).is_none() {
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(f, dst, u128::from(raw)));
+    }
+    kfrc_cfg_ir::abi::scalar_discriminant(f, ty, dst, raw)
+}
+
 /// A real three-arm match needs two tests. Compare the operands directly
 /// instead of building an i8 Ordering, extending it and testing it twice.
 /// Keep the complete edge, including arguments even for a shared destination.
@@ -649,32 +673,9 @@ pub(super) fn reduce_single_inst(
                 stats.variants_folded += 1;
                 return emit_const_scalar(out, bb, dval, ty, gvn);
             }
-            // Fold `Discriminant(Const(c))` (e.g. `Ordering::Acquire`, `Level::Info`, `None`)!
-            if let Some(c) = const_scalar_of(out, base) {
-                let base_ty = out.ty(base);
-                let disc = if let Some(el) = out.types.enum_layout(base_ty) {
-                    match &el.encoding {
-                        kfrc_body::TagEncoding::Single { discriminant, .. } => {
-                            Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, *discriminant))
-                        }
-                        kfrc_body::TagEncoding::Direct { .. } => {
-                            Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, u128::from(c)))
-                        }
-                        kfrc_body::TagEncoding::Empty => None,
-                        kfrc_body::TagEncoding::Niche { .. } => {
-                            kfrc_cfg_ir::abi::decode_niche_variant(&out.types, base_ty, u128::from(c))
-                                .map(|(_, d)| {
-                                    kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, u128::from(d))
-                                })
-                        }
-                    }
-                } else {
-                    Some(c)
-                };
-                if let Some(dval) = disc {
-                    stats.variants_folded += 1;
-                    return emit_const_scalar(out, bb, dval, ty, gvn);
-                }
+            if let Some(disc) = constant_discriminant(out, base, ty) {
+                stats.variants_folded += 1;
+                return emit_const_scalar(out, bb, disc, ty, gvn);
             }
             // Fold `Discriminant(non_null_niche_enum)` (e.g. `Option<&u8>` from `.rodata`
             // `Const(SymbolAddress)` or `NonNull` value where 0 is the sole niche variant)!

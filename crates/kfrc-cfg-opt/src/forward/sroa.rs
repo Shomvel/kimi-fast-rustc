@@ -159,13 +159,13 @@ fn collect_pure_simd_leaves(
     }
 }
 
-fn integer_word(f: &Function, ty: TyId, bytes: u64) -> bool {
+pub(super) fn integer_word(f: &Function, ty: TyId, bytes: u64) -> bool {
     matches!(f.types.shape(ty), TypeShape::Int { width, .. } if u64::from(width.bits(64)) == 8 * bytes)
         && f.types.size_align(ty).is_some_and(|sa| sa.size == bytes)
 }
 
 // No payload, padding, or offset between the integer and the whole object.
-fn whole_integer_tag(f: &Function, ty: TyId) -> Option<(TyId, &kfrc_body::TagEncoding)> {
+pub(super) fn whole_integer_tag(f: &Function, ty: TyId) -> Option<(TyId, &kfrc_body::TagEncoding)> {
     let layout = f.types.enum_layout(ty)?;
     let tag = layout.tag?;
     let bytes = f.types.size_align(ty)?.size;

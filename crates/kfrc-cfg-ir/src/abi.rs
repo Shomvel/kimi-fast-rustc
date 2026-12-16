@@ -414,6 +414,33 @@ pub fn decode_niche_variant(
     Some((variant, disc))
 }
 
+/// Decode the physical bits of a scalar enum before converting to the result
+/// type. In particular, widening an i8 tag of 0xff must produce -1, not 255.
+/// A known *variant* already has a logical discriminant and skips this step.
+pub fn scalar_discriminant(func: &Function, ty: TyId, dst: TyId, raw: u64) -> Option<u64> {
+    let layout = func.types.enum_layout(ty)?;
+    if func.scalar_int_info(dst)?.0 > 64 {
+        return None;
+    }
+    let disc = match &layout.encoding {
+        TagEncoding::Empty => return None,
+        TagEncoding::Single { discriminant, .. } => *discriminant,
+        TagEncoding::Direct { .. } => {
+            let tag = layout.tag?;
+            let (bits, signed) = func.scalar_int_info(tag.ty)?;
+            if tag.offset != 0 || bits > 64 {
+                return None;
+            }
+            u128::from(crate::eval::mask_or_sext(raw, bits, signed))
+        }
+        TagEncoding::Niche { .. } => {
+            let (_, disc) = decode_niche_variant(&func.types, ty, u128::from(raw))?;
+            u128::from(disc)
+        }
+    };
+    Some(normalize_disc_for_ty(func, dst, disc))
+}
+
 /// Normalize a raw discriminant constant to the canonical signed/unsigned representation of `dst_ty`.
 pub fn normalize_disc_for_ty_in(
     types: &kfrc_body::RecordedTypes,

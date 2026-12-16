@@ -527,7 +527,10 @@ fn eval_with_memory(
                             .unwrap_or(u128::from(variant));
                         EvalValue::Scalar(disc as u64)
                     }
-                    EvalValue::Scalar(s) => EvalValue::Scalar(s),
+                    EvalValue::Scalar(s) => EvalValue::Scalar(
+                        crate::abi::scalar_discriminant(func, func.ty(ValueId(rec.a)), func.ty(v), s)
+                            .unwrap_or(s),
+                    ),
                     other => {
                         return Err(EvalError::TypeMismatch(format!(
                             "Discriminant on {other:?}"
