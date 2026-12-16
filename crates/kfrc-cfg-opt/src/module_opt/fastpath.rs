@@ -8,7 +8,7 @@ use kfrc_cfg_ir::ir::{
     Terminator, ValueFact, ValueId,
 };
 
-use super::{FastpathStats, for_each_inst_operand, for_each_term_operand, term_targets};
+use super::FastpathStats;
 
 // ============================================================================
 // 3. `fastpath`: Frameless Leaf Fastpath + Sibling Tail-Call `.slow` Split
@@ -167,7 +167,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
             kept[b.index()] = true;
             stack.push(b);
         }
-        for t in term_targets(&func.blocks[b.index()].term) {
+        for t in func.blocks[b.index()].term.targets() {
             if no_frame[t.block.index()] {
                 preds_in_nf[t.block.index()].push(b);
             }
@@ -191,7 +191,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         if !kept[b.index()] {
             continue;
         }
-        for t in term_targets(&func.blocks[b.index()].term) {
+        for t in func.blocks[b.index()].term.targets() {
             if !kept[t.block.index()] && !targets.contains(&t.block) {
                 targets.push(t.block);
             }
@@ -226,7 +226,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     }
     while let Some(b) = rstack.pop() {
         rest_order.push(b);
-        for t in term_targets(&func.blocks[b.index()].term) {
+        for t in func.blocks[b.index()].term.targets() {
             if kept[t.block.index()] && !is_trivial_ret(t.block) {
                 // Slow path loops back into non-trivial fast path -> skip (`MAX_SHARED == 0`).
                 return None;
@@ -253,7 +253,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         let t0 = targets[0];
         let back_to_t0 = rest_order
             .iter()
-            .any(|&b| term_targets(&func.blocks[b.index()].term).iter().any(|jt| jt.block == t0));
+            .any(|&b| func.blocks[b.index()].term.targets().any(|jt| jt.block == t0));
         if back_to_t0 {
             return None;
         }
@@ -292,7 +292,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     let mut remat_vals: Vec<ValueId> = Vec::new();
     for &b in &rest_order {
         for &v in &func.blocks[b.index()].insts {
-            for_each_inst_operand(func, v, |op| {
+            func.for_each_live_operand(v, |op| {
                 if !def_in_rest.contains(&op) {
                     if is_remat_op(func.inst(op).op) {
                         if !remat_vals.contains(&op) {
@@ -304,7 +304,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 }
             });
         }
-        for_each_term_operand(func, &func.blocks[b.index()].term, |op| {
+        func.for_each_term_operand(&func.blocks[b.index()].term, |op| {
             if !def_in_rest.contains(&op) {
                 if is_remat_op(func.inst(op).op) {
                     if !remat_vals.contains(&op) {
@@ -586,72 +586,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
                 // C5: Do not clone raw StorageLive/StorageDead across the fast/slow split boundary.
                 continue;
             }
-            let nrec = match rec.op {
-                Opcode::Param
-                | Opcode::BlockParam
-                | Opcode::Const
-                | Opcode::SlotAddr
-                | Opcode::StorageLive
-                | Opcode::StorageDead
-                | Opcode::SymbolAddr
-                | Opcode::TlsAddr => rec,
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::UnaryOp
-                | Opcode::Cast
-                | Opcode::Field
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::FieldAddr
-                | Opcode::Load
-                | Opcode::Escape
-                | Opcode::Assume
-                | Opcode::ExtractWord
-                | Opcode::VecUnary => InstRec {
-                    a: mv(ValueId(rec.a), &vmap).0,
-                    ..rec
-                },
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::UpdateField
-                | Opcode::MakeSlice
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
-                | Opcode::PackWords
-                | Opcode::VecBinOp => InstRec {
-                    a: mv(ValueId(rec.a), &vmap).0,
-                    b: mv(ValueId(rec.b), &vmap).0,
-                    ..rec
-                },
-                Opcode::Select => InstRec {
-                    aux: mv(ValueId(rec.aux), &vmap).0,
-                    a: mv(ValueId(rec.a), &vmap).0,
-                    b: mv(ValueId(rec.b), &vmap).0,
-                    ..rec
-                },
-                Opcode::MakeAggregate
-                | Opcode::MakeVariant
-                | Opcode::Call
-                | Opcode::CallIndirect
-                | Opcode::InlineAsm
-                | Opcode::CopyBytes
-                | Opcode::HeapFree
-                | Opcode::IntIntrinsic
-                | Opcode::FloatIntrinsic
-                | Opcode::VecOp3 => {
-                    let mapped: Vec<u32> = func
-                        .extra_slice(rec.a, rec.b)
-                        .iter()
-                        .map(|&raw| mv(ValueId(raw), &vmap).0)
-                        .collect();
-                    let (es, el) = slow.push_extra(&mapped);
-                    InstRec { a: es, b: el, ..rec }
-                }
-            };
+            let nrec = slow.import_record(func, rec, |v| mv(v, &vmap));
             let nv = slow.append_inst(nb, nrec, func.ty(v), func.fact(v));
             vmap.insert(v, nv);
         }
@@ -659,53 +594,13 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
 
     for &old_b in &rest_order {
         let nb = bmap[&old_b];
-        let remap_t = |t: JumpTarget, slow: &mut Function| -> JumpTarget {
-            let mapped_args: Vec<ValueId> = func
-                .edge_arg_slice(t.args)
-                .iter()
-                .map(|&a| mv(a, &vmap))
-                .collect();
-            let args = if mapped_args.is_empty() {
-                RangeU32::EMPTY
-            } else {
-                slow.push_edge_args(&mapped_args)
-            };
-            JumpTarget {
-                block: bmap[&t.block],
-                args,
-            }
-        };
-        let nterm = match func.blocks[old_b.index()].term.clone() {
-            Terminator::Goto(t) => Terminator::Goto(remap_t(t, &mut slow)),
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => Terminator::Branch {
-                cond: mv(cond, &vmap),
-                then_target: remap_t(then_target, &mut slow),
-                else_target: remap_t(else_target, &mut slow),
-            },
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                let ncases = cases
-                    .into_iter()
-                    .map(|(k, t)| (k, remap_t(t, &mut slow)))
-                    .collect();
-                Terminator::Switch {
-                    discriminant: mv(discriminant, &vmap),
-                    cases: ncases,
-                    otherwise: remap_t(otherwise, &mut slow),
-                }
-            }
-            Terminator::Return(v) => Terminator::Return(v.map(|x| mv(x, &vmap))),
-            Terminator::Trap { reason } => Terminator::Trap { reason },
-            Terminator::Unreachable => Terminator::Unreachable,
-        };
-        slow.blocks[nb.index()].term = nterm;
+        let mut term = func.blocks[old_b.index()].term.clone();
+        term.remap_operand(|v| mv(v, &vmap));
+        term.for_each_target_mut(|t| {
+            t.block = bmap[&t.block];
+            t.args = slow.import_edge_args(func.edge_arg_slice(t.args), |v| mv(v, &vmap));
+        });
+        slow.blocks[nb.index()].term = term;
     }
 
     slow.analyze_cfg_and_escapes();

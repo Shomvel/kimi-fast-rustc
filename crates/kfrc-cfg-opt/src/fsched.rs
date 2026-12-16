@@ -18,7 +18,7 @@ use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::{BinaryOp, FloatIntrinsic};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    BlockId, ConstData, DomTree, Function, Opcode, ValueFact, ValueId, decode_binop,
     decode_float_intrinsic,
 };
 
@@ -31,53 +31,6 @@ pub struct FschedStats {
 
 const CAP: usize = 6;
 const MAX_INSTS: usize = 2000;
-
-fn for_each_inst_operand(func: &Function, v: ValueId, f: impl FnMut(ValueId)) {
-    if func.inst(v).is_dead() {
-        return;
-    }
-    func.for_each_operand(v, f);
-}
-
-fn for_each_term_operand(func: &Function, term: &Terminator, mut f: impl FnMut(ValueId)) {
-    match term {
-        Terminator::Goto(t) => {
-            for &a in func.edge_arg_slice(t.args) {
-                f(a);
-            }
-        }
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            f(*cond);
-            for &a in func.edge_arg_slice(then_target.args) {
-                f(a);
-            }
-            for &a in func.edge_arg_slice(else_target.args) {
-                f(a);
-            }
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            f(*discriminant);
-            for &(_, t) in cases {
-                for &a in func.edge_arg_slice(t.args) {
-                    f(a);
-                }
-            }
-            for &a in func.edge_arg_slice(otherwise.args) {
-                f(a);
-            }
-        }
-        Terminator::Return(Some(v)) => f(*v),
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-}
 
 fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
     let rec = func.inst(v);
@@ -207,13 +160,13 @@ fn sink_constants(func: &mut Function) -> u32 {
                 def_bb[v.index()] = bb;
                 sinkable_vals.push((v, bb));
             }
-            for_each_inst_operand(func, v, |op| {
+            func.for_each_live_operand(v, |op| {
                 if def_bb[op.index()].is_valid() {
                     ncd[op.index()] = dom_lca(&dom, ncd[op.index()], bb);
                 }
             });
         }
-        for_each_term_operand(func, &func.blocks[bb.index()].term, |op| {
+        func.for_each_term_operand(&func.blocks[bb.index()].term, |op| {
             if def_bb[op.index()].is_valid() {
                 ncd[op.index()] = dom_lca(&dom, ncd[op.index()], bb);
             }
@@ -265,7 +218,7 @@ fn sink_constants(func: &mut Function) -> u32 {
                 .iter()
                 .position(|&u| {
                     let mut hit = false;
-                    for_each_inst_operand(func, u, |op| {
+                    func.for_each_live_operand(u, |op| {
                         if op == v {
                             hit = true;
                         }
@@ -283,7 +236,7 @@ fn sink_constants(func: &mut Function) -> u32 {
     let mut single_use_bb = vec![BlockId::NONE; nv];
     for &bb in &dom.rpo {
         for &v in &func.blocks[bb.index()].insts {
-            for_each_inst_operand(func, v, |op| {
+            func.for_each_live_operand(v, |op| {
                 let cur = single_use_bb[op.index()];
                 if !cur.is_valid() {
                     single_use_bb[op.index()] = bb;
@@ -292,7 +245,7 @@ fn sink_constants(func: &mut Function) -> u32 {
                 }
             });
         }
-        for_each_term_operand(func, &func.blocks[bb.index()].term, |op| {
+        func.for_each_term_operand(&func.blocks[bb.index()].term, |op| {
             let cur = single_use_bb[op.index()];
             if !cur.is_valid() {
                 single_use_bb[op.index()] = bb;
@@ -327,7 +280,7 @@ fn sink_constants(func: &mut Function) -> u32 {
                 .skip(cur_pos + 1)
                 .find_map(|(idx, &u)| {
                     let mut hit = false;
-                    for_each_inst_operand(func, u, |op| {
+                    func.for_each_live_operand(u, |op| {
                         if op == v {
                             hit = true;
                         }
@@ -409,7 +362,7 @@ fn sink_increments(func: &mut Function) -> u32 {
     for (bi, blk) in func.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
         for &v in &blk.insts {
-            for_each_inst_operand(func, v, |op| {
+            func.for_each_live_operand(v, |op| {
                 let h = home_bb[op.index()];
                 if !h.is_valid() {
                     home_bb[op.index()] = bb;
@@ -418,7 +371,7 @@ fn sink_increments(func: &mut Function) -> u32 {
                 }
             });
         }
-        for_each_term_operand(func, &blk.term, |op| {
+        func.for_each_term_operand(&blk.term, |op| {
             multi_or_term[op.index()] = true;
         });
     }
@@ -463,7 +416,7 @@ fn sink_increments(func: &mut Function) -> u32 {
             for (idx, &u) in func.blocks[bi].insts.iter().enumerate().skip(q_pos + 1) {
                 let mut uses_base = false;
                 let mut uses_q = false;
-                for_each_inst_operand(func, u, |op| {
+                func.for_each_live_operand(u, |op| {
                     if op == base {
                         uses_base = true;
                     }
@@ -516,7 +469,7 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
 
     for k in 0..n {
         let v = insts[k];
-        for_each_inst_operand(func, v, |op| {
+        func.for_each_live_operand(v, |op| {
             if let Some(&p) = pos.get(&op)
                 && p < k
                 && !preds[k].contains(&p)
@@ -642,7 +595,7 @@ mod tests {
     use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
     use kfrc_cfg_ir::alias::AliasDomain;
-    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, RangeU32, encode_binop};
+    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, RangeU32, Terminator, encode_binop};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {

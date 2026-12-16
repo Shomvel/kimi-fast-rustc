@@ -18,7 +18,7 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    BinaryOp, CastKind, IntegerWidth, Mutability, SizeAlign, TyId, TypeOracle, TypeShape,
+    BinaryOp, CastKind, IntegerWidth, Mutability, TyId, TypeOracle, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
@@ -1407,11 +1407,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 if !dom.dominates(eb, BlockId(bi as u32)) {
                     continue;
                 }
-                let blk_insts = func.blocks[bi].insts.clone();
-                for v in blk_insts {
-                    remap_inst_operands(func, v, &remap);
-                }
-                remap_term_operands(func, BlockId(bi as u32), &remap);
+                func.remap_block_operands(BlockId(bi as u32), |v| remap.get(&v).copied().unwrap_or(v));
             }
 
             // Prepend materialization sequence at the start of `eb`.
@@ -1508,102 +1504,6 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
     }
 
     stats
-}
-
-fn remap_inst_operands(func: &mut Function, v: ValueId, remap: &HashMap<ValueId, ValueId>) {
-    let rec = func.inst(v);
-    if rec.is_dead() {
-        return;
-    }
-    let map = |raw: u32| remap.get(&ValueId(raw)).map_or(raw, |nv| nv.0);
-    match rec.op {
-        Opcode::Call
-        | Opcode::CallIndirect
-        | Opcode::MakeAggregate
-        | Opcode::MakeVariant
-        | Opcode::IntIntrinsic
-        | Opcode::FloatIntrinsic
-        | Opcode::VecOp3
-        | Opcode::CopyBytes
-        | Opcode::InlineAsm
-        | Opcode::HeapFree => {
-            let start = rec.a as usize;
-            let end = start + rec.b as usize;
-            for slot in &mut func.extra[start..end] {
-                *slot = map(*slot);
-            }
-        }
-        Opcode::BinOp
-        | Opcode::CheckedBinOp
-        | Opcode::MakeSlice
-        | Opcode::PackWords
-        | Opcode::IndexAddr
-        | Opcode::Store
-        | Opcode::BoundsCheck
-        | Opcode::HeapAlloc
-        | Opcode::VecBinOp
-        | Opcode::UpdateField => {
-            let mut r = rec;
-            r.a = map(r.a);
-            r.b = map(r.b);
-            *func.inst_mut(v) = r;
-        }
-        Opcode::Select => {
-            let mut r = rec;
-            r.aux = map(r.aux);
-            r.a = map(r.a);
-            r.b = map(r.b);
-            *func.inst_mut(v) = r;
-        }
-        Opcode::Copy
-        | Opcode::Opaque
-        | Opcode::Cast
-        | Opcode::UnaryOp
-        | Opcode::FieldAddr
-        | Opcode::Load
-        | Opcode::ExtractWord
-        | Opcode::Field
-        | Opcode::Discriminant
-        | Opcode::VariantPayload
-        | Opcode::SlicePtr
-        | Opcode::SliceLen
-        | Opcode::Assume
-        | Opcode::Escape
-        | Opcode::VecUnary => {
-            let mut r = rec;
-            r.a = map(r.a);
-            *func.inst_mut(v) = r;
-        }
-        Opcode::Param
-        | Opcode::BlockParam
-        | Opcode::Const
-        | Opcode::SlotAddr
-        | Opcode::SymbolAddr
-        | Opcode::TlsAddr
-        | Opcode::StorageLive
-        | Opcode::StorageDead => {}
-    }
-}
-
-fn remap_term_operands(func: &mut Function, bb: BlockId, remap: &HashMap<ValueId, ValueId>) {
-    let map_val = |v: ValueId| remap.get(&v).copied().unwrap_or(v);
-    let mut term = std::mem::replace(&mut func.blocks[bb.index()].term, Terminator::Unreachable);
-    match &mut term {
-        Terminator::Return(Some(rv)) => *rv = map_val(*rv),
-        Terminator::Branch { cond, .. } => *cond = map_val(*cond),
-        Terminator::Switch { discriminant, .. } => *discriminant = map_val(*discriminant),
-        _ => {}
-    }
-    let mut ranges = Vec::new();
-    term.for_each_target(|t| ranges.push(t.args));
-    for r in ranges {
-        let start = r.start as usize;
-        let end = start + r.len as usize;
-        for arg in &mut func.edge_args[start..end] {
-            *arg = map_val(*arg);
-        }
-    }
-    func.blocks[bb.index()].term = term;
 }
 
 /// Collect pointers transitively derived from an exclusively-owned `owned_move_params`

@@ -19,7 +19,7 @@
 
 use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{
-    BinaryOp, CastKind, Mutability, Simd128Op, SizeAlign, TyId, TypeShape,
+    BinaryOp, CastKind, Mutability, Simd128Op, TyId, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{

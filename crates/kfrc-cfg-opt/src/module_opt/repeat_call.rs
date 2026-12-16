@@ -2,7 +2,7 @@
 //! Only returning paths need be effect-free: a repeated call with exactly
 //! the same arguments and memory follows the same path, so panic-only
 //! formatting and other diverging exits need not disqualify a getter.
-use super::{FxHashMap, HashSet, for_each_term_operand};
+use super::{FxHashMap, HashSet};
 use kfrc_body::{PassMode, TypeShape};
 use kfrc_cfg_ir::{
     LirFunction,
@@ -56,7 +56,7 @@ fn repeatable(f: &Function) -> bool {
             continue;
         }
         let mut exposed = false;
-        for_each_term_operand(f, &b.term, |v| exposed |= local(v));
+        f.for_each_term_operand(&b.term, |v| exposed |= local(v));
         for &v in &b.insts {
             let r = f.inst(v);
             if r.is_dead() {

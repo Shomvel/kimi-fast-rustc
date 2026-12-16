@@ -7,7 +7,7 @@
 //! shift instructions and directly uses the high word `hi`!).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape, UnaryOp};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape, UnaryOp};
 
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{

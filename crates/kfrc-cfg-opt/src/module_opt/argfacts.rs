@@ -6,10 +6,7 @@ use kfrc_body::{BinaryOp, CastKind, PassMode, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{Function, Opcode, Terminator, ValueId, decode_binop, decode_cast};
 
-use super::{
-    ArgFactsStats, collect_ir_addr_taken, for_each_inst_operand, for_each_term_operand,
-    term_targets,
-};
+use super::{ArgFactsStats, collect_ir_addr_taken};
 
 // ============================================================================
 // 2. `argfacts`: Non-escaping caller stack-slot `deref_args` + `noalias`
@@ -35,7 +32,7 @@ fn captures_param(func: &Function, p: ValueId) -> bool {
                     continue;
                 }
                 let mut uses = false;
-                for_each_inst_operand(func, v, |op| {
+                func.for_each_live_operand(v, |op| {
                     if derived.contains(&op) {
                         uses = true;
                     }
@@ -83,7 +80,7 @@ fn captures_param(func: &Function, p: ValueId) -> bool {
             match &blk.term {
                 Terminator::Return(Some(rv)) if derived.contains(rv) => return true,
                 _ => {
-                    for jt in term_targets(&blk.term) {
+                    for jt in blk.term.targets() {
                         for (&arg, &bp) in func
                             .edge_arg_slice(jt.args)
                             .iter()
@@ -218,7 +215,7 @@ fn private_caller_slots(
                 | Opcode::IndexAddr
                 | Opcode::BinOp => {}
                 _ => {
-                    for_each_inst_operand(caller, v, |op| {
+                    caller.for_each_live_operand(v, |op| {
                         if let Some(si) = val_slot[op.index()] {
                             escaped[si] = true;
                         }
@@ -226,7 +223,7 @@ fn private_caller_slots(
                 }
             }
         }
-        for_each_term_operand(caller, &blk.term, |op| {
+        caller.for_each_term_operand(&blk.term, |op| {
             if let Some(si) = val_slot[op.index()] {
                 escaped[si] = true;
             }

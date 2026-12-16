@@ -227,7 +227,7 @@ pub(super) fn run_guardless_simd_autovec(
                     }
                     func.for_each_operand(iv, &mut record_use);
                 }
-                check_term_operands(func, ob, &mut record_use);
+                func.for_each_term_operand(&func.blocks[ob.index()].term, &mut record_use);
                 if escapes_non_exit {
                     break;
                 }

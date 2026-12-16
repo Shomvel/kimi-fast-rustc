@@ -659,55 +659,8 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
 }
 
 
-fn check_term_operands(func: &Function, bb: BlockId, mut f: impl FnMut(ValueId)) {
-    match &func.blocks[bb.index()].term {
-        Terminator::Goto(t) => {
-            for &a in func.edge_arg_slice(t.args) {
-                f(a);
-            }
-        }
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            f(*cond);
-            for &a in func.edge_arg_slice(then_target.args) {
-                f(a);
-            }
-            for &a in func.edge_arg_slice(else_target.args) {
-                f(a);
-            }
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            f(*discriminant);
-            for &(_, t) in cases {
-                for &a in func.edge_arg_slice(t.args) {
-                    f(a);
-                }
-            }
-            for &a in func.edge_arg_slice(otherwise.args) {
-                f(a);
-            }
-        }
-        Terminator::Return(Some(rv)) => f(*rv),
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-}
-
 fn remap_block_operands(func: &mut Function, bb: BlockId, map: &HashMap<ValueId, ValueId>) {
-    let sub = |v: ValueId| map.get(&v).copied().unwrap_or(v);
-    let insts = func.blocks[bb.index()].insts.clone();
-    for v in insts {
-        if !func.insts()[v.index()].is_dead() {
-            func.remap_inst_operands(v, sub);
-        }
-    }
-    func.remap_term_operands(bb, sub);
+    func.remap_block_operands(bb, |v| map.get(&v).copied().unwrap_or(v));
 }
 
 fn clone_inst_into_block(
@@ -716,24 +669,7 @@ fn clone_inst_into_block(
     src_v: ValueId,
     map: &HashMap<ValueId, ValueId>,
 ) -> ValueId {
-    let mut rec = func.inst(src_v);
-    rec.flags &= !kfrc_cfg_ir::ir::inst_flags::DEAD;
-    let ty = func.ty(src_v);
-    let fact = func.fact(src_v);
-    if rec.op.uses_extra_slice() {
-        let mapped: Vec<u32> = func
-            .extra_slice(rec.a, rec.b)
-            .iter()
-            .map(|&raw| map.get(&ValueId(raw)).map_or(raw, |nv| nv.0))
-            .collect();
-        let (s, l) = func.push_extra(&mapped);
-        rec.a = s;
-        rec.b = l;
-    }
-    let new_v = func.append_inst(dst_bb, rec, ty, fact);
-    if !rec.op.uses_extra_slice() {
-        func.remap_inst_operands(new_v, |v| map.get(&v).copied().unwrap_or(v));
-    }
+    let new_v = func.clone_inst(dst_bb, src_v, |v| map.get(&v).copied().unwrap_or(v));
     // Fold chained `FieldAddr` offsets into `FieldAddr`/`Load`/`Store` when unrolling
     // pointer-IV loops (`p1 = p0 + 1; load(p1)` -> `load.+1(p0)`), eliminating N-1 `leaq`s!
     let mut rec = func.inst(new_v);

@@ -1,6 +1,6 @@
 use crate::util::alloc_scalar_const_in;
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, IntegerWidth, SizeAlign, TypeOracle, TypeShape};
+use kfrc_body::{BinaryOp, IntegerWidth, TypeOracle};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
@@ -24,201 +24,6 @@ pub(super) fn scalar_const_i64(func: &Function, v: ValueId) -> Option<i64> {
         return Some(*c as i64);
     }
     None
-}
-
-pub(super) fn for_each_inst_use(func: &Function, v: ValueId, f: impl FnMut(ValueId)) {
-    if func.inst(v).is_dead() {
-        return;
-    }
-    func.for_each_operand(v, f);
-}
-
-pub(super) fn for_each_term_use(func: &Function, term: &Terminator, mut f: impl FnMut(ValueId)) {
-    match term {
-        Terminator::Goto(t) => {
-            for &a in func.edge_arg_slice(t.args) {
-                f(a);
-            }
-        }
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            f(*cond);
-            for &a in func.edge_arg_slice(then_target.args) {
-                f(a);
-            }
-            for &a in func.edge_arg_slice(else_target.args) {
-                f(a);
-            }
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            f(*discriminant);
-            for &(_, t) in cases {
-                for &a in func.edge_arg_slice(t.args) {
-                    f(a);
-                }
-            }
-            for &a in func.edge_arg_slice(otherwise.args) {
-                f(a);
-            }
-        }
-        Terminator::Return(Some(v)) => f(*v),
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-}
-
-pub(super) fn rewrite_inst_operand(func: &mut Function, inst: ValueId, from: ValueId, to: ValueId) -> bool {
-    let rec = func.inst(inst);
-    if rec.is_dead() {
-        return false;
-    }
-    let mut changed = false;
-    match rec.op {
-        Opcode::Param
-        | Opcode::BlockParam
-        | Opcode::Const
-        | Opcode::SlotAddr
-        | Opcode::StorageLive
-        | Opcode::StorageDead
-        | Opcode::SymbolAddr
-        | Opcode::TlsAddr => {}
-        Opcode::Copy
-        | Opcode::Opaque
-        | Opcode::UnaryOp
-        | Opcode::Cast
-        | Opcode::Field
-        | Opcode::Discriminant
-        | Opcode::VariantPayload
-        | Opcode::SlicePtr
-        | Opcode::SliceLen
-        | Opcode::FieldAddr
-        | Opcode::Load
-        | Opcode::Escape
-        | Opcode::Assume
-        | Opcode::ExtractWord
-        | Opcode::VecUnary => {
-            if ValueId(rec.a) == from {
-                func.insts_mut()[inst.index()].a = to.0;
-                changed = true;
-            }
-        }
-        Opcode::BinOp
-        | Opcode::CheckedBinOp
-        | Opcode::UpdateField
-        | Opcode::MakeSlice
-        | Opcode::IndexAddr
-        | Opcode::Store
-        | Opcode::BoundsCheck
-        | Opcode::HeapAlloc
-        | Opcode::PackWords
-        | Opcode::VecBinOp => {
-            if ValueId(rec.a) == from {
-                func.insts_mut()[inst.index()].a = to.0;
-                changed = true;
-            }
-            if ValueId(rec.b) == from {
-                func.insts_mut()[inst.index()].b = to.0;
-                changed = true;
-            }
-        }
-        Opcode::Select => {
-            if ValueId(rec.aux) == from {
-                func.insts_mut()[inst.index()].aux = to.0;
-                changed = true;
-            }
-            if ValueId(rec.a) == from {
-                func.insts_mut()[inst.index()].a = to.0;
-                changed = true;
-            }
-            if ValueId(rec.b) == from {
-                func.insts_mut()[inst.index()].b = to.0;
-                changed = true;
-            }
-        }
-        Opcode::MakeAggregate
-        | Opcode::MakeVariant
-        | Opcode::Call
-        | Opcode::CallIndirect
-        | Opcode::InlineAsm
-        | Opcode::CopyBytes
-        | Opcode::HeapFree
-        | Opcode::IntIntrinsic
-        | Opcode::FloatIntrinsic
-        | Opcode::VecOp3 => {
-            let start = rec.a as usize;
-            let len = rec.b as usize;
-            for raw in &mut func.extra[start..start + len] {
-                if ValueId(*raw) == from {
-                    *raw = to.0;
-                    changed = true;
-                }
-            }
-        }
-    }
-    changed
-}
-
-pub(super) fn rewrite_term_operand(func: &mut Function, bb: BlockId, from: ValueId, to: ValueId) -> bool {
-    let mut changed = false;
-    let mut new_term = func.blocks[bb.index()].term.clone();
-    let rewrite_args = |edge_args: &mut [ValueId], range: RangeU32| -> bool {
-        let start = range.start as usize;
-        let len = range.len as usize;
-        let mut hit = false;
-        for a in &mut edge_args[start..start + len] {
-            if *a == from {
-                *a = to;
-                hit = true;
-            }
-        }
-        hit
-    };
-    match &mut new_term {
-        Terminator::Goto(t) => changed |= rewrite_args(&mut func.edge_args, t.args),
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            if *cond == from {
-                *cond = to;
-                changed = true;
-            }
-            changed |= rewrite_args(&mut func.edge_args, then_target.args);
-            changed |= rewrite_args(&mut func.edge_args, else_target.args);
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            if *discriminant == from {
-                *discriminant = to;
-                changed = true;
-            }
-            for (_, t) in cases.iter_mut() {
-                changed |= rewrite_args(&mut func.edge_args, t.args);
-            }
-            changed |= rewrite_args(&mut func.edge_args, otherwise.args);
-        }
-        Terminator::Return(Some(v)) => {
-            if *v == from {
-                *v = to;
-                changed = true;
-            }
-        }
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    if changed {
-        func.blocks[bb.index()].term = new_term;
-    }
-    changed
 }
 
 /// Match `n = p + c` (constant non-zero byte/integer step `c` fitting in `i32`).
@@ -275,31 +80,6 @@ pub(super) fn peel_copy(func: &Function, mut v: ValueId) -> ValueId {
     v
 }
 
-pub(super) fn term_targets(term: &Terminator) -> Vec<JumpTarget> {
-    let mut out = Vec::new();
-    match term {
-        Terminator::Goto(t) => out.push(*t),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            out.push(*then_target);
-            out.push(*else_target);
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for &(_, t) in cases {
-                out.push(t);
-            }
-            out.push(*otherwise);
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    out
-}
-
 pub(super) fn natural_loop_blocks(_func: &Function, dom: &DomTree, preds: &[Vec<BlockId>], h: BlockId) -> HashSet<BlockId> {
     let mut in_loop = HashSet::default();
     in_loop.insert(h);
@@ -345,7 +125,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                 if !dom.dominates(h, p) {
                     continue;
                 }
-                let targets = term_targets(&func.blocks[p.index()].term);
+                let targets = func.blocks[p.index()].term.targets();
                 for t in targets {
                     if t.block != h {
                         continue;
@@ -406,7 +186,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                         continue;
                     }
                     let mut uses_param = false;
-                    for_each_inst_use(func, u, |op| {
+                    func.for_each_live_operand(u, |op| {
                         if op == param {
                             uses_param = true;
                         }
@@ -445,7 +225,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     }
                 }
                 let mut term_uses_param = false;
-                for_each_term_use(func, &func.blocks[ub.index()].term, |op| {
+                func.for_each_term_operand(&func.blocks[ub.index()].term, |op| {
                     if op == param {
                         term_uses_param = true;
                     }
@@ -492,18 +272,11 @@ pub fn run_bump(func: &mut Function) -> u32 {
                 }
                 // `ub` is in the loop: only allowed if `param` is ONLY in outgoing edge args to blocks outside `in_loop`.
                 let term = &func.blocks[ub.index()].term;
-                let used_in_cond = match term {
-                    Terminator::Branch { cond, .. } => *cond == param,
-                    Terminator::Switch { discriminant, .. } => *discriminant == param,
-                    Terminator::Return(Some(v)) => *v == param,
-                    _ => false,
-                };
-                if used_in_cond {
+                if term.operand() == Some(param) {
                     ok = false;
                     break;
                 }
-                let targets = term_targets(term);
-                let bad_in_loop_edge = targets.iter().any(|t| {
+                let bad_in_loop_edge = term.targets().any(|t| {
                     in_loop.contains(&t.block)
                         && func.edge_arg_slice(t.args).contains(&param)
                 });
@@ -591,12 +364,14 @@ pub fn run_bump(func: &mut Function) -> u32 {
 
             for (u, ub) in after_other_insts {
                 let q = get_or_insert_q(func, ub);
-                rewrite_inst_operand(func, u, param, q);
+                if !func.inst(u).is_dead() {
+                    func.remap_inst_operands(u, |op| if op == param { q } else { op });
+                }
             }
             for ub in after_other_terms {
                 if !in_loop.contains(&ub) {
                     let q = get_or_insert_q(func, ub);
-                    rewrite_term_operand(func, ub, param, q);
+                    func.remap_term_operands(ub, |op| if op == param { q } else { op });
                 }
             }
 
@@ -642,26 +417,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     };
                     split_happened = true;
                 };
-                match &mut term {
-                    Terminator::Goto(t) => split_target(t, func),
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => {
-                        split_target(then_target, func);
-                        split_target(else_target, func);
-                    }
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => {
-                        for (_, t) in cases.iter_mut() {
-                            split_target(t, func);
-                        }
-                        split_target(otherwise, func);
-                    }
-                    Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-                }
+                term.for_each_target_mut(|t| split_target(t, func));
                 func.blocks[ub.index()].term = term;
             }
 

@@ -16,7 +16,7 @@ use kfrc_body::{
 
 use crate::alias::{AliasDomain, EscapeState};
 use super::{
-    BlockId, CalleeId, ConstId, InstRec, InstTable, Opcode, SlotId, SymbolId, ValueFact, ValueId,
+    BlockId, CalleeId, ConstId, InstRec, InstTable, Opcode, OperandLayout, SlotId, SymbolId, ValueFact, ValueId,
     decode_cast,
 };
 
@@ -174,27 +174,42 @@ pub enum TrapKind {
 }
 
 impl Terminator {
-    pub fn for_each_target(&self, mut f: impl FnMut(JumpTarget)) {
-        match self {
-            Self::Goto(t) => f(*t),
-            Self::Branch {
-                then_target,
-                else_target,
-                ..
-            } => {
-                f(*then_target);
-                f(*else_target);
-            }
-            Self::Switch {
-                cases, otherwise, ..
-            } => {
-                for &(_, t) in cases {
-                    f(t);
-                }
-                f(*otherwise);
-            }
-            Self::Return(_) | Self::Trap { .. } | Self::Unreachable => {}
+    /// Successors in execution encoding order, including parallel edges.
+    #[inline]
+    pub fn targets(&self) -> impl Iterator<Item = JumpTarget> + '_ {
+        let (cases, first, last): (&[(u64, JumpTarget)], _, _) = match self {
+            Self::Goto(t) => (&[], None, Some(*t)),
+            Self::Branch { then_target, else_target, .. } => (&[], Some(*then_target), Some(*else_target)),
+            Self::Switch { cases, otherwise, .. } => (cases, None, Some(*otherwise)),
+            Self::Return(_) | Self::Trap { .. } | Self::Unreachable => (&[], None, None),
+        };
+        cases.iter().map(|&(_, t)| t).chain(first).chain(last)
+    }
+
+    /// Operand consumed by the terminator itself, excluding arguments passed to successors.
+    #[inline]
+    pub fn operand(&self) -> Option<ValueId> {
+        match *self {
+            Self::Branch { cond, .. } => Some(cond),
+            Self::Switch { discriminant, .. } => Some(discriminant),
+            Self::Return(v) => v,
+            _ => None,
         }
+    }
+
+    #[inline]
+    pub fn remap_operand(&mut self, mut map: impl FnMut(ValueId) -> ValueId) {
+        match self {
+            Self::Branch { cond: v, .. }
+            | Self::Switch { discriminant: v, .. }
+            | Self::Return(Some(v)) => *v = map(*v),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub fn for_each_target(&self, f: impl FnMut(JumpTarget)) {
+        self.targets().for_each(f);
     }
 
     pub fn for_each_target_mut(&mut self, mut f: impl FnMut(&mut JumpTarget)) {
@@ -1047,6 +1062,30 @@ impl Function {
         RangeU32::new(start, args.len() as u32)
     }
 
+    /// Remap a copied edge without rewriting other users of its argument range.
+    pub fn clone_edge_args(&mut self, old: RangeU32, mut map: impl FnMut(ValueId) -> ValueId) -> RangeU32 {
+        if old.is_empty() {
+            return RangeU32::EMPTY;
+        }
+        let start = self.edge_args.len();
+        self.edge_args.extend_from_within(old.as_usize_range());
+        for v in &mut self.edge_args[start..] {
+            *v = map(*v);
+        }
+        self.bump_cfg_epoch();
+        RangeU32::new(start as u32, old.len)
+    }
+
+    pub fn import_edge_args(&mut self, args: &[ValueId], map: impl FnMut(ValueId) -> ValueId) -> RangeU32 {
+        if args.is_empty() {
+            return RangeU32::EMPTY;
+        }
+        let start = self.edge_args.len() as u32;
+        self.edge_args.extend(args.iter().copied().map(map));
+        self.bump_cfg_epoch();
+        RangeU32::new(start, args.len() as u32)
+    }
+
     /// Copy a possibly shared edge argument list and append one new lane.
     #[inline]
     pub fn append_edge_arg(&mut self, old: RangeU32, value: ValueId) -> RangeU32 {
@@ -1313,63 +1352,45 @@ impl Function {
         self.for_each_rec_operand(self.inst(v), f);
     }
 
+    #[inline]
+    pub fn for_each_live_operand(&self, v: ValueId, f: impl FnMut(ValueId)) {
+        let rec = self.inst(v);
+        if !rec.is_dead() {
+            self.for_each_rec_operand(rec, f);
+        }
+    }
+
+    /// Visit the predicate or return value first, then each outgoing argument in edge order.
+    #[inline]
+    pub fn for_each_term_operand(&self, term: &Terminator, mut f: impl FnMut(ValueId)) {
+        if let Some(v) = term.operand() {
+            f(v);
+        }
+        term.for_each_target(|t| {
+            for &arg in self.edge_arg_slice(t.args) {
+                f(arg);
+            }
+        });
+    }
+
     /// Visit the operands of a record already fetched from this function.
     #[inline]
     pub fn for_each_rec_operand(&self, rec: InstRec, mut f: impl FnMut(ValueId)) {
-        match rec.op {
-            Opcode::Param
-            | Opcode::BlockParam
-            | Opcode::Const
-            | Opcode::SymbolAddr
-            | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::StorageLive
-            | Opcode::StorageDead => {}
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::UnaryOp
-            | Opcode::Cast
-            | Opcode::VecUnary
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::Escape
-            | Opcode::Assume
-            | Opcode::ExtractWord => {
+        match rec.op.operands() {
+            OperandLayout::None => {}
+            OperandLayout::Unary => {
                 f(ValueId(rec.a));
             }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::VecBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::PackWords => {
+            OperandLayout::Binary => {
                 f(ValueId(rec.a));
                 f(ValueId(rec.b));
             }
-            Opcode::Select => {
+            OperandLayout::Select => {
                 f(ValueId(rec.aux));
                 f(ValueId(rec.a));
                 f(ValueId(rec.b));
             }
-            Opcode::IntIntrinsic
-            | Opcode::FloatIntrinsic
-            | Opcode::VecOp3
-            | Opcode::MakeAggregate
-            | Opcode::MakeVariant
-            | Opcode::CopyBytes
-            | Opcode::HeapFree
-            | Opcode::Call
-            | Opcode::CallIndirect
-            | Opcode::InlineAsm => {
+            OperandLayout::Extra => {
                 for &raw in self.extra_slice(rec.a, rec.b) {
                     f(ValueId(raw));
                 }
@@ -1377,84 +1398,72 @@ impl Function {
         }
     }
 
-    /// Rewrite every operand `ValueId` referenced by instruction `v` in place.
-    /// Single source of truth mirroring `for_each_operand`.
+    /// Rewrite operands in place. For a copied instruction use `clone_inst` instead.
     pub fn remap_inst_operands(&mut self, v: ValueId, mut f: impl FnMut(ValueId) -> ValueId) {
-        let mut rec = self.inst(v);
-        match rec.op {
-            Opcode::Param
-            | Opcode::BlockParam
-            | Opcode::Const
-            | Opcode::SymbolAddr
-            | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::StorageLive
-            | Opcode::StorageDead => return,
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::UnaryOp
-            | Opcode::Cast
-            | Opcode::VecUnary
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::Escape
-            | Opcode::Assume
-            | Opcode::ExtractWord => {
+        let rec = self.inst_table.get_mut(v);
+        Self::map_record(rec, &mut self.extra, &mut f);
+    }
+
+    #[inline]
+    fn map_record(rec: &mut InstRec, extra: &mut [u32], mut f: impl FnMut(ValueId) -> ValueId) {
+        match rec.op.operands() {
+            OperandLayout::None => {}
+            OperandLayout::Unary => {
                 rec.a = f(ValueId(rec.a)).0;
             }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::VecBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::PackWords => {
+            OperandLayout::Binary => {
                 rec.a = f(ValueId(rec.a)).0;
                 rec.b = f(ValueId(rec.b)).0;
             }
-            Opcode::Select => {
+            OperandLayout::Select => {
                 rec.aux = f(ValueId(rec.aux)).0;
                 rec.a = f(ValueId(rec.a)).0;
                 rec.b = f(ValueId(rec.b)).0;
             }
-            Opcode::IntIntrinsic
-            | Opcode::FloatIntrinsic
-            | Opcode::VecOp3
-            | Opcode::MakeAggregate
-            | Opcode::MakeVariant
-            | Opcode::CopyBytes
-            | Opcode::HeapFree
-            | Opcode::Call
-            | Opcode::CallIndirect
-            | Opcode::InlineAsm => {
+            OperandLayout::Extra => {
                 let start = rec.a as usize;
                 let end = start + rec.b as usize;
-                for slot in &mut self.extra[start..end] {
+                for slot in &mut extra[start..end] {
                     *slot = f(ValueId(*slot)).0;
                 }
-                return;
             }
         }
-        *self.inst_mut(v) = rec;
+    }
+
+    /// Copy a record within this graph. A new extra range must be allocated
+    /// before remapping so the source instruction keeps its original arguments.
+    pub fn clone_inst(&mut self, block: BlockId, v: ValueId, map: impl FnMut(ValueId) -> ValueId) -> ValueId {
+        let mut rec = self.inst(v);
+        rec.flags &= !super::inst_flags::DEAD;
+        if rec.op.uses_extra_slice() {
+            let start = self.extra.len() as u32;
+            self.extra.extend_from_within(rec.a as usize..(rec.a + rec.b) as usize);
+            rec.a = start;
+            self.bump_def_epoch();
+        }
+        Self::map_record(&mut rec, &mut self.extra, map);
+        self.append_inst(block, rec, self.ty(v), self.fact(v))
+    }
+
+    /// Import operands from a different graph whose non-value indices
+    /// (types, constants, callees, slots) already agree with this one.
+    pub fn import_record(
+        &mut self,
+        source: &Function,
+        mut rec: InstRec,
+        map: impl FnMut(ValueId) -> ValueId,
+    ) -> InstRec {
+        if rec.op.uses_extra_slice() {
+            (rec.a, rec.b) = self.push_extra(source.extra_slice(rec.a, rec.b));
+        }
+        Self::map_record(&mut rec, &mut self.extra, map);
+        rec
     }
 
     /// Rewrite every operand `ValueId` referenced by block `bb`'s terminator (and its edge args).
     pub fn remap_term_operands(&mut self, bb: BlockId, mut f: impl FnMut(ValueId) -> ValueId) {
         let block = &mut self.blocks[bb.index()];
-        match &mut block.term {
-            Terminator::Branch { cond, .. } => *cond = f(*cond),
-            Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
-            Terminator::Return(Some(v)) => *v = f(*v),
-            _ => {}
-        }
+        block.term.remap_operand(&mut f);
         let edge_args = &mut self.edge_args;
         block.term.for_each_target(|t| {
             let s = t.args.start as usize;
@@ -1465,6 +1474,18 @@ impl Function {
                 }
             }
         });
+    }
+
+    /// Rewrite the live instructions and outgoing uses of one block. The mapping
+    /// cannot change the instruction list, so no snapshot of that list is needed.
+    pub fn remap_block_operands(&mut self, bb: BlockId, mut map: impl FnMut(ValueId) -> ValueId) {
+        for i in 0..self.blocks[bb.index()].insts.len() {
+            let v = self.blocks[bb.index()].insts[i];
+            if !self.inst(v).is_dead() {
+                self.remap_inst_operands(v, &mut map);
+            }
+        }
+        self.remap_term_operands(bb, map);
     }
 
     /// Rewrite every operand across all live instructions, terminators, and edge arguments.
@@ -1481,12 +1502,7 @@ impl Function {
             }
         }
         for block in &mut self.blocks {
-            match &mut block.term {
-                Terminator::Branch { cond, .. } => *cond = f(*cond),
-                Terminator::Switch { discriminant, .. } => *discriminant = f(*discriminant),
-                Terminator::Return(Some(v)) => *v = f(*v),
-                _ => {}
-            }
+            block.term.remap_operand(&mut f);
         }
     }
 
@@ -1532,22 +1548,9 @@ impl Function {
                 }
             };
             for &v in &block.insts {
-                let rec = self.inst(v);
-                if !rec.is_dead() {
-                    self.for_each_rec_operand(rec, &mut note);
-                }
+                self.for_each_live_operand(v, &mut note);
             }
-            match block.term {
-                Terminator::Branch { cond: v, .. }
-                | Terminator::Switch { discriminant: v, .. }
-                | Terminator::Return(Some(v)) => note(v),
-                _ => {}
-            }
-            block.term.for_each_target(|t| {
-                for &arg in self.edge_arg_slice(t.args) {
-                    note(arg);
-                }
-            });
+            self.for_each_term_operand(&block.term, note);
         }
         counts
     }

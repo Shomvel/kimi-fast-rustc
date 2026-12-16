@@ -12,14 +12,17 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    BinaryOp, CastKind, DataBinding, DataObject, IntegerWidth, Mutability, SizeAlign, TypeShape,
+    BinaryOp, CastKind, DataBinding, DataObject, IntegerWidth, Mutability, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
-    ValueFact, ValueId, decode_binop, decode_cast, encode_binop, encode_cast, inst_flags,
+    ValueFact, ValueId, decode_binop, decode_cast, encode_binop, encode_cast,
 };
 
+
+#[cfg(test)]
+use kfrc_body::SizeAlign;
 
 pub mod pea;
 pub(crate) mod prefix_lut;

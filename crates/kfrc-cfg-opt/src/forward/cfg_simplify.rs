@@ -572,14 +572,7 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
 }
 
 pub(super) fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: ValueId, new_v: ValueId) {
-    let sub = |v: ValueId| if v == old_v { new_v } else { v };
-    let insts = func.blocks[bb.index()].insts.clone();
-    for v in insts {
-        if !func.insts()[v.index()].is_dead() {
-            func.remap_inst_operands(v, sub);
-        }
-    }
-    func.remap_term_operands(bb, sub);
+    func.remap_block_operands(bb, |v| if v == old_v { new_v } else { v });
 }
 
 /// SSA-dominance-preserving jump threading for `Option`/`Result`/`ControlFlow` discriminant

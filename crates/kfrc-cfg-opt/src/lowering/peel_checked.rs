@@ -81,7 +81,7 @@ fn empty_region(
                 f.for_each_operand(v, &mut check);
             }
         }
-        crate::module_opt::for_each_term_operand(f, &b.term, &mut check);
+        f.for_each_term_operand(&b.term, &mut check);
         if uses {
             if !dom.dominates(empty, bb) {
                 return None;

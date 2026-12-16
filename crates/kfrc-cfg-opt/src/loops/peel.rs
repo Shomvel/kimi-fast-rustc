@@ -1,7 +1,7 @@
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, CastKind};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
+    BlockId, ConstData, DomTree, Function, Opcode,
     ValueId, decode_binop, decode_cast,
 };
 
@@ -176,7 +176,7 @@ fn find_rodata_loop(func: &Function) -> Option<RodataLoopCand> {
             if in_loop.contains(&p) || dom.rpo_pos[p.index()] == u32::MAX {
                 continue;
             }
-            for t in term_targets(&func.blocks[p.index()].term) {
+            for t in func.blocks[p.index()].term.targets() {
                 if t.block == h {
                     if entry_pred.is_some() {
                         multi_entry = true;
@@ -213,7 +213,7 @@ fn find_rodata_loop(func: &Function) -> Option<RodataLoopCand> {
             loop {
                 let prev_len = derived.len();
                 for &b in &in_loop {
-                    for t in term_targets(&func.blocks[b.index()].term) {
+                    for t in func.blocks[b.index()].term.targets() {
                         if t.block == h || !in_loop.contains(&t.block) {
                             continue;
                         }
@@ -267,13 +267,13 @@ fn find_rodata_loop(func: &Function) -> Option<RodataLoopCand> {
                 continue;
             }
             for &v in &func.blocks[b.index()].insts {
-                for_each_inst_use(func, v, |op| {
+                func.for_each_live_operand(v, |op| {
                     if loop_defs.contains(&op) && !outside_used.contains(&(b, op)) {
                         outside_used.push((b, op));
                     }
                 });
             }
-            for_each_term_use(func, &func.blocks[b.index()].term, |op| {
+            func.for_each_term_operand(&func.blocks[b.index()].term, |op| {
                 if loop_defs.contains(&op) && !outside_used.contains(&(b, op)) {
                     outside_used.push((b, op));
                 }
@@ -354,41 +354,15 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
         let bp = func.add_block_param(exit_bb, func.ty(v));
         for &b in &cand.blocks {
             let mut term = func.blocks[b.index()].term.clone();
-            let add_arg = |t: &mut JumpTarget, func: &mut Function| {
+            term.for_each_target_mut(|t| {
                 if t.block == exit_bb {
-                    let mut args = func.edge_arg_slice(t.args).to_vec();
-                    args.push(v);
-                    t.args = func.push_edge_args(&args);
+                    t.args = func.append_edge_arg(t.args, v);
                 }
-            };
-            match &mut term {
-                Terminator::Goto(t) => add_arg(t, func),
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } => {
-                    add_arg(then_target, func);
-                    add_arg(else_target, func);
-                }
-                Terminator::Switch {
-                    cases, otherwise, ..
-                } => {
-                    for (_, t) in cases.iter_mut() {
-                        add_arg(t, func);
-                    }
-                    add_arg(otherwise, func);
-                }
-                Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-            }
+            });
             func.blocks[b.index()].term = term;
         }
         // Rewrite uses of `v` in `exit_bb` to `bp`.
-        let exit_insts = func.blocks[exit_bb.index()].insts.clone();
-        for u in exit_insts {
-            rewrite_inst_operand(func, u, v, bp);
-        }
-        rewrite_term_operand(func, exit_bb, v, bp);
+        func.remap_block_operands(exit_bb, |op| if op == v { bp } else { op });
     }
 
     let mut bmap: HashMap<BlockId, BlockId> = HashMap::default();
@@ -416,75 +390,7 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
             if rec.is_dead() {
                 continue;
             }
-            let ty = func.ty(v);
-            let fact = func.fact(v);
-            let new_rec = match rec.op {
-                Opcode::Param
-                | Opcode::BlockParam
-                | Opcode::Const
-                | Opcode::SlotAddr
-                | Opcode::StorageLive
-                | Opcode::StorageDead
-                | Opcode::SymbolAddr
-                | Opcode::TlsAddr => rec,
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::UnaryOp
-                | Opcode::Cast
-                | Opcode::Field
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::FieldAddr
-                | Opcode::Load
-                | Opcode::Escape
-                | Opcode::Assume
-                | Opcode::ExtractWord
-                | Opcode::VecUnary => InstRec {
-                    a: map_val(ValueId(rec.a), &vmap).0,
-                    ..rec
-                },
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::UpdateField
-                | Opcode::MakeSlice
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
-                | Opcode::PackWords
-                | Opcode::VecBinOp => InstRec {
-                    a: map_val(ValueId(rec.a), &vmap).0,
-                    b: map_val(ValueId(rec.b), &vmap).0,
-                    ..rec
-                },
-                Opcode::Select => InstRec {
-                    aux: map_val(ValueId(rec.aux), &vmap).0,
-                    a: map_val(ValueId(rec.a), &vmap).0,
-                    b: map_val(ValueId(rec.b), &vmap).0,
-                    ..rec
-                },
-                Opcode::MakeAggregate
-                | Opcode::MakeVariant
-                | Opcode::Call
-                | Opcode::CallIndirect
-                | Opcode::InlineAsm
-                | Opcode::CopyBytes
-                | Opcode::HeapFree
-                | Opcode::IntIntrinsic
-                | Opcode::FloatIntrinsic
-                | Opcode::VecOp3 => {
-                    let mapped: Vec<u32> = func
-                        .extra_slice(rec.a, rec.b)
-                        .iter()
-                        .map(|&raw| map_val(ValueId(raw), &vmap).0)
-                        .collect();
-                    let (es, el) = func.push_extra(&mapped);
-                    InstRec { a: es, b: el, ..rec }
-                }
-            };
-            let nv = func.append_inst(cb, new_rec, ty, fact);
+            let nv = func.clone_inst(cb, v, |op| map_val(op, &vmap));
             vmap.insert(v, nv);
         }
     }
@@ -495,97 +401,24 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
     // - Edges exiting the loop stay pointing to their original exit targets.
     for &b in &cand.blocks {
         let cb = bmap[&b];
-        let old_term = func.blocks[b.index()].term.clone();
-        let remap_target = |t: JumpTarget, func: &mut Function| -> JumpTarget {
-            let new_block = if t.block == cand.header {
-                cand.header
-            } else {
-                bmap.get(&t.block).copied().unwrap_or(t.block)
-            };
-            let mapped_args: Vec<ValueId> = func
-                .edge_arg_slice(t.args)
-                .iter()
-                .map(|&a| map_val(a, &vmap))
-                .collect();
-            let new_args = if mapped_args.is_empty() {
-                RangeU32::EMPTY
-            } else {
-                func.push_edge_args(&mapped_args)
-            };
-            JumpTarget {
-                block: new_block,
-                args: new_args,
+        let mut term = func.blocks[b.index()].term.clone();
+        term.remap_operand(|v| map_val(v, &vmap));
+        term.for_each_target_mut(|t| {
+            if t.block != cand.header {
+                t.block = bmap.get(&t.block).copied().unwrap_or(t.block);
             }
-        };
-        let new_term = match old_term {
-            Terminator::Goto(t) => Terminator::Goto(remap_target(t, func)),
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => Terminator::Branch {
-                cond: map_val(cond, &vmap),
-                then_target: remap_target(then_target, func),
-                else_target: remap_target(else_target, func),
-            },
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                let new_cases = cases
-                    .into_iter()
-                    .map(|(k, t)| (k, remap_target(t, func)))
-                    .collect();
-                Terminator::Switch {
-                    discriminant: map_val(discriminant, &vmap),
-                    cases: new_cases,
-                    otherwise: remap_target(otherwise, func),
-                }
-            }
-            Terminator::Return(v) => Terminator::Return(v.map(|x| map_val(x, &vmap))),
-            Terminator::Trap { reason } => Terminator::Trap { reason },
-            Terminator::Unreachable => Terminator::Unreachable,
-        };
-        func.blocks[cb.index()].term = new_term;
+            t.args = func.clone_edge_args(t.args, |v| map_val(v, &vmap));
+        });
+        func.blocks[cb.index()].term = term;
     }
 
     // Redirect entry edge `entry_pred -> header` to `entry_pred -> header_clone`.
     let hc = bmap[&cand.header];
-    let mut ep_term = func.blocks[cand.entry_pred.index()].term.clone();
-    match &mut ep_term {
-        Terminator::Goto(t) => {
-            if t.block == cand.header {
-                t.block = hc;
-            }
+    func.blocks[cand.entry_pred.index()].term.for_each_target_mut(|t| {
+        if t.block == cand.header {
+            t.block = hc;
         }
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            if then_target.block == cand.header {
-                then_target.block = hc;
-            }
-            if else_target.block == cand.header {
-                else_target.block = hc;
-            }
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for (_, t) in cases.iter_mut() {
-                if t.block == cand.header {
-                    t.block = hc;
-                }
-            }
-            if otherwise.block == cand.header {
-                otherwise.block = hc;
-            }
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    func.blocks[cand.entry_pred.index()].term = ep_term;
+    });
 }
 
 /// 2. `peel`: Repeatedly peel loops walking immutable `.rodata` until constant folding
@@ -655,7 +488,7 @@ mod tests {
     use super::*;
     use kfrc_body::{IntegerWidth, SizeAlign, TypeShape};
     use kfrc_cfg_ir::alias::AliasDomain;
-    use kfrc_cfg_ir::ir::{ValueFact, encode_binop};
+    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, RangeU32, Terminator, ValueFact, encode_binop};
     use kfrc_body::{DataBinding, DataObject, FunctionAbi, Mutability, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
     use kfrc_cfg_ir::ir::StackSlotDecl;

@@ -88,7 +88,7 @@ pub(super) fn run_tiny_self_loop_unroll(
                     }
                 });
             }
-            check_term_operands(func, ob, |op| {
+            func.for_each_term_operand(&func.blocks[ob.index()].term, |op| {
                 if bb_defs.contains(&op) {
                     escapes_dom = true;
                 }
@@ -785,7 +785,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                     for &v in &func.blocks[bb.index()].insts {
                         if !func.inst(v).is_dead() { func.for_each_operand(v, &mut visit); }
                     }
-                    check_term_operands(func, bb, visit);
+                    func.for_each_term_operand(&func.blocks[bb.index()].term, visit);
                 }
                 if loop_defs.iter().any(|v| {
                     let uses = func.inst(*v).uses;
@@ -1196,7 +1196,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                         func.for_each_operand(iv, &mut check_op);
                     }
                 }
-                check_term_operands(func, ob, &mut check_op);
+                func.for_each_term_operand(&func.blocks[ob.index()].term, &mut check_op);
                 if !ssa_safe {
                     break;
                 }
@@ -1526,7 +1526,7 @@ pub(super) fn run_runtime_unroll_4x(
                 }
                 func.for_each_operand(iv, &mut record_use);
             }
-            check_term_operands(func, ob, &mut record_use);
+            func.for_each_term_operand(&func.blocks[ob.index()].term, &mut record_use);
             if escapes_non_exit {
                 break;
             }

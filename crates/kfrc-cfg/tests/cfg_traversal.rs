@@ -25,6 +25,40 @@ fn edge(block: BlockId) -> JumpTarget {
 }
 
 #[test]
+fn cloned_operands_do_not_alias_the_source_or_parallel_edges() {
+    let mut f = graph();
+    let a = f.add_param(f.return_ty, ValueFact::Unknown, 0);
+    let [entry, copy, exit] = [(); 3].map(|_| f.new_block());
+    let word = f.return_ty;
+    let pair = f.types.intern_shape(TypeShape::Tuple(vec![word; 2]));
+    let cid = f.add_const(ConstData::Scalar(42));
+    let b = f.append_inst(entry, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), word, ValueFact::Const(42));
+    let (start, len) = f.push_extra(&[a.0, a.0]);
+    let r = InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len);
+    let src = f.append_inst(entry, r, pair, ValueFact::Unknown);
+    f.set_term(entry, Terminator::Goto(edge(copy)));
+    let dst = f.clone_inst(copy, src, |_| b);
+    let args = f.push_edge_args(&[src]);
+    let first = f.clone_edge_args(args, |_| dst);
+    f.set_term(copy, Terminator::Switch {
+        discriminant: a,
+        cases: vec![(3, JumpTarget { block: exit, args: first })],
+        otherwise: JumpTarget { block: exit, args },
+    });
+
+    let p = f.add_block_param(exit, pair);
+    let field = InstRec::new(Opcode::Field, AliasDomain::NONE, 1, p.0, 0);
+    let result = f.append_inst(exit, field, word, ValueFact::Unknown);
+    f.set_term(exit, Terminator::Return(Some(result)));
+    f.analyze_cfg_and_uses();
+    verify_function(&f).unwrap();
+    for (input, expected) in [(3, 42), (5, 5)] {
+        let out = eval_function(&f, &[EvalValue::Scalar(input)], &HashMap::default()).unwrap();
+        assert_eq!(out.value, EvalValue::Scalar(expected));
+    }
+}
+
+#[test]
 fn escapes_match_path_reachability_including_irreducible_cycles() {
     // All directed graphs on three labelled blocks. A bit must reach b's
     // input iff entry can visit its source and a nonempty path leads to b.

@@ -1,6 +1,7 @@
 use super::*;
 use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
+use kfrc_cfg_ir::ir::inst_flags;
 use kfrc_cfg_ir::verify::verify_function;
 
 // Chase a permutation, return a widened index and a byte with padding.

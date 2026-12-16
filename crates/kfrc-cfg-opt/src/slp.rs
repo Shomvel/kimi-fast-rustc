@@ -16,9 +16,11 @@
 pub(crate) mod lookup;
 pub(crate) mod recurrence;
 
+#[cfg(test)]
+use kfrc_body::{SizeAlign, TypeShape};
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, SizeAlign, TypeOracle, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, TypeOracle};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
 use kfrc_cfg_ir::ir::{
     BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,

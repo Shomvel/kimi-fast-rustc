@@ -108,7 +108,7 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                 }),
             }
         }
-        crate::module_opt::for_each_term_operand(f, &f.blocks[bb.index()].term, |u| {
+        f.for_each_term_operand(&f.blocks[bb.index()].term, |u| {
             if let Some((slot, _)) = roots[u.index()] {
                 demand[slot] = u64::MAX;
             }
@@ -267,7 +267,7 @@ fn forward_last_move(
             }
         }
         let mut escaped = false;
-        crate::module_opt::for_each_term_operand(f, &block.term, |u| {
+        f.for_each_term_operand(&block.term, |u| {
             escaped |= roots
                 .get(u.index())
                 .copied()

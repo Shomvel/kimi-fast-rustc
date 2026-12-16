@@ -422,7 +422,7 @@ fn private_word_snapshots(
                 }
             });
         }
-        crate::module_opt::for_each_term_operand(func, &block.term, |op| {
+        func.for_each_term_operand(&block.term, |op| {
             if let Some(Some((si, _))) = exact.get(op.index()) {
                 slots.remove(si);
             }

@@ -678,7 +678,7 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
                 }
                 func.for_each_operand(iv, &mut check_op);
             }
-            check_term_operands(func, bb, &mut check_op);
+            func.for_each_term_operand(&func.blocks[bb.index()].term, &mut check_op);
             if !ssa_safe || body_hinsts.len() > 4 {
                 ssa_safe = false;
                 break;

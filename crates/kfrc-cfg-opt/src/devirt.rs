@@ -20,7 +20,7 @@
 use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::fx_hash::HashMap as FxHashMap;
-use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, SizeAlign, TypeOracle, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable};
 use kfrc_cfg_ir::ir::{
@@ -123,31 +123,6 @@ fn read_rodata_slot(
     Some(RodataSlot::Bits(u64::from_le_bytes(buf)))
 }
 
-fn term_targets(term: &Terminator) -> Vec<JumpTarget> {
-    let mut out = Vec::new();
-    match term {
-        Terminator::Goto(t) => out.push(*t),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            out.push(*then_target);
-            out.push(*else_target);
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for &(_, t) in cases {
-                out.push(t);
-            }
-            out.push(*otherwise);
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    out
-}
-
 fn add_target(set: &mut Vec<Target>, t: Target) -> bool {
     if !set.contains(&t) {
         if set.len() >= MAX_TARGETS {
@@ -179,7 +154,7 @@ impl<'a> Walk<'a> {
             for (k, &p) in blk.params.iter().enumerate() {
                 bp_owner.insert(p, (bb, k));
             }
-            for t in term_targets(&blk.term) {
+            for t in blk.term.targets() {
                 if t.block.index() < incoming.len() {
                     incoming[t.block.index()].push(t);
                 }

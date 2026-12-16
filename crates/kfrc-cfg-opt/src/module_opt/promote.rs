@@ -2,7 +2,7 @@
 //! address. This is an agreement between *all* call sites and the body,
 //! not a guess at the layout of a closure or the validity of a reference.
 //! The physical ABI stays one Direct GPR; no speculative read is added.
-use super::{FxHashMap, HashSet, for_each_term_operand};
+use super::{FxHashMap, HashSet};
 use crate::util::integer;
 use kfrc_body::{PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::{
@@ -54,7 +54,7 @@ fn only_uses(f: &Function, target: ValueId, expected: usize) -> bool {
                 f.for_each_operand(v, &mut note);
             }
         }
-        for_each_term_operand(f, &b.term, &mut note);
+        f.for_each_term_operand(&b.term, &mut note);
     }
     count == expected
 }

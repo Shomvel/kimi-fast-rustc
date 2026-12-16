@@ -177,123 +177,19 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                 vmap.get(&v).copied().unwrap_or(v)
             };
             for &ov in &live_insts {
-                let mut rec = func.inst(ov);
-                let ty = func.ty(ov);
-                let fact = func.fact(ov);
-                match rec.op {
-                    Opcode::Param
-                    | Opcode::BlockParam
-                    | Opcode::Const
-                    | Opcode::SymbolAddr
-                    | Opcode::TlsAddr
-                    | Opcode::SlotAddr
-                    | Opcode::StorageLive
-                    | Opcode::StorageDead => {}
-                    Opcode::Copy
-                    | Opcode::Opaque
-                    | Opcode::UnaryOp
-                    | Opcode::Cast
-                    | Opcode::Field
-                    | Opcode::Discriminant
-                    | Opcode::VariantPayload
-                    | Opcode::SlicePtr
-                    | Opcode::SliceLen
-                    | Opcode::FieldAddr
-                    | Opcode::Load
-                    | Opcode::Escape
-                    | Opcode::Assume
-                    | Opcode::ExtractWord
-                    | Opcode::VecUnary => {
-                        rec.a = remap(ValueId(rec.a), &vmap).0;
-                    }
-                    Opcode::BinOp
-                    | Opcode::CheckedBinOp
-                    | Opcode::UpdateField
-                    | Opcode::MakeSlice
-                    | Opcode::IndexAddr
-                    | Opcode::Store
-                    | Opcode::BoundsCheck
-                    | Opcode::HeapAlloc
-                    | Opcode::PackWords
-                    | Opcode::VecBinOp => {
-                        rec.a = remap(ValueId(rec.a), &vmap).0;
-                        rec.b = remap(ValueId(rec.b), &vmap).0;
-                    }
-                    Opcode::Select => {
-                        rec.aux = remap(ValueId(rec.aux), &vmap).0;
-                        rec.a = remap(ValueId(rec.a), &vmap).0;
-                        rec.b = remap(ValueId(rec.b), &vmap).0;
-                    }
-                    Opcode::IntIntrinsic
-                    | Opcode::FloatIntrinsic
-                    | Opcode::VecOp3
-                    | Opcode::MakeAggregate
-                    | Opcode::MakeVariant
-                    | Opcode::CopyBytes
-                    | Opcode::HeapFree
-                    | Opcode::Call
-                    | Opcode::CallIndirect
-                    | Opcode::InlineAsm => {
-                        let ops: Vec<u32> = func
-                            .extra_slice(rec.a, rec.b)
-                            .iter()
-                            .map(|&x| remap(ValueId(x), &vmap).0)
-                            .collect();
-                        let (ns, nl) = func.push_extra(&ops);
-                        rec.a = ns;
-                        rec.b = nl;
-                    }
-                }
-                rec.flags &= !inst_flags::DEAD;
-                let nv = func.append_inst(clone_bb, rec, ty, fact);
+                let nv = func.clone_inst(clone_bb, ov, |v| remap(v, &vmap));
                 vmap.insert(ov, nv);
             }
 
             // Clone and remap terminator of `M`.
-            let orig_term = func.blocks[mi].term.clone();
-            let remap_target = |t: JumpTarget, func: &mut Function| -> JumpTarget {
-                if t.args.len == 0 {
-                    return t;
+            let mut term = func.blocks[mi].term.clone();
+            term.remap_operand(|v| remap(v, &vmap));
+            term.for_each_target_mut(|t| {
+                if !t.args.is_empty() {
+                    t.args = func.clone_edge_args(t.args, |v| remap(v, &vmap));
                 }
-                let new_args: Vec<ValueId> = func
-                    .edge_arg_slice(t.args)
-                    .iter()
-                    .map(|&a| remap(a, &vmap))
-                    .collect();
-                JumpTarget {
-                    block: t.block,
-                    args: func.push_edge_args(&new_args),
-                }
-            };
-            let new_term = match orig_term {
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => Terminator::Branch {
-                    cond: remap(cond, &vmap),
-                    then_target: remap_target(then_target, func),
-                    else_target: remap_target(else_target, func),
-                },
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
-                    let new_cases = cases
-                        .into_iter()
-                        .map(|(k, t)| (k, remap_target(t, func)))
-                        .collect();
-                    let new_otherwise = remap_target(otherwise, func);
-                    Terminator::Switch {
-                        discriminant: remap(discriminant, &vmap),
-                        cases: new_cases,
-                        otherwise: new_otherwise,
-                    }
-                }
-                other => other,
-            };
-            func.blocks[clone_bb.index()].term = new_term;
+            });
+            func.blocks[clone_bb.index()].term = term;
 
             // Retarget matching edges from `pbis` to `clone_bb` (dropping `p_idx` from edge args).
             for pbi in pbis {

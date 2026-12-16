@@ -125,6 +125,16 @@ pub enum Opcode {
     PackWords = 61,
 }
 
+/// Which fields in a packed instruction are value IDs, not immediates or pool indices.
+#[derive(Clone, Copy)]
+pub(super) enum OperandLayout {
+    None,
+    Unary,
+    Binary,
+    Select,
+    Extra,
+}
+
 impl Opcode {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -227,20 +237,58 @@ impl Opcode {
     }
 
     #[inline]
-    pub const fn uses_extra_slice(self) -> bool {
-        matches!(
-            self,
+    pub(super) const fn operands(self) -> OperandLayout {
+        match self {
+            Self::Param
+            | Self::BlockParam
+            | Self::Const
+            | Self::SymbolAddr
+            | Self::TlsAddr
+            | Self::SlotAddr
+            | Self::StorageLive
+            | Self::StorageDead => OperandLayout::None,
+            Self::Copy
+            | Self::Opaque
+            | Self::UnaryOp
+            | Self::Cast
+            | Self::VecUnary
+            | Self::Field
+            | Self::Discriminant
+            | Self::VariantPayload
+            | Self::SlicePtr
+            | Self::SliceLen
+            | Self::FieldAddr
+            | Self::Load
+            | Self::Escape
+            | Self::Assume
+            | Self::ExtractWord => OperandLayout::Unary,
+            Self::BinOp
+            | Self::CheckedBinOp
+            | Self::VecBinOp
+            | Self::UpdateField
+            | Self::MakeSlice
+            | Self::IndexAddr
+            | Self::Store
+            | Self::BoundsCheck
+            | Self::HeapAlloc
+            | Self::PackWords => OperandLayout::Binary,
+            Self::Select => OperandLayout::Select,
             Self::IntIntrinsic
-                | Self::FloatIntrinsic
-                | Self::VecOp3
-                | Self::MakeAggregate
-                | Self::MakeVariant
-                | Self::CopyBytes
-                | Self::HeapFree
-                | Self::Call
-                | Self::CallIndirect
-                | Self::InlineAsm
-        )
+            | Self::FloatIntrinsic
+            | Self::VecOp3
+            | Self::MakeAggregate
+            | Self::MakeVariant
+            | Self::CopyBytes
+            | Self::HeapFree
+            | Self::Call
+            | Self::CallIndirect
+            | Self::InlineAsm => OperandLayout::Extra,
+        }
+    }
+
+    #[inline]
+    pub const fn uses_extra_slice(self) -> bool {
+        matches!(self.operands(), OperandLayout::Extra)
     }
 
     /// True for high-level semantic IR (L1 `SirFunction`) opcodes that MUST be

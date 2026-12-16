@@ -12,7 +12,7 @@ use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode,
     Terminator, ValueFact, ValueId, encode_binop, encode_cast,
 };
 
@@ -58,12 +58,12 @@ pub struct CopyCtx<'a> {
 impl<'a> CopyCtx<'a> {
     #[inline]
     pub fn map_val(&self, old_v: ValueId) -> ValueId {
-        let idx = old_v.index();
-        if idx < self.val_map.len() && self.val_map[idx] != ValueId::NONE {
-            self.val_map[idx]
-        } else {
-            old_v
-        }
+        Self::mapped(&self.val_map, old_v)
+    }
+
+    #[inline]
+    fn mapped(values: &[ValueId], v: ValueId) -> ValueId {
+        values.get(v.index()).copied().filter(|id| id.is_valid()).unwrap_or(v)
     }
 
     #[inline]
@@ -85,18 +85,10 @@ impl<'a> CopyCtx<'a> {
             .map_block(jt.block)
             .expect("reachable terminator targets a reachable block");
         let args = self.input.edge_arg_slice(jt.args);
-        if args.is_empty() {
-            JumpTarget {
-                block: out_blk,
-                args: RangeU32::EMPTY,
-            }
-        } else {
-            let mapped: Vec<ValueId> = args.iter().map(|&v| self.map_val(v)).collect();
-            let range = self.output.push_edge_args(&mapped);
-            JumpTarget {
-                block: out_blk,
-                args: range,
-            }
+        let values = &self.val_map;
+        JumpTarget {
+            block: out_blk,
+            args: self.output.import_edge_args(args, |v| Self::mapped(values, v)),
         }
     }
 
@@ -113,68 +105,13 @@ impl<'a> CopyCtx<'a> {
 
     /// Remap all value operands of `rec` (including `extra_slice` and `Select` `aux`) into `output`.
     pub fn remap_inst(&mut self, mut rec: InstRec) -> InstRec {
-        match rec.op {
-            Opcode::Param
-            | Opcode::BlockParam
-            | Opcode::Const
-            | Opcode::SymbolAddr
-            | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::StorageLive
-            | Opcode::StorageDead => {}
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::UnaryOp
-            | Opcode::Cast
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::Escape
-            | Opcode::Assume
-            | Opcode::ExtractWord
-            | Opcode::VecUnary => {
-                rec.a = self.map_val(ValueId(rec.a)).0;
-            }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::PackWords
-            | Opcode::VecBinOp => {
-                rec.a = self.map_val(ValueId(rec.a)).0;
-                rec.b = self.map_val(ValueId(rec.b)).0;
-            }
-            Opcode::Select => {
-                rec.aux = self.map_val(ValueId(rec.aux)).0;
-                rec.a = self.map_val(ValueId(rec.a)).0;
-                rec.b = self.map_val(ValueId(rec.b)).0;
-            }
-            op if op.uses_extra_slice() => {
-                let raw = self.input.extra_slice(rec.a, rec.b);
-                if raw.is_empty() {
-                    rec.a = 0;
-                    rec.b = 0;
-                } else {
-                    let mapped: Vec<u32> = raw
-                        .iter()
-                        .map(|&r| self.map_val(ValueId(r)).0)
-                        .collect();
-                    let (es, el) = self.output.push_extra(&mapped);
-                    rec.a = es;
-                    rec.b = el;
-                }
-            }
-            _ => {}
+        // The copying phase canonicalizes empty argument lists to (0, 0).
+        if rec.op.uses_extra_slice() && rec.b == 0 {
+            rec.a = 0;
+            return rec;
         }
-        rec
+        let values = &self.val_map;
+        self.output.import_record(self.input, rec, |v| Self::mapped(values, v))
     }
 
     /// Remap and append `in_v`/`rec` onto `cur_out_blk`, updating `val_map[in_v]`.
@@ -398,36 +335,9 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
 
         let term = &ctx.input.blocks[in_bb.index()].term;
         if matches!(reducer.reduce_term(&mut ctx, term, in_bb), TermAction::Keep) {
-            let mapped_term = match term {
-                Terminator::Goto(t) => Terminator::Goto(ctx.map_target(*t)),
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => Terminator::Branch {
-                    cond: ctx.map_val(*cond),
-                    then_target: ctx.map_target(*then_target),
-                    else_target: ctx.map_target(*else_target),
-                },
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
-                    let mapped_cases = cases
-                        .iter()
-                        .map(|&(k, t)| (k, ctx.map_target(t)))
-                        .collect();
-                    Terminator::Switch {
-                        discriminant: ctx.map_val(*discriminant),
-                        cases: mapped_cases,
-                        otherwise: ctx.map_target(*otherwise),
-                    }
-                }
-                Terminator::Return(rv) => Terminator::Return(rv.map(|v| ctx.map_val(v))),
-                Terminator::Trap { reason } => Terminator::Trap { reason: *reason },
-                Terminator::Unreachable => Terminator::Unreachable,
-            };
+            let mut mapped_term = term.clone();
+            mapped_term.remap_operand(|v| ctx.map_val(v));
+            mapped_term.for_each_target_mut(|t| *t = ctx.map_target(*t));
             ctx.output.blocks[ctx.cur_out_blk.index()].term = mapped_term;
         } else {
             ctx.changed = true;

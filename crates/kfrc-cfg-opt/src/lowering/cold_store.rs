@@ -45,7 +45,7 @@ fn destination(f: &Function, store: ValueId) -> Option<(ValueId, usize)> {
             }
             f.for_each_rec_operand(inst, &mut check);
         }
-        crate::module_opt::for_each_term_operand(f, &b.term, &mut check);
+        f.for_each_term_operand(&b.term, &mut check);
         if result_used {
             return None;
         }
