@@ -19,7 +19,7 @@
 
 use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{
-    BinaryOp, CastKind, IntegerWidth, Mutability, Simd128Op, SizeAlign, TyId, TypeShape,
+    BinaryOp, CastKind, Mutability, Simd128Op, SizeAlign, TyId, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
@@ -36,6 +36,51 @@ use super::scev::{LoopScev, ScevMemAccess, TripCount, const_i64};
 pub const CPU_CAPS_SYMBOL: &str = "__kfrc_cpu_caps";
 /// Bit 1 of `__kfrc_cpu_caps`: CPU + OS XSAVE support AVX2 + BMI2.
 pub const CPU_CAP_AVX2_BIT: u64 = 1 << 1;
+
+/// The guarded successor must be the sole entry to the AVX2 region.
+pub(crate) fn branch_on_avx2(f: &mut Function, b: BlockId, yes: JumpTarget, no: JumpTarget) {
+    use crate::reducers::{emit_scalar_const, intern_bool, intern_ptr_u8, intern_u8};
+
+    let byte = intern_u8(f);
+    let ptr = intern_ptr_u8(f);
+    let flag = intern_bool(f);
+    let sym = f.intern_symbol(CPU_CAPS_SYMBOL);
+    let addr = f.append_inst(
+        b,
+        InstRec::new(Opcode::SymbolAddr, AliasDomain::SHARED_UNKNOWN, sym.0, 0, 0),
+        ptr,
+        ValueFact::NonNull,
+    );
+    let caps = f.append_inst(
+        b,
+        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
+        byte,
+        ValueFact::Unknown,
+    );
+    let mask = emit_scalar_const(f, b, CPU_CAP_AVX2_BIT, byte);
+    let test = f.append_inst(
+        b,
+        InstRec::binop(BinaryOp::BitAnd, false, caps.0, mask.0),
+        byte,
+        ValueFact::Unknown,
+    );
+    let zero = emit_scalar_const(f, b, 0, byte);
+    let cond = f.append_inst(
+        b,
+        InstRec::binop(BinaryOp::Ne, false, test.0, zero.0),
+        flag,
+        ValueFact::Unknown,
+    );
+    f.blocks[b.index()].is_feature_guard = true;
+    f.set_term(
+        b,
+        Terminator::Branch {
+            cond,
+            then_target: yes,
+            else_target: no,
+        },
+    );
+}
 
 /// Minimum scalar -> 128-bit speedup ratio (`1.25x`) in fixed-point hundredths.
 const MIN_VEC128_SPEEDUP_X100: u32 = 125;
@@ -525,7 +570,6 @@ fn try_vectorize_loop(
 
         let bb_guard = func.new_block();
         func.blocks[bb_guard.index()].loop_depth = orig_depth.saturating_sub(1);
-        func.blocks[bb_guard.index()].is_feature_guard = true;
 
         let bb_chk128 = func.new_block();
         func.blocks[bb_chk128.index()].loop_depth = orig_depth.saturating_sub(1);
@@ -563,83 +607,12 @@ fn try_vectorize_loop(
             },
         };
 
-        // bb_guard: load byte ptr [__kfrc_cpu_caps], test bit 1 (AVX2 + BMI2)
-        let u8_ty = func.types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W8,
-                signed: false,
-            },
-            Some(SizeAlign { size: 1, align: 1 }),
-        );
-        let ptr_u8_ty = func.types.intern(
-            TypeShape::RawPointer {
-                pointee: u8_ty,
-                mutability: Mutability::Not,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let caps_sym = func.intern_symbol(CPU_CAPS_SYMBOL);
-        let caps_addr = func.append_inst(
+        branch_on_avx2(
+            func,
             bb_guard,
-            InstRec::new(Opcode::SymbolAddr, AliasDomain::SHARED_UNKNOWN, caps_sym.0, 0, 0),
-            ptr_u8_ty,
-            ValueFact::NonNull,
+            crate::reducers::plain_target(bb_v256_pre),
+            crate::reducers::plain_target(bb_v128_pre),
         );
-        let caps_byte = func.append_inst(
-            bb_guard,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, caps_addr.0, 0),
-            u8_ty,
-            ValueFact::Unknown,
-        );
-        let c_mask = func.add_const(ConstData::Scalar(u128::from(CPU_CAP_AVX2_BIT)));
-        let mask_v = func.append_inst(
-            bb_guard,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c_mask.0, 0, 0),
-            u8_ty,
-            ValueFact::Const(CPU_CAP_AVX2_BIT),
-        );
-        let masked = func.append_inst(
-            bb_guard,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::BitAnd),
-                caps_byte.0,
-                mask_v.0,
-            ),
-            u8_ty,
-            ValueFact::Unknown,
-        );
-        let c_zero = func.add_const(ConstData::Scalar(0));
-        let zero_u8 = func.append_inst(
-            bb_guard,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c_zero.0, 0, 0),
-            u8_ty,
-            ValueFact::Const(0),
-        );
-        let has_avx2 = func.append_inst(
-            bb_guard,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                masked.0,
-                zero_u8.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        func.blocks[bb_guard.index()].term = Terminator::Branch {
-            cond: has_avx2,
-            then_target: JumpTarget {
-                block: bb_v256_pre,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb_v128_pre,
-                args: RangeU32::EMPTY,
-            },
-        };
 
         // bb_chk128: bound_v >= lanes128
         let lanes128 = 16 / elem_bytes;

@@ -1,9 +1,13 @@
-//! Process eight consecutive four-byte iterations with two independent SSE2 loads.
+//! Process eight consecutive four-byte iterations per batch.
 //! Keep at least one original iteration: values live at the exit are still defined
 //! by the original body, including the final pointer and individual lane updates.
 use super::*;
 use crate::reducers::emit_scalar_const;
 use kfrc_cfg_ir::pointer::scalar_const_u64;
+
+mod phases;
+
+const STEP: u32 = 32;
 
 pub(super) struct Countdown {
     // Positions after packing: two scalar parameters, followed by the two vectors.
@@ -88,29 +92,12 @@ impl Countdown {
         })
     }
 
-    pub(super) fn add_prefix(
-        &self,
-        f: &mut Function,
-        tail: BlockId,
-        pre: BlockId,
-        seeds: &[ValueId],
-        zero: ValueId,
-    ) {
-        const STEP: u32 = 32;
-        let wide = f.new_block();
-        let vec_ty = f.ty(zero);
-        let params: Vec<_> = (0..4)
-            .map(|i| f.add_block_param(wide, f.ty(f.blocks[tail.index()].params[i])))
-            .collect();
-        let n = params[self.len];
-        let step = emit_scalar_const(f, pre, STEP.into(), f.ty(n));
-        let limit = emit_scalar_const(f, pre, (STEP + 4).into(), f.ty(n));
-        let ptr = params[self.ptr];
-        let ptr = if f.ty(ptr) == self.ptr_ty {
+    fn cursor(&self, f: &mut Function, block: BlockId, ptr: ValueId) -> ValueId {
+        if f.ty(ptr) == self.ptr_ty {
             ptr
         } else {
             f.append_inst(
-                wide,
+                block,
                 InstRec::new(
                     Opcode::Cast,
                     AliasDomain::NONE,
@@ -121,7 +108,50 @@ impl Countdown {
                 self.ptr_ty,
                 ValueFact::Unknown,
             )
-        };
+        }
+    }
+
+    fn advance(
+        &self,
+        f: &mut Function,
+        block: BlockId,
+        ptr: ValueId,
+        n: ValueId,
+        step: ValueId,
+    ) -> [ValueId; 2] {
+        let p = f.append_inst(
+            block,
+            InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, STEP, ptr.0, 0),
+            self.ptr_ty,
+            ValueFact::Unknown,
+        );
+        let rem = f.append_inst(
+            block,
+            InstRec::binop(BinaryOp::Sub, false, n.0, step.0),
+            f.ty(n),
+            ValueFact::Unknown,
+        );
+        if self.ptr == 0 { [p, rem] } else { [rem, p] }
+    }
+
+    pub(super) fn add_prefix(
+        &self,
+        f: &mut Function,
+        tail: BlockId,
+        pre: BlockId,
+        seeds: &[ValueId],
+        zero: ValueId,
+    ) {
+        let pre = self.phased_prefix(f, tail, pre, seeds, zero);
+        let wide = f.new_block();
+        let vec_ty = f.ty(zero);
+        let params: Vec<_> = (0..4)
+            .map(|i| f.add_block_param(wide, f.ty(f.blocks[tail.index()].params[i])))
+            .collect();
+        let n = params[self.len];
+        let step = emit_scalar_const(f, pre, STEP.into(), f.ty(n));
+        let limit = emit_scalar_const(f, pre, (STEP + 4).into(), f.ty(n));
+        let ptr = self.cursor(f, wide, params[self.ptr]);
         let (da0, db0) = deltas16(f, wide, vec_ty, ptr, 0, self.alias, zero);
         let (da1, db1) = deltas16(f, wide, vec_ty, ptr, 16, self.alias, zero);
         // Concatenation: the earlier four inputs contribute to all four later sums.
@@ -137,18 +167,8 @@ impl Countdown {
         let mut next = params.clone();
         next[2] = simd(f, wide, vec_ty, S::Add32, params[2], Some(da));
         next[3] = simd(f, wide, vec_ty, S::Add32, params[3], Some(db));
-        next[self.ptr] = f.append_inst(
-            wide,
-            InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, STEP, ptr.0, 0),
-            self.ptr_ty,
-            ValueFact::Unknown,
-        );
-        next[self.len] = f.append_inst(
-            wide,
-            InstRec::binop(BinaryOp::Sub, false, n.0, step.0),
-            f.ty(n),
-            ValueFact::Unknown,
-        );
+        let advance = self.advance(f, wide, ptr, n, step);
+        next[..2].copy_from_slice(&advance);
         for (src, args) in [(pre, seeds), (wide, next.as_slice())] {
             let cond = f.append_inst(
                 src,
