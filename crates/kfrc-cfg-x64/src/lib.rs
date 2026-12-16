@@ -27,7 +27,6 @@ use kfrc_cfg_ir::LirFunction;
 
 use crate::codegen::encode::encode_x86_64;
 use crate::isel::{AluOp, MFunc, MInst, PReg, Reg, XmmOperand, select_instructions};
-use crate::ra_bridge::{visit_inst_defs, visit_inst_defs_xmm};
 use crate::regalloc::{RegAllocStats, allocate_registers_with_ipra};
 
 /// Bitmask of all x86-64 System V caller-saved GPRs (`rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11`).
@@ -81,12 +80,12 @@ pub fn compute_ipra_clobber_mask(
 
     for blk in &mfunc.blocks {
         for inst in &blk.insts {
-            visit_inst_defs(inst, |r| {
+            inst.for_each_def_reg(|r| {
                 if let Reg::Phys(pr) = r {
                     body_gpr |= 1 << (pr as u8);
                 }
             });
-            visit_inst_defs_xmm(inst, |x| {
+            inst.for_each_def_xmm(|x| {
                 if let XmmOperand::Phys(xr) = x {
                     body_xmm |= 1 << (xr.index() & 15);
                 }

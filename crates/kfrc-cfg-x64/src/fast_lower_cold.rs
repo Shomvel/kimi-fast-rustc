@@ -19,11 +19,7 @@ use kfrc_cfg_regalloc::RegClass;
 use crate::{IpraClobberMask, LoweredMachine, compute_ipra_clobber_mask};
 use crate::codegen::encode::encode_x86_64;
 use crate::isel::{AluOp, MFunc, MInst, MemOp, PReg, Reg, VReg, XmmOperand, XmmReg, align_up, select_instructions};
-use crate::ra_bridge::{
-    expand_fixed_ops, rewrite_inst_defs, rewrite_inst_defs_xmm, rewrite_inst_uses,
-    rewrite_inst_uses_xmm, visit_inst_defs, visit_inst_defs_xmm, visit_inst_uses,
-    visit_inst_uses_xmm,
-};
+use crate::ra_bridge::expand_fixed_ops;
 use crate::regalloc::{RegAllocStats, allocate_registers_with_ipra};
 
 /// ABI-disjoint GPR scratch/cache pool (`R10` first so tiny SysV cold fns avoid callee-saved pushes).
@@ -621,17 +617,17 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                     }
                 }
                 _ => {
-                    visit_inst_uses(inst, |r| {
+                    inst.for_each_use_reg(|r| {
                         if let Reg::Virt(v) = r {
                             vreg_used[v.0 as usize] = true;
                         }
                     });
-                    visit_inst_defs(inst, |r| {
+                    inst.for_each_def_reg(|r| {
                         if let Reg::Virt(v) = r {
                             vreg_used[v.0 as usize] = true;
                         }
                     });
-                    visit_inst_uses_xmm(inst, |x| {
+                    inst.for_each_use_xmm(|x| {
                         if let XmmOperand::Virt(v) = x {
                             vreg_used[v.0 as usize] = true;
                             if matches!(
@@ -646,7 +642,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                             }
                         }
                     });
-                    visit_inst_defs_xmm(inst, |x| {
+                    inst.for_each_def_xmm(|x| {
                         if let XmmOperand::Virt(v) = x {
                             vreg_used[v.0 as usize] = true;
                             if matches!(
@@ -787,7 +783,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                     }
                     _ => {}
                 }
-                visit_inst_defs(&inst, |r| {
+                inst.for_each_def_reg(|r| {
                     if let Reg::Phys(pr) = r {
                         extra_preserved_mask |= 1u16 << (pr as u8);
                     }
@@ -804,7 +800,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
             let mut fixed_def_gpr_mask = 0u16;
             let mut fixed_def_xmm_mask = 0u16;
 
-            visit_inst_uses(&inst, |r| match r {
+            inst.for_each_use_reg(|r| match r {
                 Reg::Virt(v) => {
                     if !use_gprs.contains(&v) {
                         use_gprs.push(v);
@@ -812,7 +808,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                 }
                 Reg::Phys(pr) => fixed_gpr_mask |= 1u16 << (pr as u8),
             });
-            visit_inst_defs(&inst, |r| match r {
+            inst.for_each_def_reg(|r| match r {
                 Reg::Virt(v) => {
                     if !def_gprs.contains(&v) {
                         def_gprs.push(v);
@@ -824,7 +820,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                     fixed_def_gpr_mask |= bit;
                 }
             });
-            visit_inst_uses_xmm(&inst, |x| match x {
+            inst.for_each_use_xmm(|x| match x {
                 XmmOperand::Virt(v) => {
                     if !use_xmms.contains(&v) {
                         use_xmms.push(v);
@@ -832,7 +828,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                 }
                 XmmOperand::Phys(xr) => fixed_xmm_mask |= 1u16 << xr.index(),
             });
-            visit_inst_defs_xmm(&inst, |x| match x {
+            inst.for_each_def_xmm(|x| match x {
                 XmmOperand::Virt(v) => {
                     if !def_xmms.contains(&v) {
                         def_xmms.push(v);
@@ -899,7 +895,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
 
             // Rewrite virtual operands in place.
             if !use_gpr_map.is_empty() {
-                rewrite_inst_uses(&mut inst, |r| {
+                inst.for_each_use_reg_mut(|r| {
                     if let Reg::Virt(v) = *r
                         && let Some(&(_, pr)) = use_gpr_map.iter().find(|&&(uv, _)| uv == v)
                     {
@@ -908,7 +904,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                 });
             }
             if !def_gpr_map.is_empty() {
-                rewrite_inst_defs(&mut inst, |r| {
+                inst.for_each_def_reg_mut(|r| {
                     if let Reg::Virt(v) = *r
                         && let Some(&(_, _, pr)) = def_gpr_map.iter().find(|&&(dv, _, _)| dv == v)
                     {
@@ -917,7 +913,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                 });
             }
             if !use_xmm_map.is_empty() {
-                rewrite_inst_uses_xmm(&mut inst, |x| {
+                inst.for_each_use_xmm_mut(|x| {
                     if let XmmOperand::Virt(v) = *x
                         && let Some(&(_, xr)) = use_xmm_map.iter().find(|&&(uv, _)| uv == v)
                     {
@@ -926,7 +922,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                 });
             }
             if !def_xmm_map.is_empty() {
-                rewrite_inst_defs_xmm(&mut inst, |x| {
+                inst.for_each_def_xmm_mut(|x| {
                     if let XmmOperand::Virt(v) = *x
                         && let Some(&(_, _, xr)) = def_xmm_map.iter().find(|&&(dv, _, _)| dv == v)
                     {
@@ -936,7 +932,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
             }
 
             // Mirror `apply_inst_allocs`: unary and bitmask `Simd128Xmm` leave
-            // dummy `rhs` (and `dst` for bitmask) skipped by `visit/rewrite_inst_*_xmm`,
+            // dummy `rhs` (and `dst` for bitmask) skipped by `for_each_*_xmm`,
             // while `encode_x86_64` calls `.to_phys()` on all three fields.
             if let MInst::Simd128Xmm {
                 op, dst, lhs, rhs, ..

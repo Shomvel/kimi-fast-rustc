@@ -43,10 +43,6 @@ mod frequency;
 
 use frame::{finalize_local_rsp_frame, needs_stack_to_stack_scratch, restore_local_rsp_to_rbp, rewrite_neg_rbp_to_rsp};
 use gap_resolver::emit_gap_edits;
-pub(crate) use operands::{
-    rewrite_inst_defs, rewrite_inst_defs_xmm, rewrite_inst_uses, rewrite_inst_uses_xmm,
-    visit_inst_defs, visit_inst_defs_xmm, visit_inst_uses, visit_inst_uses_xmm,
-};
 use operands::{apply_inst_allocs, push_inst_operands};
 pub(crate) use pre_ra::expand_fixed_ops;
 use pre_ra::{block_succ_indices, fuse_add_carry_adc, normalize_cfg};
@@ -276,8 +272,8 @@ pub fn allocate_registers_wimmer_with_ipra(
                         let mut check = |r| {
                             has_rsp_adjust |= matches!(r, Reg::Phys(PReg::Rsp | PReg::Rbp));
                         };
-                        visit_inst_defs(other, &mut check);
-                        visit_inst_uses(other, check);
+                        other.for_each_def_reg(&mut check);
+                        other.for_each_use_reg(check);
                     }
                 }
             }

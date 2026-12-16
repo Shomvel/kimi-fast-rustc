@@ -1,8 +1,4 @@
 use super::*;
-use super::operands::{
-    rewrite_inst_defs, rewrite_inst_defs_xmm, rewrite_inst_uses, rewrite_inst_uses_xmm,
-    visit_inst_defs, visit_inst_defs_xmm, visit_inst_uses, visit_inst_uses_xmm,
-};
 use super::pre_ra::block_succ_indices;
 
 mod exit_index;
@@ -55,12 +51,12 @@ fn max_bank1_class(classes: &[RegClass]) -> RegClass {
 }
 
 fn visit_any_vreg_uses(inst: &MInst, mut f: impl FnMut(VReg)) {
-    visit_inst_uses(inst, |r| {
+    inst.for_each_use_reg(|r| {
         if let Reg::Virt(v) = r {
             f(v);
         }
     });
-    visit_inst_uses_xmm(inst, |x| {
+    inst.for_each_use_xmm(|x| {
         if let XmmOperand::Virt(v) = x {
             f(v);
         }
@@ -68,12 +64,12 @@ fn visit_any_vreg_uses(inst: &MInst, mut f: impl FnMut(VReg)) {
 }
 
 fn visit_any_vreg_defs(inst: &MInst, mut f: impl FnMut(VReg)) {
-    visit_inst_defs(inst, |r| {
+    inst.for_each_def_reg(|r| {
         if let Reg::Virt(v) = r {
             f(v);
         }
     });
-    visit_inst_defs_xmm(inst, |x| {
+    inst.for_each_def_xmm(|x| {
         if let XmmOperand::Virt(v) = x {
             f(v);
         }
@@ -542,10 +538,10 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                 }
 
                 // Rewrite uses first (both GPR and Bank-1 XMM).
-                rewrite_inst_uses(&mut inst, |r| *r = self.read_reg(*r));
-                rewrite_inst_uses_xmm(&mut inst, |x| *x = self.read_xmm(*x));
+                inst.for_each_use_reg_mut(|r| *r = self.read_reg(*r));
+                inst.for_each_use_xmm_mut(|x| *x = self.read_xmm(*x));
                 // Rewrite defs to fresh SSA vregs for any `ssa_var` (preserving RegClass!).
-                rewrite_inst_defs(&mut inst, |r| {
+                inst.for_each_def_reg_mut(|r| {
                     if let Reg::Virt(v) = *r {
                         let idx = self.var_to_idx[v.0 as usize];
                         if idx != usize::MAX {
@@ -557,7 +553,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                         }
                     }
                 });
-                rewrite_inst_defs_xmm(&mut inst, |x| {
+                inst.for_each_def_xmm_mut(|x| {
                     if let XmmOperand::Virt(v) = *x {
                         let idx = self.var_to_idx[v.0 as usize];
                         if idx != usize::MAX {

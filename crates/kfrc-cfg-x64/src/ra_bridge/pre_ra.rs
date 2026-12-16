@@ -1,5 +1,4 @@
 use super::*;
-use super::operands::visit_inst_uses;
 
 /// are dropped, and critical edges are split with dedicated edge blocks.
 pub(super) fn normalize_cfg(mfunc: &mut MFunc) {
@@ -446,7 +445,7 @@ pub(super) fn fuse_add_carry_adc(mfunc: &mut MFunc) {
     let mut read_count = vec![0u32; nv];
     for blk in &mfunc.blocks {
         for inst in &blk.insts {
-            visit_inst_uses(inst, |r| {
+            inst.for_each_use_reg(|r| {
                 if let Reg::Virt(v) = r
                     && (v.0 as usize) < nv
                 {
