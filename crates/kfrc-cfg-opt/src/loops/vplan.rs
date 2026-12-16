@@ -18,20 +18,17 @@
 //!      `vzeroupper` on exit to baseline) vs 128-bit SSE2 loop, converging into the scalar tail.
 
 use kfrc_body::fx_hash::HashSet;
-use kfrc_body::{
-    BinaryOp, CastKind, Mutability, Simd128Op, TyId, TypeShape,
-};
+use kfrc_body::{BinaryOp, CastKind, Mutability, Simd128Op, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode,
-    Terminator, ValueFact, ValueId, decode_binop, encode_binop, encode_cast,
-    encode_simd_op as encode_simd,
+    BlockId, CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, Terminator,
+    ValueFact, ValueId, decode_binop, encode_cast,
 };
 use kfrc_cfg_ir::target_features::TargetFeatureSet;
 
 use super::LoopOptStats;
-use super::single_block::Latch;
 use super::scev::{LoopScev, ScevMemAccess, TripCount, const_i64};
+use super::single_block::Latch;
 
 /// Global runtime capability flag symbol probed by CPUID multi-versioned loops (S6).
 pub const CPU_CAPS_SYMBOL: &str = "__kfrc_cpu_caps";
@@ -112,8 +109,6 @@ enum MapRhs {
 enum VPlanKernel {
     /// `dst[i] = src0[i] <op> rhs` (where `rhs` is a second unit-stride slice or loop-invariant).
     ElementwiseMap {
-        elem_ty: TyId,
-        elem_bytes: u32,
         simd_op: Simd128Op,
         src0: ScevMemAccess,
         rhs: MapRhs,
@@ -121,37 +116,19 @@ enum VPlanKernel {
     },
     /// `acc = acc <op> src[i]` (`u32`/`u64` associative horizontal integer reduction).
     IntReduction {
-        elem_ty: TyId,
-        elem_bytes: u32,
-        op: BinaryOp,
-        simd_op: Simd128Op,
         src: ScevMemAccess,
-        acc_param_idx: usize,
-        acc_init: ValueId,
+        fold: Reduction,
         acc_next: ValueId,
     },
 }
 
-fn map_int_binop_to_simd(op: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
-    match op {
-        BinaryOp::Add | BinaryOp::AddUnchecked => match elem_bytes {
-            1 => Some(Simd128Op::Add8),
-            2 => Some(Simd128Op::Add16),
-            4 => Some(Simd128Op::Add32),
-            8 => Some(Simd128Op::Add64),
-            _ => None,
-        },
-        BinaryOp::Sub | BinaryOp::SubUnchecked => match elem_bytes {
-            1 => Some(Simd128Op::Sub8),
-            2 => Some(Simd128Op::Sub16),
-            4 => Some(Simd128Op::Sub32),
-            8 => Some(Simd128Op::Sub64),
-            _ => None,
-        },
-        BinaryOp::BitXor => Some(Simd128Op::BitXor),
-        BinaryOp::BitAnd => Some(Simd128Op::BitAnd),
-        BinaryOp::BitOr | BinaryOp::BitOrDisjoint => Some(Simd128Op::BitOr),
-        _ => None,
+impl VPlanKernel {
+    fn element(self) -> (TyId, u32) {
+        let access = match self {
+            Self::ElementwiseMap { dst, .. } => dst,
+            Self::IntReduction { src, .. } => src,
+        };
+        (access.elem_ty, access.elem_bytes)
     }
 }
 
@@ -180,8 +157,15 @@ pub fn run_vplan_vectorize(
             {
                 continue;
             }
-            if try_vectorize_loop(func, &dom, &preds, bb, allow_cpuid_mv, vectorized_headers, stats)
-            {
+            if try_vectorize_loop(
+                func,
+                &dom,
+                &preds,
+                bb,
+                allow_cpuid_mv,
+                vectorized_headers,
+                stats,
+            ) {
                 total_vec += 1;
                 did_one = true;
                 break;
@@ -310,14 +294,7 @@ fn try_vectorize_loop(
         // A direct use has already proved single-predecessor dominance. An
         // explicit exit argument alone also works for a shared exit block.
         if live_outs.as_slice() == [acc_next] {
-            match_int_reduction(
-                func,
-                loads[0],
-                acc_param_idx,
-                acc_bp,
-                acc_init,
-                acc_next,
-            )
+            match_int_reduction(func, loads[0], acc_param_idx, acc_bp, acc_init, acc_next)
         } else {
             None
         }
@@ -329,20 +306,14 @@ fn try_vectorize_loop(
         return false;
     };
 
-    // Verify all instructions in `bb` are accounted for (no hidden extra stores/side effects).
-    let (elem_bytes, num_loads, num_stores, is_reduction) = match kernel {
-        VPlanKernel::ElementwiseMap {
-            elem_bytes, rhs, ..
-        } => (
-            elem_bytes,
-            if matches!(rhs, MapRhs::Load(_)) { 2 } else { 1 },
-            1,
-            false,
-        ),
-        VPlanKernel::IntReduction { elem_bytes, .. } => (elem_bytes, 1, 0, true),
+    let elem_bytes = kernel.element().1;
+    let (loads, stores, reduction) = match kernel {
+        VPlanKernel::ElementwiseMap { rhs, .. } => {
+            (if matches!(rhs, MapRhs::Load(_)) { 2 } else { 1 }, 1, false)
+        }
+        VPlanKernel::IntReduction { .. } => (1, 0, true),
     };
-
-    let cost = evaluate_vplan_cost(elem_bytes, num_loads, num_stores, 1, is_reduction);
+    let cost = evaluate_vplan_cost(elem_bytes, loads, stores, 1, reduction);
     if cost.speedup_128_x100 < MIN_VEC128_SPEEDUP_X100 {
         return false;
     }
@@ -353,7 +324,8 @@ fn try_vectorize_loop(
     //   + cost >= 1.50x + trip count not known < 64.
     // - Baseline 128-bit SSE2 otherwise.
     let static_avx2 = func.target_features.has_avx2();
-    let trip_too_small_for_mv = matches!(scev.trip_count, TripCount::KnownConst(n) if n < MIN_CPUID_AVX2_BTC);
+    let trip_too_small_for_mv =
+        matches!(scev.trip_count, TripCount::KnownConst(n) if n < MIN_CPUID_AVX2_BTC);
     let can_cpuid_mv = !static_avx2
         && allow_cpuid_mv
         && func.compile_tier == CompileTier::Tier2Hot
@@ -365,10 +337,15 @@ fn try_vectorize_loop(
     // epilogues can jump to `exit_bb` with clean SSA dominance!
     let mut exit = latch.exit;
     let exit_acc_slot = if let VPlanKernel::IntReduction { acc_next, .. } = kernel {
-        Some(exit_edge_args.iter().position(|&a| a == acc_next).unwrap_or_else(|| {
-            exit = latch.lift(func, &[acc_next]);
-            exit.args.len as usize - 1
-        }))
+        Some(
+            exit_edge_args
+                .iter()
+                .position(|&a| a == acc_next)
+                .unwrap_or_else(|| {
+                    exit = latch.lift(func, &[acc_next]);
+                    exit.args.len as usize - 1
+                }),
+        )
     } else {
         None
     };
@@ -381,149 +358,60 @@ fn try_vectorize_loop(
     // Create dispatch block `bb_dispatch` and retarget `preheader -> bb` to `bb_dispatch`.
     let bb_dispatch = func.new_block();
     func.blocks[bb_dispatch.index()].loop_depth = orig_depth.saturating_sub(1);
-    func.blocks[preheader.index()].term.retarget(bb, JumpTarget::empty(bb_dispatch));
+    func.blocks[preheader.index()]
+        .term
+        .retarget(bb, JumpTarget::empty(bb_dispatch));
 
-    if static_avx2 {
-        let (bb_v256_pre, v256_hdr) = emit_vplan_loop(
-            func,
-            kernel,
-            256,
-            0, // Already statically AVX2!
-            orig_depth,
-            usize_ty,
-            bool_ty,
-            bound_v,
-            bb,
-            exit_bb,
-            iv_param_idx,
-            &pre_init_args,
-            &final_exit_args,
-            exit_acc_slot,
-        );
-        vectorized_headers.insert(v256_hdr);
+    let plan = VectorLoop {
+        kernel,
+        orig_depth,
+        usize_ty,
+        bool_ty,
+        bound_v,
+        scalar_bb: bb,
+        exit_bb,
+        iv_param_idx,
+        pre_init_args: &pre_init_args,
+        exit_edge_args: &final_exit_args,
+        exit_acc_pos: exit_acc_slot,
+    };
+    let mut version = |f: &mut Function, width, required| {
+        let (pre, header) = plan.emit(f, width, required);
+        vectorized_headers.insert(header);
+        JumpTarget::empty(pre)
+    };
 
-        let lanes256 = 32 / elem_bytes;
-        let l_v = func.emit_scalar(bb_dispatch, u128::from(lanes256), usize_ty);
-        let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l_v, bool_ty);
-        let tail_args = func.push_edge_args(&pre_init_args);
-        func.blocks[bb_dispatch.index()].term = Terminator::branch(
-            enough,
-            JumpTarget::empty(bb_v256_pre),
-            JumpTarget::new(bb, tail_args),
-        );
-    } else if can_cpuid_mv {
-        // S6 CPUID Multi-Versioning:
-        // bb_dispatch: if bound_v >= lanes256 -> bb_guard else bb_chk128
-        // bb_guard (`is_feature_guard = true`): if (__kfrc_cpu_caps & 2) != 0 -> bb_v256_pre else bb_v128_pre
-        // bb_chk128: if bound_v >= lanes128 -> bb_v128_pre else bb (scalar tail)
-        let (bb_v256_pre, v256_hdr) = emit_vplan_loop(
-            func,
-            kernel,
-            256,
-            TargetFeatureSet::AVX2,
-            orig_depth,
-            usize_ty,
-            bool_ty,
-            bound_v,
-            bb,
-            exit_bb,
-            iv_param_idx,
-            &pre_init_args,
-            &final_exit_args,
-            exit_acc_slot,
-        );
-        let (bb_v128_pre, v128_hdr) = emit_vplan_loop(
-            func,
-            kernel,
-            128,
-            0,
-            orig_depth,
-            usize_ty,
-            bool_ty,
-            bound_v,
-            bb,
-            exit_bb,
-            iv_param_idx,
-            &pre_init_args,
-            &final_exit_args,
-            exit_acc_slot,
-        );
-        vectorized_headers.insert(v256_hdr);
-        vectorized_headers.insert(v128_hdr);
-
-        let bb_guard = func.new_block();
-        func.blocks[bb_guard.index()].loop_depth = orig_depth.saturating_sub(1);
-
-        let bb_chk128 = func.new_block();
-        func.blocks[bb_chk128.index()].loop_depth = orig_depth.saturating_sub(1);
-
-        // bb_dispatch: bound_v >= lanes256
-        let lanes256 = 32 / elem_bytes;
-        let l256_v = func.emit_scalar(bb_dispatch, u128::from(lanes256), usize_ty);
-        let ge256 = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l256_v, bool_ty);
+    // With multiversioning only full AVX2 chunks need the CPU guard.
+    // All paths share the final length check and scalar fallback.
+    let (check, width, vector) = if can_cpuid_mv {
+        let avx = version(func, 32, TargetFeatureSet::AVX2);
+        let sse = version(func, 16, 0);
+        let guard = func.new_block();
+        let check = func.new_block();
+        for block in [guard, check] {
+            func.blocks[block.index()].loop_depth = orig_depth.saturating_sub(1);
+        }
+        let enough = plan.enough(func, bb_dispatch, 32);
         func.blocks[bb_dispatch.index()].term =
-            Terminator::branch(ge256, JumpTarget::empty(bb_guard), JumpTarget::empty(bb_chk128));
-
-        branch_on_avx2(
-            func,
-            bb_guard,
-            crate::reducers::plain_target(bb_v256_pre),
-            crate::reducers::plain_target(bb_v128_pre),
-        );
-
-        // bb_chk128: bound_v >= lanes128
-        let lanes128 = 16 / elem_bytes;
-        let l128_v = func.emit_scalar(bb_chk128, u128::from(lanes128), usize_ty);
-        let ge128 = func.emit_binop(bb_chk128, BinaryOp::Ge, bound_v, l128_v, bool_ty);
-        let tail_args = func.push_edge_args(&pre_init_args);
-        func.blocks[bb_chk128.index()].term = Terminator::branch(
-            ge128,
-            JumpTarget::empty(bb_v128_pre),
-            JumpTarget::new(bb, tail_args),
-        );
+            Terminator::branch(enough, JumpTarget::empty(guard), JumpTarget::empty(check));
+        branch_on_avx2(func, guard, avx, sse);
+        (check, 16, sse)
     } else {
-        // Baseline 128-bit SSE2 VPlan loop.
-        let (bb_v128_pre, v128_hdr) = emit_vplan_loop(
-            func,
-            kernel,
-            128,
-            0,
-            orig_depth,
-            usize_ty,
-            bool_ty,
-            bound_v,
-            bb,
-            exit_bb,
-            iv_param_idx,
-            &pre_init_args,
-            &final_exit_args,
-            exit_acc_slot,
-        );
-        vectorized_headers.insert(v128_hdr);
-
-        let lanes128 = 16 / elem_bytes;
-        let l128_v = func.emit_scalar(bb_dispatch, u128::from(lanes128), usize_ty);
-        let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l128_v, bool_ty);
-        let tail_args = func.push_edge_args(&pre_init_args);
-        func.blocks[bb_dispatch.index()].term = Terminator::branch(
-            enough,
-            JumpTarget::empty(bb_v128_pre),
-            JumpTarget::new(bb, tail_args),
-        );
-    }
+        let width = if static_avx2 { 32 } else { 16 };
+        (bb_dispatch, width, version(func, width, 0))
+    };
+    let enough = plan.enough(func, check, width);
+    let tail = func.edge(bb, &pre_init_args);
+    func.blocks[check.index()].term = Terminator::branch(enough, vector, tail);
 
     vectorized_headers.insert(bb);
     stats.loops_vectorized += 1;
     true
 }
 
-/// Emit a complete `(bb_vpre, bb_vhdr, bb_vepi)` VPlan vector loop at `width_bits` (`128` or `256`).
-#[allow(clippy::too_many_arguments)]
-fn emit_vplan_loop(
-    func: &mut Function,
+/// The scalar loop and its exits are identical for all emitted vector widths.
+struct VectorLoop<'a> {
     kernel: VPlanKernel,
-    width_bits: u32,
-    required_features: u64,
     orig_depth: u16,
     usize_ty: TyId,
     bool_ty: TyId,
@@ -531,231 +419,214 @@ fn emit_vplan_loop(
     scalar_bb: BlockId,
     exit_bb: BlockId,
     iv_param_idx: usize,
-    pre_init_args: &[ValueId],
-    exit_edge_args: &[ValueId],
+    pre_init_args: &'a [ValueId],
+    exit_edge_args: &'a [ValueId],
     exit_acc_pos: Option<usize>,
-) -> (BlockId, BlockId) {
-    let width_bytes = width_bits / 8;
-    let elem_bytes = match kernel {
-        VPlanKernel::ElementwiseMap { elem_bytes, .. }
-        | VPlanKernel::IntReduction { elem_bytes, .. } => elem_bytes,
-    };
-    let elem_ty = match kernel {
-        VPlanKernel::ElementwiseMap { elem_ty, .. }
-        | VPlanKernel::IntReduction { elem_ty, .. } => elem_ty,
-    };
-    let lanes = width_bytes / elem_bytes;
-    let vec_ty = func.intern_simd_ty(elem_ty, lanes as u16);
-    let vec_ptr_mut = func.types.intern_thin_ptr(vec_ty, Mutability::Mut);
-    let vec_ptr_const = func.types.intern_thin_ptr(vec_ty, Mutability::Not);
+}
 
-    let bb_pre = func.new_block();
-    let bb_hdr = func.new_block();
-    let bb_epi = func.new_block();
-    for &b in &[bb_pre, bb_hdr, bb_epi] {
-        func.blocks[b.index()].required_features = required_features;
+impl VectorLoop<'_> {
+    fn enough(&self, f: &mut Function, block: BlockId, width: u32) -> ValueId {
+        let lanes = width / self.kernel.element().1;
+        let step = f.emit_scalar(block, u128::from(lanes), self.usize_ty);
+        f.emit_binop(block, BinaryOp::Ge, self.bound_v, step, self.bool_ty)
     }
-    func.blocks[bb_pre.index()].loop_depth = orig_depth.saturating_sub(1);
-    func.blocks[bb_hdr.index()].loop_depth = orig_depth;
-    func.blocks[bb_epi.index()].loop_depth = orig_depth.saturating_sub(1);
 
-    // Preheader constants: `vec_end = bound_v & !(lanes - 1)`, `zero = 0`, `step = lanes`.
-    let mask_val = !u64::from(lanes - 1);
-    let mask_v = func.emit_scalar(bb_pre, u128::from(mask_val), usize_ty);
-    let vec_end = func.emit_binop(bb_pre, BinaryOp::BitAnd, bound_v, mask_v, usize_ty);
-    let zero_iv = func.emit_scalar(bb_pre, 0, usize_ty);
-    let step_v = func.emit_scalar(bb_pre, u128::from(lanes), usize_ty);
-
-    match kernel {
-        VPlanKernel::ElementwiseMap {
-            simd_op,
-            src0,
-            rhs,
-            dst,
+    fn emit(
+        &self,
+        func: &mut Function,
+        width_bytes: u32,
+        required_features: u64,
+    ) -> (BlockId, BlockId) {
+        let Self {
+            kernel,
+            orig_depth,
+            usize_ty,
+            bool_ty,
+            bound_v,
             ..
-        } => {
-            let splat_rhs = match rhs {
-                MapRhs::Invariant(inv) => Some(emit_splat_vec(
-                    func, bb_pre, inv, elem_ty, elem_bytes, width_bits, vec_ty,
-                )),
-                MapRhs::Load(_) => None,
-            };
+        } = *self;
+        let (elem_ty, elem_bytes) = kernel.element();
+        let lanes = width_bytes / elem_bytes;
+        let vec_ty = func.intern_simd_ty(elem_ty, lanes as u16);
+        let vec_ptr_mut = func.types.intern_thin_ptr(vec_ty, Mutability::Mut);
+        let vec_ptr_const = func.types.intern_thin_ptr(vec_ty, Mutability::Not);
 
-            let viv = func.add_block_param(bb_hdr, usize_ty);
-            let pre_args = func.push_edge_args(&[zero_iv]);
-            func.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget::new(bb_hdr, pre_args));
-
-            // Load src0 vector
-            let p0 = emit_vec_elem_ptr(func, bb_hdr, src0.base_ptr, viv, elem_bytes, src0.alias, vec_ptr_const);
-            let v0 = func.emit_load(bb_hdr, src0.alias, p0, 0, vec_ty);
-            let v1 = match rhs {
-                MapRhs::Load(src1) => {
-                    let p1 = emit_vec_elem_ptr(func, bb_hdr, src1.base_ptr, viv, elem_bytes, src1.alias, vec_ptr_const);
-                    func.emit_load(bb_hdr, src1.alias, p1, 0, vec_ty)
-                }
-                MapRhs::Invariant(_) => splat_rhs.unwrap(),
-            };
-            let vres = func.emit(
-                bb_hdr,
-                InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), v0.0, v1.0),
-                vec_ty,
-            );
-            let pd = emit_vec_elem_ptr(func, bb_hdr, dst.base_ptr, viv, elem_bytes, dst.alias, vec_ptr_mut);
-            let unit_ty = func.types.intern_unit();
-            func.emit_store(bb_hdr, dst.alias, pd, 0, vres, unit_ty);
-
-            let viv_next = func.emit_binop(bb_hdr, BinaryOp::Add, viv, step_v, usize_ty);
-            let cont = func.emit_binop(bb_hdr, BinaryOp::Lt, viv_next, vec_end, bool_ty);
-            let back_args = func.push_edge_args(&[viv_next]);
-            func.blocks[bb_hdr.index()].term = Terminator::branch(
-                cont,
-                JumpTarget::new(bb_hdr, back_args),
-                JumpTarget::empty(bb_epi),
-            );
-
-            // Epilogue: if viv_next < bound_v -> scalar tail, else -> exit_bb!
-            let has_tail = func.emit_binop(bb_epi, BinaryOp::Lt, viv_next, bound_v, bool_ty);
-            let mut tail_args_v = pre_init_args.to_vec();
-            tail_args_v[iv_param_idx] = viv_next;
-            let tail_args = func.push_edge_args(&tail_args_v);
-            let exit_args = func.push_edge_args(exit_edge_args);
-            func.blocks[bb_epi.index()].term = Terminator::branch(
-                has_tail,
-                JumpTarget::new(scalar_bb, tail_args),
-                JumpTarget::new(exit_bb, exit_args),
-            );
+        let bb_pre = func.new_block();
+        let bb_hdr = func.new_block();
+        let bb_epi = func.new_block();
+        for &b in &[bb_pre, bb_hdr, bb_epi] {
+            func.blocks[b.index()].required_features = required_features;
         }
-        VPlanKernel::IntReduction {
+        func.blocks[bb_pre.index()].loop_depth = orig_depth.saturating_sub(1);
+        func.blocks[bb_hdr.index()].loop_depth = orig_depth;
+        func.blocks[bb_epi.index()].loop_depth = orig_depth.saturating_sub(1);
+
+        // Preheader constants: `vec_end = bound_v & !(lanes - 1)`, `zero = 0`, `step = lanes`.
+        let mask_val = !u64::from(lanes - 1);
+        let mask_v = func.emit_scalar(bb_pre, u128::from(mask_val), usize_ty);
+        let vec_end = func.emit_binop(bb_pre, BinaryOp::BitAnd, bound_v, mask_v, usize_ty);
+        let zero_iv = func.emit_scalar(bb_pre, 0, usize_ty);
+        let step_v = func.emit_scalar(bb_pre, u128::from(lanes), usize_ty);
+
+        let splat = |f: &mut Function, scalar| {
+            emit_splat_vec(f, bb_pre, scalar, elem_ty, elem_bytes, width_bytes, vec_ty)
+        };
+        let load = |f: &mut Function, access: ScevMemAccess, iv| {
+            let addr = emit_vec_elem_ptr(f, bb_hdr, access, iv, vec_ptr_const);
+            f.emit_load(bb_hdr, access.alias, addr, 0, vec_ty)
+        };
+
+        let (iv, reduction) = match kernel {
+            VPlanKernel::ElementwiseMap {
+                simd_op,
+                src0,
+                rhs,
+                dst,
+            } => {
+                // Emit any invariant splat before allocating the loop parameter.
+                let invariant = match rhs {
+                    MapRhs::Invariant(value) => Some(splat(func, value)),
+                    MapRhs::Load(_) => None,
+                };
+                let iv = func.add_block_param(bb_hdr, usize_ty);
+                func.blocks[bb_pre.index()].term = Terminator::Goto(func.edge(bb_hdr, &[zero_iv]));
+                let lhs = load(func, src0, iv);
+                let rhs = match rhs {
+                    MapRhs::Load(src1) => load(func, src1, iv),
+                    MapRhs::Invariant(_) => invariant.unwrap(),
+                };
+                let result = func.emit(bb_hdr, InstRec::vec_binary(simd_op, lhs, rhs), vec_ty);
+                let addr = emit_vec_elem_ptr(func, bb_hdr, dst, iv, vec_ptr_mut);
+                let unit = func.types.intern_unit();
+                func.emit_store(bb_hdr, dst.alias, addr, 0, result, unit);
+                (iv, None)
+            }
+            VPlanKernel::IntReduction { src, fold, .. } => {
+                // Identity vector: zero for Add/Xor/Or, all ones for And.
+                let init = if fold.op == BinaryOp::BitAnd {
+                    let ones = func.emit_scalar(bb_pre, u128::from(u64::MAX), elem_ty);
+                    splat(func, ones)
+                } else {
+                    let zero = func.add_const(ConstData::VecZero);
+                    func.emit(
+                        bb_pre,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0),
+                        vec_ty,
+                    )
+                };
+                let iv = func.add_block_param(bb_hdr, usize_ty);
+                let acc = func.add_block_param(bb_hdr, vec_ty);
+                func.blocks[bb_pre.index()].term =
+                    Terminator::Goto(func.edge(bb_hdr, &[zero_iv, init]));
+                let value = load(func, src, iv);
+                let next = func.emit(
+                    bb_hdr,
+                    InstRec::vec_binary(fold.simd_op, acc, value),
+                    vec_ty,
+                );
+                (iv, Some((next, fold)))
+            }
+        };
+
+        let next_iv = func.emit_binop(bb_hdr, BinaryOp::Add, iv, step_v, usize_ty);
+        let cont = func.emit_binop(bb_hdr, BinaryOp::Lt, next_iv, vec_end, bool_ty);
+        let back = match reduction {
+            Some((acc, ..)) => func.edge(bb_hdr, &[next_iv, acc]),
+            None => func.edge(bb_hdr, &[next_iv]),
+        };
+        func.blocks[bb_hdr.index()].term =
+            Terminator::branch(cont, back, JumpTarget::empty(bb_epi));
+
+        let result = if let Some((acc, fold)) = reduction {
+            Some((
+                fold.acc_param_idx,
+                fold.finish(func, bb_epi, acc, width_bytes, elem_ty, elem_bytes),
+            ))
+        } else {
+            None
+        };
+        let has_tail = func.emit_binop(bb_epi, BinaryOp::Lt, next_iv, bound_v, bool_ty);
+        // Patch only the freshly allocated edge ranges. The scalar preheader
+        // and the other vector version still need their original arguments.
+        let tail = func.edge(self.scalar_bb, self.pre_init_args);
+        let exit = func.edge(self.exit_bb, self.exit_edge_args);
+        let args = &mut func.edge_args[tail.args.as_usize_range()];
+        args[self.iv_param_idx] = next_iv;
+        if let Some((idx, value)) = result {
+            args[idx] = value;
+            if let Some(pos) = self.exit_acc_pos {
+                func.edge_args[exit.args.as_usize_range()][pos] = value;
+            }
+        }
+        func.blocks[bb_epi.index()].term = Terminator::branch(has_tail, tail, exit);
+
+        (bb_pre, bb_hdr)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reduction {
+    acc_param_idx: usize,
+    acc_init: ValueId,
+    op: BinaryOp,
+    simd_op: Simd128Op,
+}
+
+impl Reduction {
+    fn finish(
+        self,
+        func: &mut Function,
+        bb_epi: BlockId,
+        acc: ValueId,
+        width_bytes: u32,
+        elem_ty: TyId,
+        elem_bytes: u32,
+    ) -> ValueId {
+        let Self {
             op,
             simd_op,
-            src,
-            acc_param_idx,
             acc_init,
             ..
-        } => {
-            // Identity vector for accumulator: 0 for Add/Xor/Or, all-ones for And.
-            let init_vacc = if op == BinaryOp::BitAnd {
-                let c_all1 = func.add_const(ConstData::Scalar(u128::from(u64::MAX)));
-                let ones_sc = func.append_inst(
-                    bb_pre,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, c_all1.0, 0, 0),
-                    elem_ty,
-                    ValueFact::Const(u64::MAX),
-                );
-                emit_splat_vec(func, bb_pre, ones_sc, elem_ty, elem_bytes, width_bits, vec_ty)
-            } else {
-                let cz = func.add_const(ConstData::VecZero);
-                func.emit(bb_pre, InstRec::new(Opcode::Const, AliasDomain::NONE, cz.0, 0, 0), vec_ty)
-            };
-
-            let viv = func.add_block_param(bb_hdr, usize_ty);
-            let vacc = func.add_block_param(bb_hdr, vec_ty);
-            let pre_args = func.push_edge_args(&[zero_iv, init_vacc]);
-            func.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget::new(bb_hdr, pre_args));
-
-            let p0 = emit_vec_elem_ptr(func, bb_hdr, src.base_ptr, viv, elem_bytes, src.alias, vec_ptr_const);
-            let vload = func.emit_load(bb_hdr, src.alias, p0, 0, vec_ty);
-            let vacc_next = func.emit(
-                bb_hdr,
-                InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), vacc.0, vload.0),
-                vec_ty,
-            );
-            let viv_next = func.emit_binop(bb_hdr, BinaryOp::Add, viv, step_v, usize_ty);
-            let cont = func.emit_binop(bb_hdr, BinaryOp::Lt, viv_next, vec_end, bool_ty);
-            let back_args = func.push_edge_args(&[viv_next, vacc_next]);
-            func.blocks[bb_hdr.index()].term = Terminator::branch(
-                cont,
-                JumpTarget::new(bb_hdr, back_args),
-                JumpTarget::empty(bb_epi),
-            );
-
-            // Horizontal reduction of `vacc_next` in `bb_epi` -> `acc_after = acc_init op reduced`.
-            let vec128_ty = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
-            let v128 = if width_bits == 256 {
-                let lo = func.emit(
-                    bb_epi,
-                    InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Extract128(0)), vacc_next.0, 0),
-                    vec128_ty,
-                );
-                let hi = func.emit(
-                    bb_epi,
-                    InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Extract128(1)), vacc_next.0, 0),
-                    vec128_ty,
-                );
-                func.emit(
-                    bb_epi,
-                    InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), lo.0, hi.0),
-                    vec128_ty,
-                )
-            } else {
-                vacc_next
-            };
-
-            // Fold high 64 bits into low 64 bits (`Psrldq(8)`).
-            let hi64 = func.emit(
-                bb_epi,
-                InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Psrldq(8)), v128.0, 0),
-                vec128_ty,
-            );
-            let mut folded = func.emit(
-                bb_epi,
-                InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), v128.0, hi64.0),
-                vec128_ty,
-            );
-            if elem_bytes == 4 {
-                let hi32 = func.emit(
-                    bb_epi,
-                    InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Psrldq(4)), folded.0, 0),
-                    vec128_ty,
-                );
-                folded = func.emit(
-                    bb_epi,
-                    InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), folded.0, hi32.0),
-                    vec128_ty,
-                );
-            }
-            let lane0 = func.emit(
-                bb_epi,
-                InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::ExtractLane0), folded.0, 0),
-                elem_ty,
-            );
-            let acc_after = func.emit(
-                bb_epi,
-                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), acc_init.0, lane0.0),
-                elem_ty,
-            );
-
-            let has_tail = func.emit_binop(bb_epi, BinaryOp::Lt, viv_next, bound_v, bool_ty);
-            let mut tail_args_v = pre_init_args.to_vec();
-            tail_args_v[iv_param_idx] = viv_next;
-            tail_args_v[acc_param_idx] = acc_after;
-            let tail_args = func.push_edge_args(&tail_args_v);
-
-            let mut exit_args_v = exit_edge_args.to_vec();
-            if let Some(pos) = exit_acc_pos {
-                exit_args_v[pos] = acc_after;
-            }
-            let exit_args = func.push_edge_args(&exit_args_v);
-            func.blocks[bb_epi.index()].term = Terminator::branch(
-                has_tail,
-                JumpTarget::new(scalar_bb, tail_args),
-                JumpTarget::new(exit_bb, exit_args),
-            );
+        } = self;
+        // Reduce wide lanes to 128 bits, then fold to one 32- or 64-bit lane.
+        let narrow = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
+        let unary = |f: &mut Function, op, v| f.emit(bb_epi, InstRec::vec_unary(op, v), narrow);
+        let combine =
+            |f: &mut Function, a, b| f.emit(bb_epi, InstRec::vec_binary(simd_op, a, b), narrow);
+        let mut folded = acc;
+        if width_bytes == 32 {
+            let lo = unary(func, Simd128Op::Extract128(0), acc);
+            let hi = unary(func, Simd128Op::Extract128(1), acc);
+            folded = combine(func, lo, hi);
         }
+        for shift in [8, 4] {
+            if shift >= elem_bytes {
+                let hi = unary(func, Simd128Op::Psrldq(shift as u8), folded);
+                folded = combine(func, folded, hi);
+            }
+        }
+        let lane = func.emit(
+            bb_epi,
+            InstRec::vec_unary(Simd128Op::ExtractLane0, folded),
+            elem_ty,
+        );
+        func.emit_binop(bb_epi, op, acc_init, lane, elem_ty)
     }
-
-    (bb_pre, bb_hdr)
 }
 
 fn emit_vec_elem_ptr(
     func: &mut Function,
     bb: BlockId,
-    base_ptr: ValueId,
+    access: ScevMemAccess,
     idx: ValueId,
-    elem_bytes: u32,
-    alias: AliasDomain,
     vec_ptr_ty: TyId,
 ) -> ValueId {
+    let ScevMemAccess {
+        base_ptr,
+        elem_bytes,
+        alias,
+        ..
+    } = access;
     let elem_ptr = func.append_inst(
         bb,
         InstRec::index_addr(alias, base_ptr, idx, elem_bytes),
@@ -764,7 +635,13 @@ fn emit_vec_elem_ptr(
     );
     func.append_inst(
         bb,
-        InstRec::new(Opcode::Cast, alias, encode_cast(CastKind::PtrToPtr), elem_ptr.0, 0),
+        InstRec::new(
+            Opcode::Cast,
+            alias,
+            encode_cast(CastKind::PtrToPtr),
+            elem_ptr.0,
+            0,
+        ),
         vec_ptr_ty,
         ValueFact::NonNull,
     )
@@ -776,38 +653,25 @@ fn emit_splat_vec(
     scalar_val: ValueId,
     elem_ty: TyId,
     elem_bytes: u32,
-    width_bits: u32,
+    width_bytes: u32,
     vec_ty: TyId,
 ) -> ValueId {
-    let splat_op = match elem_bytes {
-        1 => Simd128Op::Splat8,
-        2 => Simd128Op::Splat16,
-        4 => Simd128Op::Splat32,
-        8 => Simd128Op::Splat64,
-        _ => unreachable!(),
-    };
-    if width_bits == 128 || splat_op == Simd128Op::Splat8 {
-        return func.emit(
-            bb,
-            InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(splat_op), scalar_val.0, 0),
-            vec_ty,
-        );
+    let op = crate::util::splat_op_for(elem_bytes);
+    let splat = InstRec::vec_unary(op, scalar_val);
+    if width_bytes == 16 || op == Simd128Op::Splat8 {
+        return func.emit(bb, splat, vec_ty);
     }
-    // 256-bit AVX2 for 16/32/64-bit splats: `v128 = Splat(scalar)` + `ZeroExt128To256` + `Insert128(1)`.
+    // Wider word/dword/qword splats duplicate a 128-bit lane.
     let vec128_ty = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
-    let v128 = func.emit(
+    let lo = func.emit(bb, splat, vec128_ty);
+    let wide = func.emit(
         bb,
-        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(splat_op), scalar_val.0, 0),
-        vec128_ty,
-    );
-    let zext = func.emit(
-        bb,
-        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::ZeroExt128To256), v128.0, 0),
+        InstRec::vec_unary(Simd128Op::ZeroExt128To256, lo),
         vec_ty,
     );
     func.emit(
         bb,
-        InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(Simd128Op::Insert128(1)), zext.0, v128.0),
+        InstRec::vec_binary(Simd128Op::Insert128(1), wide, lo),
         vec_ty,
     )
 }
@@ -830,7 +694,7 @@ fn match_elementwise_map(
         return None;
     }
     let op = decode_binop(val_rec.aux);
-    let simd_op = map_int_binop_to_simd(op, dst.elem_bytes)?;
+    let simd_op = crate::util::map_binop_to_simd(op, dst.elem_bytes)?;
     let a = ValueId(val_rec.a);
     let b = ValueId(val_rec.b);
 
@@ -841,51 +705,32 @@ fn match_elementwise_map(
             .find(|m| m.inst == v && m.elem_ty == dst.elem_ty && m.elem_bytes == dst.elem_bytes)
     };
 
-    if loads.len() == 2 {
-        let l0 = find_load(a)?;
-        let l1 = find_load(b)?;
-        if l0.inst == l1.inst {
+    let invariant = |v| !bb_defs.contains(&v) && func.ty(v) == dst.elem_ty;
+    let (src0, rhs) = if loads.len() == 2 {
+        let lhs = find_load(a)?;
+        let rhs = find_load(b)?;
+        if lhs.inst == rhs.inst {
             return None;
         }
-        return Some(VPlanKernel::ElementwiseMap {
-            elem_ty: dst.elem_ty,
-            elem_bytes: dst.elem_bytes,
-            simd_op,
-            src0: l0,
-            rhs: MapRhs::Load(l1),
-            dst,
-        });
-    }
-
-    // 1 load + 1 loop-invariant scalar operand.
-    if let Some(l0) = find_load(a)
-        && !bb_defs.contains(&b)
-        && func.ty(b) == dst.elem_ty
+        (lhs, MapRhs::Load(rhs))
+    } else if let Some(load) = find_load(a)
+        && invariant(b)
     {
-        return Some(VPlanKernel::ElementwiseMap {
-            elem_ty: dst.elem_ty,
-            elem_bytes: dst.elem_bytes,
-            simd_op,
-            src0: l0,
-            rhs: MapRhs::Invariant(b),
-            dst,
-        });
-    }
-    if let Some(l0) = find_load(b)
-        && !bb_defs.contains(&a)
-        && func.ty(a) == dst.elem_ty
+        (load, MapRhs::Invariant(b))
+    } else if let Some(load) = find_load(b)
+        && invariant(a)
         && is_commutative_int_op(op)
     {
-        return Some(VPlanKernel::ElementwiseMap {
-            elem_ty: dst.elem_ty,
-            elem_bytes: dst.elem_bytes,
-            simd_op,
-            src0: l0,
-            rhs: MapRhs::Invariant(a),
-            dst,
-        });
-    }
-    None
+        (load, MapRhs::Invariant(a))
+    } else {
+        return None;
+    };
+    Some(VPlanKernel::ElementwiseMap {
+        simd_op,
+        src0,
+        rhs,
+        dst,
+    })
 }
 
 fn match_int_reduction(
@@ -910,18 +755,18 @@ fn match_int_reduction(
     if !is_commutative_int_op(op) {
         return None;
     }
-    let simd_op = map_int_binop_to_simd(op, src.elem_bytes)?;
+    let simd_op = crate::util::map_binop_to_simd(op, src.elem_bytes)?;
     let a = ValueId(rec.a);
     let b = ValueId(rec.b);
     if (a == acc_bp && b == src.inst) || (b == acc_bp && a == src.inst) {
         Some(VPlanKernel::IntReduction {
-            elem_ty: src.elem_ty,
-            elem_bytes: src.elem_bytes,
-            op,
-            simd_op,
             src,
-            acc_param_idx,
-            acc_init,
+            fold: Reduction {
+                acc_param_idx,
+                acc_init,
+                op,
+                simd_op,
+            },
             acc_next,
         })
     } else {

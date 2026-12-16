@@ -1,10 +1,37 @@
 //! Shared internal utilities for `kfrc-cfg-opt` passes (single source of truth).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
+use kfrc_body::{BinaryOp, Simd128Op, TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::{
     BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
 };
+
+pub(crate) fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
+    match (bop, elem_bytes) {
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 1) => Some(Simd128Op::Add8),
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 2) => Some(Simd128Op::Add16),
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 4) => Some(Simd128Op::Add32),
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 8) => Some(Simd128Op::Add64),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 1) => Some(Simd128Op::Sub8),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 2) => Some(Simd128Op::Sub16),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 4) => Some(Simd128Op::Sub32),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 8) => Some(Simd128Op::Sub64),
+        (BinaryOp::BitAnd, _) => Some(Simd128Op::BitAnd),
+        (BinaryOp::BitOr | BinaryOp::BitOrDisjoint, _) => Some(Simd128Op::BitOr),
+        (BinaryOp::BitXor, _) => Some(Simd128Op::BitXor),
+        _ => None,
+    }
+}
+
+pub(crate) fn splat_op_for(elem_bytes: u32) -> Simd128Op {
+    match elem_bytes {
+        1 => Simd128Op::Splat8,
+        2 => Simd128Op::Splat16,
+        4 => Simd128Op::Splat32,
+        8 => Simd128Op::Splat64,
+        _ => unreachable!("unsupported SIMD lane size: {elem_bytes}"),
+    }
+}
 
 /// An edge fact only. The caller must prove type compatibility, dominance
 /// and that any skipped loads, stores or repacking operations are safe.

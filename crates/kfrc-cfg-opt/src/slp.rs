@@ -20,7 +20,7 @@ pub(crate) mod recurrence;
 use kfrc_body::{SizeAlign, TypeShape};
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, TypeOracle};
+use kfrc_body::{CastKind, IntegerWidth, Simd128Op, TypeOracle};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
 use kfrc_cfg_ir::ir::{
     BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueId, decode_binop,
@@ -34,38 +34,12 @@ pub struct SlpStats {
 const MAX_BLOCK_INSTS: usize = 512;
 const MAX_TREE_DEPTH: u32 = 8;
 
-use crate::util::const_scalar_of as scalar_const_u64;
+use crate::util::{const_scalar_of as scalar_const_u64, map_binop_to_simd, splat_op_for};
 
 /// Decompose a pointer value + static byte offset into `(root_base, byte_offset)`.
 #[inline]
 fn decompose_addr(func: &Function, ptr: ValueId, extra_off: u32) -> (ValueId, i64) {
     kfrc_cfg_ir::pointer::trace_base_offset_signed(func, ptr, extra_off)
-}
-
-fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
-    match (bop, elem_bytes) {
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 1) => Some(Simd128Op::Add8),
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 2) => Some(Simd128Op::Add16),
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 4) => Some(Simd128Op::Add32),
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 8) => Some(Simd128Op::Add64),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 1) => Some(Simd128Op::Sub8),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 2) => Some(Simd128Op::Sub16),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 4) => Some(Simd128Op::Sub32),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 8) => Some(Simd128Op::Sub64),
-        (BinaryOp::BitAnd, _) => Some(Simd128Op::BitAnd),
-        (BinaryOp::BitOr | BinaryOp::BitOrDisjoint, _) => Some(Simd128Op::BitOr),
-        (BinaryOp::BitXor, _) => Some(Simd128Op::BitXor),
-        _ => None,
-    }
-}
-
-fn splat_op_for(elem_bytes: u32) -> Simd128Op {
-    match elem_bytes {
-        1 => Simd128Op::Splat8,
-        2 => Simd128Op::Splat16,
-        4 => Simd128Op::Splat32,
-        _ => Simd128Op::Splat64,
-    }
 }
 
 /// Sound memory-range alias check combining O(1) `AliasDomain` with exact same-base
@@ -657,7 +631,7 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes};
+    use kfrc_body::{BinaryOp, FunctionAbi, Mutability, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::eval_function;
     use kfrc_cfg_ir::ir::{StackSlotDecl, Terminator, ValueFact, encode_binop};
     use kfrc_cfg_ir::verify::verify_function;

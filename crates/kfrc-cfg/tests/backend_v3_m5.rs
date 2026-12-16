@@ -397,6 +397,44 @@ fn build_u32_sum_reduction_loop(tier: CompileTier, data_bytes: Vec<u8>) -> Funct
 }
 
 #[test]
+fn vplan_static_and_guarded_paths_cover_every_scalar_tail() {
+    let values: Vec<_> = (1..=33u32).map(|i| i.wrapping_mul(2654435761)).collect();
+    for (avx2, guarded) in [(false, false), (true, false), (false, true)] {
+        let bytes = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut f = build_u32_sum_reduction_loop(CompileTier::Tier2Hot, bytes);
+        if avx2 {
+            f.target_features.enable("avx");
+            f.target_features.enable("avx2");
+        }
+        let mut seen = HashSet::default();
+        let mut stats = LoopOptStats::default();
+        assert_eq!(run_vplan_vectorize(&mut f, &mut seen, guarded, &mut stats), 1);
+        f.analyze_cfg_and_escapes();
+        verify_function(&f).unwrap();
+        assert_eq!(f.blocks.iter().any(|b| b.is_feature_guard), guarded);
+        let caps: &[u8] = if guarded {
+            &[CPU_CAP_INITIALIZED, CPU_CAP_INITIALIZED | CPU_CAP_AVX2_BMI2]
+        } else {
+            &[0]
+        };
+        for &cap in caps {
+            let mut version = f.clone();
+            if guarded {
+                let (_, mut data) = emit_cpu_caps_runtime_shim();
+                data.bytes = vec![cap].into();
+                version.data_objects.push(data);
+            }
+            for n in 0..=values.len() {
+                let expected = values[..n].iter().copied().fold(0, u32::wrapping_add);
+                let args = [EvalValue::Scalar(n as u64)];
+                let ev = eval_function(&version, &args, &HashMap::default()).unwrap();
+                assert_eq!(ev.value, EvalValue::Scalar(u64::from(expected)), "avx2={avx2} cap={cap} n={n}");
+            }
+        }
+    }
+}
+
+#[test]
 fn test_v3_m5_vplan_u32_reduction_sse2_bit_exact() {
     let vals: Vec<u32> = (1..=37u32).map(|i| i.wrapping_mul(2654435761)).collect();
     let expected: u32 = vals.iter().copied().fold(0u32, u32::wrapping_add);

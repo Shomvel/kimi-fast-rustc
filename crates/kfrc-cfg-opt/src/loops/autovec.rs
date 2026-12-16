@@ -384,23 +384,10 @@ pub(super) fn run_guardless_simd_autovec(
                     continue;
                 }
                 let bop = decode_binop(vrec.aux);
-                let simd_op = match (bop, elem_bytes) {
-                    (BinaryOp::Add | BinaryOp::AddUnchecked, 1) => kfrc_body::Simd128Op::Add8,
-                    (BinaryOp::Add | BinaryOp::AddUnchecked, 4) => kfrc_body::Simd128Op::Add32,
-                    (BinaryOp::Add | BinaryOp::AddUnchecked, 8) => kfrc_body::Simd128Op::Add64,
-                    (BinaryOp::Sub | BinaryOp::SubUnchecked, 1) => kfrc_body::Simd128Op::Sub8,
-                    (BinaryOp::Sub | BinaryOp::SubUnchecked, 4) => kfrc_body::Simd128Op::Sub32,
-                    (BinaryOp::Sub | BinaryOp::SubUnchecked, 8) => kfrc_body::Simd128Op::Sub64,
-                    (BinaryOp::BitXor, _) => kfrc_body::Simd128Op::BitXor,
-                    (BinaryOp::BitAnd, _) => kfrc_body::Simd128Op::BitAnd,
-                    (BinaryOp::BitOr | BinaryOp::BitOrDisjoint, _) => kfrc_body::Simd128Op::BitOr,
-                    _ => continue,
+                let Some(simd_op) = crate::util::map_binop_to_simd(bop, elem_bytes) else {
+                    continue;
                 };
-                let splat_op = match elem_bytes {
-                    1 => kfrc_body::Simd128Op::Splat8,
-                    4 => kfrc_body::Simd128Op::Splat32,
-                    _ => kfrc_body::Simd128Op::Splat64,
-                };
+                let splat_op = crate::util::splat_op_for(elem_bytes);
                 let lhs_op = peel_ptr_copy(func, ValueId(vrec.a));
                 let rhs_op = peel_ptr_copy(func, ValueId(vrec.b));
 
