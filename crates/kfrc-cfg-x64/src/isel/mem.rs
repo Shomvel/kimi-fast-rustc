@@ -467,6 +467,34 @@ impl<'a> IselCtx<'a> {
                 }
     }
 
+    /// Avoid a call in a loop carrying a medium-sized aggregate between
+    /// private slots. Whole words keep the tail cheap even when the store
+    /// forwarding guard forces scalar transfers (at most 16 pairs per copy).
+    fn inline_loop_copy(&mut self, dst: ValueId, src: ValueId, bytes: u64) -> bool {
+        use kfrc_cfg_ir::pointer::trace_slot_offset;
+        let block = &self.func.blocks[self.cur_block.index()];
+        if block.loop_depth == 0 || block.infrequent()
+            || !(81..=128).contains(&bytes) || bytes % 8 != 0
+            || bytes > self.loop_copy_budget
+            || kfrc_cfg_ir::PassEnv::get().is_disabled("inline_loop_copy")
+        {
+            return false;
+        }
+        let local = |addr| {
+            let (slot, off) = trace_slot_offset(self.func, addr)?;
+            let size = u64::from(self.func.slots[slot.index()].size);
+            (off.checked_add(bytes)? <= size).then_some(slot)
+        };
+        let (Some(to), Some(from)) = (local(dst), local(src)) else {
+            return false;
+        };
+        if to == from {
+            return false;
+        }
+        self.loop_copy_budget -= bytes;
+        true
+    }
+
     pub(super) fn lower_copy_bytes(&mut self, v: ValueId, out: &mut Vec<MInst>) {
         if let Some(&wc) = self.wide_edges.copies.get(&v) {
             let r = self.func.inst(v);
@@ -505,9 +533,9 @@ impl<'a> IselCtx<'a> {
             }
             if kfrc_cfg_ir::target_features::inline_fixed_copy_for_features(
                 total,
-                self.cur_block_is_cold,
+                self.func.blocks[self.cur_block.index()].is_cold,
                 &self.func.target_features,
-            ) {
+            ) || self.inline_loop_copy(dst_id, src_id, total) {
                 let env = kfrc_cfg_ir::PassEnv::get();
                 let guard = !env.is_disabled("stlf_copy_guard");
                 let scalar = total < 16 || (guard && self.ptr_is_narrow_written_slot(src_id));
