@@ -16,6 +16,12 @@ macro_rules! relations {
 }
 
 #[inline(never)]
+pub fn raw_slice_order(a: *const [u8], b: *const [u8]) -> (u8, i8) {
+    let order = if a < b { -1 } else if a == b { 0 } else { 1 };
+    (relations!(a, b), order)
+}
+
+#[inline(never)]
 pub fn thin(index: usize, other: usize) -> (u8, u8, u8, u8, bool, bool) {
     let mut values = [3_u64, 5, 7, 11, 13, 17, 19, 23];
     let shared = std::hint::black_box(values.as_ptr());

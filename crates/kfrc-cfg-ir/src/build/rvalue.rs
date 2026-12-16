@@ -1,5 +1,7 @@
 use super::*;
 
+mod pointer_cmp;
+
 impl<'a> BlockLowerCtx<'a> {
     pub(super) fn emit_binop(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TyId) -> ValueId {
         if op == BinaryOp::Offset {
@@ -178,6 +180,17 @@ impl<'a> BlockLowerCtx<'a> {
             Rvalue::BinaryOp(op, lhs, rhs) => {
                 let l = self.lower_operand(lhs)?;
                 let r = self.lower_operand(rhs)?;
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Cmp)
+                {
+                    let wide = pointer_cmp::wide(self.func, self.func.ty(l));
+                    if wide != pointer_cmp::wide(self.func, self.func.ty(r)) {
+                        return Err(BuildError::new("comparison of wide and thin pointers"));
+                    }
+                    if wide {
+                        return Ok(pointer_cmp::emit(self.func, self.bb, *op, [l, r], self.usize_ty, dst_ty));
+                    }
+                }
                 Ok(self.emit_binop(*op, l, r, dst_ty))
             }
             Rvalue::UnaryOp(op, operand) => {
