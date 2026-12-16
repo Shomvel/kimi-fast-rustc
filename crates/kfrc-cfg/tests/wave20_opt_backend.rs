@@ -891,6 +891,34 @@ fn wave20_x64_select_cmp_not_and_mul_lea_3x_and_cmp_mem_zero() {
         ValueFact::Const(20),
     );
     f_cmp.blocks[be.index()].term = Terminator::Return(Some(c20v));
+    // A loop polling one byte may compare it directly. An ordered load
+    // or a write between the read and the branch must keep the snapshot.
+    for (pinned, overwrite) in [(false, false), (true, false), (false, true)] {
+        let mut g = f_cmp.clone();
+        g.set_term(bt, Terminator::Goto(JumpTarget { block: b0, args: RangeU32::EMPTY }));
+        if pinned {
+            g.inst_mut(flag).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        }
+        if overwrite {
+            let k = g.add_const(ConstData::Scalar(0));
+            let no = g.append_inst(
+                b0, InstRec::new(Opcode::Const, AliasDomain::NONE, k.0, 0, 0),
+                bool_ty, ValueFact::Const(0),
+            );
+            g.append_inst(
+                b0, InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p.0, no.0),
+                bool_ty, ValueFact::Unknown,
+            );
+        }
+        g.analyze_cfg_and_uses();
+        assert!(g.blocks[b0.index()].loop_depth > 0);
+        let mf = select_instructions(&LirFunction::try_seal(g).unwrap());
+        let code = &mf.blocks[0].insts;
+        assert_eq!(
+            code.iter().any(|i| matches!(i, MInst::CmpMI { imm: 0, bytes: 1, .. })),
+            !pinned && !overwrite, "{code:?}"
+        );
+    }
     f_cmp.analyze_cfg_and_escapes();
     f_cmp.recompute_uses();
     let lir_cmp = LirFunction::try_seal(f_cmp).unwrap();

@@ -1036,12 +1036,10 @@ impl<'a> IselCtx<'a> {
             None
         })();
         if let Some((_,load,_,_)) = mem_test { skipped_loads.insert(load,()); }
-        // Wave 20 (`x64_cmp_mem_zero`): Fold direct `Branch(Load(bool/u8/u16/u32/u64))`
-        // (or `Branch(Not(Load(bool)))`) into `cmp[b/w/l/q] $0, mem; jne/je` outside loops.
-        // Inside hot loops (`loop_depth > 0`), `cmp mem, imm` cannot macro-fuse with `jcc` on
-        // x86-64/Zen 4, whereas `movzbl + test; jcc` macro-fuses to fewer uops (e.g. `httparse`).
+        // A single-use load compared only by the branch can stay in
+        // memory, including in a loop. Keep the original access width
+        // and require it to survive all effects up to the terminator.
         let branch_mem_zero: Option<(ValueId, CondCode)> = if allow_cmp_mem_zero
-            && block.loop_depth == 0
             && fused_cmp_val.is_none()
             && bit_test.is_none()
             && mem_test.is_none()
@@ -1133,13 +1131,11 @@ impl<'a> IselCtx<'a> {
                 {
                     return None;
                 }
-                let allow_mem_zero_here = allow_cmp_mem_zero
-                    && (block.loop_depth == 0 || Some(v) != fused_cmp_val);
                 let eq = matches!(decode_binop(rec.aux), BinaryOp::Eq | BinaryOp::Ne);
                 let (bits, signed) = match self.func.scalar_int_info(self.func.ty(load)) {
-                    Some((1, false)) if allow_mem_zero_here => (8u8, false),
+                    Some((1, false)) if allow_cmp_mem_zero => (8u8, false),
                     Some((b @ (8 | 16 | 32 | 64), s)) => (b, s),
-                    None if allow_mem_zero_here
+                    None if allow_cmp_mem_zero
                         && eq
                         && self.func.types.size_align(self.func.ty(load)).is_some_and(|sa| sa.size == 1) =>
                     {
@@ -1149,11 +1145,11 @@ impl<'a> IselCtx<'a> {
                 };
                 if is_cast {
                     let (dest_bits, dest_signed) = match self.func.scalar_int_info(self.func.ty(cand)) {
-                        Some((1, false)) if allow_mem_zero_here => (8u8, false),
+                        Some((1, false)) if allow_cmp_mem_zero => (8u8, false),
                         Some(info) => info,
                         None => return None,
                     };
-                    if (!lhs && !(allow_mem_zero_here && eq))
+                    if (!lhs && !(allow_cmp_mem_zero && eq))
                         || bits > dest_bits || bits > 16 || cand_rec.is_pinned()
                         || decode_cast(cand_rec.aux) != CastKind::IntToInt || cand_rec.uses != 1
                         || !inst_pos.contains_key(&cand) { return None; }
