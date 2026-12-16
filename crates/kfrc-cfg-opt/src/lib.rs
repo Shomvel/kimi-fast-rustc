@@ -34,7 +34,7 @@ pub(crate) mod util;
 pub use kfrc_cfg_ir::PassEnv;
 
 use kfrc_cfg_ir::analysis::AnalysisCache;
-use kfrc_cfg_ir::ir::{CompileTier, FuncFlags, Function, Opcode, Terminator, ValueId};
+use kfrc_cfg_ir::ir::{CompileTier, FuncFlags, Function, Opcode, ValueId};
 use crate::forward::{
     CalleeProvider, ForwardStats, fused_forward_reduce_with_semantic,
 };
@@ -264,158 +264,51 @@ pub fn tier0_cold_cleanup(func: &mut Function) {
         }
     }
 
-    let resolve = |raw: u32| -> u32 {
-        let idx = raw as usize;
-        if idx < copy_root.len() {
-            copy_root[idx].0
-        } else {
-            raw
-        }
-    };
-
-    // Rewrite value operands across instructions, extra slices, and terminators in O(N).
-    let n_blocks = func.blocks.len();
-    for bi in 0..n_blocks {
-        let insts_len = func.blocks[bi].insts.len();
-        for ii in 0..insts_len {
+    let resolve = |v: ValueId| copy_root.get(v.index()).copied().unwrap_or(v);
+    // Cold cleanup can see unattached or incomplete ranges. Keep skipping
+    // them here, without weakening the checked, general IR traversal.
+    for bi in 0..func.blocks.len() {
+        for ii in 0..func.blocks[bi].insts.len() {
             let v = func.blocks[bi].insts[ii];
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::Const
-                | Opcode::Param
-                | Opcode::BlockParam
-                | Opcode::SlotAddr
-                | Opcode::SymbolAddr
-                | Opcode::TlsAddr => {}
-                Opcode::Select => {
-                    let r = func.inst_mut(v);
-                    r.aux = resolve(r.aux);
-                    r.a = resolve(r.a);
-                    r.b = resolve(r.b);
-                }
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::MakeSlice
-                | Opcode::PackWords
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
-                | Opcode::VecBinOp => {
-                    let r = func.inst_mut(v);
-                    r.a = resolve(r.a);
-                    r.b = resolve(r.b);
-                }
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::Field
-                | Opcode::FieldAddr
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::Load
-                | Opcode::ExtractWord
-                | Opcode::Assume
-                | Opcode::Escape
-                | Opcode::VecUnary => {
-                    let r = func.inst_mut(v);
-                    r.a = resolve(r.a);
-                }
-                Opcode::UpdateField => {
-                    let r = func.inst_mut(v);
-                    r.a = resolve(r.a);
-                    r.b = resolve(r.b);
-                }
-                op if op.uses_extra_slice() => {
-                    let start = rec.a as usize;
-                    let end = start + rec.b as usize;
-                    if end <= func.extra.len() {
-                        for slot in &mut func.extra[start..end] {
-                            *slot = resolve(*slot);
-                        }
-                    }
-                }
-                _ => {}
+            if !rec.is_dead()
+                && (!rec.op.uses_extra_slice() || rec.a as usize + rec.b as usize <= func.extra.len())
+            {
+                func.remap_inst_operands(v, resolve);
             }
         }
-        let mut edge_ranges = Vec::new();
-        match &mut func.blocks[bi].term {
-            Terminator::Goto(t) => edge_ranges.push(t.args),
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                *cond = ValueId(resolve(cond.0));
-                edge_ranges.push(then_target.args);
-                edge_ranges.push(else_target.args);
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                *discriminant = ValueId(resolve(discriminant.0));
-                for &(_, t) in cases.iter() {
-                    edge_ranges.push(t.args);
-                }
-                edge_ranges.push(otherwise.args);
-            }
-            Terminator::Return(Some(rv)) => {
-                *rv = ValueId(resolve(rv.0));
-            }
-            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        for range in edge_ranges {
-            let r = range.as_usize_range();
-            if r.end <= func.edge_args.len() {
-                for arg in &mut func.edge_args[r] {
-                    *arg = ValueId(resolve(arg.0));
+        let term = &mut func.blocks[bi].term;
+        term.remap_operand(resolve);
+        for t in term.targets() {
+            if let Some(args) = func.edge_args.get_mut(t.args.as_usize_range()) {
+                for arg in args {
+                    *arg = resolve(*arg);
                 }
             }
         }
     }
 
-    func.recompute_uses();
-    for bi in 0..n_blocks {
-        let mut kept = Vec::with_capacity(func.blocks[bi].insts.len());
-        let old = std::mem::take(&mut func.blocks[bi].insts);
-        for v in old {
+    // Removing unused instructions cannot change reachability.
+    let rpo = func.compute_rpo();
+    func.recompute_uses_in(&rpo);
+    for bi in 0..func.blocks.len() {
+        let mut insts = std::mem::take(&mut func.blocks[bi].insts);
+        insts.retain(|&v| {
             let rec = func.inst(v);
             if rec.is_dead() {
-                continue;
+                return false;
             }
-            let is_side_effecting = rec.is_pinned()
-                || matches!(
-                    rec.op,
-                    Opcode::Store
-                        | Opcode::Call
-                        | Opcode::CallIndirect
-                        | Opcode::CopyBytes
-                        | Opcode::HeapAlloc
-                        | Opcode::HeapFree
-                        | Opcode::BoundsCheck
-                        | Opcode::InlineAsm
-                        | Opcode::StorageLive
-                        | Opcode::StorageDead
-                        | Opcode::Assume
-                        | Opcode::Escape
-                );
-            if rec.uses == 0 && !is_side_effecting {
+            // Opaque only needs retaining when pinned, as before.
+            let effect = rec.is_pinned() || (rec.op != Opcode::Opaque && rec.op.has_side_effects());
+            if rec.uses == 0 && !effect {
                 func.inst_mut(v).mark_dead();
-                continue;
+                return false;
             }
-            kept.push(v);
-        }
-        func.blocks[bi].insts = kept;
+            true
+        });
+        func.blocks[bi].insts = insts;
     }
-    func.recompute_uses();
+    func.recompute_uses_in(&rpo);
 }
 
 #[derive(Clone, Copy, Debug)]
