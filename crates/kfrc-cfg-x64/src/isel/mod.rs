@@ -267,6 +267,7 @@ mod abi;
 mod build;
 mod block;
 mod call;
+mod div;
 mod inline_asm;
 mod inst;
 mod int128;

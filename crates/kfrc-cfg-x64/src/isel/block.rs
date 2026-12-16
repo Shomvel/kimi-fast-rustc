@@ -1596,74 +1596,7 @@ impl<'a> IselCtx<'a> {
                 continue;
             }
             if let Some(&(q_v, r_v)) = fused_div_rems.get(&v) {
-                let lhs_id = ValueId(rec.a);
-                let rhs_id = ValueId(rec.b);
-                let lhs = self.vreg_of(lhs_id);
-                let rhs = self.vreg_of(rhs_id);
-                let dst_q = self.vreg_of(q_v);
-                let dst_r = self.vreg_of(r_v);
-                let int_info = self.func.scalar_int_info(self.func.ty(lhs_id));
-                let is_signed_div = rec.is_signed() || matches!(int_info, Some((_, true)));
-                let allow_div32 = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_div32");
-                let fits_u32 = |vid: ValueId| -> bool {
-                    matches!(
-                        self.func.fact(vid),
-                        ValueFact::Const(c) if c <= u32::MAX as u64
-                    ) || matches!(
-                        self.func.fact(vid),
-                        ValueFact::UnsignedRange { max, .. } if max <= u32::MAX as u64
-                    )
-                };
-                let is_32_div = allow_div32
-                    && match int_info {
-                        Some((bits, _)) if bits <= 32 => true,
-                        Some((64, false)) if !is_signed_div => {
-                            fits_u32(lhs_id) && fits_u32(rhs_id)
-                        }
-                        _ => false,
-                    };
-                let (div_lhs, div_rhs) = if let Some((bits, signed)) = int_info
-                    && bits < if is_32_div { 32 } else { 64 }
-                {
-                    if signed || rec.is_signed() {
-                        (
-                            self.emit_sext_from_bits(lhs, bits, &mut out),
-                            self.emit_sext_from_bits(rhs, bits, &mut out),
-                        )
-                    } else {
-                        (
-                            self.emit_mask_bits(lhs, bits, &mut out),
-                            self.emit_mask_bits(rhs, bits, &mut out),
-                        )
-                    }
-                } else {
-                    (lhs, rhs)
-                };
-                out.push(MInst::DivRem {
-                    dst_q: Reg::Virt(dst_q),
-                    dst_r: Reg::Virt(dst_r),
-                    lhs: Reg::Virt(div_lhs),
-                    rhs: Reg::Virt(div_rhs),
-                    signed: is_signed_div,
-                    is_32: is_32_div,
-                });
-                if let Some((bits, _)) = int_info {
-                    if bits < 32 {
-                        self.emit_canonicalize_narrow_in_place(dst_q, self.func.ty(q_v), &mut out);
-                        self.emit_canonicalize_narrow_in_place(dst_r, self.func.ty(r_v), &mut out);
-                    } else if bits == 32 && is_signed_div && is_32_div {
-                        out.push(MInst::Movsx {
-                            dst: Reg::Virt(dst_q),
-                            src: Reg::Virt(dst_q),
-                            src_bits: 32,
-                        });
-                        out.push(MInst::Movsx {
-                            dst: Reg::Virt(dst_r),
-                            src: Reg::Virt(dst_r),
-                            src_bits: 32,
-                        });
-                    }
-                }
+                self.lower_div(v, (ValueId(rec.a), ValueId(rec.b)), Some((q_v, r_v)), &mut out);
                 continue;
             }
             self.lower_inst(

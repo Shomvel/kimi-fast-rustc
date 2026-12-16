@@ -603,6 +603,10 @@ impl<'a> IselCtx<'a> {
                     self.lower_binop_128(v, op, signed_128, lhs_id, rhs_id, out);
                     return;
                 }
+                if matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
+                    self.lower_div(v, (lhs_id, rhs_id), None, out);
+                    return;
+                }
                 let dst = self.vreg_of(v);
                 let lhs = self.ensure_gpr_vreg(lhs_id, out);
                 if let Some(cc) = binop_to_cc(op, rec.is_signed()) {
@@ -635,142 +639,6 @@ impl<'a> IselCtx<'a> {
                     out.push(MInst::alu32(AluOp::Sub, dst, dst, tmp_lt));
                     // `Ordering` is `#[repr(i8)]` (`0xff` for Less, `0x00` for Equal, `0x01` for Greater).
                     out.push(MInst::alu_imm32(AluOp::And, dst, dst, 0xff));
-                } else if matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
-                    let int_info = self.func.scalar_int_info(self.func.ty(lhs_id));
-                    let is_signed_div = rec.is_signed()
-                        || matches!(int_info, Some((_, true)));
-                    let bits = int_info.map_or(64, |(b, _)| b);
-                    let allow_sdiv_const =
-                        !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_sdiv_const");
-                    let signed_nonneg_pos_const = if allow_sdiv_const
-                        && is_signed_div
-                        && matches!(bits, 8 | 16 | 32 | 64)
-                        && let Some(d_raw) = self.const_u64(rhs_id)
-                    {
-                        let d_signed = if bits == 64 {
-                            d_raw as i64
-                        } else {
-                            let sh = 64 - u32::from(bits);
-                            ((d_raw << sh) as i64) >> sh
-                        };
-                        let signed_max = (1u64 << (bits - 1)) - 1;
-                        let lhs_nonneg = match self.func.fact(lhs_id) {
-                            ValueFact::Const(c) => (c & (u64::MAX >> (64 - bits))) <= signed_max,
-                            ValueFact::UnsignedRange { max, .. } => max <= signed_max,
-                            _ => false,
-                        };
-                        if d_signed >= 1 && lhs_nonneg {
-                            Some(d_signed as u64)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(d_pos) = signed_nonneg_pos_const
-                        && self.try_lower_unsigned_const_div_rem(
-                            dst,
-                            lhs,
-                            d_pos,
-                            bits,
-                            op == BinaryOp::Rem,
-                            self.func.fact(lhs_id),
-                            out,
-                        )
-                    {
-                        if bits < 32 {
-                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
-                        }
-                    } else if !is_signed_div
-                        && let Some(d_const) = self.const_u64(rhs_id)
-                        && d_const >= 1
-                        && self.try_lower_unsigned_const_div_rem(
-                            dst,
-                            lhs,
-                            d_const,
-                            bits,
-                            op == BinaryOp::Rem,
-                            self.func.fact(lhs_id),
-                            out,
-                        )
-                    {
-                        if let Some((bits, _)) = int_info
-                            && bits < 32
-                        {
-                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
-                        }
-                    } else if allow_sdiv_const
-                        && is_signed_div
-                        && let Some(d_raw) = self.const_u64(rhs_id)
-                        && self.try_lower_signed_const_div_rem(
-                            dst,
-                            lhs,
-                            d_raw,
-                            bits,
-                            op == BinaryOp::Rem,
-                            out,
-                        )
-                    {
-                        if bits < 32 {
-                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
-                        }
-                    } else {
-                        let rhs = self.vreg_of(rhs_id);
-                        let allow_div32 = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_div32");
-                        let fits_u32 = |vid: ValueId| -> bool {
-                            matches!(
-                                self.func.fact(vid),
-                                ValueFact::Const(c) if c <= u32::MAX as u64
-                            ) || matches!(
-                                self.func.fact(vid),
-                                ValueFact::UnsignedRange { max, .. } if max <= u32::MAX as u64
-                            )
-                        };
-                        let is_32_div = allow_div32
-                            && match int_info {
-                                Some((bits, _)) if bits <= 32 => true,
-                                Some((64, false)) if !is_signed_div => {
-                                    fits_u32(lhs_id) && fits_u32(rhs_id)
-                                }
-                                _ => false,
-                            };
-                        let (div_lhs, div_rhs) = if let Some((bits, signed)) = int_info
-                            && bits < if is_32_div { 32 } else { 64 }
-                        {
-                            if signed || rec.is_signed() {
-                                (
-                                    self.emit_sext_from_bits(lhs, bits, out),
-                                    self.emit_sext_from_bits(rhs, bits, out),
-                                )
-                            } else {
-                                (
-                                    self.emit_mask_bits(lhs, bits, out),
-                                    self.emit_mask_bits(rhs, bits, out),
-                                )
-                            }
-                        } else {
-                            (lhs, rhs)
-                        };
-                        out.push(MInst::Div {
-                            dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(div_lhs),
-                            rhs: Reg::Virt(div_rhs),
-                            signed: is_signed_div,
-                            is_rem: op == BinaryOp::Rem,
-                            is_32: is_32_div,
-                        });
-                        if let Some((bits, _)) = int_info {
-                            if bits < 32 {
-                                self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
-                            } else if bits == 32 && is_signed_div && is_32_div {
-                                out.push(MInst::Movsx {
-                                    dst: Reg::Virt(dst),
-                                    src: Reg::Virt(dst),
-                                    src_bits: 32,
-                                });
-                            }
-                        }
-                    }
                 } else if let Some(alu) = binop_to_alu(op, rec.is_signed()) {
                     let dst_ty = self.func.ty(v);
                     // Wave E3: Fuse 64-bit `(lo >> k) | (hi << (64 - k))` (including `legalize_i128`
