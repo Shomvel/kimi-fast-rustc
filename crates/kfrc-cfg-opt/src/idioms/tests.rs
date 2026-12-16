@@ -106,10 +106,13 @@ fn byte_reads_respect_ordering_and_slot_lifetimes() {
         .filter(|&v| f.inst(v).op == Opcode::Load)
         .collect();
     assert_eq!(loads.len(), 2);
-    for v in loads.iter().copied() {
+    for v in f.blocks[0].insts.iter().copied().filter(|&v| {
+        matches!(f.inst(v).op, Opcode::Load | Opcode::Cast | Opcode::BinOp)
+    }) {
         let mut pinned = f.clone();
         pinned.inst_mut(v).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
         assert_eq!(run_endian_combine(&mut pinned).endian_loads_combined, 0);
+        assert!(pinned.inst(v).is_pinned());
     }
     for op in [Opcode::StorageDead, Opcode::StorageLive, Opcode::Opaque] {
         let mut g = f.clone();

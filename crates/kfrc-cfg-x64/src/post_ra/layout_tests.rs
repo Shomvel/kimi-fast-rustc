@@ -439,6 +439,49 @@ fn byte_compare_requires_a_fresh_byte_and_dead_signed_flags_on_both_edges() {
 }
 
 #[test]
+fn narrow_comparisons_only_when_all_consumers_agree() {
+    let [x, y, tmp, result] = [PReg::Rdi, PReg::Rsi, PReg::Rcx, PReg::Rax].map(Reg::Phys);
+    for compare in [cmp(), MInst::CmpRR { lhs: x, rhs: y, is_32: false }] {
+        for cc in [CondCode::L, CondCode::Ge, CondCode::E, CondCode::A] {
+            for value in [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+                let mut seq = vec![
+                    mov(PReg::Rdi, value),
+                    mov(PReg::Rsi, 0),
+                    compare.clone(),
+                    MInst::SetCc { dst: tmp, cc: CondCode::Ne },
+                    MInst::Mov { dst: y, src: tmp },
+                    MInst::SetCc { dst: result, cc },
+                    ret(),
+                ];
+                let eval = |seq| crate::eval::eval_machine(&machine(vec![bb(0, 0, seq)]), &[]).unwrap().0;
+                let expected = eval(seq.clone());
+                peephole_phys_block(&mut seq, false, None, (0, 0), false);
+                let narrowed = seq.iter().any(|i| matches!(
+                    i, MInst::CmpRI { is_32: true, .. } | MInst::CmpRR { is_32: true, .. }
+                ));
+                assert_eq!(narrowed, matches!(cc, CondCode::E | CondCode::A));
+                assert_eq!(eval(seq), expected, "{compare:?}, {cc:?}, {value:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unsigned_branch_can_pass_signed_flags_through_an_edge_block() {
+    for cc in [CondCode::E, CondCode::Ne] {
+        let mut m = machine(vec![
+            bb(0, 0, vec![mov(PReg::Rdi, 0x8000_0000), cmp(), MInst::Jcc { cc, target: 2 }]),
+            bb(1, 0, vec![mov(PReg::Rax, 27), ret()]),
+            bb(2, 0, vec![mov(PReg::Rcx, 3), j(3)]),
+            bb(3, 0, vec![MInst::SetCc { dst: Reg::Phys(PReg::Rax), cc: CondCode::L }, ret()]),
+        ]);
+        let expected = crate::eval::eval_machine(&m, &[]).unwrap().0;
+        crate::ra_bridge::allocate_registers_wimmer(&mut m).unwrap();
+        assert_eq!(crate::eval::eval_machine(&m, &[]).unwrap().0, expected);
+    }
+}
+
+#[test]
 fn setcc_zero_first_respects_comparison_operands_and_rex() {
     let emit = |compare, dst| {
         let set = MInst::SetCc {
@@ -499,7 +542,7 @@ fn double_shift_reuses_only_an_intact_count() {
             ret(),
         ];
         let before = machine(vec![bb(0, 0, seq.clone())]);
-        peephole_phys_block(&mut seq, false, None, (0, 0));
+        peephole_phys_block(&mut seq, false, None, (0, 0), false);
         assert_eq!(seq.len(), if result == ax { 4 } else { 5 });
         let after = machine(vec![bb(0, 0, seq)]);
         for cnt in [0, 1, 7, 33, 63, 64, 127, u64::MAX] {
@@ -548,7 +591,7 @@ fn wide_multiply_can_exchange_factors_but_not_read_an_overwritten_source() {
                 ret(),
             ];
             let before = machine(vec![bb(0, 0, seq.clone())]);
-            peephole_phys_block(&mut seq, false, None, (0, 0));
+            peephole_phys_block(&mut seq, false, None, (0, 0), false);
             let after = machine(vec![bb(0, 0, seq)]);
             let size = |m: &MFunc| crate::encode::encode_x86_64(m).bytes.len();
             assert_eq!(size(&after) < size(&before), fold);

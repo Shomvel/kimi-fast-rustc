@@ -887,7 +887,6 @@ pub fn allocate_registers_wimmer_with_ipra(
         if mfunc.has_calls && !kfrc_cfg_ir::PassEnv::get().is_disabled("call_moves") {
             call_moves::fold(&mut out, callee_ipra);
         }
-        peephole_phys_block(&mut out, false, frame_opt, spill_range);
         new_blocks.push(MBlock {
             label: blk.label,
             loop_depth: blk.loop_depth,
@@ -895,6 +894,13 @@ pub fn allocate_registers_wimmer_with_ipra(
             is_diverging: blk.is_diverging,
             insts: out,
         });
+    }
+    // Analyze the actual physical instructions after gap edits. A branch can
+    // pass its flags through any number of edge blocks to a second consumer.
+    let live_out = |bi: usize, live: &[bool]| ra.block_succs(bi).iter().any(|&s| live[s as usize]);
+    let live_in = crate::mir::flags_live_in(n_blocks, |i| &new_blocks[i].insts, live_out);
+    for (bi, b) in new_blocks.iter_mut().enumerate() {
+        peephole_phys_block(&mut b.insts, false, frame_opt, spill_range, live_out(bi, &live_in));
     }
     mfunc.blocks = new_blocks;
 

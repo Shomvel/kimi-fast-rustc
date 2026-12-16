@@ -22,12 +22,14 @@ pub(super) fn run_combine_pass(
     insts: &mut Vec<MInst>,
     r10_is_scratch: bool,
     frame_reg: Option<PReg>,
+    flags_after: &[crate::mir::FlagDemand],
 ) {
     let is_scratch = |r: Reg| -> bool {
         r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
     };
     let mut out = Vec::with_capacity(insts.len());
-    for inst in insts.drain(..) {
+    for (i, inst) in insts.drain(..).enumerate() {
+        let flags_dead = flags_after[i] == crate::mir::FlagDemand::Dead;
         if let Some(dst) = pure_dst(&inst)
             && dst != Reg::Phys(PReg::Rsp)
             && out.last().and_then(pure_dst) == Some(dst)
@@ -109,6 +111,7 @@ pub(super) fn run_combine_pass(
                 is_32,
             } => {
                 if dst == lhs
+                    && (flags_dead || op == AluOp::Imul)
                     && (matches!(
                         op,
                         crate::isel::AluOp::Add
@@ -301,6 +304,7 @@ pub(super) fn run_combine_pass(
                 is_32,
             } => {
                 if op == crate::isel::AluOp::Add
+                    && flags_dead
                     && dst == lhs
                     && rhs != dst
                     && let Some(&MInst::Mov { dst: md, src: ms }) = out.last()
@@ -329,6 +333,7 @@ pub(super) fn run_combine_pass(
                 // Eliminate dead 32->64 sign-extension (`shl $32, r; sar $32, r`) right before
                 // `mov r32, r32` (which only reads low 32 bits and zero-extends, e.g. `vpmovmskb`).
                 if dst == src
+                    && flags_dead
                     && out.len() >= 2
                     && matches!(
                         out[out.len() - 1],

@@ -4,7 +4,7 @@
 
 use kfrc_body::fx_hash::HashMap;
 
-use crate::mir::{AluOp, CondCode, MFunc, MInst, PReg, Reg};
+use crate::mir::{AluOp, FlagDemand, MFunc, MInst, PReg, Reg};
 
 /// Only an adjacent compare/test kills all flags that SETcc may read
 /// without changing a GPR. The destination must be free even for address
@@ -48,13 +48,7 @@ pub(super) fn can_compare_byte(insts: &[MInst], i: usize, live: &[bool], lhs: Re
     else {
         return false;
     };
-    if i == 0
-        || live[i + 1]
-        || !matches!(
-            cc,
-            CondCode::E | CondCode::Ne | CondCode::B | CondCode::Be | CondCode::A | CondCode::Ae
-        )
-    {
+    if i == 0 || live[i + 1] || cc.flags() > FlagDemand::Unsigned {
         return false;
     }
     matches!(
@@ -121,31 +115,15 @@ pub(super) fn analyze_flow(
         }
         phys_succs.push(s);
     }
-    let mut flags_live_in = vec![false; n_mblocks];
-    let mut flags_live_out = vec![false; n_mblocks];
-    let mut flags_changed = true;
-    while flags_changed {
-        flags_changed = false;
-        for bi in (0..n_mblocks).rev() {
-            let out_f = phys_succs[bi].iter().any(|&s| flags_live_in[s]);
-            let mut cur_f = out_f;
-            for inst in block_insts_of(bi).iter().rev() {
-                cur_f = inst.flags_live_before(cur_f);
-            }
-            if cur_f != flags_live_in[bi] || out_f != flags_live_out[bi] {
-                flags_live_in[bi] = cur_f;
-                flags_live_out[bi] = out_f;
-                flags_changed = true;
-            }
-        }
-    }
+    let live_out = |bi: usize, live: &[bool]| phys_succs[bi].iter().any(|&s| live[s]);
+    let flags_live_in = crate::mir::flags_live_in(n_mblocks, block_insts_of, live_out);
 
     let block_flags_live: Vec<Vec<bool>> = (0..n_mblocks)
         .map(|bi| {
             let block_insts = block_insts_of(bi);
             let n_insts = block_insts.len();
             let mut flags_live = vec![false; n_insts];
-            let mut live_f = flags_live_out[bi];
+            let mut live_f = live_out(bi, &flags_live_in);
             for i in (0..n_insts).rev() {
                 // A nonterminal Jcc (notably Jcc; Jmp) also passes flags to
                 // its taken edge. The fixed point already treats Jcc as a use.

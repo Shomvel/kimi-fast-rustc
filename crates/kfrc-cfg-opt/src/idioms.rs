@@ -193,6 +193,9 @@ fn collect_bitor_leaves(
 /// Run Idiom #6 (Endian Load-Combine & Store-Combine) across all basic blocks of `func`.
 pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
     let mut stats = IdiomStats::default();
+    if !cfg!(target_endian = "little") {
+        return stats;
+    }
     let mut ty_cache: [Option<kfrc_body::TyId>; 4] = [None; 4]; // [u16, u32, u64, unit]
     let get_int_ty = |f: &mut Function, cache: &mut [Option<kfrc_body::TyId>; 4], bytes: u8| {
         let (idx, width) = match bytes {
@@ -448,6 +451,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
             for (pos, &v) in old_insts.iter().enumerate().rev() {
                 let rec = func.inst(v);
                 if rec.is_dead()
+                    || rec.is_pinned()
                     || consumed_roots.contains_key(&v)
                     || rec.op != Opcode::BinOp
                     || !matches!(
@@ -693,7 +697,7 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
         let insts = func.blocks[bb.index()].insts.clone();
         for &v in insts.iter().rev() {
             let rec = func.inst(v);
-            if rec.is_dead() {
+            if rec.is_dead() || (rec.is_pinned() && rec.op != Opcode::Store) {
                 continue;
             }
             match rec.op {

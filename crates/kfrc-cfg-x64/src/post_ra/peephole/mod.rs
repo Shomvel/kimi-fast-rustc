@@ -1,7 +1,5 @@
-//! Post-regalloc physical-register peephole pipeline (3 sequential passes):
-//! 1. [`combine`]: adjacent mov/ALU/cmp combining & scratch folding
-//! 2. [`mem_cache`]: intra-block constant & spill/load forwarding cache
-//! 3. [`zext32`]: provable zero-extended 32-bit register narrowing & redundant `test` elision
+//! Fold allocated instructions, forward reloads and narrow registers before
+//! sharing identical comparisons and repairing compare/branch adjacency.
 
 mod combine;
 mod mem_cache;
@@ -9,6 +7,21 @@ mod zext32;
 mod shared_flags;
 
 use super::*;
+use crate::mir::FlagDemand;
+
+fn collect_flags(insts: &[MInst], live_out: bool, after: &mut Vec<FlagDemand>) {
+    let mut live = if live_out { FlagDemand::All } else { FlagDemand::Dead };
+    after.resize(insts.len(), FlagDemand::Dead);
+    for (i, inst) in insts.iter().enumerate().rev() {
+        // Allocation splits blocks at Jcc. If a standalone client supplies
+        // an internal branch we cannot infer its taken edge from the suffix.
+        if i + 1 != insts.len() && matches!(inst, MInst::Jcc { .. }) {
+            live = FlagDemand::All;
+        }
+        after[i] = live;
+        live = inst.flags_before(live);
+    }
+}
 
 /// Fast local physical-register peephole after allocation.
 pub(crate) fn peephole_phys_block(
@@ -16,10 +29,14 @@ pub(crate) fn peephole_phys_block(
     r10_is_scratch: bool,
     frame_reg: Option<PReg>,
     spill_range: (i32, i32),
+    live_out: bool,
 ) {
-    combine::run_combine_pass(insts, r10_is_scratch, frame_reg);
+    let mut flags = Vec::new();
+    collect_flags(insts, live_out, &mut flags);
+    combine::run_combine_pass(insts, r10_is_scratch, frame_reg, &flags);
     mem_cache::run_mem_cache_pass(insts, frame_reg, spill_range);
-    zext32::run_zext32_pass(insts);
+    collect_flags(insts, live_out, &mut flags);
+    zext32::run_zext32_pass(insts, &flags);
     if !kfrc_cfg_ir::PassEnv::get().is_disabled("shared_flags") {
         shared_flags::run(insts);
     }
@@ -120,7 +137,7 @@ mod tests {
         };
         let last = addr(base, None);
         let mut chain = vec![imm.clone(), MInst::MovImm { dst, imm: 2 }, last.clone()];
-        combine::run_combine_pass(&mut chain, false, None);
+        combine::run_combine_pass(&mut chain, false, None, &[FlagDemand::Dead; 3]);
         assert_eq!(chain, [last]);
         for read in [
             addr(dst, None),
@@ -128,7 +145,7 @@ mod tests {
             MInst::Mov32 { dst, src: dst },
         ] {
             let mut pair = vec![imm.clone(), read.clone()];
-            combine::run_combine_pass(&mut pair, false, None);
+            combine::run_combine_pass(&mut pair, false, None, &[FlagDemand::Dead; 2]);
             assert_eq!(pair, [imm.clone(), read]);
         }
     }
@@ -156,14 +173,54 @@ mod tests {
             ] {
                 let mut seq = prefix.clone();
                 seq.push(consumer.clone());
-                zext32::run_zext32_pass(&mut seq);
+                let mut flags = Vec::new();
+                collect_flags(&seq, true, &mut flags);
+                zext32::run_zext32_pass(&mut seq, &flags);
                 assert!(seq.contains(&mask));
                 let mut seq = prefix.clone();
                 seq.push(MInst::CmpRI { lhs: z, imm: 7, is_32: false });
                 seq.push(consumer);
-                zext32::run_zext32_pass(&mut seq);
+                collect_flags(&seq, true, &mut flags);
+                zext32::run_zext32_pass(&mut seq, &flags);
                 assert!(!seq.contains(&mask));
             }
+        }
+    }
+
+    #[test]
+    fn preserve_zero_compare_for_carry_and_alu_flags_for_later_consumers() {
+        use crate::mir::CondCode;
+        let [x, y, z] = [PReg::Rax, PReg::Rcx, PReg::Rdi].map(Reg::Phys);
+        let set = MInst::SetCc { dst: y, cc: CondCode::Ne };
+        let cmp = MInst::CmpRI { lhs: x, imm: 0, is_32: false };
+        let add = MInst::AluRI { op: AluOp::Add, dst: x, lhs: x, imm: 17, is_32: false };
+        let adc = MInst::AdcRR { dst: z, lhs: z, rhs: x };
+        for carry in [false, true] {
+            let mut seq = vec![add.clone(), cmp.clone(), set.clone()];
+            if carry {
+                seq.push(adc.clone());
+            }
+            peephole_phys_block(&mut seq, false, None, (0, 0), false);
+            assert_eq!(seq.contains(&cmp), carry);
+        }
+        for alu in [add, MInst::AluRR { op: AluOp::Add, dst: x, lhs: x, rhs: y, is_32: false }] {
+            let mut seq = vec![MInst::Mov { dst: x, src: z }, alu.clone(), set.clone()];
+            peephole_phys_block(&mut seq, false, None, (0, 0), false);
+            assert!(seq.contains(&alu), "must not fold to flag-preserving lea");
+        }
+        for logic in [
+            MInst::AluRI { op: AluOp::Or, dst: x, lhs: x, imm: 3, is_32: false },
+            MInst::AluRR { op: AluOp::Xor, dst: x, lhs: x, rhs: z, is_32: false },
+        ] {
+            let mut seq = vec![
+                MInst::MovImm { dst: x, imm: 0x8000_0000 },
+                MInst::MovImm { dst: z, imm: 19 },
+                logic.clone(),
+                set.clone(),
+                MInst::CMov { dst: y, src: x, fallback: z, cc: CondCode::L, is_32: false },
+            ];
+            peephole_phys_block(&mut seq, false, None, (0, 0), false);
+            assert!(seq.contains(&logic));
         }
     }
 
@@ -203,7 +260,7 @@ mod tests {
                 ret_xmms: Vec::new(),
             },
         ];
-        peephole_phys_block(&mut insts, false, Some(PReg::Rbp), (0, 0));
+        peephole_phys_block(&mut insts, false, Some(PReg::Rbp), (0, 0), false);
         let mfunc = MFunc {
             symbol: "store4_load4_zext".into(),
             blocks: vec![MBlock {
