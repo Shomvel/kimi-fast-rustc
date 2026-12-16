@@ -294,7 +294,6 @@ pub fn allocate_registers_wimmer_with_ipra(
     ra.block_cold.resize(n_blocks, false);
 
     let mut remat_info: Vec<RematKind> = vec![RematKind::None; nv];
-    let mut inst_op_starts: Vec<u32> = Vec::new();
 
     let call_clobber_id = ra.add_clobber_set(caller_saved_set());
     let cold_preserve_most_clobber_id = ra.add_clobber_set(cold_preserve_most_clobber_set());
@@ -340,9 +339,9 @@ pub fn allocate_registers_wimmer_with_ipra(
         let is_div_blk = mfunc.blocks[bi].is_diverging;
         let ends_with_trap = matches!(mfunc.blocks[bi].insts.last(), Some(MInst::Trap));
 
-        for (ii, inst) in mfunc.blocks[bi].insts.iter().enumerate() {
+        let loop_depth = mfunc.blocks[bi].loop_depth;
+        for (ii, inst) in mfunc.blocks[bi].insts.iter_mut().enumerate() {
             let op_start = ra.operands.len() as u32;
-            inst_op_starts.push(op_start);
 
             // Record remat / remat_base info on defining instructions.
             match inst {
@@ -353,7 +352,7 @@ pub fn allocate_registers_wimmer_with_ipra(
                     let is_loop_movabs = no_loop_movabs_remat
                         && i32::try_from(*imm).is_err()
                         && (*imm as u64) > u32::MAX as u64
-                        && max_use_loop_depth[v.0 as usize] > mfunc.blocks[bi].loop_depth;
+                        && max_use_loop_depth[v.0 as usize] > loop_depth;
                     if !is_loop_movabs {
                         ra.remat[v.0 as usize] = true;
                         remat_info[v.0 as usize] = RematKind::Imm(*imm);
@@ -758,14 +757,14 @@ pub fn allocate_registers_wimmer_with_ipra(
                 );
             }
 
-            let op_start = inst_op_starts[global_i as usize] as usize;
+            let allocated = ra.insts[global_i as usize];
             let skip = dead_insts.contains(&global_i);
             global_i += 1;
             if skip {
                 continue;
             }
 
-            apply_inst_allocs(&mut inst, allocs, op_start);
+            apply_inst_allocs(&mut inst, allocs, allocated, use_vex_128);
             // Finalize local frame-pointer operands AFTER `apply_inst_allocs`:
             // - When `use_dynamic_realign`: rewrite ONLY negative `[rbp - off]` locals to
             //   `[rsp + rsp_local_top + off]`, leaving positive `[rbp + 16 + ...]` incoming args untouched.

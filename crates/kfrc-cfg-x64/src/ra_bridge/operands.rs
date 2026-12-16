@@ -55,110 +55,143 @@ fn simd128_needs_strict_early_def(op: kfrc_body::Simd128Op) -> bool {
     )
 }
 
-/// Returns true when a 128-bit SIMD op uses native 2-address `op dst_lhs, rhs`
-/// encoding where `dst` prefers `lhs` (`TiedDef(1)`) and must not alias `rhs`
-/// (or `aux_xmm0` for `Sha256Rnds2`).
-fn simd128_uses_tied_def(op: kfrc_body::Simd128Op, use_vex_128: bool) -> bool {
-    if simd128_needs_strict_early_def(op) {
-        return false;
+/// A destructive two-address operation may reuse either input only if it
+/// commutes. Otherwise tie the destination to the left input, excluding the
+/// right input and any extra sources. Three-address encodings need no tie.
+fn binary_def(three_address: bool, commutes: bool) -> (OperandKind, u8) {
+    if three_address {
+        (OperandKind::Def, 0)
+    } else if commutes {
+        (OperandKind::Def, INST_REUSE_HINT | INST_REUSE_COMMUTES)
+    } else {
+        (OperandKind::TiedDef(1), 0)
     }
-    if simd128_is_sha_ni(op) {
-        return true;
-    }
-    !use_vex_128 && !simd128_is_commutative(op)
 }
 
-/// Push operands of `inst` to `ra.operands` in the EXACT order that `apply_inst_allocs` reads.
-/// Returns `(flags, clobber_id)`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn push_inst_operands(
-    inst: &MInst,
-    ra: &mut RaFunc,
-    call_clobber_id: u16,
-    cold_preserve_most_clobber_id: u16,
-    div_clobber_id: u16,
-    callee_ipra: Option<&HashMap<String, IpraClobberMask>>,
-    is_final_diverging_call: bool,
+/// The collection and writeback passes must agree on the order of *slots*.
+/// This differs from a liveness walk: tied defs refer to a slot index,
+/// fixed registers consume a slot, and dummy SIMD operands consume none.
+trait Slots {
+    fn gpr(&mut self, reg: &mut Reg, kind: OperandKind);
+    fn xmm(&mut self, reg: &mut XmmOperand, kind: OperandKind);
+
+    fn fixed(&mut self, reg: WReg);
+
+    fn mem(&mut self, mem: &mut MemOp) {
+        self.gpr(&mut mem.base, OperandKind::Use);
+        if let Some((idx, _)) = &mut mem.index {
+            self.gpr(idx, OperandKind::Use);
+        }
+    }
+
+    fn unused_xmm(&mut self, _dst: &mut XmmOperand, _src: XmmOperand) {}
+}
+
+struct Collect<'a> {
+    operands: &'a mut Vec<Operand>,
     rsp_frame_candidate: bool,
+}
+
+impl Slots for Collect<'_> {
+    fn fixed(&mut self, reg: WReg) {
+        self.operands.push(Operand::new(reg, OperandKind::Use));
+    }
+
+    fn gpr(&mut self, reg: &mut Reg, kind: OperandKind) {
+        self.operands.push(Operand::new(to_wreg(*reg), kind));
+    }
+
+    fn xmm(&mut self, reg: &mut XmmOperand, kind: OperandKind) {
+        self.operands.push(Operand::new(to_wxmm_op(*reg), kind));
+    }
+
+    fn mem(&mut self, mem: &mut MemOp) {
+        // Model the candidate frame without modifying the original address.
+        let mut base = mem.base;
+        if self.rsp_frame_candidate && base == Reg::Phys(PReg::Rbp) && mem.disp < 0 {
+            base = Reg::Phys(PReg::Rsp);
+        }
+        self.gpr(&mut base, OperandKind::Use);
+        if let Some((idx, _)) = &mut mem.index {
+            self.gpr(idx, OperandKind::Use);
+        }
+    }
+}
+
+struct Assign<'a> {
+    regs: &'a [WPReg],
+    next: usize,
+}
+
+impl Slots for Assign<'_> {
+    fn fixed(&mut self, _: WReg) {
+        self.next += 1;
+    }
+
+    fn gpr(&mut self, reg: &mut Reg, _: OperandKind) {
+        *reg = Reg::Phys(from_wpreg(self.regs[self.next]));
+        self.next += 1;
+    }
+
+    fn xmm(&mut self, reg: &mut XmmOperand, _: OperandKind) {
+        *reg = XmmOperand::Phys(XmmReg(from_wxmm(self.regs[self.next])));
+        self.next += 1;
+    }
+
+    fn unused_xmm(&mut self, dst: &mut XmmOperand, src: XmmOperand) {
+        *dst = src;
+    }
+}
+
+pub(super) fn apply_inst_allocs(
+    inst: &mut MInst,
+    allocs: &[WPReg],
+    allocated: crate::wimmer::RaInst,
     use_vex_128: bool,
-) -> (u8, u16) {
-    macro_rules! def {
-        ($r:expr) => {
-            ra.operands.push(Operand::new(to_wreg($r), OperandKind::Def))
-        };
+) {
+    let start = allocated.op_start as usize;
+    let mut slots = Assign {
+        regs: allocs,
+        next: start,
+    };
+    walk_slots(inst, &mut slots, use_vex_128);
+    debug_assert_eq!(slots.next - start, usize::from(allocated.op_len));
+}
+
+fn call_args(
+    slots: &mut impl Slots,
+    args: &mut [Reg],
+    xmm_args: &mut [(u8, XmmOperand)],
+    variadic: bool,
+) {
+    for a in args {
+        slots.gpr(a, OperandKind::Use);
     }
-    macro_rules! early_def {
-        ($r:expr) => {
-            ra.operands
-                .push(Operand::new(to_wreg($r), OperandKind::EarlyDef))
-        };
+    for (_, x) in xmm_args {
+        slots.xmm(x, OperandKind::Use);
     }
-    macro_rules! tied_def {
-        ($r:expr, $k:expr) => {
-            ra.operands
-                .push(Operand::new(to_wreg($r), OperandKind::TiedDef($k)))
-        };
+    if variadic {
+        slots.fixed(WReg::preg(to_wpreg(PReg::Rax)));
     }
-    macro_rules! use_r {
-        ($r:expr) => {
-            ra.operands.push(Operand::new(to_wreg($r), OperandKind::Use))
-        };
-    }
-    macro_rules! def_x {
-        ($x:expr) => {
-            ra.operands
-                .push(Operand::new(to_wxmm_op($x), OperandKind::Def))
-        };
-    }
-    macro_rules! early_def_x {
-        ($x:expr) => {
-            ra.operands
-                .push(Operand::new(to_wxmm_op($x), OperandKind::EarlyDef))
-        };
-    }
-    macro_rules! tied_def_x {
-        ($x:expr, $k:expr) => {
-            ra.operands
-                .push(Operand::new(to_wxmm_op($x), OperandKind::TiedDef($k)))
-        };
-    }
-    macro_rules! use_x {
-        ($x:expr) => {
-            ra.operands
-                .push(Operand::new(to_wxmm_op($x), OperandKind::Use))
-        };
-    }
-    macro_rules! use_mem {
-        ($mem:expr) => {{
-            let base_reg = if rsp_frame_candidate
-                && $mem.base == Reg::Phys(PReg::Rbp)
-                && $mem.disp < 0
-            {
-                Reg::Phys(PReg::Rsp)
-            } else {
-                $mem.base
-            };
-            use_r!(base_reg);
-            if let Some((idx, _)) = $mem.index {
-                use_r!(idx);
-            }
-        }};
-    }
+}
+
+fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8 {
+    use OperandKind::{Def, EarlyDef, TiedDef, Use};
 
     match inst {
         MInst::Mov { dst, src } => {
-            def!(*dst);
-            use_r!(*src);
-            (INST_IS_MOVE, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.gpr(src, Use);
+            INST_IS_MOVE
         }
         MInst::MovXmm { dst, src } => {
-            def_x!(*dst);
-            use_x!(*src);
-            (INST_IS_MOVE, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            slots.xmm(src, Use);
+            INST_IS_MOVE
         }
         MInst::ZeroXmm { dst } => {
-            def_x!(*dst);
-            (0, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            0
         }
         MInst::Mov32 { dst, src }
         | MInst::Movsx { dst, src, .. }
@@ -167,15 +200,15 @@ pub(super) fn push_inst_operands(
         | MInst::BitOp { dst, src, .. }
         | MInst::Bswap { dst, src, .. }
         | MInst::RotateImm { dst, src, .. } => {
-            def!(*dst);
-            use_r!(*src);
-            (INST_REUSE_HINT, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.gpr(src, Use);
+            INST_REUSE_HINT
         }
         MInst::RotateCl { dst, src, cnt, .. } => {
-            tied_def!(*dst, 1);
-            use_r!(*src);
-            use_r!(*cnt);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, TiedDef(1));
+            slots.gpr(src, Use);
+            slots.gpr(cnt, Use);
+            0
         }
         MInst::AluRR {
             op, dst, lhs, rhs, ..
@@ -184,45 +217,37 @@ pub(super) fn push_inst_operands(
                 op,
                 AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul
             );
-            if comm {
-                def!(*dst);
-                use_r!(*lhs);
-                use_r!(*rhs);
-                (INST_REUSE_HINT | INST_REUSE_COMMUTES, NO_CLOBBER)
-            } else {
-                // Non-commutative 2-address GPR op (Sub/Shl/Shr/Sar): prefer `dst == lhs`
-                // and forbid `dst == rhs` (eliminating R11 scratch bounces).
-                tied_def!(*dst, 1);
-                use_r!(*lhs);
-                use_r!(*rhs);
-                (0, NO_CLOBBER)
-            }
+            let (kind, flags) = binary_def(false, comm);
+            slots.gpr(dst, kind);
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
+            flags
         }
         MInst::AluRI { dst, lhs, .. }
         | MInst::AddCarryImm { dst, lhs, .. }
         | MInst::AdcRI { dst, lhs, .. } => {
-            def!(*dst);
-            use_r!(*lhs);
-            (INST_REUSE_HINT, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.gpr(lhs, Use);
+            INST_REUSE_HINT
         }
         MInst::AdcRR { dst, lhs, rhs } => {
-            def!(*dst);
-            use_r!(*lhs);
-            use_r!(*rhs);
-            (INST_REUSE_HINT | INST_REUSE_COMMUTES, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
+            INST_REUSE_HINT | INST_REUSE_COMMUTES
         }
         MInst::ShrdImm { dst, lo, hi, .. } => {
-            tied_def!(*dst, 1);
-            use_r!(*lo);
-            use_r!(*hi);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, TiedDef(1));
+            slots.gpr(lo, Use);
+            slots.gpr(hi, Use);
+            0
         }
         MInst::ShrdCl { dst, lo, hi, cnt } => {
-            tied_def!(*dst, 1);
-            use_r!(*lo);
-            use_r!(*hi);
-            use_r!(*cnt);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, TiedDef(1));
+            slots.gpr(lo, Use);
+            slots.gpr(hi, Use);
+            slots.gpr(cnt, Use);
+            0
         }
         MInst::AddCarry {
             dst_lo,
@@ -230,13 +255,13 @@ pub(super) fn push_inst_operands(
             lhs,
             rhs,
         } => {
-            def!(*dst_lo);
-            use_r!(*lhs);
-            use_r!(*rhs);
+            slots.gpr(dst_lo, Def);
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
             if let Some(c) = carry {
-                def!(*c);
+                slots.gpr(c, Def);
             }
-            (INST_REUSE_HINT | INST_REUSE_COMMUTES, NO_CLOBBER)
+            INST_REUSE_HINT | INST_REUSE_COMMUTES
         }
         MInst::AluOverflow {
             is_sub,
@@ -246,33 +271,29 @@ pub(super) fn push_inst_operands(
             rhs,
             ..
         } => {
-            def!(*dst);
-            use_r!(*lhs);
-            use_r!(*rhs);
-            def!(*ovf);
-            let flags = if *is_sub {
+            slots.gpr(dst, Def);
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
+            slots.gpr(ovf, Def);
+            if *is_sub {
                 INST_REUSE_HINT
             } else {
                 INST_REUSE_HINT | INST_REUSE_COMMUTES
-            };
-            (flags, NO_CLOBBER)
+            }
         }
         MInst::CMov {
-            dst,
-            src,
-            fallback,
-            ..
+            dst, src, fallback, ..
         } => {
-            def!(*dst);
-            use_r!(*fallback);
-            use_r!(*src);
-            (INST_REUSE_HINT | INST_REUSE_COMMUTES, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.gpr(fallback, Use);
+            slots.gpr(src, Use);
+            INST_REUSE_HINT | INST_REUSE_COMMUTES
         }
         MInst::Div { dst, lhs, rhs, .. } | MInst::MulHi { dst, lhs, rhs, .. } => {
-            def!(*dst);
-            use_r!(*lhs);
-            use_r!(*rhs);
-            (0, div_clobber_id)
+            slots.gpr(dst, Def);
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
+            0
         }
         MInst::DivRem {
             dst_q,
@@ -281,11 +302,11 @@ pub(super) fn push_inst_operands(
             rhs,
             ..
         } => {
-            def!(*dst_q);
-            def!(*dst_r);
-            use_r!(*lhs);
-            use_r!(*rhs);
-            (0, div_clobber_id)
+            slots.gpr(dst_q, Def);
+            slots.gpr(dst_r, Def);
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
+            0
         }
         MInst::MulWide {
             dst_lo,
@@ -294,85 +315,73 @@ pub(super) fn push_inst_operands(
             rhs,
             ..
         } => {
-            def!(*dst_lo);
-            def!(*dst_hi);
-            use_r!(*lhs);
-            use_r!(*rhs);
-            (0, div_clobber_id)
+            slots.gpr(dst_lo, Def);
+            slots.gpr(dst_hi, Def);
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
+            0
         }
         MInst::MovImm { dst, .. }
         | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
+        | MInst::LeaSymbol { dst, .. }
+        | MInst::LeaTable { dst, .. }
         | MInst::SlotAddr { dst, .. } => {
-            def!(*dst);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            0
         }
         MInst::MovFromXmm { dst, xmm, .. } => {
-            def!(*dst);
-            use_x!(*xmm);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.xmm(xmm, Use);
+            0
         }
         MInst::MovHiFromXmm { dst, xmm, tmp } => {
-            def!(*dst);
-            use_x!(*xmm);
-            early_def_x!(*tmp);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.xmm(xmm, Use);
+            slots.xmm(tmp, EarlyDef);
+            0
         }
         MInst::MovToXmm { xmm, src, .. } => {
-            def_x!(*xmm);
-            use_r!(*src);
-            (0, NO_CLOBBER)
+            slots.xmm(xmm, Def);
+            slots.gpr(src, Use);
+            0
         }
         MInst::MovHiToXmm { dst, lo, src, tmp } => {
-            def_x!(*dst);
-            use_x!(*lo);
-            use_r!(*src);
-            early_def_x!(*tmp);
-            (INST_REUSE_HINT, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            slots.xmm(lo, Use);
+            slots.gpr(src, Use);
+            slots.xmm(tmp, EarlyDef);
+            INST_REUSE_HINT
         }
         MInst::FloatCmpXmm { dst, lhs, rhs, .. } => {
-            def!(*dst);
-            use_x!(*lhs);
-            use_x!(*rhs);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.xmm(lhs, Use);
+            slots.xmm(rhs, Use);
+            0
         }
         MInst::FloatBinOpXmm {
             op, dst, lhs, rhs, ..
         } => {
             let comm = matches!(op, kfrc_body::BinaryOp::Add | kfrc_body::BinaryOp::Mul);
-            if use_vex_128 {
-                def_x!(*dst);
-                use_x!(*lhs);
-                use_x!(*rhs);
-                (0, NO_CLOBBER)
-            } else if comm {
-                def_x!(*dst);
-                use_x!(*lhs);
-                use_x!(*rhs);
-                (INST_REUSE_HINT | INST_REUSE_COMMUTES, NO_CLOBBER)
-            } else {
-                // Non-commutative legacy SSE2 Sub/Div: TiedDef(1) prefers `dst == lhs`
-                // (zero-copy 2-address) while strictly forbidding `dst == rhs`.
-                tied_def_x!(*dst, 1);
-                use_x!(*lhs);
-                use_x!(*rhs);
-                (0, NO_CLOBBER)
-            }
+            let (kind, flags) = binary_def(use_vex_128, comm);
+            slots.xmm(dst, kind);
+            slots.xmm(lhs, Use);
+            slots.xmm(rhs, Use);
+            flags
         }
         MInst::FloatToFloatXmm { dst, src, .. } => {
-            def_x!(*dst);
-            use_x!(*src);
-            (INST_REUSE_HINT, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            slots.xmm(src, Use);
+            INST_REUSE_HINT
         }
         MInst::IntToFloatXmm {
             dst, src, tmp_gpr, ..
         } => {
-            def_x!(*dst);
-            use_r!(*src);
+            slots.xmm(dst, Def);
+            slots.gpr(src, Use);
             if let Some(t) = tmp_gpr {
-                early_def!(*t);
+                slots.gpr(t, EarlyDef);
             }
-            (0, NO_CLOBBER)
+            0
         }
         MInst::FloatToIntXmm {
             dst,
@@ -381,105 +390,106 @@ pub(super) fn push_inst_operands(
             tmp_xmm2,
             ..
         } => {
-            def!(*dst);
-            use_x!(*src);
+            slots.gpr(dst, Def);
+            slots.xmm(src, Use);
             if let Some(t1) = tmp_xmm1 {
-                early_def_x!(*t1);
+                slots.xmm(t1, EarlyDef);
             }
             if let Some(t2) = tmp_xmm2 {
-                early_def_x!(*t2);
+                slots.xmm(t2, EarlyDef);
             }
-            (0, NO_CLOBBER)
+            0
         }
         MInst::FloatUnaryXmm {
             op, dst, lhs, rhs, ..
         } => {
             if *op == kfrc_body::FloatIntrinsic::Sqrt {
-                def_x!(*dst);
-                use_x!(*lhs);
-                (INST_REUSE_HINT, NO_CLOBBER)
+                slots.xmm(dst, Def);
+                slots.xmm(lhs, Use);
+                INST_REUSE_HINT
             } else {
                 // MinNum/MaxNum/Minimum/Maximum: EarlyDef prevents `dst == rhs`.
-                early_def_x!(*dst);
-                use_x!(*lhs);
+                slots.xmm(dst, EarlyDef);
+                slots.xmm(lhs, Use);
                 if let Some(r) = rhs {
-                    use_x!(*r);
+                    slots.xmm(r, Use);
                 }
-                (0, NO_CLOBBER)
+                0
             }
         }
         MInst::Load { dst, mem, .. }
         | MInst::LoadSx { dst, mem, .. }
         | MInst::AtomicLoad { dst, mem, .. }
         | MInst::Lea { dst, mem } => {
-            def!(*dst);
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, Def);
+            slots.mem(mem);
+            0
         }
         MInst::Store { mem, src, .. }
         | MInst::AtomicStore { mem, src, .. }
         | MInst::AluMR { mem, src, .. } => {
-            use_mem!(mem);
-            use_r!(*src);
-            (0, NO_CLOBBER)
+            slots.mem(mem);
+            slots.gpr(src, Use);
+            0
         }
         MInst::LoadFloat { dst, mem, .. } => {
-            def_x!(*dst);
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            slots.mem(mem);
+            0
         }
         MInst::StoreFloat { src, mem, .. } => {
-            use_x!(*src);
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.xmm(src, Use);
+            slots.mem(mem);
+            0
         }
         MInst::LoadXmm128 { xmm, mem } | MInst::LoadXmmInt { xmm, mem, .. } => {
-            def_x!(*xmm);
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.xmm(xmm, Def);
+            slots.mem(mem);
+            0
         }
         MInst::StoreXmm128 { mem, xmm } => {
-            use_mem!(mem);
-            use_x!(*xmm);
-            (0, NO_CLOBBER)
+            slots.mem(mem);
+            slots.xmm(xmm, Use);
+            0
         }
         MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
+        | MInst::CmpMI { mem, .. }
+        | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. } => {
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.mem(mem);
+            0
         }
         MInst::AluRM { dst, lhs, mem, .. } => {
             // `TiedDef(1)`: prefers `dst == lhs` (zero-copy `op dst, [mem]`), while strictly
             // forbidding `dst == mem.base` and `dst == mem.index` so `mov dst, lhs` never clobbers `mem`.
-            tied_def!(*dst, 1);
-            use_r!(*lhs);
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.gpr(dst, TiedDef(1));
+            slots.gpr(lhs, Use);
+            slots.mem(mem);
+            0
         }
         MInst::ZeroVecWide { dst, .. } => {
-            def_x!(*dst);
-            (0, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            0
         }
         MInst::LoadVecWide { reg, mem, .. } => {
-            def_x!(*reg);
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.xmm(reg, Def);
+            slots.mem(mem);
+            0
         }
         MInst::StoreVecWide { mem, reg, .. } => {
-            use_mem!(mem);
-            use_x!(*reg);
-            (0, NO_CLOBBER)
+            slots.mem(mem);
+            slots.xmm(reg, Use);
+            0
         }
         MInst::MovVecWide { dst, src, .. } => {
-            def_x!(*dst);
-            use_x!(*src);
-            (INST_IS_MOVE, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            slots.xmm(src, Use);
+            INST_IS_MOVE
         }
         MInst::BroadcastVecWide { dst, src, .. } => {
-            def_x!(*dst);
-            use_r!(*src);
-            (0, NO_CLOBBER)
+            slots.xmm(dst, Def);
+            slots.gpr(src, Use);
+            0
         }
         MInst::Vpternlogq512 {
             dst,
@@ -489,15 +499,16 @@ pub(super) fn push_inst_operands(
             src3_mem,
             ..
         } => {
-            tied_def_x!(*dst, 1);
-            use_x!(*src1);
-            use_x!(*src2);
+            slots.xmm(dst, TiedDef(1));
+            slots.xmm(src1, Use);
+            slots.xmm(src2, Use);
             if let Some(mem) = src3_mem {
-                use_mem!(mem);
+                slots.mem(mem);
+                slots.unused_xmm(src3, *src2);
             } else {
-                use_x!(*src3);
+                slots.xmm(src3, Use);
             }
-            (0, NO_CLOBBER)
+            0
         }
         MInst::SimdWideXmm {
             op,
@@ -511,45 +522,49 @@ pub(super) fn push_inst_operands(
         } => {
             if op.is_bitmask() {
                 if let Some(d) = bitmask_dst {
-                    def!(*d);
+                    slots.gpr(d, Def);
                 }
-                use_x!(*lhs);
+                slots.xmm(lhs, Use);
+                slots.unused_xmm(dst, *lhs);
+                slots.unused_xmm(rhs, *lhs);
             } else if op.is_unary() {
-                def_x!(*dst);
-                use_x!(*lhs);
+                slots.xmm(dst, Def);
+                slots.xmm(lhs, Use);
+                slots.unused_xmm(rhs, *lhs);
             } else {
                 // When an EarlyDef `tmp` scratch is present (e.g. `CmpGtU8`/`CmpLtU8`),
                 // `dst` must ALSO be `EarlyDef` so Wimmer enforces `dst != tmp`!
                 if tmp.is_some() {
-                    early_def_x!(*dst);
+                    slots.xmm(dst, EarlyDef);
                 } else {
-                    def_x!(*dst);
+                    slots.xmm(dst, Def);
                 }
-                use_x!(*lhs);
+                slots.xmm(lhs, Use);
                 if let Some(mem) = rhs_mem {
-                    use_mem!(mem);
+                    slots.mem(mem);
+                    slots.unused_xmm(rhs, *lhs);
                 } else {
-                    use_x!(*rhs);
+                    slots.xmm(rhs, Use);
                 }
                 if let Some(t) = tmp {
-                    early_def_x!(*t);
+                    slots.xmm(t, EarlyDef);
                 }
             }
-            (0, NO_CLOBBER)
+            0
         }
         MInst::CmpRR { lhs, rhs, .. } | MInst::Bt { lhs, rhs, .. } => {
-            use_r!(*lhs);
-            use_r!(*rhs);
-            (0, NO_CLOBBER)
+            slots.gpr(lhs, Use);
+            slots.gpr(rhs, Use);
+            0
         }
         MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
-            use_r!(*lhs);
-            (0, NO_CLOBBER)
+            slots.gpr(lhs, Use);
+            0
         }
         MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => {
-            use_r!(*reg);
-            use_mem!(mem);
-            (0, NO_CLOBBER)
+            slots.gpr(reg, Use);
+            slots.mem(mem);
+            0
         }
         MInst::Simd128Xmm {
             op,
@@ -561,112 +576,76 @@ pub(super) fn push_inst_operands(
             tmp2,
             aux_xmm0,
         } => {
-            let flags = if op.is_bitmask() {
+            if op.is_bitmask() {
                 if let Some(d) = bitmask_dst {
-                    def!(*d);
+                    slots.gpr(d, Def);
                 }
-                use_x!(*lhs);
+                slots.xmm(lhs, Use);
+                slots.unused_xmm(dst, *lhs);
+                slots.unused_xmm(rhs, *lhs);
                 if let Some(t1) = tmp1 {
-                    early_def_x!(*t1);
+                    slots.xmm(t1, EarlyDef);
                 }
                 0
             } else if op.is_unary() {
-                def_x!(*dst);
-                use_x!(*lhs);
+                slots.xmm(dst, Def);
+                slots.xmm(lhs, Use);
+                slots.unused_xmm(rhs, *lhs);
                 INST_REUSE_HINT
             } else {
-                let strict_early =
-                    simd128_needs_strict_early_def(*op) || tmp1.is_some() || tmp2.is_some();
-                let tied = !strict_early && simd128_uses_tied_def(*op, use_vex_128);
-                if strict_early {
-                    early_def_x!(*dst);
-                } else if tied {
-                    tied_def_x!(*dst, 1);
-                } else {
-                    def_x!(*dst);
-                }
-                use_x!(*lhs);
-                use_x!(*rhs);
+                let (kind, flags) =
+                    if tmp1.is_some() || tmp2.is_some() || simd128_needs_strict_early_def(*op) {
+                        (EarlyDef, 0)
+                    } else if simd128_is_sha_ni(*op) {
+                        // SHA-NI stays destructive even in functions with AVX.
+                        (TiedDef(1), 0)
+                    } else {
+                        binary_def(use_vex_128, simd128_is_commutative(*op))
+                    };
+                slots.xmm(dst, kind);
+                slots.xmm(lhs, Use);
+                slots.xmm(rhs, Use);
                 if let Some(a0) = aux_xmm0 {
-                    use_x!(*a0);
+                    slots.xmm(a0, Use);
                 }
                 if let Some(t1) = tmp1 {
-                    early_def_x!(*t1);
+                    slots.xmm(t1, EarlyDef);
                 }
                 if let Some(t2) = tmp2 {
-                    early_def_x!(*t2);
+                    slots.xmm(t2, EarlyDef);
                 }
-                if strict_early || tied || use_vex_128 {
-                    0
-                } else if simd128_is_commutative(*op) {
-                    INST_REUSE_HINT | INST_REUSE_COMMUTES
-                } else {
-                    INST_REUSE_HINT
-                }
-            };
-            (flags, NO_CLOBBER)
+                flags
+            }
         }
         MInst::JumpTable { idx, tmp, .. } => {
-            early_def!(*tmp);
-            use_r!(*idx);
-            (0, NO_CLOBBER)
+            slots.gpr(tmp, EarlyDef);
+            slots.gpr(idx, Use);
+            0
         }
         MInst::CallDirect {
-            symbol,
             args,
             ret,
             ret2,
             xmm_args,
             xmm_rets,
-            has_wide_vec_arg,
             varargs_al,
-            preserve_most,
             extra_rets,
             ..
         } => {
-            for &a in args {
-                use_r!(a);
-            }
-            for &(_, x) in xmm_args {
-                use_x!(x);
-            }
-            if varargs_al.is_some() {
-                use_r!(Reg::Phys(PReg::Rax));
-            }
+            call_args(slots, args, xmm_args, varargs_al.is_some());
             if let Some(r) = ret {
-                def!(*r);
+                slots.gpr(r, Def);
             }
-            if let Some(r2) = ret2 {
-                def!(*r2);
+            if let Some(r) = ret2 {
+                slots.gpr(r, Def);
             }
-            for &(_, r) in extra_rets {
-                def!(r);
+            for (_, r) in extra_rets {
+                slots.gpr(r, Def);
             }
-            for &(_, x) in xmm_rets {
-                def_x!(x);
+            for (_, x) in xmm_rets {
+                slots.xmm(x, Def);
             }
-            let clobber = if is_final_diverging_call {
-                NO_CLOBBER
-            } else if let Some(mask) = callee_ipra.and_then(|m| m.get(symbol)) {
-                let mut eff_mask = *mask;
-                // Soundness: when the caller itself emits `vzeroupper` before a non-wide-vec
-                // call (`encode/inst.rs`), the upper bits of ALL live YMM/ZMM registers are
-                // zeroed, so every Bank-1 register must be clobbered across the call!
-                if use_vex_128 && !*has_wide_vec_arg {
-                    eff_mask.xmm_mask = 0xFFFF;
-                }
-                let set = ipra_mask_to_wimmer_clobber_set(eff_mask);
-                if set.is_empty() {
-                    NO_CLOBBER
-                } else {
-                    ra.add_clobber_set(set)
-                }
-            } else if *preserve_most {
-                cold_preserve_most_clobber_id
-            } else {
-                call_clobber_id
-            };
-            (0, clobber)
+            0
         }
         MInst::CallIndirect {
             target,
@@ -678,33 +657,18 @@ pub(super) fn push_inst_operands(
             varargs_al,
             ..
         } => {
-            use_r!(*target);
-            for &a in args {
-                use_r!(a);
-            }
-            for &(_, x) in xmm_args {
-                use_x!(x);
-            }
-            if varargs_al.is_some() {
-                use_r!(Reg::Phys(PReg::Rax));
-            }
+            slots.gpr(target, Use);
+            call_args(slots, args, xmm_args, varargs_al.is_some());
             if let Some(r) = ret {
-                def!(*r);
+                slots.gpr(r, Def);
             }
-            if let Some(r2) = ret2 {
-                def!(*r2);
+            if let Some(r) = ret2 {
+                slots.gpr(r, Def);
             }
-            for &(_, x) in xmm_rets {
-                def_x!(x);
+            for (_, x) in xmm_rets {
+                slots.xmm(x, Def);
             }
-            (
-                0,
-                if is_final_diverging_call {
-                    NO_CLOBBER
-                } else {
-                    call_clobber_id
-                },
-            )
+            0
         }
         MInst::TailCallDirect {
             args,
@@ -712,30 +676,101 @@ pub(super) fn push_inst_operands(
             varargs_al,
             ..
         } => {
-            for &a in args {
-                use_r!(a);
-            }
-            for &(_, x) in xmm_args {
-                use_x!(x);
-            }
-            if varargs_al.is_some() {
-                use_r!(Reg::Phys(PReg::Rax));
-            }
-            (0, NO_CLOBBER)
+            call_args(slots, args, xmm_args, varargs_al.is_some());
+            0
         }
         MInst::InlineAsm {
-            inputs,
-            outputs,
+            inputs, outputs, ..
+        } => {
+            for (_, r) in inputs {
+                slots.gpr(r, Use);
+            }
+            for (r, _) in outputs {
+                slots.gpr(r, Def);
+            }
+            0
+        }
+        MInst::InlineAsmRendered(asm) => {
+            for (_, r) in &mut asm.in_gprs {
+                slots.gpr(r, Use);
+            }
+            0
+        }
+        MInst::Ret { ret_regs, ret_xmms } => {
+            for pr in ret_regs {
+                slots.fixed(WReg::preg(to_wpreg(*pr)));
+            }
+            for xr in ret_xmms {
+                slots.fixed(WReg::preg(to_wxmm(xr.0)));
+            }
+            0
+        }
+        MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => {
+            unreachable!("ParallelCopy/ParallelCopyXmm must be eliminated before Wimmer")
+        }
+        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::MFence | MInst::VZeroUpper | MInst::Trap => {
+            0
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_inst_operands(
+    inst: &mut MInst,
+    ra: &mut RaFunc,
+    call_clobber_id: u16,
+    cold_preserve_most_clobber_id: u16,
+    div_clobber_id: u16,
+    callee_ipra: Option<&HashMap<String, IpraClobberMask>>,
+    is_final_diverging_call: bool,
+    rsp_frame_candidate: bool,
+    use_vex_128: bool,
+) -> (u8, u16) {
+    let mut slots = Collect {
+        operands: &mut ra.operands,
+        rsp_frame_candidate,
+    };
+    let flags = walk_slots(inst, &mut slots, use_vex_128);
+
+    let mut add_mask = |set: PRegSet| {
+        if set.is_empty() {
+            NO_CLOBBER
+        } else {
+            ra.add_clobber_set(set)
+        }
+    };
+    let clobber = match &*inst {
+        MInst::Div { .. } | MInst::MulHi { .. } | MInst::DivRem { .. } | MInst::MulWide { .. } => {
+            div_clobber_id
+        }
+        MInst::CallDirect { .. } | MInst::CallIndirect { .. } if is_final_diverging_call => {
+            NO_CLOBBER
+        }
+        MInst::CallDirect {
+            symbol,
+            has_wide_vec_arg,
+            preserve_most,
+            ..
+        } => {
+            if let Some(&mask) = callee_ipra.and_then(|m| m.get(symbol)) {
+                let mut mask = mask;
+                // vzeroupper before a non-wide call invalidates all live upper lanes.
+                if use_vex_128 && !*has_wide_vec_arg {
+                    mask.xmm_mask = 0xFFFF;
+                }
+                add_mask(ipra_mask_to_wimmer_clobber_set(mask))
+            } else if *preserve_most {
+                cold_preserve_most_clobber_id
+            } else {
+                call_clobber_id
+            }
+        }
+        MInst::CallIndirect { .. } => call_clobber_id,
+        MInst::InlineAsm {
             clobbers,
             xmm_clobber_mask,
             ..
         } => {
-            for &(_, r) in inputs {
-                use_r!(r);
-            }
-            for &(r, _) in outputs {
-                def!(r);
-            }
             let mut set = PRegSet::EMPTY;
             for &c in clobbers {
                 set.insert(to_wpreg(c));
@@ -745,17 +780,9 @@ pub(super) fn push_inst_operands(
                     set.insert(to_wxmm(x));
                 }
             }
-            let cid = if set.is_empty() {
-                NO_CLOBBER
-            } else {
-                ra.add_clobber_set(set)
-            };
-            (0, cid)
+            add_mask(set)
         }
         MInst::InlineAsmRendered(asm) => {
-            for &(_, r) in &asm.in_gprs {
-                use_r!(r);
-            }
             let mut set = PRegSet::EMPTY;
             for bit in 0..16u8 {
                 if (asm.clobber_mask & (1u16 << bit)) != 0 {
@@ -770,509 +797,9 @@ pub(super) fn push_inst_operands(
                     set.insert(to_wxmm(bit));
                 }
             }
-            let cid = if set.is_empty() {
-                NO_CLOBBER
-            } else {
-                ra.add_clobber_set(set)
-            };
-            (0, cid)
+            add_mask(set)
         }
-        MInst::Ret { ret_regs, ret_xmms } => {
-            for &pr in ret_regs {
-                use_r!(Reg::Phys(pr));
-            }
-            for &xr in ret_xmms {
-                use_x!(XmmOperand::Phys(xr));
-            }
-            (0, NO_CLOBBER)
-        }
-        MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => {
-            unreachable!("ParallelCopy/ParallelCopyXmm must be eliminated before Wimmer")
-        }
-        MInst::Jmp { .. }
-        | MInst::Jcc { .. }
-        | MInst::MFence
-        | MInst::VZeroUpper
-        | MInst::Trap => (0, NO_CLOBBER),
-    }
-}
-
-/// Apply `ra_out.allocs[op_start..]` back to `inst` in the exact order of `push_inst_operands`.
-pub(super) fn apply_inst_allocs(inst: &mut MInst, allocs: &[WPReg], mut k: usize) {
-    macro_rules! take {
-        ($r:expr) => {{
-            let pr = from_wpreg(allocs[k]);
-            k += 1;
-            *$r = Reg::Phys(pr);
-        }};
-    }
-    macro_rules! take_x {
-        ($x:expr) => {{
-            let xr = XmmReg(from_wxmm(allocs[k]));
-            k += 1;
-            *$x = XmmOperand::Phys(xr);
-        }};
-    }
-    macro_rules! skip_op {
-        () => {{
-            k += 1;
-        }};
-    }
-    macro_rules! take_mem {
-        ($mem:expr) => {{
-            take!(&mut $mem.base);
-            if let Some((ref mut idx, _)) = $mem.index {
-                take!(idx);
-            }
-        }};
-    }
-
-    match inst {
-        MInst::Mov { dst, src }
-        | MInst::Mov32 { dst, src }
-        | MInst::Movsx { dst, src, .. }
-        | MInst::UnaryNeg { dst, src, .. }
-        | MInst::UnaryNot { dst, src, .. }
-        | MInst::BitOp { dst, src, .. }
-        | MInst::Bswap { dst, src, .. }
-        | MInst::RotateImm { dst, src, .. } => {
-            take!(dst);
-            take!(src);
-        }
-        MInst::MovXmm { dst, src } => {
-            take_x!(dst);
-            take_x!(src);
-        }
-        MInst::ZeroXmm { dst } => {
-            take_x!(dst);
-        }
-        MInst::RotateCl { dst, src, cnt, .. } => {
-            take!(dst);
-            take!(src);
-            take!(cnt);
-        }
-        MInst::AluRR { dst, lhs, rhs, .. }
-        | MInst::AdcRR { dst, lhs, rhs }
-        | MInst::Div { dst, lhs, rhs, .. }
-        | MInst::MulHi { dst, lhs, rhs, .. } => {
-            take!(dst);
-            take!(lhs);
-            take!(rhs);
-        }
-        MInst::AluRI { dst, lhs, .. }
-        | MInst::AddCarryImm { dst, lhs, .. }
-        | MInst::AdcRI { dst, lhs, .. } => {
-            take!(dst);
-            take!(lhs);
-        }
-        MInst::ShrdImm { dst, lo, hi, .. } => {
-            take!(dst);
-            take!(lo);
-            take!(hi);
-        }
-        MInst::ShrdCl { dst, lo, hi, cnt } => {
-            take!(dst);
-            take!(lo);
-            take!(hi);
-            take!(cnt);
-        }
-        MInst::AddCarry {
-            dst_lo,
-            carry,
-            lhs,
-            rhs,
-        } => {
-            take!(dst_lo);
-            take!(lhs);
-            take!(rhs);
-            if let Some(c) = carry {
-                take!(c);
-            }
-        }
-        MInst::AluOverflow {
-            dst, ovf, lhs, rhs, ..
-        } => {
-            take!(dst);
-            take!(lhs);
-            take!(rhs);
-            take!(ovf);
-        }
-        MInst::CMov {
-            dst,
-            src,
-            fallback,
-            ..
-        } => {
-            take!(dst);
-            take!(fallback);
-            take!(src);
-        }
-        MInst::DivRem {
-            dst_q,
-            dst_r,
-            lhs,
-            rhs,
-            ..
-        } => {
-            take!(dst_q);
-            take!(dst_r);
-            take!(lhs);
-            take!(rhs);
-        }
-        MInst::MulWide {
-            dst_lo,
-            dst_hi,
-            lhs,
-            rhs,
-            ..
-        } => {
-            take!(dst_lo);
-            take!(dst_hi);
-            take!(lhs);
-            take!(rhs);
-        }
-        MInst::MovImm { dst, .. }
-        | MInst::SetCc { dst, .. }
-        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
-        | MInst::SlotAddr { dst, .. } => {
-            take!(dst);
-        }
-        MInst::MovFromXmm { dst, xmm, .. } => {
-            take!(dst);
-            take_x!(xmm);
-        }
-        MInst::MovHiFromXmm { dst, xmm, tmp } => {
-            take!(dst);
-            take_x!(xmm);
-            take_x!(tmp);
-        }
-        MInst::MovToXmm { xmm, src, .. } => {
-            take_x!(xmm);
-            take!(src);
-        }
-        MInst::MovHiToXmm { dst, lo, src, tmp } => {
-            take_x!(dst);
-            take_x!(lo);
-            take!(src);
-            take_x!(tmp);
-        }
-        MInst::FloatCmpXmm { dst, lhs, rhs, .. } => {
-            take!(dst);
-            take_x!(lhs);
-            take_x!(rhs);
-        }
-        MInst::FloatBinOpXmm { dst, lhs, rhs, .. } => {
-            take_x!(dst);
-            take_x!(lhs);
-            take_x!(rhs);
-        }
-        MInst::FloatToFloatXmm { dst, src, .. } => {
-            take_x!(dst);
-            take_x!(src);
-        }
-        MInst::IntToFloatXmm {
-            dst, src, tmp_gpr, ..
-        } => {
-            take_x!(dst);
-            take!(src);
-            if let Some(t) = tmp_gpr {
-                take!(t);
-            }
-        }
-        MInst::FloatToIntXmm {
-            dst,
-            src,
-            tmp_xmm1,
-            tmp_xmm2,
-            ..
-        } => {
-            take!(dst);
-            take_x!(src);
-            if let Some(t1) = tmp_xmm1 {
-                take_x!(t1);
-            }
-            if let Some(t2) = tmp_xmm2 {
-                take_x!(t2);
-            }
-        }
-        MInst::FloatUnaryXmm {
-            op, dst, lhs, rhs, ..
-        } => {
-            take_x!(dst);
-            take_x!(lhs);
-            if *op != kfrc_body::FloatIntrinsic::Sqrt
-                && let Some(r) = rhs
-            {
-                take_x!(r);
-            }
-        }
-        MInst::Load { dst, mem, .. }
-        | MInst::LoadSx { dst, mem, .. }
-        | MInst::AtomicLoad { dst, mem, .. }
-        | MInst::Lea { dst, mem } => {
-            take!(dst);
-            take_mem!(mem);
-        }
-        MInst::Store { mem, src, .. }
-        | MInst::AtomicStore { mem, src, .. }
-        | MInst::AluMR { mem, src, .. } => {
-            take_mem!(mem);
-            take!(src);
-        }
-        MInst::LoadFloat { dst, mem, .. } => {
-            take_x!(dst);
-            take_mem!(mem);
-        }
-        MInst::StoreFloat { src, mem, .. } => {
-            take_x!(src);
-            take_mem!(mem);
-        }
-        MInst::LoadXmm128 { xmm, mem } | MInst::LoadXmmInt { xmm, mem, .. } => {
-            take_x!(xmm);
-            take_mem!(mem);
-        }
-        MInst::StoreXmm128 { mem, xmm } => {
-            take_mem!(mem);
-            take_x!(xmm);
-        }
-        MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
-        | MInst::AluMI { mem, .. } => {
-            take_mem!(mem);
-        }
-        MInst::AluRM { dst, lhs, mem, .. } => {
-            take!(dst);
-            take!(lhs);
-            take_mem!(mem);
-        }
-        MInst::ZeroVecWide { dst, .. } => {
-            take_x!(dst);
-        }
-        MInst::LoadVecWide { reg, mem, .. } => {
-            take_x!(reg);
-            take_mem!(mem);
-        }
-        MInst::StoreVecWide { mem, reg, .. } => {
-            take_mem!(mem);
-            take_x!(reg);
-        }
-        MInst::MovVecWide { dst, src, .. } => {
-            take_x!(dst);
-            take_x!(src);
-        }
-        MInst::BroadcastVecWide { dst, src, .. } => {
-            take_x!(dst);
-            take!(src);
-        }
-        MInst::Vpternlogq512 {
-            dst,
-            src1,
-            src2,
-            src3,
-            src3_mem,
-            ..
-        } => {
-            take_x!(dst);
-            take_x!(src1);
-            take_x!(src2);
-            if let Some(mem) = src3_mem {
-                take_mem!(mem);
-                *src3 = *src2;
-            } else {
-                take_x!(src3);
-            }
-        }
-        MInst::SimdWideXmm {
-            op,
-            dst,
-            lhs,
-            rhs,
-            rhs_mem,
-            bitmask_dst,
-            tmp,
-            ..
-        } => {
-            if op.is_bitmask() {
-                if let Some(d) = bitmask_dst {
-                    take!(d);
-                }
-                take_x!(lhs);
-                *dst = *lhs;
-                *rhs = *lhs;
-            } else if op.is_unary() {
-                take_x!(dst);
-                take_x!(lhs);
-                *rhs = *lhs;
-            } else {
-                take_x!(dst);
-                take_x!(lhs);
-                if let Some(mem) = rhs_mem {
-                    take_mem!(mem);
-                    *rhs = *lhs;
-                } else {
-                    take_x!(rhs);
-                }
-                if let Some(t) = tmp {
-                    take_x!(t);
-                }
-            }
-        }
-        MInst::CmpRR { lhs, rhs, .. } | MInst::Bt { lhs, rhs, .. } => {
-            take!(lhs);
-            take!(rhs);
-        }
-        MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
-            take!(lhs);
-        }
-        MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => {
-            take!(reg);
-            take_mem!(mem);
-        }
-        MInst::Simd128Xmm {
-            op,
-            dst,
-            lhs,
-            rhs,
-            bitmask_dst,
-            tmp1,
-            tmp2,
-            aux_xmm0,
-        } => {
-            if op.is_bitmask() {
-                if let Some(d) = bitmask_dst {
-                    take!(d);
-                }
-                take_x!(lhs);
-                *dst = *lhs;
-                *rhs = *lhs;
-                if let Some(t1) = tmp1 {
-                    take_x!(t1);
-                }
-            } else if op.is_unary() {
-                take_x!(dst);
-                take_x!(lhs);
-                *rhs = *lhs;
-            } else {
-                take_x!(dst);
-                take_x!(lhs);
-                take_x!(rhs);
-                if let Some(a0) = aux_xmm0 {
-                    take_x!(a0);
-                }
-                if let Some(t1) = tmp1 {
-                    take_x!(t1);
-                }
-                if let Some(t2) = tmp2 {
-                    take_x!(t2);
-                }
-            }
-        }
-        MInst::JumpTable { idx, tmp, .. } => {
-            take!(tmp);
-            take!(idx);
-        }
-        MInst::CallDirect {
-            args,
-            ret,
-            ret2,
-            xmm_args,
-            xmm_rets,
-            varargs_al,
-            extra_rets,
-            ..
-        } => {
-            for a in args {
-                take!(a);
-            }
-            for (_, x) in xmm_args {
-                take_x!(x);
-            }
-            if varargs_al.is_some() {
-                skip_op!();
-            }
-            if let Some(r) = ret {
-                take!(r);
-            }
-            if let Some(r2) = ret2 {
-                take!(r2);
-            }
-            for (_, r) in extra_rets {
-                take!(r);
-            }
-            for (_, x) in xmm_rets {
-                take_x!(x);
-            }
-        }
-        MInst::CallIndirect {
-            target,
-            args,
-            ret,
-            ret2,
-            xmm_args,
-            xmm_rets,
-            varargs_al,
-            ..
-        } => {
-            take!(target);
-            for a in args {
-                take!(a);
-            }
-            for (_, x) in xmm_args {
-                take_x!(x);
-            }
-            if varargs_al.is_some() {
-                skip_op!();
-            }
-            if let Some(r) = ret {
-                take!(r);
-            }
-            if let Some(r2) = ret2 {
-                take!(r2);
-            }
-            for (_, x) in xmm_rets {
-                take_x!(x);
-            }
-        }
-        MInst::TailCallDirect {
-            args,
-            xmm_args,
-            varargs_al,
-            ..
-        } => {
-            for a in args {
-                take!(a);
-            }
-            for (_, x) in xmm_args {
-                take_x!(x);
-            }
-            if varargs_al.is_some() {
-                skip_op!();
-            }
-        }
-        MInst::InlineAsm {
-            inputs, outputs, ..
-        } => {
-            for (_, r) in inputs {
-                take!(r);
-            }
-            for (r, _) in outputs {
-                take!(r);
-            }
-        }
-        MInst::InlineAsmRendered(asm) => {
-            for (_, r) in &mut asm.in_gprs {
-                take!(r);
-            }
-        }
-        MInst::Ret { ret_regs, ret_xmms } => {
-            k += ret_regs.len() + ret_xmms.len();
-        }
-        MInst::Jmp { .. }
-        | MInst::Jcc { .. }
-        | MInst::MFence
-        | MInst::VZeroUpper
-        | MInst::Trap => {}
-        MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => unreachable!(),
-    }
-    let _ = k;
+        _ => NO_CLOBBER,
+    };
+    (flags, clobber)
 }
