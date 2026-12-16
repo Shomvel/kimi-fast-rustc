@@ -261,8 +261,8 @@ impl LoopScev {
         }
 
         // Extract edge argument vectors from `preheader -> header` and `latch -> header`.
-        let pre_args = edge_args_to(func, preheader, header)?;
-        let back_args = edge_args_to(func, latch, header)?;
+        let pre_args = func.unique_edge_args(preheader, header)?;
+        let back_args = func.unique_edge_args(latch, header)?;
         let header_params = &func.blocks[header.index()].params;
         if pre_args.len() != header_params.len() || back_args.len() != header_params.len() {
             return None;
@@ -1061,18 +1061,6 @@ fn preheader_checks_iv_bound(
     } else {
         false
     }
-}
-
-fn edge_args_to(func: &Function, src: BlockId, dst: BlockId) -> Option<Vec<ValueId>> {
-    let mut found = None;
-    let mut count = 0usize;
-    func.blocks[src.index()].term.for_each_target(|t| {
-        if t.block == dst {
-            count += 1;
-            found = Some(func.edge_arg_slice(t.args).to_vec());
-        }
-    });
-    if count == 1 { found } else { None }
 }
 
 pub(crate) fn const_i64(func: &Function, mut v: ValueId) -> Option<i64> {

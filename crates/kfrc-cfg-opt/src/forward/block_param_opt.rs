@@ -36,8 +36,14 @@ pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: 
     let mut bad_use = vec![false; n_insts];
     let mut disc_uses: Vec<Vec<ValueId>> = vec![Vec::new(); n_insts];
 
+    let mut mark_bad = |op: ValueId| {
+        if is_bp.get(op.index()) == Some(&true) {
+            bad_use[op.index()] = true;
+        }
+    };
     for &bb in &rpo {
-        for &v in &func.blocks[bb.index()].insts {
+        let block = &func.blocks[bb.index()];
+        for &v in &block.insts {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
@@ -49,54 +55,9 @@ pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: 
                     continue;
                 }
             }
-            func.for_each_operand(v, |op| {
-                if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
-                    bad_use[op.index()] = true;
-                }
-            });
+            func.for_each_operand(v, &mut mark_bad);
         }
-        let mut mark_bad = |op: ValueId| {
-            if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
-                bad_use[op.index()] = true;
-            }
-        };
-        match &func.blocks[bb.index()].term {
-            Terminator::Goto(t) => {
-                for &a in func.edge_arg_slice(t.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                mark_bad(*cond);
-                for &a in func.edge_arg_slice(then_target.args) {
-                    mark_bad(a);
-                }
-                for &a in func.edge_arg_slice(else_target.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                mark_bad(*discriminant);
-                for &(_, t) in cases {
-                    for &a in func.edge_arg_slice(t.args) {
-                        mark_bad(a);
-                    }
-                }
-                for &a in func.edge_arg_slice(otherwise.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Return(Some(rv)) => mark_bad(*rv),
-            _ => {}
-        }
+        func.for_each_term_operand(&block.term, &mut mark_bad);
     }
 
     // `narrow_plan[bi]` = `Option<Vec<Option<TyId>>>` indexed by param idx.
@@ -140,56 +101,40 @@ pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: 
         return;
     }
 
-    // Rewrite incoming edge args on all reachable predecessors.
-    for &bb in &rpo {
-        let mut term = std::mem::replace(
-            &mut func.blocks[bb.index()].term,
-            Terminator::Unreachable,
-        );
-        let mut rewrite_target = |t: &mut JumpTarget| {
-            let Some(ref plan) = narrow_plan[t.block.index()] else {
+    rewrite_incoming(func, &rpo, &narrow_plan, |func, bb, orig, disc_ty| {
+        if let Some(disc) = known_discriminant_of(func, orig, disc_ty) {
+            func.emit_scalar(bb, disc as u128, disc_ty)
+        } else {
+            func.emit(
+                bb,
+                InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, orig.0, 0),
+                disc_ty,
+            )
+        }
+    });
+}
+
+/// Apply per-parameter decisions to all incoming edges. An argument range can
+/// be shared, so each changed arm needs a separate copy.
+fn rewrite_incoming<T: Copy>(
+    func: &mut Function,
+    rpo: &[BlockId],
+    plans: &[Option<Vec<Option<T>>>],
+    rewrite: impl Fn(&mut Function, BlockId, ValueId, T) -> ValueId,
+) {
+    for &bb in rpo {
+        func.rewrite_targets(bb, |func, t| {
+            let Some(plan) = &plans[t.block.index()] else {
                 return;
             };
-            let mut new_args = func.edge_arg_slice(t.args).to_vec();
-            for (pi, arg_slot) in new_args.iter_mut().enumerate() {
-                let Some(disc_ty) = plan.get(pi).and_then(|x| *x) else {
-                    continue;
-                };
-                let orig = *arg_slot;
-                let new_val = if let Some(disc) = known_discriminant_of(func, orig, disc_ty) {
-                    func.emit_scalar(bb, disc as u128, disc_ty)
-                } else {
-                    func.emit(
-                        bb,
-                        InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, orig.0, 0),
-                        disc_ty,
-                    )
-                };
-                *arg_slot = new_val;
-            }
-            t.args = func.push_edge_args(&new_args);
-        };
-        match &mut term {
-            Terminator::Goto(t) => rewrite_target(t),
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } => {
-                rewrite_target(then_target);
-                rewrite_target(else_target);
-            }
-            Terminator::Switch {
-                cases, otherwise, ..
-            } => {
-                for (_, t) in cases {
-                    rewrite_target(t);
+            let mut args = func.edge_arg_slice(t.args).to_vec();
+            for (arg, decision) in args.iter_mut().zip(plan) {
+                if let Some(p) = *decision {
+                    *arg = rewrite(func, bb, *arg, p);
                 }
-                rewrite_target(otherwise);
             }
-            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        func.blocks[bb.index()].term = term;
+            t.args = func.push_edge_args(&args);
+        });
     }
 }
 
@@ -386,55 +331,13 @@ fn fold_integer_edges(
         return;
     }
 
-    for &bb in rpo {
-        let mut term = std::mem::replace(
-            &mut func.blocks[bb.index()].term,
-            Terminator::Unreachable,
-        );
-        let mut rewrite_target = |t: &mut JumpTarget| {
-            let Some(ref plan) = fold_plan[t.block.index()] else {
-                return;
-            };
-            let mut new_args = func.edge_arg_slice(t.args).to_vec();
-            for (pi, arg_slot) in new_args.iter_mut().enumerate() {
-                let Some(fp) = plan.get(pi).and_then(|x| *x) else {
-                    continue;
-                };
-                let c = const_scalar_of(func, *arg_slot).expect("verified const edge arg");
-                let (lhs, rhs) = if fp.bp_is_lhs {
-                    (c, fp.const_k)
-                } else {
-                    (fp.const_k, c)
-                };
-                let res = eval_const_int_cmp(fp.op, fp.signed, fp.bits, lhs, rhs).unwrap() as u64;
-                *arg_slot = func.emit_scalar(bb, res as u128, fp.cmp_ty);
-            }
-            t.args = func.push_edge_args(&new_args);
-        };
-        match &mut term {
-            Terminator::Goto(t) => rewrite_target(t),
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } => {
-                rewrite_target(then_target);
-                rewrite_target(else_target);
-            }
-            Terminator::Switch {
-                cases, otherwise, ..
-            } => {
-                for (_, t) in cases {
-                    rewrite_target(t);
-                }
-                rewrite_target(otherwise);
-            }
-            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        func.blocks[bb.index()].term = term;
-    }
+    rewrite_incoming(func, rpo, &fold_plan, |func, bb, arg, fp| {
+        let c = const_scalar_of(func, arg).expect("verified const edge arg");
+        let (lhs, rhs) = if fp.bp_is_lhs { (c, fp.const_k) } else { (fp.const_k, c) };
+        let res = eval_const_int_cmp(fp.op, fp.signed, fp.bits, lhs, rhs).unwrap();
+        func.emit_scalar(bb, res as u128, fp.cmp_ty)
+    });
 }
-
 
 /// Remove unused `BlockParam`s and fold `BlockParam`s whose incoming edges all pass the same value.
 pub(super) fn eliminate_redundant_block_params(func: &mut Function) {

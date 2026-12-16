@@ -31,27 +31,7 @@ fn mul(f: &Function, v: ValueId) -> Option<(ValueId, ValueId)> {
 }
 
 fn incoming(f: &Function, p: BlockId, h: BlockId, param: usize) -> Option<ValueId> {
-    let mut arg = None;
-    let mut count = 0;
-    f.blocks[p.index()].term.for_each_target(|t| {
-        if t.block == h {
-            count += 1;
-            arg = f.edge_arg_slice(t.args).get(param).copied();
-        }
-    });
-    if count == 1 { arg } else { None }
-}
-
-fn pass_arg(f: &mut Function, p: BlockId, h: BlockId, val: ValueId) {
-    let mut term = f.blocks[p.index()].term.clone();
-    term.for_each_target_mut(|edge| {
-        if edge.block == h {
-            let mut args = f.edge_arg_slice(edge.args).to_vec();
-            args.push(val);
-            edge.args = f.push_edge_args(&args);
-        }
-    });
-    f.set_term(p, term);
+    f.unique_edge_args(p, h)?.get(param).copied()
 }
 
 pub(crate) fn reduce(f: &mut Function) -> bool {
@@ -164,9 +144,9 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
         });
         *f.inst_mut(current) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, scaled.0, 0);
         *f.inst_mut(bumped) = InstRec::binop(BinaryOp::Add, false, scaled.0, k.0);
-        pass_arg(f, pre, h, seed);
+        f.extend_edges_to(pre, h, &[seed]);
         for latch in latches {
-            pass_arg(f, latch, h, bumped);
+            f.extend_edges_to(latch, h, &[bumped]);
         }
         used.push(h);
     }

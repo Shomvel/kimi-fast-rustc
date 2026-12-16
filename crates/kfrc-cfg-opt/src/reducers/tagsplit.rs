@@ -182,13 +182,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
             }
 
             // Clone and remap terminator of `M`.
-            let mut term = func.blocks[mi].term.clone();
-            term.remap_operand(|v| remap(v, &vmap));
-            term.for_each_target_mut(|t| {
-                if !t.args.is_empty() {
-                    t.args = func.clone_edge_args(t.args, |v| remap(v, &vmap));
-                }
-            });
+            let term = func.clone_terminator(BlockId(mi as u32), |v| remap(v, &vmap));
             func.blocks[clone_bb.index()].term = term;
 
             // Retarget matching edges from `pbis` to `clone_bb` (dropping `p_idx` from edge args).

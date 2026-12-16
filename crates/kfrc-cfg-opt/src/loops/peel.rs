@@ -355,13 +355,7 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
     for &(exit_bb, v) in &cand.lcssa_fixes {
         let bp = func.add_block_param(exit_bb, func.ty(v));
         for &b in &cand.blocks {
-            let mut term = func.blocks[b.index()].term.clone();
-            term.for_each_target_mut(|t| {
-                if t.block == exit_bb {
-                    t.args = func.append_edge_arg(t.args, v);
-                }
-            });
-            func.blocks[b.index()].term = term;
+            func.extend_edges_to(b, exit_bb, &[v]);
         }
         // Rewrite uses of `v` in `exit_bb` to `bp`.
         func.remap_block_operands(exit_bb, |op| if op == v { bp } else { op });
@@ -403,13 +397,11 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
     // - Edges exiting the loop stay pointing to their original exit targets.
     for &b in &cand.blocks {
         let cb = bmap[&b];
-        let mut term = func.blocks[b.index()].term.clone();
-        term.remap_operand(|v| map_val(v, &vmap));
+        let mut term = func.clone_terminator(b, |v| map_val(v, &vmap));
         term.for_each_target_mut(|t| {
             if t.block != cand.header {
                 t.block = bmap.get(&t.block).copied().unwrap_or(t.block);
             }
-            t.args = func.clone_edge_args(t.args, |v| map_val(v, &vmap));
         });
         func.blocks[cb.index()].term = term;
     }

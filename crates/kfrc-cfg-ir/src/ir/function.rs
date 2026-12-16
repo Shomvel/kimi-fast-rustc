@@ -265,27 +265,22 @@ impl Terminator {
         self.targets().for_each(f);
     }
 
-    pub fn for_each_target_mut(&mut self, mut f: impl FnMut(&mut JumpTarget)) {
-        match self {
-            Self::Goto(t) => f(t),
-            Self::Branch {
-                then_target,
-                else_target,
-                ..
-            } => {
-                f(then_target);
-                f(else_target);
-            }
-            Self::Switch {
-                cases, otherwise, ..
-            } => {
-                for (_, t) in cases {
-                    f(t);
-                }
-                f(otherwise);
-            }
-            Self::Return(_) | Self::Trap { .. } | Self::Unreachable => {}
-        }
+    /// Mutable successors in the same order as `targets`, so a saved
+    /// ordinal identifies an edge even if two arms have the same destination.
+    #[inline]
+    pub fn targets_mut(&mut self) -> impl Iterator<Item = &mut JumpTarget> {
+        let (cases, first, last): (&mut [(u64, JumpTarget)], _, _) = match self {
+            Self::Goto(t) => (&mut [], None, Some(t)),
+            Self::Branch { then_target, else_target, .. } => (&mut [], Some(then_target), Some(else_target)),
+            Self::Switch { cases, otherwise, .. } => (cases, None, Some(otherwise)),
+            Self::Return(_) | Self::Trap { .. } | Self::Unreachable => (&mut [], None, None),
+        };
+        cases.iter_mut().map(|(_, t)| t).chain(first).chain(last)
+    }
+
+    #[inline]
+    pub fn for_each_target_mut(&mut self, f: impl FnMut(&mut JumpTarget)) {
+        self.targets_mut().for_each(f);
     }
 
     pub fn is_cold_exit(&self) -> bool {
@@ -1145,14 +1140,56 @@ impl Function {
         RangeU32::new(start, args.len() as u32)
     }
 
-    /// Copy a possibly shared edge argument list and append one new lane.
+    /// Clone an exit into another block. Mutations of the new argument
+    /// ranges must never affect the source or another arm of the same switch.
+    pub fn clone_terminator(&mut self, from: BlockId, mut map: impl FnMut(ValueId) -> ValueId) -> Terminator {
+        let mut term = self.blocks[from.index()].term.clone();
+        term.remap_operand(&mut map);
+        for t in term.targets_mut() {
+            if !t.args.is_empty() {
+                t.args = self.clone_edge_args(t.args, &mut map);
+            }
+        }
+        term
+    }
+
+    /// Copy a possibly shared edge argument list and append new lanes.
     #[inline]
-    pub fn append_edge_arg(&mut self, old: RangeU32, value: ValueId) -> RangeU32 {
+    pub fn extend_edge_args(&mut self, old: RangeU32, values: &[ValueId]) -> RangeU32 {
         let start = self.edge_args.len() as u32;
         self.edge_args.extend_from_within(old.as_usize_range());
-        self.edge_args.push(value);
+        self.edge_args.extend_from_slice(values);
         self.bump_cfg_epoch();
-        RangeU32::new(start, old.len + 1)
+        RangeU32::new(start, old.len + values.len() as u32)
+    }
+
+    #[inline]
+    pub fn append_edge_arg(&mut self, old: RangeU32, value: ValueId) -> RangeU32 {
+        self.extend_edge_args(old, &[value])
+    }
+
+    /// Temporarily detach the terminator so the callback can grow the IR
+    /// while rewriting each arm. The callback must not read or set this exit.
+    #[inline]
+    pub fn rewrite_targets(&mut self, src: BlockId, mut f: impl FnMut(&mut Self, &mut JumpTarget)) {
+        let mut term = std::mem::replace(&mut self.blocks[src.index()].term, Terminator::Unreachable);
+        for t in term.targets_mut() {
+            f(self, t);
+        }
+        self.set_term(src, term);
+    }
+
+    pub fn extend_edges_to(&mut self, src: BlockId, dst: BlockId, values: &[ValueId]) {
+        self.rewrite_targets(src, |func, t| {
+            if t.block == dst {
+                t.args = func.extend_edge_args(t.args, values);
+            }
+        });
+    }
+
+    pub fn unique_edge_args(&self, src: BlockId, dst: BlockId) -> Option<&[ValueId]> {
+        let target = self.blocks[src.index()].term.unique_target(dst)?;
+        Some(self.edge_arg_slice(target.args))
     }
 
     #[inline]

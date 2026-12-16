@@ -6,7 +6,7 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeSha
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CompileTier, ConstData, DomTree, Function, HeapAllocKind, InstRec, JumpTarget, Opcode,
-    RangeU32, StackSlotDecl, Terminator, ValueFact, ValueId, decode_cast,
+    StackSlotDecl, Terminator, ValueFact, ValueId, decode_cast,
     encode_cast,
 };
 
@@ -209,37 +209,17 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
         // is used in any other block or in `alloc_bb`'s terminator!
         let mut escapes_cross_block = false;
         for (bi, blk) in func.blocks.iter().enumerate() {
+            let mut note = |op| {
+                if derived.contains(&op) {
+                    escapes_cross_block = true;
+                }
+            };
             if bi != alloc_bb.index() {
                 for &v in &blk.insts {
-                    if func.inst(v).is_dead() {
-                        continue;
-                    }
-                    func.for_each_operand(v, |op| {
-                        if derived.contains(&op) {
-                            escapes_cross_block = true;
-                        }
-                    });
+                    func.for_each_live_operand(v, &mut note);
                 }
             }
-            blk.term.for_each_target(|t| {
-                for &a in func.edge_arg_slice(t.args) {
-                    if derived.contains(&a) {
-                        escapes_cross_block = true;
-                    }
-                }
-            });
-            match blk.term {
-                Terminator::Return(Some(rv)) if derived.contains(&rv) => {
-                    escapes_cross_block = true;
-                }
-                Terminator::Branch { cond, .. } if derived.contains(&cond) => {
-                    escapes_cross_block = true;
-                }
-                Terminator::Switch { discriminant, .. } if derived.contains(&discriminant) => {
-                    escapes_cross_block = true;
-                }
-                _ => {}
-            }
+            func.for_each_term_operand(&blk.term, note);
             if escapes_cross_block {
                 break;
             }
@@ -787,7 +767,7 @@ pub fn run_loop_carried_perceus(
         //    `(init_ptr, init_cap)` to `preheader -> header` edge args.
         let bp_ptr = func.add_block_param(header, alloc_ty);
         let bp_cap = func.add_block_param(header, usize_ty);
-        append_edge_args_to_target(func, preheader, header, &[init_ptr, init_cap]);
+        func.extend_edges_to(preheader, header, &[init_ptr, init_cap]);
 
         // 3. Split `alloc_bb` at `alloc_pos`:
         //    - `alloc_bb` computes `fits = sz_v <= bp_cap` and branches to `bb_reuse` / `bb_grow`.
@@ -874,7 +854,7 @@ pub fn run_loop_carried_perceus(
 
         // If `latch == alloc_bb`, the back-edge now lives in `bb_cont`!
         let effective_latch = if latch == alloc_bb { bb_cont } else { latch };
-        append_edge_args_to_target(func, effective_latch, header, &[cur_ptr, cur_cap]);
+        func.extend_edges_to(effective_latch, header, &[cur_ptr, cur_cap]);
 
         // 4. Redirect every exit edge out of `loop_blocks` (including `bb_cont` if `alloc_bb` had exits)
         //    through an exit cleanup block checking `if exit_ptr != raw_slot_ptr { HeapFree(...) }`!
@@ -942,7 +922,11 @@ pub fn run_loop_carried_perceus(
                 target_remap.insert(jt.block, bb_clean);
             }
             // Retarget `src_bb`'s exit edges to `bb_clean` with empty args (`bb_clean` forwards `orig_args`).
-            retarget_exit_edges(func, src_bb, &target_remap);
+            for t in func.blocks[src_bb.index()].term.targets_mut() {
+                if let Some(&clean) = target_remap.get(&t.block) {
+                    *t = JumpTarget::empty(clean);
+                }
+            }
         }
 
         // Update alias domains on any surviving derived pointers and their memory ops to
@@ -1003,77 +987,3 @@ pub fn run_loop_carried_perceus(
 
     hoisted
 }
-
-fn append_edge_args_to_target(
-    func: &mut Function,
-    src_bb: BlockId,
-    dst_bb: BlockId,
-    extra_args: &[ValueId],
-) {
-    let mut term = std::mem::replace(&mut func.blocks[src_bb.index()].term, Terminator::Unreachable);
-    let mut patch = |t: &mut JumpTarget| {
-        if t.block == dst_bb {
-            let mut vals: Vec<ValueId> = func.edge_arg_slice(t.args).to_vec();
-            vals.extend_from_slice(extra_args);
-            t.args = func.push_edge_args(&vals);
-        }
-    };
-    match &mut term {
-        Terminator::Goto(t) => patch(t),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            patch(then_target);
-            patch(else_target);
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for (_, t) in cases {
-                patch(t);
-            }
-            patch(otherwise);
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    func.blocks[src_bb.index()].term = term;
-}
-
-fn retarget_exit_edges(
-    func: &mut Function,
-    src_bb: BlockId,
-    remap: &HashMap<BlockId, BlockId>,
-) {
-    let mut term = std::mem::replace(&mut func.blocks[src_bb.index()].term, Terminator::Unreachable);
-    let patch = |t: &mut JumpTarget| {
-        if let Some(&clean_bb) = remap.get(&t.block) {
-            t.block = clean_bb;
-            t.args = RangeU32::EMPTY;
-        }
-    };
-    match &mut term {
-        Terminator::Goto(t) => patch(t),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            patch(then_target);
-            patch(else_target);
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for (_, t) in cases {
-                patch(t);
-            }
-            patch(otherwise);
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    func.blocks[src_bb.index()].term = term;
-}
-
-

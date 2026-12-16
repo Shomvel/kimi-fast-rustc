@@ -68,7 +68,7 @@ impl SingleBlock {
         {
             return None;
         }
-        let initial = func.edge_arg_slice(entry_term.unique_target(bb)?.args);
+        let initial = func.unique_edge_args(preheader, bb)?;
         let carried = func.edge_arg_slice(latch.back.args);
         let block = &func.blocks[bb.index()];
         let n = block.params.len();
@@ -275,13 +275,11 @@ impl Latch {
             return exit;
         }
         let header = self.back.block;
-        let mut args = func.edge_arg_slice(exit.args).to_vec();
         let mut replacements = HashMap::default();
         for &v in values {
             replacements.insert(v, func.add_block_param(exit.block, func.ty(v)));
         }
-        args.extend_from_slice(values);
-        exit.args = func.push_edge_args(&args);
+        exit.args = func.extend_edge_args(exit.args, values);
         func.blocks[header.index()].term.retarget(exit.block, exit);
         for i in 0..func.blocks.len() {
             let bb = BlockId(i as u32);
