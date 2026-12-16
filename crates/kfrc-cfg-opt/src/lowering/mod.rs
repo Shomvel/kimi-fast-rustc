@@ -20,6 +20,7 @@ mod stored_guard;
 mod range_pair;
 mod range_table;
 mod ordered_scan;
+mod ordering_join;
 mod scan_range;
 mod loop_offset;
 mod step_join;

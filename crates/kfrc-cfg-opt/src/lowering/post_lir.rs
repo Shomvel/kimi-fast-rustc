@@ -1228,6 +1228,8 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     let peeled = optimize && func.has_loops && !PassEnv::get().is_disabled("peel_checked")
         && super::peel_checked::fold(func);
     let mut term_folded = lir_cleanup(func) || peeled;
+    let ordered = optimize && !PassEnv::get().is_disabled("ordering_join")
+        && super::ordering_join::fold(func);
     let stepped = optimize && func.has_loops && !PassEnv::get().is_disabled("step_join")
         && super::step_join::fold(func);
     let projected = optimize && !PassEnv::get().is_disabled("stored_select")
@@ -1238,7 +1240,7 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         && super::cached_field::fold(func);
     let pair = optimize && !PassEnv::get().is_disabled("pair_guard")
         && super::pair_guard::fold(func);
-    if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected || stepped) {
+    if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected || stepped || ordered) {
         lir_cleanup(func);
         if stepped && !PassEnv::get().is_disabled("step_compare") {
             super::step_join::compare::fold(func);
