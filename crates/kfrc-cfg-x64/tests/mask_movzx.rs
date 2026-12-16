@@ -115,3 +115,59 @@ fn keep_and_when_the_successor_consumes_its_zero_flag() {
     assert_eq!(eval_machine(&f, &[0x100]).unwrap().0, 1);
     assert_eq!(eval_machine(&f, &[0x101]).unwrap().0, 0);
 }
+
+#[test]
+fn high_byte_extract_respects_rex_and_live_shift_or_flag_results() {
+    use PReg::*;
+    let extract = |src, tmp, dst, op, is_32, flags| {
+        let shift = MInst::AluRI {
+            op,
+            dst: Reg::Phys(tmp),
+            lhs: Reg::Phys(src),
+            imm: 8,
+            is_32,
+        };
+        let mask = mask(dst, tmp, 255, true);
+        let mut exit = vec![];
+        if flags {
+            exit.push(MInst::SetCc {
+                cc: CondCode::E,
+                dst: Reg::Phys(Rax),
+            });
+        }
+        exit.push(ret());
+        let blocks = if flags {
+            vec![vec![shift, mask, MInst::Jmp { target: 1 }], exit]
+        } else {
+            vec![vec![shift, mask, ret()]]
+        };
+        encode_x86_64(&leaf(blocks)).bytes
+    };
+    for (src, dst, modrm) in [
+        (Rax, Rcx, 0xcc),
+        (Rcx, Rdi, 0xfd),
+        (Rdx, Rdx, 0xd6),
+        (Rbx, Rbp, 0xef),
+    ] {
+        for (op, is_32) in [(AluOp::Shr, false), (AluOp::Sar, true)] {
+            let code = extract(src, dst, dst, op, is_32, false);
+            assert_eq!(code, [0x0f, 0xb6, modrm, 0xc3]);
+        }
+    }
+    for (src, tmp, dst, flags) in [
+        (Rsi, Rcx, Rcx, false),
+        (R9, Rcx, Rcx, false),
+        (Rax, R11, R11, false),
+        (Rax, Rdx, Rcx, false),
+        (Rax, Rcx, Rcx, true),
+    ] {
+        let code = extract(src, tmp, dst, AluOp::Shr, false, flags);
+        // The fallback needs the actual SHR /5, including when the mask's
+        // flags reach a consumer in a different block.
+        assert!(
+            code.windows(3)
+                .any(|w| w[0] == 0xc1 && w[1] & 0xf8 == 0xe8 && w[2] == 8),
+            "{code:02x?}"
+        );
+    }
+}

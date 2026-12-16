@@ -10,6 +10,45 @@ use super::super::encode_simd::*;
 use super::EncodeCtx;
 use super::frame::{EpilogueShareMode, SHARED_EPILOGUE_LABEL};
 
+/// A high-byte MOVZX replaces a shift and a mask only if the mask
+/// overwrites the entire temporary and nobody consumes its flags.
+/// Any REX prefix would select SPL/BPL/SIL/DIL instead of AH/CH/DH/BH.
+#[inline]
+pub(super) fn emit_high_byte(bytes: &mut Vec<u8>, insts: &[MInst], live: &[bool]) -> bool {
+    let [
+        MInst::AluRI {
+            op: AluOp::Shr | AluOp::Sar,
+            dst: tmp,
+            lhs: Reg::Phys(src),
+            imm: 8,
+            ..
+        },
+        MInst::AluRI {
+            op: AluOp::And,
+            dst: Reg::Phys(dst),
+            lhs,
+            imm: 255,
+            ..
+        },
+        ..,
+    ] = insts
+    else {
+        return false;
+    };
+    if *tmp != *lhs
+        || *tmp != Reg::Phys(*dst)
+        || live[1]
+        || *src as u8 >= 4
+        || *dst as u8 >= 8
+        || *dst == PReg::Rsp
+        || kfrc_cfg_ir::PassEnv::get().is_disabled("x64_mask_movzx")
+    {
+        return false;
+    }
+    bytes.extend_from_slice(&[0x0f, 0xb6, modrm(3, *dst as u8, 4 + *src as u8)]);
+    true
+}
+
 /// Return the start of the final instruction if it can fuse with a
 /// following branch. A single machine op can expand to a move and ALU,
 /// or to a flag-preserving LEA/MOVZX with no fusion candidate.

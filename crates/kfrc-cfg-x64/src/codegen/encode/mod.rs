@@ -117,9 +117,21 @@ pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> 
                 && block.loop_depth > 0
                 && frame.alignment.preferred(0, scalar, vector) >= 32;
             let mut fusion_start = None;
-            for (inst_idx, inst) in block_insts.iter().enumerate() {
+            let mut inst_idx = 0;
+            while inst_idx < block_insts.len() {
+                if inst::emit_high_byte(
+                    &mut ctx.bytes,
+                    &block_insts[inst_idx..],
+                    &flags_live[inst_idx..],
+                ) {
+                    inst_idx += 2;
+                    fusion_start = None;
+                    continue;
+                }
+                let inst = &block_insts[inst_idx];
                 let start = ctx.bytes.len();
                 let fusion = emit_minst(&mut ctx, bi, block.is_cold, block_insts, inst_idx, flags_live);
+                inst_idx += 1;
                 let end = ctx.bytes.len();
                 if track_jcc && end > start {
                     if let MInst::Jcc { target, .. } = inst {
