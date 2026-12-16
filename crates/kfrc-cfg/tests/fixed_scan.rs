@@ -97,6 +97,51 @@ fn each_unrolled_exit_gets_its_iteration_arguments() {
 }
 
 #[test]
+fn bounded_division_keeps_early_exits_and_lifts_implicit_results() {
+    use kfrc_cfg::ir::inst_flags;
+    for (op, stride) in [(BinaryOp::Div, 10), (BinaryOp::Shr, 3)] {
+        for flipped in [false, true] {
+            let (types, word, boolean, unit) = make_u64_types();
+            let mut f = Function::new("digits", FunctionAbi::direct(1), word, types);
+            let input = f.add_param(word, ValueFact::UnsignedRange { min: 0, max: 4095 }, 0);
+            let [entry, head, body, exit] = std::array::from_fn(|_| f.new_block());
+            let [zero, one, cap, step] = [0, 1, 4, stride].map(|n| f.emit_scalar(entry, n, word));
+            let [n, digits] = [(); 2].map(|_| f.add_block_param(head, word));
+            f.blocks[entry.index()].term = Terminator::Goto(f.edge(head, &[input, zero]));
+            let cmp = if flipped { BinaryOp::Eq } else { BinaryOp::Ne };
+            let cond = f.emit_binop(head, cmp, n, zero, boolean);
+            let leave = f.edge(exit, &[n]);
+            f.set_term(head, Terminator::branch_on(cond, !flipped, JumpTarget::empty(body), leave));
+            let mut check = InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, digits.0, cap.0);
+            check.flags |= inst_flags::PINNED;
+            f.emit(body, check, unit);
+            let next = f.emit_binop(body, op, n, step, word);
+            let count = f.emit_binop(body, BinaryOp::Add, digits, one, word);
+            f.blocks[body.index()].term = Terminator::Goto(f.edge(head, &[next, count]));
+            let rest = f.add_block_param(exit, word);
+            let result = f.emit_binop(exit, BinaryOp::Add, digits, rest, word);
+            f.set_term(exit, Terminator::Return(Some(result)));
+            f.analyze_cfg_and_uses();
+
+            let original = f.clone();
+            let mut stats = LoopOptStats::default();
+            run_full_unroll(&mut f, FullUnrollBudget::HOT_LOOP, true, &mut stats);
+            assert_eq!(stats.loops_unrolled, 1);
+            f.analyze_cfg_and_uses();
+            assert!(!f.has_loops);
+            verify_function(&f).unwrap();
+            for input in [0, 1, 7, 8, 9, 10, 63, 64, 99, 100, 511, 512, 999, 1000, 4095] {
+                let run = |g: &Function| {
+                    eval_function(g, &[EvalValue::Scalar(input)], &HashMap::default()).unwrap().value
+                };
+                assert_eq!(run(&f), run(&original), "{op:?}, flipped={flipped}, n={input}");
+            }
+        }
+    }
+}
+
+
+#[test]
 fn implicit_early_exit_live_out_prevents_unroll() {
     let mut f = scan(false, true);
     let mut stats = LoopOptStats::default();

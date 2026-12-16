@@ -32,21 +32,9 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
         if !preds[bi].contains(&bb) {
             continue;
         }
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = blk.term
+        let Some(single_block::Latch { cond, back: back_target, exit: exit_target, back_on_true: cont_on_true }) =
+            single_block::Latch::read(func, bb)
         else {
-            continue;
-        };
-        let (back_target, exit_target, cont_on_true) = if then_target.block == bb
-            && else_target.block != bb
-        {
-            (then_target, else_target, true)
-        } else if else_target.block == bb && then_target.block != bb {
-            (else_target, then_target, false)
-        } else {
             continue;
         };
         if !exit_target.args.is_empty() {
@@ -158,21 +146,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             continue;
         }
         // Ensure NO value defined in `bb` is used outside `bb`.
-        let mut live_out = false;
-        for (obi, oblk) in func.blocks.iter().enumerate() {
-            if obi == bi {
-                continue;
-            }
-            func.for_each_block_operand(oblk, |op| {
-                if defined_in_loop.contains(&op) {
-                    live_out = true;
-                }
-            });
-            if live_out {
-                break;
-            }
-        }
-        if live_out {
+        if used_outside_block(func, bb, &defined_in_loop) {
             continue;
         }
 

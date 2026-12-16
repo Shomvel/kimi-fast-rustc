@@ -48,23 +48,9 @@ pub(super) fn run_loop_scalar_promote(
         if promoted_loops.contains(&header) || func.blocks[header.index()].is_cold {
             continue;
         }
-        let h_pos = dom.rpo_pos[header.index()];
-        let mut outside_preds = Vec::new();
-        let mut back_preds = Vec::new();
-        for &p in &preds[header.index()] {
-            if dom.rpo_pos[p.index()] == u32::MAX {
-                continue;
-            }
-            if dom.rpo_pos[p.index()] >= h_pos {
-                back_preds.push(p);
-            } else {
-                outside_preds.push(p);
-            }
-        }
-        if back_preds.is_empty() || outside_preds.len() != 1 {
+        let Some((preheader, back_preds)) = loop_predecessors(&dom, &preds, header) else {
             continue;
-        }
-        let preheader = outside_preds[0];
+        };
         if !dom.dominates(preheader, header) {
             continue;
         }

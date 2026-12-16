@@ -1,5 +1,5 @@
 use super::*;
-use super::single_block::{SingleBlock, as_word};
+use super::single_block::{Latch, SingleBlock, as_word};
 
 /// Lightweight 2x Self-Loop Unrolling (Pillar 4B):
 /// For tiny call-free single-block `do-while` self-loops (`<= 28` live insts), unroll 2x
@@ -14,24 +14,11 @@ pub(super) fn run_tiny_self_loop_unroll(
     if func.blocks.len() > 80 {
         return;
     }
-    let candidates: Vec<BlockId> = dom.rpo.clone();
-    for bb in candidates {
+    for &bb in &dom.rpo {
         if bb == BlockId(0) || func.blocks[bb.index()].is_cold || skip_headers.contains(&bb) {
             continue;
         }
-        let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => (cond, then_target, else_target),
-            _ => continue,
-        };
-        let (back_t, exit_t, back_is_then) = if then_t.block == bb && else_t.block != bb {
-            (then_t, else_t, true)
-        } else if else_t.block == bb && then_t.block != bb {
-            (else_t, then_t, false)
-        } else {
+        let Some(latch) = Latch::read(func, bb) else {
             continue;
         };
         let live_insts: Vec<ValueId> = func.blocks[bb.index()]
@@ -51,7 +38,6 @@ pub(super) fn run_tiny_self_loop_unroll(
                     | Opcode::InlineAsm
                     | Opcode::HeapAlloc
                     | Opcode::HeapFree
-                   
                     | Opcode::SlotAddr
                     | Opcode::CopyBytes
             )
@@ -59,84 +45,26 @@ pub(super) fn run_tiny_self_loop_unroll(
         if !all_unrollable {
             continue;
         }
-        let params = func.blocks[bb.index()].params.clone();
-        let back_args = func.edge_arg_slice(back_t.args).to_vec();
+        let params = &func.blocks[bb.index()].params;
+        let back_args = func.edge_arg_slice(latch.back.args);
         if back_args.len() != params.len() {
             continue;
         }
-
-        // Verify no value defined in `bb` (param or inst) is referenced directly in any other block.
-        let mut bb_defs: HashSet<ValueId> = HashSet::default();
-        for &p in &params {
-            bb_defs.insert(p);
-        }
-        for &iv in &live_insts {
-            bb_defs.insert(iv);
-        }
-        let mut escapes_dom = false;
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            let ob = BlockId(bi as u32);
-            if ob == bb {
-                continue;
-            }
-            for &iv in &blk.insts {
-                if func.inst(iv).is_dead() {
-                    continue;
-                }
-                func.for_each_operand(iv, |op| {
-                    if bb_defs.contains(&op) {
-                        escapes_dom = true;
-                    }
-                });
-            }
-            func.for_each_term_operand(&func.blocks[ob.index()].term, |op| {
-                if bb_defs.contains(&op) {
-                    escapes_dom = true;
-                }
-            });
-            if escapes_dom {
-                break;
-            }
-        }
-        if escapes_dom {
+        let defs: HashSet<_> = params.iter().chain(&live_insts).copied().collect();
+        if used_outside_block(func, bb, &defs) {
             continue;
         }
+        let mut map: HashMap<_, _> = params.iter().copied().zip(back_args.iter().copied()).collect();
 
         // Clone `bb` into `bb2` with ZERO block parameters on `bb2` (`bb` is `bb2`'s sole
         // predecessor, so mapping `params[i] -> back_args[i]` directly eliminates ALL
         // cross-iteration `ParallelCopy` overhead between iter 1 and iter 2!).
         let bb2 = func.new_block();
         func.blocks[bb2.index()].loop_depth = func.blocks[bb.index()].loop_depth;
-        func.blocks[bb2.index()].is_cold = false;
-        let mut map2: HashMap<ValueId, ValueId> = HashMap::default();
-        for (&p, &ba) in params.iter().zip(&back_args) {
-            map2.insert(p, ba);
-        }
-        for &iv in &live_insts {
-            let cloned = clone_inst_into_block(func, bb2, iv, &map2);
-            map2.insert(iv, cloned);
-        }
-        let cond2 = *map2.get(&cond).unwrap_or(&cond);
-        let back_args2: Vec<ValueId> = back_args
-            .iter()
-            .map(|&a| *map2.get(&a).unwrap_or(&a))
-            .collect();
-        let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
-        let exit_args2 = if exit_args_orig.is_empty() {
-            RangeU32::EMPTY
-        } else {
-            let mapped: Vec<ValueId> = exit_args_orig
-                .iter()
-                .map(|&a| *map2.get(&a).unwrap_or(&a))
-                .collect();
-            func.push_edge_args(&mapped)
-        };
-        let bb2_back = func.edge(bb, &back_args2);
-        let bb2_exit = JumpTarget::new(exit_t.block, exit_args2);
+        clone_insts(func, bb2, &live_insts, &mut map);
         func.blocks[bb2.index()].term =
-            Terminator::branch_on(cond2, back_is_then, bb2_back, bb2_exit);
-        let bb_to_bb2 = JumpTarget::empty(bb2);
-        func.blocks[bb.index()].term = Terminator::branch_on(cond, back_is_then, bb_to_bb2, exit_t);
+            func.clone_terminator(bb, |v| map.get(&v).copied().unwrap_or(v));
+        func.blocks[bb.index()].term.retarget(bb, JumpTarget::empty(bb2));
         stats.loops_unrolled += 1;
     }
 }
@@ -304,28 +232,233 @@ pub(super) fn simulate_const_trip_count(
     }
 }
 
-use super::cloner::ColdTrapSpine;
+use super::cloner::{ColdTrapSpine, LoopSpineCloner, mapped_target};
 
-pub(super) fn collect_cold_trap_spine(
-    func: &Function,
-    dom: &DomTree,
-    preds: &[Vec<BlockId>],
-    first_bb: BlockId,
+/// Either the main loop test or an extra side exit at the latch.
+#[derive(Clone, Copy)]
+struct LoopTest {
+    cond: ValueId,
+    exit: JumpTarget,
+    continue_on_true: bool,
+}
+
+impl LoopTest {
+    fn emit(self, func: &mut Function, bb: BlockId, depth: u16, map: &HashMap<ValueId, ValueId>) -> BlockId {
+        let next = func.new_block();
+        func.blocks[next.index()].loop_depth = depth;
+        let leave = mapped_target(func, self.exit, map);
+        let cond = map.get(&self.cond).copied().unwrap_or(self.cond);
+        func.blocks[bb.index()].term =
+            Terminator::branch_on(cond, self.continue_on_true, JumpTarget::empty(next), leave);
+        next
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnrollKind {
+    Counted,
+    BoundedDivision,
+}
+
+/// A linear loop whose hot path ends at a unique latch. Only counted
+/// loops may test at the bottom or branch to additional shared exits.
+struct SpineLoop {
+    kind: UnrollKind,
     header: BlockId,
-    max_spine_blocks: usize,
-) -> Option<ColdTrapSpine> {
-    super::cloner::LoopSpineCloner::collect_spine(func, dom, preds, first_bb, header, max_spine_blocks, None)
+    params: Vec<ValueId>,
+    initial: Vec<ValueId>,
+    carried: Vec<ValueId>,
+    body: ColdTrapSpine,
+    header_insts: Vec<ValueId>,
+    top_tested: bool,
+    test: LoopTest,
+    latch_exit: Option<LoopTest>,
 }
 
-pub(super) fn clone_spine_iteration(
-    func: &mut Function,
-    cs: &ColdTrapSpine,
-    entry_bb: BlockId,
-    skip_latch_inst: Option<ValueId>,
-    map: HashMap<ValueId, ValueId>,
-) -> (BlockId, HashMap<ValueId, ValueId>) {
-    super::cloner::LoopSpineCloner::clone_iteration(func, cs, entry_bb, skip_latch_inst, map)
+
+impl SpineLoop {
+    fn read(
+        func: &Function,
+        dom: &DomTree,
+        preds: &[Vec<BlockId>],
+        header: BlockId,
+        kind: UnrollKind,
+    ) -> Option<Self> {
+        let block = &func.blocks[header.index()];
+        if header == BlockId(0) || block.is_cold || block.params.is_empty() {
+            return None;
+        }
+        let (pre, back) = loop_predecessors(dom, preds, header)?;
+        let &[latch] = back.as_slice() else { return None };
+        if !matches!(func.blocks[pre.index()].term, Terminator::Goto(_) | Terminator::Branch { .. }) {
+            return None;
+        }
+        let initial = func.unique_edge_args(pre, header)?;
+        let params = &block.params;
+        let counted = kind == UnrollKind::Counted;
+        if initial.len() != params.len() || (!counted && params.len() < 2) {
+            return None;
+        }
+        let spine = |start| {
+            LoopSpineCloner::collect_spine(func, dom, preds, start, header, 8, counted.then_some(latch))
+        };
+        let finish = |body, back: JumpTarget, test, header_insts: Option<Vec<_>>, latch_exit| {
+            let carried = func.edge_arg_slice(back.args);
+            (carried.len() == params.len()).then(|| Self {
+                kind,
+                header,
+                params: params.clone(),
+                initial: initial.to_vec(),
+                carried: carried.to_vec(),
+                body,
+                top_tested: header_insts.is_some(),
+                header_insts: header_insts.unwrap_or_default(),
+                test,
+                latch_exit,
+            })
+        };
+
+        // A header comparing a parameter and a separate conditional latch
+        // describe two tests. Don't mistake the header test for a side exit.
+        let tests_param = || {
+            let Terminator::Branch { cond, .. } = block.term else { return false };
+            let r = func.inst(cond);
+            r.op == Opcode::BinOp && [ValueId(r.a), ValueId(r.b)].into_iter()
+                .any(|v| params.contains(&peel_ptr_copy(func, v)))
+        };
+        if counted
+            && let Some(body) = spine(header)
+            && let Some(&last) = body.spine.last()
+            && (last == header || !tests_param())
+            && let Some(t) = Latch::to_header(func, last, header)
+        {
+            let test = LoopTest { cond: t.cond, exit: t.exit, continue_on_true: t.back_on_true };
+            return finish(body, t.back, test, None, None);
+        }
+
+        let Terminator::Branch { cond, then_target, else_target } = block.term else { return None };
+        if then_target.block == else_target.block {
+            return None;
+        }
+        let live: Vec<_> = block.insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
+        if live.len() > 6 || !live.iter().all(|&v| {
+            let r = func.inst(v);
+            (r.op.is_pure_for_gvn() || r.op == Opcode::Copy) && !r.is_pinned()
+        }) {
+            return None;
+        }
+        let arm = |enter: JumpTarget, exit, continue_on_true| {
+            let i = enter.block.index();
+            if !enter.args.is_empty() || !func.blocks[i].params.is_empty()
+                || dom.unique_reachable_pred(&preds[i]) != Some(header)
+            {
+                return None;
+            }
+            let body = spine(enter.block)?;
+            let &last = body.spine.last()?;
+            let (back, side) = match func.blocks[last.index()].term {
+                Terminator::Goto(t) if t.block == header => (t, None),
+                Terminator::Branch { .. } if counted => {
+                    let t = Latch::to_header(func, last, header)?;
+                    (t.back, Some(LoopTest { cond: t.cond, exit: t.exit, continue_on_true: t.back_on_true }))
+                }
+                _ => return None,
+            };
+            Some((body, back, LoopTest { cond, exit, continue_on_true }, side))
+        };
+        let (body, back, test, side) = arm(then_target, else_target, true)
+            .or_else(|| arm(else_target, then_target, false))?;
+        finish(body, back, test, Some(live), side)
+    }
+
+    fn blocks(&self) -> HashSet<BlockId> {
+        std::iter::once(self.header)
+            .chain(self.body.spine.iter().copied())
+            .chain(self.body.cloned_exits())
+            .collect()
+    }
+
+    fn insts(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.header_insts.iter().chain(self.body.spine_insts.iter().flatten()).copied()
+    }
+
+
+    /// Counted loops may substitute the final iteration directly in callers.
+    /// For a bounded division we have already lifted live-outs to exit parameters;
+    /// its last copy must exit without evaluating the header again.
+    fn expand(
+        &self,
+        func: &mut Function,
+        trips: u64,
+        guarded: bool,
+        blocks: &HashSet<BlockId>,
+    ) {
+        let counted = self.kind == UnrollKind::Counted;
+        let original_blocks = func.blocks.len();
+        let old_header = std::mem::take(&mut func.blocks[self.header.index()].insts);
+        let depth = func.blocks[self.header.index()].loop_depth.saturating_sub(1);
+        let mut incoming = self.params.clone();
+        let mut next = self.header;
+        let mut last = HashMap::default();
+
+        for iter in 0..trips {
+            let mut map = self.params.iter().copied().zip(incoming.iter().copied()).collect();
+            clone_insts(func, next, &self.header_insts, &mut map);
+            if guarded {
+                next = self.test.emit(func, next, depth, &map);
+            }
+            (next, last) = LoopSpineCloner::clone_iteration(func, &self.body, next, map);
+            if let Some(side) = self.latch_exit {
+                next = side.emit(func, next, depth, &last);
+            }
+            for (arg, &v) in incoming.iter_mut().zip(&self.carried) {
+                *arg = last.get(&v).copied().unwrap_or(v);
+            }
+            // Only a single-block counted spine can append the next copy
+            // straight to this latch.
+            if iter + 1 < trips && (!counted || self.body.spine.len() != 1) {
+                let header = func.new_block();
+                func.blocks[header.index()].loop_depth = depth;
+                func.blocks[next.index()].term = Terminator::Goto(JumpTarget::empty(header));
+                next = header;
+            }
+        }
+
+
+        if self.top_tested {
+            if !counted {
+                last.clear();
+            }
+            last.extend(self.params.iter().copied().zip(incoming));
+            if counted {
+                clone_insts(func, next, &self.header_insts, &mut last);
+            }
+        }
+        for v in old_header {
+            func.inst_mut(v).mark_dead();
+        }
+        for bb in self.body.spine.iter().copied().chain(self.body.cloned_exits()) {
+            if bb != self.header {
+                let block = &mut func.blocks[bb.index()];
+                for v in block.insts.drain(..) {
+                    func.inst_table.get_mut(v).mark_dead();
+                }
+                block.term = Terminator::Unreachable;
+            }
+        }
+        let exit = mapped_target(func, self.test.exit, &last);
+        func.blocks[next.index()].term = Terminator::Goto(exit);
+        if counted {
+            for i in 0..original_blocks {
+                let bb = BlockId(i as u32);
+                if !blocks.contains(&bb) && bb != next {
+                    remap_block_operands(func, bb, &last);
+                }
+            }
+        }
+    }
 }
+
 
 /// Unified Entrypoint 1 (`FullUnroll`): constant-trip + optional bounded-division full unrolling,
 /// parameterized by [`FullUnrollBudget`] (`HOT_LOOP` vs tight `PRE_OPT_FAST`).
@@ -398,27 +531,12 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                         b.params.iter().enumerate().map(move |(pi, &v)| (v, (bi, pi)))
                     }).collect());
                     if let Some(&(bi, pi)) = owners.get(&v) {
-                        let rpreds: Vec<BlockId> = preds[bi]
-                            .iter()
-                            .copied()
-                            .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-                            .collect();
-                        if rpreds.len() == 1 {
-                            let pbb = rpreds[0];
-                            let mut edge_arg = None;
-                            let mut ambiguous = false;
-                            func.blocks[pbb.index()].term.for_each_target(|t| {
-                                if t.block == BlockId(bi as u32)
-                                    && let Some(&a) = func.edge_arg_slice(t.args).get(pi)
-                                {
-                                    ambiguous |= edge_arg.is_some_and(|prev| prev != a);
-                                    edge_arg = Some(a);
-                                }
-                            });
-                            if let Some(a) = edge_arg.filter(|_| !ambiguous) {
-                                v = a;
-                                continue;
-                            }
+                        if let Some(src) = dom.unique_reachable_pred(&preds[bi])
+                            && let Some(&arg) = func.unique_edge_args(src, BlockId(bi as u32))
+                                .and_then(|args| args.get(pi))
+                        {
+                            v = arg;
+                            continue;
                         }
                     }
                 }
@@ -427,137 +545,13 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
             peel_ptr_copy(func, v)
         };
 
-        for header in dom.rpo.clone() {
-            if header == BlockId(0) || func.blocks[header.index()].is_cold {
+        for &header in &dom.rpo {
+            let Some(site) = SpineLoop::read(func, &dom, &preds, header, UnrollKind::Counted) else {
                 continue;
-            }
-            let h_pos = dom.rpo_pos[header.index()];
-            let mut outside_preds = Vec::new();
-            let mut back_preds = Vec::new();
-            for &p in &preds[header.index()] {
-                if dom.rpo_pos[p.index()] == u32::MAX {
-                    continue;
-                }
-                if dom.rpo_pos[p.index()] >= h_pos {
-                    back_preds.push(p);
-                } else {
-                    outside_preds.push(p);
-                }
-            }
-            if back_preds.len() != 1 || outside_preds.len() != 1 {
-                continue;
-            }
-            let preheader = outside_preds[0];
-            let pre_init_args = match func.blocks[preheader.index()].term {
-                Terminator::Goto(t) if t.block == header => func.edge_arg_slice(t.args).to_vec(),
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } if then_target.block == header && else_target.block != header => {
-                    func.edge_arg_slice(then_target.args).to_vec()
-                }
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } if else_target.block == header && then_target.block != header => {
-                    func.edge_arg_slice(else_target.args).to_vec()
-                }
-                _ => continue,
             };
-            let params = func.blocks[header.index()].params.clone();
-            if pre_init_args.len() != params.len() || params.is_empty() {
-                continue;
-            }
-
-            // Detect either:
-            // (A) Bottom-tested `do-while` spine starting at `header` -> ... -> `latch(Branch -> header | exit)`
-            // (B) Top-tested `while` spine: `header(Branch -> body0 | exit)` -> ... -> `latch(Goto -> header)`
-            let mut top_tested = false;
-            let mut latch_exit = None;
-            let tests_param = |b: BlockId| {
-                let Terminator::Branch { cond, .. } = func.blocks[b.index()].term else { return false };
-                let r = func.inst(cond);
-                r.op == Opcode::BinOp && [ValueId(r.a), ValueId(r.b)].iter()
-                    .any(|v| params.contains(&peel_ptr_copy(func, *v)))
-            };
-            let (cond, back_t, exit_t, back_is_then, cs, header_live) =
-                if let Some(cs) = super::cloner::LoopSpineCloner::collect_spine(func, &dom, &preds, header, header, 8, Some(back_preds[0]))
-                    && let Some(&latch) = cs.spine.last()
-                    && !(latch != header && tests_param(header))
-                    && let Terminator::Branch {
-                        cond,
-                        then_target,
-                        else_target,
-                    } = func.blocks[latch.index()].term
-                    && (then_target.block == header || else_target.block == header)
-                    && then_target.block != else_target.block
-                {
-                    let (bt, et, bit) = if then_target.block == header {
-                        (then_target, else_target, true)
-                    } else {
-                        (else_target, then_target, false)
-                    };
-                    (cond, bt, et, bit, cs, Vec::new())
-                } else if let Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } = func.blocks[header.index()].term
-                    && then_target.block != else_target.block
-                {
-                    let h_live: Vec<ValueId> = func.blocks[header.index()]
-                        .insts
-                        .iter()
-                        .copied()
-                        .filter(|&v| !func.inst(v).is_dead())
-                        .collect();
-                    if h_live.len() > 6
-                        || !h_live.iter().all(|&v| {
-                            let r = func.inst(v);
-                            (r.op.is_pure_for_gvn() || r.op == Opcode::Copy) && !r.is_pinned()
-                        })
-                    {
-                        continue;
-                    }
-                    let try_arm = |body_t: JumpTarget, exit_t: JumpTarget, bit: bool| {
-                        if !body_t.args.is_empty() || !func.blocks[body_t.block.index()].params.is_empty() {
-                            return None;
-                        }
-                        let rpreds: Vec<BlockId> = preds[body_t.block.index()]
-                            .iter()
-                            .copied()
-                            .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-                            .collect();
-                        if rpreds.len() != 1 || rpreds[0] != header {
-                            return None;
-                        }
-                        let cs = super::cloner::LoopSpineCloner::collect_spine(func, &dom, &preds, body_t.block, header, 8, Some(back_preds[0]))?;
-                        let &latch = cs.spine.last()?;
-                        let (bt, side) = match func.blocks[latch.index()].term {
-                            Terminator::Goto(bt) => (bt, None),
-                            Terminator::Branch { cond, then_target, else_target } if then_target.block == header && else_target.block != header =>
-                                (then_target, Some((cond, else_target, true))),
-                            Terminator::Branch { cond, then_target, else_target } if else_target.block == header && then_target.block != header =>
-                                (else_target, Some((cond, then_target, false))),
-                            _ => return None,
-                        };
-                        if bt.block != header { return None; }
-                        Some(((cond, bt, exit_t, bit, cs, h_live.clone()), side))
-                    };
-                    if let Some((res, side)) = try_arm(then_target, else_target, true)
-                        .or_else(|| try_arm(else_target, then_target, false))
-                    {
-                        top_tested = true;
-                        latch_exit = side;
-                        res
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
-                };
+            let SpineLoop { params, initial: pre_init_args, carried: back_args, body: cs, .. } = &site;
+            let LoopTest { cond, continue_on_true: back_is_then, .. } = site.test;
+            let top_tested = site.top_tested;
 
             let real_spine_insts: usize = cs
                 .spine_insts
@@ -584,31 +578,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
             if cs.total_spine_insts == 0 || real_spine_insts > max_insts_per_iter {
                 continue;
             }
-            let back_args = func.edge_arg_slice(back_t.args).to_vec();
-            if back_args.len() != params.len() {
-                continue;
-            }
-
-            let mut loop_blocks: HashSet<BlockId> = HashSet::default();
-            loop_blocks.insert(header);
-            for &sb in &cs.spine {
-                loop_blocks.insert(sb);
-            }
-            for cb in cs.cloned_exits() {
-                loop_blocks.insert(cb);
-            }
-            let mut loop_defs: HashSet<ValueId> = HashSet::default();
-            for &p in &params {
-                loop_defs.insert(p);
-            }
-            for &hv in &header_live {
-                loop_defs.insert(hv);
-            }
-            for list in &cs.spine_insts {
-                for &iv in list {
-                    loop_defs.insert(iv);
-                }
-            }
+            let loop_defs: HashSet<_> = params.iter().copied().chain(site.insts()).collect();
 
             // Match loop-back condition (unsigned `<, <=, >, >=, ==, !=` in either operand order!).
             // L13: Exclude IEEE-754 float comparisons (which also have `is_signed() == false`).
@@ -740,7 +710,8 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                 continue;
             }
 
-            if cs.shared_exits() || guarded || latch_exit.is_some() {
+            let loop_blocks = site.blocks();
+            if cs.shared_exits() || guarded || site.latch_exit.is_some() {
                 // An implicit SSA live-out cannot be replaced by the last clone:
                 // an early edge might leave a different iteration. Count local uses,
                 // including edge arguments, and reject any unaccounted external use.
@@ -750,11 +721,9 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                 }
                 let mut local = HashMap::<ValueId, usize>::default();
                 for &bb in &loop_blocks {
-                    let mut visit = |a| { *local.entry(a).or_default() += 1; };
-                    for &v in &func.blocks[bb.index()].insts {
-                        if !func.inst(v).is_dead() { func.for_each_operand(v, &mut visit); }
-                    }
-                    func.for_each_term_operand(&func.blocks[bb.index()].term, visit);
+                    func.for_each_block_operand(&func.blocks[bb.index()], |a| {
+                        *local.entry(a).or_default() += 1;
+                    });
                 }
                 if loop_defs.iter().any(|v| {
                     let uses = func.inst(*v).uses;
@@ -762,130 +731,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                 }) { continue; }
             }
 
-            // Full unroll starting directly in `header`!
-            let orig_n_blocks = func.blocks.len();
-            let old_header_insts = std::mem::take(&mut func.blocks[header.index()].insts);
-            let mut cur_in: Vec<ValueId> = params.clone();
-            let mut cur_entry_bb = header;
-            let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
-            let skip_latch_cond: Option<ValueId> = None;
-
-            for iter in 0..trip_count {
-                let mut map: HashMap<ValueId, ValueId> = HashMap::default();
-                for (&p, &val) in params.iter().zip(&cur_in) {
-                    map.insert(p, val);
-                }
-                if top_tested {
-                    for &hv in &header_live {
-                        let cloned = clone_inst_into_block(func, cur_entry_bb, hv, &map);
-                        map.insert(hv, cloned);
-                    }
-                }
-                if guarded {
-                    let body = func.new_block();
-                    func.blocks[body.index()].loop_depth = func.blocks[header.index()].loop_depth.saturating_sub(1);
-                    let args: Vec<_> = func.edge_arg_slice(exit_t.args).iter()
-                        .map(|a| *map.get(a).unwrap_or(a)).collect();
-                    let leave = func.edge(exit_t.block, &args);
-                    let enter = JumpTarget::empty(body);
-                    let (then_target, else_target) = if back_is_then { (enter, leave) } else { (leave, enter) };
-                    func.blocks[cur_entry_bb.index()].term = Terminator::branch(
-                        *map.get(&cond).unwrap_or(&cond),
-                        then_target,
-                        else_target,
-                    );
-                    cur_entry_bb = body;
-                }
-                let (latch_bb, iter_map) =
-                    clone_spine_iteration(func, &cs, cur_entry_bb, skip_latch_cond, map);
-                let latch_bb = if let Some((side_cond, side, next_is_then)) = latch_exit {
-                    let next = func.new_block();
-                    func.blocks[next.index()].loop_depth = func.blocks[header.index()].loop_depth.saturating_sub(1);
-                    let args: Vec<_> = func.edge_arg_slice(side.args).iter()
-                        .map(|v| *iter_map.get(v).unwrap_or(v)).collect();
-                    let side = func.edge(side.block, &args);
-                    let next_t = JumpTarget::empty(next);
-                    let (then_target, else_target) = if next_is_then { (next_t, side) } else { (side, next_t) };
-                    func.blocks[latch_bb.index()].term = Terminator::branch(
-                        *iter_map.get(&side_cond).unwrap_or(&side_cond),
-                        then_target,
-                        else_target,
-                    );
-                    next
-                } else { latch_bb };
-                cur_in = back_args
-                    .iter()
-                    .map(|&a| *iter_map.get(&a).unwrap_or(&a))
-                    .collect();
-                last_map = iter_map;
-                if iter + 1 < trip_count {
-                    if cs.spine.len() == 1 {
-                        // Single-block spine: keep appending directly into `header`!
-                        cur_entry_bb = latch_bb;
-                    } else {
-                        let next_iter_bb = func.new_block();
-                        func.blocks[next_iter_bb.index()].loop_depth =
-                            func.blocks[header.index()].loop_depth.saturating_sub(1);
-                        func.blocks[next_iter_bb.index()].is_cold = false;
-                        func.blocks[latch_bb.index()].term =
-                            Terminator::Goto(JumpTarget::empty(next_iter_bb));
-                        cur_entry_bb = next_iter_bb;
-                    }
-                } else {
-                    cur_entry_bb = latch_bb;
-                }
-            }
-
-            // Build exit remap BEFORE marking `old_header_insts` dead:
-            let mut exit_remap = last_map;
-            if top_tested {
-                for (&p, &final_v) in params.iter().zip(&cur_in) {
-                    exit_remap.insert(p, final_v);
-                }
-                for &hv in &header_live {
-                    let cloned = clone_inst_into_block(func, cur_entry_bb, hv, &exit_remap);
-                    exit_remap.insert(hv, cloned);
-                }
-            }
-
-            // Mark original header & old spine instructions dead (old spine blocks become unreachable).
-            for ov in old_header_insts {
-                func.insts_mut()[ov.index()].mark_dead();
-            }
-            for &sb in &cs.spine {
-                if sb != header {
-                    for &ov in &func.blocks[sb.index()].insts {
-                        func.inst_table.get_mut(ov).mark_dead();
-                    }
-                    func.blocks[sb.index()].insts.clear();
-                    func.blocks[sb.index()].term = Terminator::Unreachable;
-                }
-            }
-            for cb in cs.cloned_exits() {
-                for &ov in &func.blocks[cb.index()].insts {
-                    func.inst_table.get_mut(ov).mark_dead();
-                }
-                func.blocks[cb.index()].insts.clear();
-                func.blocks[cb.index()].term = Terminator::Unreachable;
-            }
-            let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
-            let new_exit_args = if exit_args_orig.is_empty() {
-                RangeU32::EMPTY
-            } else {
-                let mapped: Vec<ValueId> = exit_args_orig
-                    .iter()
-                    .map(|&a| *exit_remap.get(&a).unwrap_or(&a))
-                    .collect();
-                func.push_edge_args(&mapped)
-            };
-            func.blocks[cur_entry_bb.index()].term =
-                Terminator::Goto(JumpTarget::new(exit_t.block, new_exit_args));
-            for bi in 0..orig_n_blocks {
-                let ob = BlockId(bi as u32);
-                if !loop_blocks.contains(&ob) && ob != cur_entry_bb {
-                    remap_block_operands(func, ob, &exit_remap);
-                }
-            }
+            site.expand(func, trip_count, guarded, &loop_blocks);
             stats.loops_unrolled += 1;
             unrolled_any = true;
             break;
@@ -919,108 +765,14 @@ pub(super) fn run_bounded_div_loop_unroll(
         let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
 
-        for header in dom.rpo.clone() {
-            if header == BlockId(0) || func.blocks[header.index()].is_cold {
-                continue;
-            }
-            let h_pos = dom.rpo_pos[header.index()];
-            let mut outside_preds = Vec::new();
-            let mut back_preds = Vec::new();
-            for &p in &preds[header.index()] {
-                if dom.rpo_pos[p.index()] == u32::MAX {
-                    continue;
-                }
-                if dom.rpo_pos[p.index()] >= h_pos {
-                    back_preds.push(p);
-                } else {
-                    outside_preds.push(p);
-                }
-            }
-            if back_preds.len() != 1 || outside_preds.len() != 1 {
-                continue;
-            }
-            let preheader = outside_preds[0];
-            let pre_init_args = match func.blocks[preheader.index()].term {
-                Terminator::Goto(t) if t.block == header => func.edge_arg_slice(t.args).to_vec(),
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } if then_target.block == header && else_target.block != header => {
-                    func.edge_arg_slice(then_target.args).to_vec()
-                }
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } if else_target.block == header && then_target.block != header => {
-                    func.edge_arg_slice(else_target.args).to_vec()
-                }
-                _ => continue,
-            };
-            let params = func.blocks[header.index()].params.clone();
-            if pre_init_args.len() != params.len() || params.len() < 2 {
-                continue;
-            }
-            // Match top-tested `header(cond) -> body_0 -> ... -> latch(Goto(header))`.
-            let Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } = func.blocks[header.index()].term
+        for &header in &dom.rpo {
+            let Some(mut site) = SpineLoop::read(func, &dom, &preds, header, UnrollKind::BoundedDivision)
             else {
                 continue;
             };
-            if then_target.block == else_target.block {
-                continue;
-            }
-            let h_live: Vec<ValueId> = func.blocks[header.index()]
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
-            if h_live.len() > 6
-                || !h_live.iter().all(|&v| {
-                    let r = func.inst(v);
-                    (r.op.is_pure_for_gvn() || r.op == Opcode::Copy) && !r.is_pinned()
-                })
-            {
-                continue;
-            }
-            let try_arm = |body_t: JumpTarget, exit_t: JumpTarget, bit: bool| {
-                if !body_t.args.is_empty() || !func.blocks[body_t.block.index()].params.is_empty() {
-                    return None;
-                }
-                let rpreds: Vec<BlockId> = preds[body_t.block.index()]
-                    .iter()
-                    .copied()
-                    .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-                    .collect();
-                if rpreds.len() != 1 || rpreds[0] != header {
-                    return None;
-                }
-                let cs = collect_cold_trap_spine(func, &dom, &preds, body_t.block, header, 8)?;
-                let &latch = cs.spine.last()?;
-                let Terminator::Goto(bt) = func.blocks[latch.index()].term else {
-                    return None;
-                };
-                if bt.block != header {
-                    return None;
-                }
-                Some((bt, exit_t, bit, cs))
-            };
-            let Some((back_t, mut exit_t, back_is_then, cs)) =
-                try_arm(then_target, else_target, true)
-                    .or_else(|| try_arm(else_target, then_target, false))
-            else {
-                continue;
-            };
+            let SpineLoop { params, initial: pre_init_args, carried: back_args, body: cs, .. } = &site;
+            let LoopTest { cond, exit: mut exit_t, continue_on_true: back_is_then } = site.test;
             if !cs.has_bounds_guard || cs.total_spine_insts == 0 || cs.total_spine_insts > 48 {
-                continue;
-            }
-            let back_args = func.edge_arg_slice(back_t.args).to_vec();
-            if back_args.len() != params.len() {
                 continue;
             }
 
@@ -1113,24 +865,9 @@ pub(super) fn run_bounded_div_loop_unroll(
             }
 
             // Collect loop blocks and verify SSA / LCSSA safety for `exit_t.block`!
-            let mut loop_blocks: HashSet<BlockId> = HashSet::default();
-            loop_blocks.insert(header);
-            for &sb in &cs.spine {
-                loop_blocks.insert(sb);
-            }
-            for cb in cs.cloned_exits() {
-                loop_blocks.insert(cb);
-            }
-            let h_param_set: HashSet<ValueId> = params.iter().copied().collect();
-            let mut body_and_h_insts: HashSet<ValueId> = HashSet::default();
-            for &hv in &h_live {
-                body_and_h_insts.insert(hv);
-            }
-            for list in &cs.spine_insts {
-                for &iv in list {
-                    body_and_h_insts.insert(iv);
-                }
-            }
+            let loop_blocks = site.blocks();
+            let h_param_set: HashSet<_> = params.iter().copied().collect();
+            let body_and_h_insts: HashSet<_> = site.insts().collect();
             let exit_sole_pred_is_header = preds[exit_t.block.index()]
                 .iter()
                 .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
@@ -1146,7 +883,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                     && bi < dom.rpo_pos.len()
                     && dom.rpo_pos[bi] != u32::MAX
                     && dom.dominates(exit_t.block, ob);
-                let mut check_op = |op: ValueId| {
+                let check_op = |op: ValueId| {
                     if body_and_h_insts.contains(&op) {
                         ssa_safe = false;
                     } else if h_param_set.contains(&op) {
@@ -1159,12 +896,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                         }
                     }
                 };
-                for &iv in &blk.insts {
-                    if !func.inst(iv).is_dead() {
-                        func.for_each_operand(iv, &mut check_op);
-                    }
-                }
-                func.for_each_term_operand(&func.blocks[ob.index()].term, &mut check_op);
+                func.for_each_block_operand(blk, check_op);
                 if !ssa_safe {
                     break;
                 }
@@ -1175,14 +907,12 @@ pub(super) fn run_bounded_div_loop_unroll(
             // Lift any externally-used `header.params` into `exit_t.block` BlockParams (LCSSA)!
             if !lcssa_hps.is_empty() {
                 let mut lcssa_map: HashMap<ValueId, ValueId> = HashMap::default();
-                let mut new_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
                 for &hp in &lcssa_hps {
                     let ep = func.add_block_param(exit_t.block, func.ty(hp));
                     func.facts_mut()[ep.index()] = func.fact(hp);
                     lcssa_map.insert(hp, ep);
-                    new_exit_args.push(hp);
                 }
-                exit_t.args = func.push_edge_args(&new_exit_args);
+                exit_t.args = func.extend_edge_args(exit_t.args, &lcssa_hps);
                 for bi in 0..func.blocks.len() {
                     let ob = BlockId(bi as u32);
                     if !loop_blocks.contains(&ob) {
@@ -1191,97 +921,8 @@ pub(super) fn run_bounded_div_loop_unroll(
                 }
             }
 
-            // Unroll `max_iters` peeled copies:
-            //   hdr_0 (== header): br cond_0 ? body_0 : exit(args_0)
-            //   body_0 -> ... -> latch_0 -> hdr_1
-            //   ...
-            //   hdr_{k-1}: br cond_{k-1} ? body_{k-1} : exit(args_{k-1})
-            //   body_{k-1} -> ... -> latch_{k-1} -> Goto(exit(args_k))
-            let orig_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
-            let old_header_insts = std::mem::take(&mut func.blocks[header.index()].insts);
-            let outer_depth = func.blocks[header.index()].loop_depth.saturating_sub(1);
-            let mut cur_in: Vec<ValueId> = params.clone();
-            let mut cur_hdr_bb = header;
-
-            for iter in 0..max_iters {
-                let mut hdr_map: HashMap<ValueId, ValueId> = HashMap::default();
-                for (&p, &val) in params.iter().zip(&cur_in) {
-                    hdr_map.insert(p, val);
-                }
-                for &hv in &h_live {
-                    let cloned = clone_inst_into_block(func, cur_hdr_bb, hv, &hdr_map);
-                    hdr_map.insert(hv, cloned);
-                }
-                let iter_cond = *hdr_map.get(&cond).unwrap_or(&cond);
-                let body_entry = func.new_block();
-                func.blocks[body_entry.index()].loop_depth = outer_depth;
-                func.blocks[body_entry.index()].is_cold = false;
-                let iter_exit_args = if orig_exit_args.is_empty() {
-                    RangeU32::EMPTY
-                } else {
-                    let mapped: Vec<ValueId> = orig_exit_args
-                        .iter()
-                        .map(|&a| *hdr_map.get(&a).unwrap_or(&a))
-                        .collect();
-                    func.push_edge_args(&mapped)
-                };
-                let body_t = JumpTarget::empty(body_entry);
-                let iter_exit_t = JumpTarget::new(exit_t.block, iter_exit_args);
-                func.blocks[cur_hdr_bb.index()].term =
-                    Terminator::branch_on(iter_cond, back_is_then, body_t, iter_exit_t);
-
-                let (latch_bb, body_map) =
-                    clone_spine_iteration(func, &cs, body_entry, None, hdr_map);
-                cur_in = back_args
-                    .iter()
-                    .map(|&a| *body_map.get(&a).unwrap_or(&a))
-                    .collect();
-
-                if iter + 1 < max_iters {
-                    let next_hdr = func.new_block();
-                    func.blocks[next_hdr.index()].loop_depth = outer_depth;
-                    func.blocks[next_hdr.index()].is_cold = false;
-                    func.blocks[latch_bb.index()].term = Terminator::Goto(JumpTarget::empty(next_hdr));
-                    cur_hdr_bb = next_hdr;
-                } else {
-                    // Final iteration: `cur_max` proved loop condition CANNOT hold again -> exit unconditionally!
-                    let mut final_map: HashMap<ValueId, ValueId> = HashMap::default();
-                    for (&p, &val) in params.iter().zip(&cur_in) {
-                        final_map.insert(p, val);
-                    }
-                    let final_exit_args = if orig_exit_args.is_empty() {
-                        RangeU32::EMPTY
-                    } else {
-                        let mapped: Vec<ValueId> = orig_exit_args
-                            .iter()
-                            .map(|&a| *final_map.get(&a).unwrap_or(&a))
-                            .collect();
-                        func.push_edge_args(&mapped)
-                    };
-                    func.blocks[latch_bb.index()].term =
-                        Terminator::Goto(JumpTarget::new(exit_t.block, final_exit_args));
-                }
-            }
-
-            // Clean up original loop blocks (all now unreachable).
-            for ov in old_header_insts {
-                func.insts_mut()[ov.index()].mark_dead();
-            }
-            for &sb in &cs.spine {
-                for &ov in &func.blocks[sb.index()].insts {
-                    func.inst_table.get_mut(ov).mark_dead();
-                }
-                func.blocks[sb.index()].insts.clear();
-                func.blocks[sb.index()].term = Terminator::Unreachable;
-            }
-            for cb in cs.cloned_exits() {
-                for &ov in &func.blocks[cb.index()].insts {
-                    func.inst_table.get_mut(ov).mark_dead();
-                }
-                func.blocks[cb.index()].insts.clear();
-                func.blocks[cb.index()].term = Terminator::Unreachable;
-            }
-
+            site.test.exit = exit_t;
+            site.expand(func, max_iters, true, &loop_blocks);
             stats.loops_unrolled += 1;
             unrolled_any = true;
             break;

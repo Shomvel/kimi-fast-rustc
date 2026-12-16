@@ -654,6 +654,54 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
 }
 
 
+/// Split reachable incoming edges by RPO, retaining parallel backedges.
+/// Each transform separately checks dominance and its allowed latch count.
+fn loop_predecessors(
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+    header: BlockId,
+) -> Option<(BlockId, Vec<BlockId>)> {
+    let mut entry = None;
+    let mut back = Vec::new();
+    for &pred in &preds[header.index()] {
+        let pos = dom.rpo_pos[pred.index()];
+        if pos == u32::MAX {
+            continue;
+        }
+        if pos >= dom.rpo_pos[header.index()] {
+            back.push(pred);
+        } else if entry.replace(pred).is_some() {
+            return None;
+        }
+    }
+    if back.is_empty() {
+        return None;
+    }
+    Some((entry?, back))
+}
+
+fn used_outside_block(func: &Function, bb: BlockId, defs: &HashSet<ValueId>) -> bool {
+    func.blocks.iter().enumerate().any(|(i, block)| {
+        let mut found = false;
+        if i != bb.index() {
+            func.for_each_block_operand(block, |op| found |= defs.contains(&op));
+        }
+        found
+    })
+}
+
+fn clone_insts(
+    func: &mut Function,
+    dst: BlockId,
+    insts: &[ValueId],
+    map: &mut HashMap<ValueId, ValueId>,
+) {
+    for &v in insts {
+        let cloned = clone_inst_into_block(func, dst, v, map);
+        map.insert(v, cloned);
+    }
+}
+
 fn remap_block_operands(func: &mut Function, bb: BlockId, map: &HashMap<ValueId, ValueId>) {
     func.remap_block_operands(bb, |v| map.get(&v).copied().unwrap_or(v));
 }

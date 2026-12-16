@@ -2419,6 +2419,13 @@ impl DomTree {
         (dom, preds)
     }
 
+    /// Require one reachable incoming edge, not just one distinct source.
+    pub fn unique_reachable_pred(&self, preds: &[BlockId]) -> Option<BlockId> {
+        let mut live = preds.iter().copied().filter(|p| self.rpo_pos[p.index()] != u32::MAX);
+        let first = live.next()?;
+        live.next().is_none().then_some(first)
+    }
+
     pub fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {
         if self.rpo_pos[a.index()] == u32::MAX || self.rpo_pos[b.index()] == u32::MAX {
             return false;

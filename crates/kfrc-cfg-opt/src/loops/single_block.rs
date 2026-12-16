@@ -7,11 +7,15 @@ pub(super) struct Latch {
     pub cond: ValueId,
     pub back: JumpTarget,
     pub exit: JumpTarget,
-    back_on_true: bool,
+    pub back_on_true: bool,
 }
 
 impl Latch {
     pub fn read(func: &Function, bb: BlockId) -> Option<Self> {
+        Self::to_header(func, bb, bb)
+    }
+
+    pub fn to_header(func: &Function, bb: BlockId, header: BlockId) -> Option<Self> {
         let Terminator::Branch {
             cond,
             then_target,
@@ -20,8 +24,8 @@ impl Latch {
         else {
             return None;
         };
-        let back_on_true = then_target.block == bb;
-        if back_on_true == (else_target.block == bb) {
+        let back_on_true = then_target.block == header;
+        if back_on_true == (else_target.block == header) {
             return None;
         }
         let (back, exit) = if back_on_true {

@@ -230,20 +230,9 @@ pub(super) fn run_alias_licm(
 
     // Find loop headers (blocks with at least one back-edge predecessor).
     for &header in &dom.rpo {
-        let h_pos = dom.rpo_pos[header.index()];
-        let mut outside_preds = Vec::new();
-        let mut back_preds = Vec::new();
-        for &p in &preds[header.index()] {
-            if dom.rpo_pos[p.index()] >= h_pos {
-                back_preds.push(p);
-            } else {
-                outside_preds.push(p);
-            }
-        }
-        if back_preds.is_empty() || outside_preds.len() != 1 {
+        let Some((preheader, back_preds)) = loop_predecessors(dom, &preds, header) else {
             continue;
-        }
-        let preheader = outside_preds[0];
+        };
         if !dom.dominates(preheader, header) {
             continue;
         }
@@ -465,24 +454,10 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
         if header == BlockId(0) || rotated_any.contains(&header) {
             continue;
         }
-        let h_pos = dom.rpo_pos[header.index()];
-        let mut outside_preds = Vec::new();
-        let mut back_preds = Vec::new();
-        for &p in &preds[header.index()] {
-            if dom.rpo_pos[p.index()] == u32::MAX {
-                continue;
-            }
-            if dom.rpo_pos[p.index()] >= h_pos {
-                back_preds.push(p);
-            } else {
-                outside_preds.push(p);
-            }
-        }
-        if back_preds.len() != 1 || outside_preds.len() != 1 {
+        let Some((preheader, back_preds)) = loop_predecessors(&dom, &preds, header) else {
             continue;
-        }
-        let preheader = outside_preds[0];
-        let latch = back_preds[0];
+        };
+        let &[latch] = back_preds.as_slice() else { continue };
         if latch == header
             || !dom.dominates(preheader, header)
             || !dom.dominates(header, latch)
