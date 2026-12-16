@@ -2,42 +2,76 @@ use kfrc_cfg_regalloc::RegClass;
 
 use super::*;
 
-pub(super) enum PairArgLoc {
+#[derive(Clone, Copy)]
+pub(super) enum ArgLoc {
     Gpr(PReg),
-    Xmm(u8),
+    Xmm(u8, bool), // register and whether to transport just the low f32
     Stack,
 }
 
-/// rustc expands a Pair into two independent scalar parameters before the
-/// platform ABI assigns registers. This differs from a single i128 or Cast
-/// aggregate, which must fit as a unit.
-pub(super) fn pair_arg_locs(
-    mode: PassMode,
-    gpr: &mut usize,
-    xmm: &mut u8,
-) -> [(Option<ScalarAbi>, PairArgLoc); 2] {
-    let scalars = match mode {
-        PassMode::Pair => [None; 2],
-        PassMode::ScalarPair(pair) => pair.map(Some),
-        _ => unreachable!("expected pair ABI"),
-    };
-    scalars.map(|scalar| {
-        let loc = if scalar.is_some_and(|s| s.is_float) {
-            if *xmm < 8 {
-                *xmm += 1;
-                PairArgLoc::Xmm(*xmm - 1)
-            } else {
-                PairArgLoc::Stack
-            }
-        } else if let Some(&r) = SYSV_ARG_REGS.get(*gpr) {
-            *gpr += 1;
-            PairArgLoc::Gpr(PReg::from_u8(r))
-        } else {
-            PairArgLoc::Stack
-        };
-        (scalar, loc)
-    })
+/// One SysV assignment rule for entry bindings, entry moves and outgoing calls.
+/// Dead parameters consume their ABI location just like live ones.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ArgCursor {
+    gpr: usize,
+    xmm: u8,
+    stack: u32,
 }
+
+impl ArgCursor {
+    pub(super) fn stack_slot(&mut self, size: u32, align: u32) -> u32 {
+        let offset = align_up(self.stack, align);
+        self.stack = offset + size;
+        offset
+    }
+
+    fn lane(&mut self, float: bool, f32: bool) -> ArgLoc {
+        if float {
+            if self.xmm < 8 {
+                self.xmm += 1;
+                return ArgLoc::Xmm(self.xmm - 1, f32);
+            }
+        } else if let Some(&r) = SYSV_ARG_REGS.get(self.gpr) {
+            self.gpr += 1;
+            return ArgLoc::Gpr(PReg::from_u8(r));
+        }
+        ArgLoc::Stack
+    }
+
+
+    pub(super) fn assign(&mut self, mode: PassMode, wide_integer: bool) -> [Option<ArgLoc>; 2] {
+        let mut trial = *self;
+        let words = match mode {
+            PassMode::Ignore | PassMode::IndirectOnStack => return [None; 2],
+            PassMode::Vector { .. } => return [Some(self.lane(true, false)), None],
+            PassMode::DirectScalar(s) if s.is_float => {
+                return [Some(self.lane(true, s.bits == 32)), None];
+            }
+            // rustc expands Pair into independent scalars before placing them.
+            PassMode::Pair => return [(); 2].map(|_| Some(self.lane(false, false))),
+            PassMode::ScalarPair(pair) => {
+                return pair.map(|s| Some(self.lane(s.is_float, s.bits == 32)));
+            }
+            PassMode::Cast(cast) => cast.lanes.map(|lane| {
+                lane.map(|l| trial.lane(l.is_float, l.bytes <= 4))
+            }),
+            PassMode::DirectScalar(ScalarAbi { bits: 128, .. }) => {
+                [(); 2].map(|_| Some(trial.lane(false, false)))
+            }
+            _ if wide_integer => [(); 2].map(|_| Some(trial.lane(false, false))),
+            _ => return [Some(self.lane(false, false)), None],
+        };
+        // A single Cast or i128 must fit in its entirety. A failed trial
+        // consumes no registers, including those of the other register class.
+        if words.iter().any(|loc| matches!(loc, Some(ArgLoc::Stack))) {
+            words.map(|lane| lane.map(|_| ArgLoc::Stack))
+        } else {
+            *self = trial;
+            words
+        }
+    }
+}
+
 
 /// Result of expanding call arguments according to the target ABI.
 pub(super) struct ExpandedCallArgs {
@@ -501,238 +535,93 @@ impl<'a> IselCtx<'a> {
         let mut gpr_args = Vec::with_capacity(SYSV_ARG_REGS.len());
         let mut xmm_args: Vec<(u8, XmmOperand)> = Vec::new();
         let mut stack_args: Vec<CallStackArg> = Vec::new();
-        let mut xmm_idx = 0u8;
-        let mut stack_off = 0u32;
-
-        let push_stack_gpr = |stack_args: &mut Vec<CallStackArg>, stack_off: &mut u32, val: Reg| {
-            *stack_off = align_up(*stack_off, 8);
-            stack_args.push(CallStackArg::Gpr {
-                val,
-                offset: *stack_off,
-            });
-            *stack_off += 8;
-        };
-
+        let mut regs = ArgCursor::default();
         for (i, &raw) in raw_args.iter().enumerate() {
             let av = ValueId(raw);
             let mode = abi.and_then(|a| a.args.get(i).copied());
+            let ty = self.func.ty(av);
             if mode == Some(PassMode::Ignore)
-                || (mode.is_none()
-                    && self
-                        .func
-                        .types
-                        .size_align(self.func.ty(av))
-                        .is_some_and(|sa| sa.size == 0))
+                || (mode.is_none() && self.func.types.size_align(ty).is_some_and(|sa| sa.size == 0))
             {
                 continue;
             }
-            match mode {
-                Some(PassMode::DirectScalar(ScalarAbi {
-                    is_float: true,
-                    bits,
-                    ..
-                })) => {
-                    if xmm_idx < 8 {
-                        let fv = self.ensure_float_vreg(av, bits == 32, out);
-                        xmm_args.push((xmm_idx, XmmOperand::Virt(fv)));
-                        xmm_idx += 1;
-                    } else {
-                        let g = self.ensure_gpr_vreg(av, out);
-                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(g));
-                    }
-                }
-                Some(PassMode::Vector { bytes }) => {
-                    let bits = u16::from(bytes) * 8;
-                    let xv = self.ensure_vec_vreg(av, bits, out);
-                    if xmm_idx < 8 {
-                        xmm_args.push((xmm_idx, XmmOperand::Virt(xv)));
-                        xmm_idx += 1;
-                    } else {
-                        let align = u32::from(bytes).max(16);
-                        stack_off = align_up(stack_off, align);
-                        self.max_local_slot_align = self.max_local_slot_align.max(align);
-                        stack_args.push(CallStackArg::Vec {
-                            val: XmmOperand::Virt(xv),
-                            offset: stack_off,
-                            bytes,
-                        });
-                        stack_off += u32::from(bytes);
-                    }
-                }
-                Some(PassMode::IndirectOnStack) => {
-                    let (size, align) = self.indirect_on_stack_layout(self.func.ty(av));
-                    stack_off = align_up(stack_off, align);
-                    self.max_local_slot_align = self.max_local_slot_align.max(align);
-                    let ptr_g = self.ensure_gpr_vreg(av, out);
-                    if size > 0 {
-                        stack_args.push(CallStackArg::ByVal {
-                            src_ptr: Reg::Virt(ptr_g),
-                            offset: stack_off,
-                            bytes: size,
-                        });
-                    }
-                    stack_off += align_up(size, 8);
-                }
-                Some(PassMode::Cast(cast)) => {
-                    let mut need_gpr = 0usize;
-                    let mut need_xmm = 0usize;
-                    for lane in cast.lanes.into_iter().flatten() {
-                        if lane.is_float {
-                            need_xmm += 1;
-                        } else {
-                            need_gpr += 1;
-                        }
-                    }
-                    let fits_regs = gpr_args.len() + need_gpr <= SYSV_ARG_REGS.len()
-                        && usize::from(xmm_idx) + need_xmm <= 8;
-                    if fits_regs {
-                        if let Some(l0) = cast.lanes[0] {
-                            if l0.is_float {
-                                let fv = self.ensure_float_vreg(av, l0.bytes <= 4, out);
-                                xmm_args.push((xmm_idx, XmmOperand::Virt(fv)));
-                                xmm_idx += 1;
-                            } else {
-                                let g = self.ensure_gpr_vreg(av, out);
-                                gpr_args.push(Reg::Virt(g));
-                            }
-                        }
-                        if let Some(l1) = cast.lanes[1] {
-                            let hi_g = self.ensure_gpr_hi_vreg(av, out);
-                            if l1.is_float {
-                                let fx = self.alloc_xmm_vreg(RegClass::Float);
-                                out.push(MInst::MovToXmm {
-                                    xmm: XmmOperand::Virt(fx),
-                                    src: Reg::Virt(hi_g),
-                                    is_f32: l1.bytes <= 4,
-                                });
-                                xmm_args.push((xmm_idx, XmmOperand::Virt(fx)));
-                                xmm_idx += 1;
-                            } else {
-                                gpr_args.push(Reg::Virt(hi_g));
-                            }
-                        }
-                    } else {
-                        if cast.lanes[0].is_some() {
-                            let lo = self.ensure_gpr_vreg(av, out);
-                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
-                        }
-                        if cast.lanes[1].is_some() {
-                            let hi = self.ensure_gpr_hi_vreg(av, out);
-                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
-                        }
-                    }
-                }
-                Some(pair @ (PassMode::Pair | PassMode::ScalarPair(_))) => {
-                    let mut gp = gpr_args.len();
-                    let locations = pair_arg_locs(pair, &mut gp, &mut xmm_idx);
-                    for (word, (scalar, loc)) in locations.into_iter().enumerate() {
-                        let raw = if word == 0 {
-                            self.ensure_gpr_vreg(av, out)
-                        } else {
-                            self.ensure_gpr_hi_vreg(av, out)
-                        };
-                        match loc {
-                            PairArgLoc::Xmm(index) => {
-                                let fx = self.alloc_xmm_vreg(RegClass::Float);
-                                out.push(MInst::MovToXmm {
-                                    xmm: XmmOperand::Virt(fx),
-                                    src: Reg::Virt(raw),
-                                    is_f32: scalar.is_some_and(|s| s.bits == 32),
-                                });
-                                xmm_args.push((index, XmmOperand::Virt(fx)));
-                            }
-                            PairArgLoc::Gpr(_) | PairArgLoc::Stack => {
-                                let reg = scalar.map_or(Reg::Virt(raw), |s| {
-                                    self.maybe_extend_outgoing_scalar(raw, s, out)
-                                });
-                                match loc {
-                                    PairArgLoc::Gpr(_) => gpr_args.push(reg),
-                                    _ => push_stack_gpr(&mut stack_args, &mut stack_off, reg),
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(PassMode::Direct) if self.is_128_int(self.func.ty(av)).is_some() => {
-                    let lo = self.ensure_gpr_vreg(av, out);
-                    let hi = self.ensure_gpr_hi_vreg(av, out);
-                    if gpr_args.len() + 2 <= SYSV_ARG_REGS.len() {
-                        gpr_args.push(Reg::Virt(lo));
-                        gpr_args.push(Reg::Virt(hi));
-                    } else {
-                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
-                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
-                    }
-                }
-                Some(PassMode::Direct) => {
-                    let g = self.ensure_gpr_vreg(av, out);
-                    if gpr_args.len() < SYSV_ARG_REGS.len() {
-                        gpr_args.push(Reg::Virt(g));
-                    } else {
-                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(g));
-                    }
-                }
-                Some(PassMode::DirectScalar(
-                    s @ ScalarAbi {
-                        is_float: false,
-                        bits: 1..=64,
-                        ..
-                    },
-                )) => {
-                    let g = self.ensure_gpr_vreg(av, out);
-                    let reg = self.maybe_extend_outgoing_scalar(g, s, out);
-                    if gpr_args.len() < SYSV_ARG_REGS.len() {
-                        gpr_args.push(reg);
-                    } else {
-                        push_stack_gpr(&mut stack_args, &mut stack_off, reg);
-                    }
-                }
-                Some(PassMode::DirectScalar(ScalarAbi {
-                    is_float: false,
-                    bits: 128,
-                    ..
-                })) => {
-                    let lo = self.ensure_gpr_vreg(av, out);
-                    let hi = self.ensure_gpr_hi_vreg(av, out);
-                    if gpr_args.len() + 2 <= SYSV_ARG_REGS.len() {
-                        gpr_args.push(Reg::Virt(lo));
-                        gpr_args.push(Reg::Virt(hi));
-                    } else {
-                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
-                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
-                    }
-                }
-                _ => {
-                    let lo = self.ensure_gpr_vreg(av, out);
-                    let is_pair = self
-                        .func
-                        .types
-                        .size_align(self.func.ty(av))
-                        .is_none_or(|sa| sa.size > 8)
+            // Unguided calls and indirect arguments use the physical value
+            // width. A declared Direct only expands an actual i128.
+            let wide = match mode {
+                Some(PassMode::Direct) => self.is_128_int(ty).is_some(),
+                Some(PassMode::DirectScalar(s)) if s.is_float || (1..=64).contains(&s.bits) || s.bits == 128 => false,
+                None | Some(PassMode::Indirect | PassMode::DirectScalar(_)) => {
+                    self.func.types.size_align(ty).is_none_or(|sa| sa.size > 8)
                         && (self.val_to_vreg_hi[av.index()].is_some()
-                            || self.vec_class_of_ty(self.func.ty(av)) == Some(RegClass::Vec128));
-                    if is_pair {
-                        let hi = self.ensure_gpr_hi_vreg(av, out);
-                        if gpr_args.len() + 2 <= SYSV_ARG_REGS.len() {
-                            gpr_args.push(Reg::Virt(lo));
-                            gpr_args.push(Reg::Virt(hi));
-                        } else {
-                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
-                            push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(hi));
-                        }
-                    } else if gpr_args.len() < SYSV_ARG_REGS.len() {
-                        gpr_args.push(Reg::Virt(lo));
-                    } else {
-                        push_stack_gpr(&mut stack_args, &mut stack_off, Reg::Virt(lo));
+                            || self.vec_class_of_ty(ty) == Some(RegClass::Vec128))
+                }
+                _ => false,
+            };
+            let mode = mode.unwrap_or(PassMode::Direct);
+            let locations = regs.assign(mode, wide);
+            if let PassMode::Vector { bytes } = mode {
+                let val = XmmOperand::Virt(self.ensure_vec_vreg(av, u16::from(bytes) * 8, out));
+                if let Some(ArgLoc::Xmm(index, _)) = locations[0] {
+                    xmm_args.push((index, val));
+                } else {
+                    let align = u32::from(bytes).max(16);
+                    self.max_local_slot_align = self.max_local_slot_align.max(align);
+                    let offset = regs.stack_slot(bytes.into(), align);
+                    stack_args.push(CallStackArg::Vec { val, offset, bytes });
+                }
+                continue;
+            }
+            if mode == PassMode::IndirectOnStack {
+                let (size, align) = self.indirect_on_stack_layout(ty);
+                self.max_local_slot_align = self.max_local_slot_align.max(align);
+                let offset = regs.stack_slot(align_up(size, 8), align);
+                let src_ptr = Reg::Virt(self.ensure_gpr_vreg(av, out));
+                if size > 0 {
+                    stack_args.push(CallStackArg::ByVal { src_ptr, offset, bytes: size });
+                }
+                continue;
+            }
+
+            for (word, loc) in locations.into_iter().enumerate() {
+                let Some(loc) = loc else { continue };
+                if let ArgLoc::Xmm(index, f32) = loc
+                    && word == 0 && !matches!(mode, PassMode::ScalarPair(_))
+                {
+                    let reg = self.ensure_float_vreg(av, f32, out);
+                    xmm_args.push((index, XmmOperand::Virt(reg)));
+                    continue;
+                }
+                let raw = if word == 0 {
+                    self.ensure_gpr_vreg(av, out)
+                } else {
+                    self.ensure_gpr_hi_vreg(av, out)
+                };
+                if let ArgLoc::Xmm(index, is_f32) = loc {
+                    let xmm = XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Float));
+                    out.push(MInst::MovToXmm { xmm, src: Reg::Virt(raw), is_f32 });
+                    xmm_args.push((index, xmm));
+                    continue;
+                }
+                let val = match mode {
+                    PassMode::ScalarPair(pair) => self.maybe_extend_outgoing_scalar(raw, pair[word], out),
+                    PassMode::DirectScalar(s) if (1..=64).contains(&s.bits) => {
+                        self.maybe_extend_outgoing_scalar(raw, s, out)
                     }
+                    _ => Reg::Virt(raw),
+                };
+                if matches!(loc, ArgLoc::Gpr(_)) {
+                    gpr_args.push(val);
+                } else {
+                    stack_args.push(CallStackArg::Gpr { val, offset: regs.stack_slot(8, 8) });
                 }
             }
         }
+
         ExpandedCallArgs {
             gpr_args,
             xmm_args,
             stack_args,
-            xmm_used: xmm_idx,
+            xmm_used: regs.xmm,
         }
     }
 }
