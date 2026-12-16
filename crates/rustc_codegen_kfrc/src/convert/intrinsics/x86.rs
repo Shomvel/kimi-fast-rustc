@@ -1,6 +1,7 @@
 //! Lowering of x86 target LLVM intrinsics (`llvm.x86.*`) to Typed Body IR.
 
 use super::*;
+use kfrc_body::Simd128Op;
 use rustc_middle::ty::{Instance, Ty};
 
 impl<'tcx> Converter<'tcx> {
@@ -25,12 +26,9 @@ impl<'tcx> Converter<'tcx> {
                     return Err("invalid llvm.x86.sse2.pause ABI".into());
                 }
                 let next = target.ok_or_else(|| "spin-loop hint has no successor".to_owned())?;
-                Ok(Some(Terminator::Goto(next)))
+                return Ok(Some(Terminator::Goto(next)));
             }
-            "llvm.prefetch" | "llvm.x86.avx.vzeroupper" => {
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
-            }
+            "llvm.prefetch" | "llvm.x86.avx.vzeroupper" => {}
             "llvm.x86.sse3.ldu.dq" | "llvm.x86.avx.ldu.dq.256" => {
                 if args.len() != 1 {
                     return Err(format!("{symbol} expects 1 argument"));
@@ -48,13 +46,9 @@ impl<'tcx> Converter<'tcx> {
                     count,
                     element_size: 1,
                 });
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
             }
             "llvm.x86.avx2.permd" => {
                 self.lower_x86_avx2_permd(symbol, instance, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
             }
             "llvm.x86.pclmulqdq" | "llvm.x86.pclmulqdq.256" | "llvm.x86.pclmulqdq.512" => {
                 let pairs = match symbol {
@@ -62,7 +56,7 @@ impl<'tcx> Converter<'tcx> {
                     "llvm.x86.pclmulqdq.256" => 2usize,
                     _ => 4usize,
                 };
-                Ok(Some(self.lower_x86_pclmulqdq(
+                return Ok(Some(self.lower_x86_pclmulqdq(
                     symbol,
                     instance,
                     args,
@@ -70,7 +64,7 @@ impl<'tcx> Converter<'tcx> {
                     target,
                     unwind,
                     pairs,
-                )?))
+                )?));
             }
             "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
                 let total_lanes = if symbol == "llvm.x86.ssse3.pshuf.b.128" {
@@ -79,36 +73,26 @@ impl<'tcx> Converter<'tcx> {
                     32usize
                 };
                 self.lower_x86_pshufb(symbol, instance, args, destination, total_lanes)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
             }
             "llvm.x86.sse2.psad.bw"
             | "llvm.x86.avx2.psad.bw"
             | "llvm.x86.avx512.psad.bw.512" => {
-                self.lower_x86_psad_bw(symbol, instance, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
+                self.lower_x86_grouped_binop(symbol, instance, args, destination, Simd128Op::PsadBw)?;
             }
             "llvm.x86.ssse3.pmadd.ub.sw.128"
             | "llvm.x86.avx2.pmadd.ub.sw"
             | "llvm.x86.avx512.pmaddubs.w.512" => {
-                self.lower_x86_pmadd_ub_sw(symbol, instance, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
+                self.lower_x86_grouped_binop(symbol, instance, args, destination, Simd128Op::PmaddUbSw)?;
             }
             "llvm.x86.sse2.pmadd.wd"
             | "llvm.x86.avx2.pmadd.wd"
             | "llvm.x86.avx512.pmaddw.d.512" => {
-                self.lower_x86_pmadd_wd(symbol, instance, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
+                self.lower_x86_grouped_binop(symbol, instance, args, destination, Simd128Op::PmaddWd)?;
             }
             "llvm.x86.sse2.pslli.d"
             | "llvm.x86.avx2.pslli.d"
             | "llvm.x86.avx512.pslli.d.512" => {
                 self.lower_x86_pslli_d(symbol, instance, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
             }
             "llvm.x86.xgetbv" => {
                 if args.len() != 1 {
@@ -116,7 +100,7 @@ impl<'tcx> Converter<'tcx> {
                 }
                 let u32_id = self.ty(self.tcx.types.u32);
                 let u64_id = self.ty(self.tcx.types.u64);
-                Ok(Some(Terminator::InlineAsm(Box::new(kfrc_body::InlineAsmStmt {
+                return Ok(Some(Terminator::InlineAsm(Box::new(kfrc_body::InlineAsmStmt {
                     template: vec![kfrc_body::AsmTemplatePiece::Str(
                         "xgetbv\nshl rdx, 32\nor rax, rdx".to_owned(),
                     )],
@@ -146,7 +130,7 @@ impl<'tcx> Converter<'tcx> {
                     },
                     target,
                     unwind,
-                }))))
+                }))));
             }
             "llvm.x86.addcarry.8"
             | "llvm.x86.addcarry.16"
@@ -159,52 +143,83 @@ impl<'tcx> Converter<'tcx> {
             | "llvm.x86.subborrow.32"
             | "llvm.x86.subborrow.64" => {
                 self.lower_x86_addcarry_subborrow(symbol, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
             }
-            "llvm.x86.aesni.aesenc.256"
-            | "llvm.x86.aesni.aesenclast.256"
-            | "llvm.x86.aesni.aesdec.256"
-            | "llvm.x86.aesni.aesdeclast.256"
-            | "llvm.x86.aesni.aesenc.512"
-            | "llvm.x86.aesni.aesenclast.512"
-            | "llvm.x86.aesni.aesdec.512"
-            | "llvm.x86.aesni.aesdeclast.512"
-            | "llvm.x86.avx2.packssdw"
-            | "llvm.x86.avx2.packsswb"
-            | "llvm.x86.avx2.packuswb"
-            | "llvm.x86.avx2.packusdw"
-            | "llvm.x86.sse2.packssdw.128"
-            | "llvm.x86.sse2.packsswb.128"
-            | "llvm.x86.sse2.packuswb.128"
-            | "llvm.x86.sse41.packusdw" => {
-                self.lower_x86_wide_lane_128_binop(symbol, instance, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
+            _ => {
+                use Simd128Op::*;
+                let require = |count: usize| {
+                    if args.len() == count {
+                        Ok(())
+                    } else {
+                        let suffix = if count == 1 { "" } else { "s" };
+                        Err(format!("`{symbol}` expects {count} operand{suffix}"))
+                    }
+                };
+                let imm = |count| {
+                    require(count)?;
+                    self.resolve_const_scalar(args[count - 1])
+                        .map(|n| n as u8)
+                        .ok_or_else(|| format!("`{symbol}` requires constant imm8"))
+                };
+                enum Inputs {
+                    Lanes(usize),
+                    Vectors(usize),
+                    WithImm,
+                }
+                use Inputs::*;
+                let (op, inputs) = match symbol {
+                    "llvm.x86.aesni.aesenc.256" => (AesEnc, Lanes(2)),
+                    "llvm.x86.aesni.aesenclast.256" => (AesEncLast, Lanes(2)),
+                    "llvm.x86.aesni.aesdec.256" => (AesDec, Lanes(2)),
+                    "llvm.x86.aesni.aesdeclast.256" => (AesDecLast, Lanes(2)),
+                    "llvm.x86.aesni.aesenc.512" => (AesEnc, Lanes(4)),
+                    "llvm.x86.aesni.aesenclast.512" => (AesEncLast, Lanes(4)),
+                    "llvm.x86.aesni.aesdec.512" => (AesDec, Lanes(4)),
+                    "llvm.x86.aesni.aesdeclast.512" => (AesDecLast, Lanes(4)),
+                    "llvm.x86.avx2.packssdw" => (PackSsDw, Lanes(2)),
+                    "llvm.x86.avx2.packsswb" => (PackSsWb, Lanes(2)),
+                    "llvm.x86.avx2.packuswb" => (PackUsWb, Lanes(2)),
+                    "llvm.x86.avx2.packusdw" => (PackUsDw, Lanes(2)),
+                    "llvm.x86.sse2.packssdw.128" => (PackSsDw, Lanes(1)),
+                    "llvm.x86.sse2.packsswb.128" => (PackSsWb, Lanes(1)),
+                    "llvm.x86.sse2.packuswb.128" => (PackUsWb, Lanes(1)),
+                    "llvm.x86.sse41.packusdw" => (PackUsDw, Lanes(1)),
+                    // Native 128-bit register operations. An immediate, when
+                    // present, is part of the opcode rather than a vector input.
+                    "llvm.x86.sha256msg1" => (Sha256Msg1, Vectors(2)),
+                    "llvm.x86.sha256msg2" => (Sha256Msg2, Vectors(2)),
+                    "llvm.x86.sha256rnds2" => (Sha256Rnds2, Vectors(3)),
+                    "llvm.x86.sha1nexte" => (Sha1NextE, Vectors(2)),
+                    "llvm.x86.sha1msg1" => (Sha1Msg1, Vectors(2)),
+                    "llvm.x86.sha1msg2" => (Sha1Msg2, Vectors(2)),
+                    "llvm.x86.sha1rnds4" => (Sha1Rnds4(imm(3)?), WithImm),
+                    "llvm.x86.aesni.aesimc" => (AesImc, Vectors(1)),
+                    "llvm.x86.aesni.aesenc" => (AesEnc, Vectors(2)),
+                    "llvm.x86.aesni.aesenclast" => (AesEncLast, Vectors(2)),
+                    "llvm.x86.aesni.aesdec" => (AesDec, Vectors(2)),
+                    "llvm.x86.aesni.aesdeclast" => (AesDecLast, Vectors(2)),
+                    "llvm.x86.aesni.aeskeygenassist" => (AesKeygenAssist(imm(2)?), WithImm),
+                    "llvm.x86.vcvtph2ps.128" => (VcvtPh2Ps, Vectors(1)),
+                    "llvm.x86.vcvtps2ph.128" => (VcvtPs2Ph(imm(2)?), WithImm),
+                    "llvm.x86.vcvtph2ps.256" => (VcvtPh2Ps, Vectors(1)),
+                    "llvm.x86.vcvtps2ph.256" => (VcvtPs2Ph(imm(2)?), WithImm),
+                    _ => return Ok(None),
+                };
+                match inputs {
+                    Lanes(n) => self.lower_x86_wide_lane_128_binop(
+                        symbol, instance, args, destination, op, n,
+                    )?,
+                    Vectors(n) => {
+                        require(n)?;
+                        self.lower_x86_crypto_or_f16c(symbol, instance, args, destination, op)?;
+                    }
+                    WithImm => self.lower_x86_crypto_or_f16c(
+                        symbol, instance, &args[..args.len() - 1], destination, op,
+                    )?,
+                }
             }
-            "llvm.x86.sha256msg1"
-            | "llvm.x86.sha256msg2"
-            | "llvm.x86.sha256rnds2"
-            | "llvm.x86.sha1nexte"
-            | "llvm.x86.sha1msg1"
-            | "llvm.x86.sha1msg2"
-            | "llvm.x86.sha1rnds4"
-            | "llvm.x86.aesni.aesimc"
-            | "llvm.x86.aesni.aesenc"
-            | "llvm.x86.aesni.aesenclast"
-            | "llvm.x86.aesni.aesdec"
-            | "llvm.x86.aesni.aesdeclast"
-            | "llvm.x86.aesni.aeskeygenassist"
-            | "llvm.x86.vcvtph2ps.128"
-            | "llvm.x86.vcvtps2ph.128"
-            | "llvm.x86.vcvtph2ps.256"
-            | "llvm.x86.vcvtps2ph.256" => {
-                self.lower_x86_crypto_or_f16c(symbol, instance, args, destination)?;
-                let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-                Ok(Some(Terminator::Goto(next)))
-            }
-            _ => Ok(None),
         }
+        let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
+        Ok(Some(Terminator::Goto(next)))
     }
 
     pub(in super::super) fn effective_target_features(&self) -> kfrc_cfg::TargetFeatureSet {
@@ -281,12 +296,7 @@ impl<'tcx> Converter<'tcx> {
             return Err(format!("`{symbol}` expects 3 operands, got {}", args.len()));
         }
         let continuation = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let vec_ty = self.monomorphize(sig.output());
+        let vec_ty = self.intrinsic_result_ty(instance);
         let simd = self.simd_type(vec_ty)?;
         if simd.lanes as usize != pairs * 2 || simd.bits != 64 {
             return Err(format!(
@@ -300,7 +310,7 @@ impl<'tcx> Converter<'tcx> {
         // - 256-bit (`pairs == 2`, AVX2 VPCLMULQDQ): single `SimdWide(256, Pclmul*)`
         // - 128-bit (`pairs == 1`, SSE PCLMULQDQ): single `Simd128(Pclmul*)`
         if let Some(imm_bits) = self.resolve_const_scalar(args[2]) {
-            let op = kfrc_body::Simd128Op::from_pclmul_imm(imm_bits as u8);
+            let op = Simd128Op::from_pclmul_imm(imm_bits as u8);
             if pairs == 2 || pairs == 4 {
                 let bits = (pairs as u16) * 128;
                 self.builder.push_statement(StatementKind::Assign(
@@ -314,8 +324,8 @@ impl<'tcx> Converter<'tcx> {
                 return Ok(Terminator::Goto(continuation));
             }
             let vec128_id = self.simd_vec128_ty_id();
-            let a_chunks = self.simd_read_chunks_128(args[0], simd, pairs);
-            let b_chunks = self.simd_read_chunks_128(args[1], simd, pairs);
+            let a_chunks = self.simd_read_chunks_128(args[0], pairs);
+            let b_chunks = self.simd_read_chunks_128(args[1], pairs);
             let out: Vec<_> = a_chunks
                 .into_iter()
                 .zip(b_chunks)
@@ -490,12 +500,7 @@ impl<'tcx> Converter<'tcx> {
         if args.len() != 2 {
             return Err(format!("`{symbol}` expects 2 operands, got {}", args.len()));
         }
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let vec_ty = self.monomorphize(sig.output());
+        let vec_ty = self.intrinsic_result_ty(instance);
         let simd = self.simd_type(vec_ty)?;
         if simd.lanes as usize != total_lanes || simd.bits != 8 {
             return Err(format!(
@@ -508,7 +513,7 @@ impl<'tcx> Converter<'tcx> {
                 destination,
                 Rvalue::SimdWide {
                     bits: 256,
-                    op: kfrc_body::Simd128Op::Pshufb,
+                    op: Simd128Op::Pshufb,
                     args: vec![args[0], args[1]],
                 },
             ));
@@ -517,30 +522,39 @@ impl<'tcx> Converter<'tcx> {
         // Native 128-bit `Pshufb` per 16-byte lane (exact SSSE3/AVX2 semantics).
         let vec128_id = self.simd_vec128_ty_id();
         let chunks = total_lanes / 16;
-        let a_chunks = self.simd_read_chunks_128(args[0], simd, chunks);
-        let b_chunks = self.simd_read_chunks_128(args[1], simd, chunks);
+        let a_chunks = self.simd_read_chunks_128(args[0], chunks);
+        let b_chunks = self.simd_read_chunks_128(args[1], chunks);
         let mut out_chunks = Vec::with_capacity(chunks);
         for (a, b) in a_chunks.into_iter().zip(b_chunks) {
             out_chunks.push(self.intrinsic_temp_id(
                 vec128_id,
-                Rvalue::Simd128(kfrc_body::Simd128Op::Pshufb, vec![a, b]),
+                Rvalue::Simd128(Simd128Op::Pshufb, vec![a, b]),
             ));
         }
         self.simd_write_chunks_128(destination, simd, &out_chunks)
     }
 
-    /// Lowers `llvm.x86.{sse2,avx2,avx512}.psad.bw` (sum of absolute differences
-    /// of unsigned bytes in 8-byte groups, stored as u64 lanes).
-    fn lower_x86_psad_bw(
+    /// Sum absolute byte differences (PSADBW) or pairwise products
+    /// (saturating PMADDUBSW / PMADDWD) within each 128-bit chunk.
+    fn lower_x86_grouped_binop(
         &mut self,
         symbol: &str,
         instance: Instance<'tcx>,
         args: &[Operand],
         destination: Place,
+        op: Simd128Op,
     ) -> Result<(), String> {
         if args.len() != 2 {
             return Err(format!("{symbol} expects 2 arguments"));
         }
+        // The input vectors have the same lane count. Each output lane
+        // combines either eight byte differences or two adjacent products.
+        let (input, output) = match op {
+            Simd128Op::PsadBw => (8, 64),
+            Simd128Op::PmaddUbSw => (8, 16),
+            Simd128Op::PmaddWd => (16, 32),
+            _ => unreachable!(),
+        };
         let sig = self
             .tcx
             .fn_sig(instance.def_id())
@@ -552,124 +566,26 @@ impl<'tcx> Converter<'tcx> {
         let a_simd = self.simd_type(in0_ty)?;
         let b_simd = self.simd_type(in1_ty)?;
         let out_simd = self.simd_type(out_ty)?;
-        if a_simd.bits != 8
-            || b_simd.bits != 8
+        if a_simd.bits != input
+            || b_simd.bits != input
             || a_simd.lanes != b_simd.lanes
-            || out_simd.bits != 64
-            || a_simd.lanes != out_simd.lanes * 8
+            || out_simd.bits != output
+            || a_simd.lanes != out_simd.lanes * (output / input)
         {
             return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
         }
         let vec128_id = self.simd_vec128_ty_id();
         let chunks = Self::simd_chunks_128_count(out_simd)
             .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
-        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
-        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
+        let a_chunks = self.simd_read_chunks_128(args[0], chunks);
+        let b_chunks = self.simd_read_chunks_128(args[1], chunks);
         let out: Vec<_> = a_chunks
             .into_iter()
             .zip(b_chunks)
             .map(|(a, b)| {
                 self.intrinsic_temp_id(
                     vec128_id,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::PsadBw, vec![a, b]),
-                )
-            })
-            .collect();
-        self.simd_write_chunks_128(destination, out_simd, &out)
-    }
-
-    /// Lowers `llvm.x86.{ssse3,avx2,avx512}.pmadd.ub.sw` (multiply pairs of
-    /// unsigned u8 * signed i8 and add with signed 16-bit saturation).
-    fn lower_x86_pmadd_ub_sw(
-        &mut self,
-        symbol: &str,
-        instance: Instance<'tcx>,
-        args: &[Operand],
-        destination: Place,
-    ) -> Result<(), String> {
-        if args.len() != 2 {
-            return Err(format!("{symbol} expects 2 arguments"));
-        }
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let in0_ty = self.monomorphize(sig.inputs()[0]);
-        let in1_ty = self.monomorphize(sig.inputs()[1]);
-        let out_ty = self.monomorphize(sig.output());
-        let a_simd = self.simd_type(in0_ty)?;
-        let b_simd = self.simd_type(in1_ty)?;
-        let out_simd = self.simd_type(out_ty)?;
-        if a_simd.bits != 8
-            || b_simd.bits != 8
-            || a_simd.lanes != b_simd.lanes
-            || out_simd.bits != 16
-            || a_simd.lanes != out_simd.lanes * 2
-        {
-            return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
-        }
-        let vec128_id = self.simd_vec128_ty_id();
-        let chunks = Self::simd_chunks_128_count(out_simd)
-            .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
-        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
-        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
-        let out: Vec<_> = a_chunks
-            .into_iter()
-            .zip(b_chunks)
-            .map(|(a, b)| {
-                self.intrinsic_temp_id(
-                    vec128_id,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::PmaddUbSw, vec![a, b]),
-                )
-            })
-            .collect();
-        self.simd_write_chunks_128(destination, out_simd, &out)
-    }
-
-    /// Lowers `llvm.x86.{sse2,avx2,avx512}.pmadd.wd` (multiply pairs of
-    /// signed i16 * i16 and add into i32).
-    fn lower_x86_pmadd_wd(
-        &mut self,
-        symbol: &str,
-        instance: Instance<'tcx>,
-        args: &[Operand],
-        destination: Place,
-    ) -> Result<(), String> {
-        if args.len() != 2 {
-            return Err(format!("{symbol} expects 2 arguments"));
-        }
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let in0_ty = self.monomorphize(sig.inputs()[0]);
-        let in1_ty = self.monomorphize(sig.inputs()[1]);
-        let out_ty = self.monomorphize(sig.output());
-        let a_simd = self.simd_type(in0_ty)?;
-        let b_simd = self.simd_type(in1_ty)?;
-        let out_simd = self.simd_type(out_ty)?;
-        if a_simd.bits != 16
-            || b_simd.bits != 16
-            || a_simd.lanes != b_simd.lanes
-            || out_simd.bits != 32
-            || a_simd.lanes != out_simd.lanes * 2
-        {
-            return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
-        }
-        let vec128_id = self.simd_vec128_ty_id();
-        let chunks = Self::simd_chunks_128_count(out_simd)
-            .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
-        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
-        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
-        let out: Vec<_> = a_chunks
-            .into_iter()
-            .zip(b_chunks)
-            .map(|(a, b)| {
-                self.intrinsic_temp_id(
-                    vec128_id,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::PmaddWd, vec![a, b]),
+                    Rvalue::Simd128(op, vec![a, b]),
                 )
             })
             .collect();
@@ -688,26 +604,21 @@ impl<'tcx> Converter<'tcx> {
         if args.len() != 2 {
             return Err(format!("{symbol} expects 2 arguments"));
         }
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let simd = self.simd_type(self.monomorphize(sig.output()))?;
+        let simd = self.simd_type(self.intrinsic_result_ty(instance))?;
         if simd.bits != 32 {
             return Err(format!("{symbol} expects 32-bit lanes"));
         }
         let vec128_id = self.simd_vec128_ty_id();
         let chunks = Self::simd_chunks_128_count(simd)
             .ok_or_else(|| format!("{symbol} unsupported vector width"))?;
-        let a_chunks = self.simd_read_chunks_128(args[0], simd, chunks);
+        let a_chunks = self.simd_read_chunks_128(args[0], chunks);
         let count_u32 = self.intrinsic_cast(args[1], self.tcx.types.u32);
         let out: Vec<_> = a_chunks
             .into_iter()
             .map(|a| {
                 self.intrinsic_temp_id(
                     vec128_id,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::Shl32, vec![a, count_u32]),
+                    Rvalue::Simd128(Simd128Op::Shl32, vec![a, count_u32]),
                 )
             })
             .collect();
@@ -726,12 +637,7 @@ impl<'tcx> Converter<'tcx> {
         if args.len() != 2 {
             return Err(format!("{symbol} expects 2 arguments"));
         }
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let out_simd = self.simd_type(self.monomorphize(sig.output()))?;
+        let out_simd = self.simd_type(self.intrinsic_result_ty(instance))?;
         if out_simd.lanes != 8 || out_simd.bits != 32 {
             return Err(format!("{symbol} expects 8x32-bit vector"));
         }
@@ -741,7 +647,7 @@ impl<'tcx> Converter<'tcx> {
                 destination,
                 Rvalue::SimdWide {
                     bits: 256,
-                    op: kfrc_body::Simd128Op::PermD,
+                    op: Simd128Op::PermD,
                     args: vec![args[1], args[0]],
                 },
             ));
@@ -799,13 +705,9 @@ impl<'tcx> Converter<'tcx> {
         instance: Instance<'tcx>,
         args: &[Operand],
         destination: Place,
+        op: Simd128Op,
     ) -> Result<(), String> {
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let ret_ty = self.monomorphize(sig.output());
+        let ret_ty = self.intrinsic_result_ty(instance);
         let ret_id = self.ty(ret_ty);
         let u128_ty = self.tcx.types.u128;
         let u128_id = self.ty(u128_ty);
@@ -817,12 +719,6 @@ impl<'tcx> Converter<'tcx> {
 
         // 256-bit F16C helpers split cleanly into two 128-bit F16C ops!
         if symbol == "llvm.x86.vcvtps2ph.256" {
-            if args.len() != 2 {
-                return Err(format!("`{symbol}` expects 2 operands"));
-            }
-            let imm8 = self
-                .resolve_const_scalar(args[1])
-                .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
             let arr128_id = self.simd_vec128_array_ty_id(2);
             let arr = self.intrinsic_temp_id(arr128_id, Rvalue::Cast(CastKind::Transmute, args[0], arr128_id));
             let Operand::Copy(arr_place) = arr else {
@@ -832,7 +728,6 @@ impl<'tcx> Converter<'tcx> {
             let lo_in = self.intrinsic_temp_id(vec128_id, Rvalue::Use(Operand::Copy(lo_place)));
             let hi_place = self.simd_lane_place(arr_place, 2, 1);
             let hi_in = self.intrinsic_temp_id(vec128_id, Rvalue::Use(Operand::Copy(hi_place)));
-            let op = kfrc_body::Simd128Op::VcvtPs2Ph(imm8);
             let lo_vec = self.intrinsic_temp_id(vec128_id, Rvalue::Simd128(op, vec![lo_in]));
             let hi_vec = self.intrinsic_temp_id(vec128_id, Rvalue::Simd128(op, vec![hi_in]));
             let lo_out = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, lo_vec, u128_id));
@@ -853,9 +748,6 @@ impl<'tcx> Converter<'tcx> {
             return Ok(());
         }
         if symbol == "llvm.x86.vcvtph2ps.256" {
-            if args.len() != 1 {
-                return Err(format!("`{symbol}` expects 1 operand"));
-            }
             let u64_ty = self.tcx.types.u64;
             let pair_ty = Ty::new_array(self.tcx, u64_ty, 2);
             let pair_id = self.ty(pair_ty);
@@ -871,7 +763,6 @@ impl<'tcx> Converter<'tcx> {
             let hi_u128 = self.intrinsic_cast(hi64, u128_ty);
             let lo_in = as_vec128(self, lo_u128);
             let hi_in = as_vec128(self, hi_u128);
-            let op = kfrc_body::Simd128Op::VcvtPh2Ps;
             let lo_out = self.intrinsic_temp_id(vec128_id, Rvalue::Simd128(op, vec![lo_in]));
             let hi_out = self.intrinsic_temp_id(vec128_id, Rvalue::Simd128(op, vec![hi_in]));
             let arr128_id = self.simd_vec128_array_ty_id(2);
@@ -886,136 +777,7 @@ impl<'tcx> Converter<'tcx> {
             return Ok(());
         }
 
-        let (op, simd_args): (kfrc_body::Simd128Op, Vec<Operand>) = match symbol {
-            "llvm.x86.sha256msg1" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::Sha256Msg1, vec![a, b])
-            }
-            "llvm.x86.sha256msg2" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::Sha256Msg2, vec![a, b])
-            }
-            "llvm.x86.sha256rnds2" => {
-                if args.len() != 3 {
-                    return Err(format!("`{symbol}` expects 3 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                let c = as_vec128(self, args[2]);
-                (kfrc_body::Simd128Op::Sha256Rnds2, vec![a, b, c])
-            }
-            "llvm.x86.sha1nexte" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::Sha1NextE, vec![a, b])
-            }
-            "llvm.x86.sha1msg1" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::Sha1Msg1, vec![a, b])
-            }
-            "llvm.x86.sha1msg2" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::Sha1Msg2, vec![a, b])
-            }
-            "llvm.x86.sha1rnds4" => {
-                if args.len() != 3 {
-                    return Err(format!("`{symbol}` expects 3 operands"));
-                }
-                let imm8 = self
-                    .resolve_const_scalar(args[2])
-                    .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::Sha1Rnds4(imm8), vec![a, b])
-            }
-            "llvm.x86.aesni.aesimc" => {
-                if args.len() != 1 {
-                    return Err(format!("`{symbol}` expects 1 operand"));
-                }
-                let a = as_vec128(self, args[0]);
-                (kfrc_body::Simd128Op::AesImc, vec![a])
-            }
-            "llvm.x86.aesni.aesenc" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::AesEnc, vec![a, b])
-            }
-            "llvm.x86.aesni.aesenclast" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::AesEncLast, vec![a, b])
-            }
-            "llvm.x86.aesni.aesdec" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::AesDec, vec![a, b])
-            }
-            "llvm.x86.aesni.aesdeclast" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let a = as_vec128(self, args[0]);
-                let b = as_vec128(self, args[1]);
-                (kfrc_body::Simd128Op::AesDecLast, vec![a, b])
-            }
-            "llvm.x86.aesni.aeskeygenassist" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let imm8 = self
-                    .resolve_const_scalar(args[1])
-                    .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
-                let a = as_vec128(self, args[0]);
-                (kfrc_body::Simd128Op::AesKeygenAssist(imm8), vec![a])
-            }
-            "llvm.x86.vcvtph2ps.128" => {
-                if args.len() != 1 {
-                    return Err(format!("`{symbol}` expects 1 operand"));
-                }
-                let a = as_vec128(self, args[0]);
-                (kfrc_body::Simd128Op::VcvtPh2Ps, vec![a])
-            }
-            "llvm.x86.vcvtps2ph.128" => {
-                if args.len() != 2 {
-                    return Err(format!("`{symbol}` expects 2 operands"));
-                }
-                let imm8 = self
-                    .resolve_const_scalar(args[1])
-                    .ok_or_else(|| format!("`{symbol}` requires constant imm8"))? as u8;
-                let a = as_vec128(self, args[0]);
-                (kfrc_body::Simd128Op::VcvtPs2Ph(imm8), vec![a])
-            }
-            _ => unreachable!(),
-        };
-
+        let simd_args = args.iter().map(|&arg| as_vec128(self, arg)).collect();
         let out_vec = self.intrinsic_temp_id(vec128_id, Rvalue::Simd128(op, simd_args));
         self.builder.push_statement(StatementKind::Assign(
             destination,
@@ -1088,35 +850,13 @@ impl<'tcx> Converter<'tcx> {
         instance: Instance<'tcx>,
         args: &[Operand],
         destination: Place,
+        op: Simd128Op,
+        lanes_128: usize,
     ) -> Result<(), String> {
         if args.len() != 2 {
             return Err(format!("`{symbol}` expects 2 operands"));
         }
-        let (op, lanes_128) = match symbol {
-            "llvm.x86.aesni.aesenc.256" => (kfrc_body::Simd128Op::AesEnc, 2usize),
-            "llvm.x86.aesni.aesenclast.256" => (kfrc_body::Simd128Op::AesEncLast, 2),
-            "llvm.x86.aesni.aesdec.256" => (kfrc_body::Simd128Op::AesDec, 2),
-            "llvm.x86.aesni.aesdeclast.256" => (kfrc_body::Simd128Op::AesDecLast, 2),
-            "llvm.x86.aesni.aesenc.512" => (kfrc_body::Simd128Op::AesEnc, 4),
-            "llvm.x86.aesni.aesenclast.512" => (kfrc_body::Simd128Op::AesEncLast, 4),
-            "llvm.x86.aesni.aesdec.512" => (kfrc_body::Simd128Op::AesDec, 4),
-            "llvm.x86.aesni.aesdeclast.512" => (kfrc_body::Simd128Op::AesDecLast, 4),
-            "llvm.x86.avx2.packssdw" => (kfrc_body::Simd128Op::PackSsDw, 2),
-            "llvm.x86.avx2.packsswb" => (kfrc_body::Simd128Op::PackSsWb, 2),
-            "llvm.x86.avx2.packuswb" => (kfrc_body::Simd128Op::PackUsWb, 2),
-            "llvm.x86.avx2.packusdw" => (kfrc_body::Simd128Op::PackUsDw, 2),
-            "llvm.x86.sse2.packssdw.128" => (kfrc_body::Simd128Op::PackSsDw, 1),
-            "llvm.x86.sse2.packsswb.128" => (kfrc_body::Simd128Op::PackSsWb, 1),
-            "llvm.x86.sse2.packuswb.128" => (kfrc_body::Simd128Op::PackUsWb, 1),
-            "llvm.x86.sse41.packusdw" => (kfrc_body::Simd128Op::PackUsDw, 1),
-            _ => unreachable!(),
-        };
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let ret_ty = self.monomorphize(sig.output());
+        let ret_ty = self.intrinsic_result_ty(instance);
         let ret_id = self.ty(ret_ty);
         let vec128_id = self.simd_vec128_ty_id();
 

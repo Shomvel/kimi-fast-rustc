@@ -191,7 +191,7 @@ impl<'tcx> Converter<'tcx> {
                                 | (((indices[2] - base) as u8) << 4)
                                 | (((indices[3] - base) as u8) << 6);
                             let vec128_id = self.simd_vec128_ty_id();
-                            let src_c = self.simd_read_chunks_128(src_arg, input, 1);
+                            let src_c = self.simd_read_chunks_128(src_arg, 1);
                             let res = self.intrinsic_temp_id(
                                 vec128_id,
                                 Rvalue::Simd128(
@@ -212,8 +212,8 @@ impl<'tcx> Converter<'tcx> {
                     };
                     if let Some((op, a, b)) = unpack {
                         let vec128_id = self.simd_vec128_ty_id();
-                        let a_c = self.simd_read_chunks_128(a, input, 1);
-                        let b_c = self.simd_read_chunks_128(b, input, 1);
+                        let a_c = self.simd_read_chunks_128(a, 1);
+                        let b_c = self.simd_read_chunks_128(b, 1);
                         let res = self.intrinsic_temp_id(
                             vec128_id,
                             Rvalue::Simd128(op, vec![a_c[0], b_c[0]]),
@@ -233,7 +233,7 @@ impl<'tcx> Converter<'tcx> {
                                 | ((q1 * 2) << 4)
                                 | ((q1 * 2 + 1) << 6);
                             let vec128_id = self.simd_vec128_ty_id();
-                            let src_c = self.simd_read_chunks_128(src_arg, input, 1);
+                            let src_c = self.simd_read_chunks_128(src_arg, 1);
                             let res = self.intrinsic_temp_id(
                                 vec128_id,
                                 Rvalue::Simd128(
@@ -262,8 +262,8 @@ impl<'tcx> Converter<'tcx> {
                                     indices[i as usize] == expected
                                 }) {
                                     let vec128_id = self.simd_vec128_ty_id();
-                                    let hi_c = self.simd_read_chunks_128(hi_arg, input, 1);
-                                    let lo_c = self.simd_read_chunks_128(lo_arg, input, 1);
+                                    let hi_c = self.simd_read_chunks_128(hi_arg, 1);
+                                    let lo_c = self.simd_read_chunks_128(lo_arg, 1);
                                     let res = self.intrinsic_temp_id(
                                         vec128_id,
                                         Rvalue::Simd128(
@@ -306,7 +306,7 @@ impl<'tcx> Converter<'tcx> {
                     ) {
                         let vec128_id = self.simd_vec128_ty_id();
                         let res = if lo_arg == hi_arg {
-                            let src_c = self.simd_read_chunks_128(args[lo_arg], input, 1);
+                            let src_c = self.simd_read_chunks_128(args[lo_arg], 1);
                             let imm8 = (lo_h * 2)
                                 | ((lo_h * 2 + 1) << 2)
                                 | ((hi_h * 2) << 4)
@@ -319,8 +319,8 @@ impl<'tcx> Converter<'tcx> {
                                 ),
                             )
                         } else {
-                            let a_c = self.simd_read_chunks_128(args[lo_arg], input, 1);
-                            let b_c = self.simd_read_chunks_128(args[hi_arg], input, 1);
+                            let a_c = self.simd_read_chunks_128(args[lo_arg], 1);
+                            let b_c = self.simd_read_chunks_128(args[hi_arg], 1);
                             match (lo_h, hi_h) {
                                 (0, 0) => self.intrinsic_temp_id(
                                     vec128_id,
@@ -418,7 +418,7 @@ impl<'tcx> Converter<'tcx> {
                             ));
                             return Ok(());
                         }
-                        let chunks = self.simd_read_chunks_128(src_arg, input, chunks_in);
+                        let chunks = self.simd_read_chunks_128(src_arg, chunks_in);
                         return self.simd_write_chunks_128(destination, result, &[chunks[chunk_idx]]);
                     }
                 } else if result_bytes == 8

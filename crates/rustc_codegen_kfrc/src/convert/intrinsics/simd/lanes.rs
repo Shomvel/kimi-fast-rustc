@@ -87,7 +87,6 @@ impl<'tcx> Converter<'tcx> {
     pub(in super::super) fn simd_read_chunks_128(
         &mut self,
         value: Operand,
-        _vector: SimdType<'tcx>,
         chunks: usize,
     ) -> Vec<Operand> {
         let vec128_id = self.simd_vec128_ty_id();

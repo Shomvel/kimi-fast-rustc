@@ -184,8 +184,8 @@ impl<'tcx> Converter<'tcx> {
                     return Ok(());
                 }
                 let vec128_id = self.simd_vec128_ty_id();
-                let lhs = self.simd_read_chunks_128(args[0], input, chunks);
-                let rhs = self.simd_read_chunks_128(args[1], input, chunks);
+                let lhs = self.simd_read_chunks_128(args[0], chunks);
+                let rhs = self.simd_read_chunks_128(args[1], chunks);
                 let all_ones = if invert {
                     let ff = self.intrinsic_constant(self.tcx.types.u8, 0xff);
                     Some(self.intrinsic_temp_id(

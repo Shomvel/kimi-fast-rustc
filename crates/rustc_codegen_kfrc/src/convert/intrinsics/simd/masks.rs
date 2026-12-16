@@ -78,7 +78,7 @@ impl<'tcx> Converter<'tcx> {
                         return Ok(());
                     }
                     let lanes_per_chunk = (128 / input.bits) as u128;
-                    let chunk_vals = self.simd_read_chunks_128(value, input, chunks);
+                    let chunk_vals = self.simd_read_chunks_128(value, chunks);
                     let mut acc: Option<Operand> = None;
                     for (i, chunk) in chunk_vals.into_iter().enumerate() {
                         let mask32 = self.intrinsic_temp(
@@ -224,9 +224,9 @@ impl<'tcx> Converter<'tcx> {
                     return Ok(());
                 }
                 let vec128_id = self.simd_vec128_ty_id();
-                let ms = self.simd_read_chunks_128(args[0], mask, chunks);
-                let ls = self.simd_read_chunks_128(args[1], result, chunks);
-                let rs = self.simd_read_chunks_128(args[2], result, chunks);
+                let ms = self.simd_read_chunks_128(args[0], chunks);
+                let ls = self.simd_read_chunks_128(args[1], chunks);
+                let rs = self.simd_read_chunks_128(args[2], chunks);
                 let mut out = Vec::with_capacity(chunks);
                 for ((m, l), r) in ms.into_iter().zip(ls).zip(rs) {
                     let diff = self.intrinsic_temp_id(

@@ -27,12 +27,7 @@ impl<'tcx> Converter<'tcx> {
         mir_args: &[rustc_span::source_map::Spanned<mir::Operand<'tcx>>],
         destination: Place,
     ) -> Result<(), String> {
-        let signature = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let result_ty = self.monomorphize(signature.output());
+        let result_ty = self.intrinsic_result_ty(instance);
         if name == "simd_select_bitmask" {
             intrinsic_arity(name, args, 3)?;
             let result = self.simd_type(result_ty)?;
