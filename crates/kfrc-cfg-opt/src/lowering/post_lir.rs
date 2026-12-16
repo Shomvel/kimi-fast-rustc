@@ -1229,8 +1229,7 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // while cross-block markers are intact, then ALWAYS erase non-single-block markers before
     // `cleanup_layout_cfg` and `forward_final_return` so `StorageDead`-only blocks never block
     // return-edge threading. (`fsched` strictly serializes all memory/call effects in order.)
-    super::abi_lower::extract_cross_block_slot_conflicts(func);
-    super::abi_lower::erase_non_single_block_storage_markers(func);
+    super::storage::prepare_storage(func);
 
     // Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
     let before_blocks = func.blocks.len();
@@ -1307,5 +1306,5 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
 
     // Extract exact post-`fsched` single-block slot lifetimes, then erase every
     // remaining `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
-    super::abi_lower::extract_and_erase_storage_lifetimes(func);
+    super::storage::finish_storage(func);
 }

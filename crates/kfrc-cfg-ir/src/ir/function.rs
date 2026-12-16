@@ -1805,10 +1805,14 @@ impl Function {
 
     /// Compute predecessor lists for all blocks.
     pub fn predecessors(&self) -> Vec<Vec<BlockId>> {
+        self.predecessors_in(self.block_ids())
+    }
+
+    /// Retain source order and parallel edges, restricting sources to e.g. reachable blocks.
+    pub fn predecessors_in(&self, sources: impl IntoIterator<Item = BlockId>) -> Vec<Vec<BlockId>> {
         let mut preds = vec![Vec::new(); self.blocks.len()];
-        for (i, b) in self.blocks.iter().enumerate() {
-            let src = BlockId(i as u32);
-            b.term.for_each_target(|t| {
+        for src in sources {
+            self.blocks[src.index()].term.for_each_target(|t| {
                 preds[t.block.index()].push(src);
             });
         }
