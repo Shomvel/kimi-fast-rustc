@@ -399,7 +399,7 @@ impl IselCtx<'_> {
             addr_offs.insert(cand.dst_arg, 0);
             let mut valid = true;
             while let Some((p, off)) = work.pop() {
-                if term_used.contains(&p) {
+                if f.inst(p).is_pinned() || term_used.contains(&p) {
                     valid = false;
                     break;
                 }
@@ -507,7 +507,7 @@ impl IselCtx<'_> {
                                 });
                             } else if sa_size == 16
                                 && total_off % 8 == 0
-                                && total_off + 16 <= bytes
+                                && total_off <= bytes - 16
                             {
                                 actions.push(Action::Load16 {
                                     inst: u,
@@ -548,7 +548,7 @@ impl IselCtx<'_> {
                             };
                             if n_bytes == 0
                                 || n_bytes % 8 != 0
-                                || u64::from(base_off) + n_bytes > u64::from(bytes)
+                                || n_bytes > u64::from(bytes.saturating_sub(base_off))
                             {
                                 valid = false;
                                 break;
@@ -865,7 +865,7 @@ impl IselCtx<'_> {
                             && let Some(n_bytes) = scalar_const_u64(f, ValueId(sl[2]))
                             && n_bytes > 0
                             && n_bytes % 8 == 0
-                            && u64::from(base_off) + n_bytes <= u64::from(bytes)
+                            && n_bytes <= u64::from(bytes.saturating_sub(base_off))
                         {
                             let src_ptr = ValueId(sl[1]);
                             let w0 = (base_off / 8) as usize;

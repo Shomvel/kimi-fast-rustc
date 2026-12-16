@@ -67,17 +67,6 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     // Order blocks: HOT blocks first in RPO, COLD blocks pushed to the tail!
     let rpo = func.compute_rpo();
 
-    // Assign frame offsets to live materialized StackSlots using interval coloring so
-    // non-overlapping local temporaries share `[rbp - off]` slots (keeping offsets in disp8!).
-    isel.max_local_slot_align = assign_colored_slot_offsets(
-        func,
-        &rpo,
-        &mut isel.slot_offsets,
-        &mut isel.local_frame_bytes,
-        (isel.has_simd || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
-            .then_some(&mut isel.narrow_written_slots),
-    );
-
     // Pillar 2 `WideMultiRegReturn`: for 24..=48B `sret` returns (both normalized
     // `PlaceAddress` MIR returns and raw `PassMode::Indirect`), allocate a callee-local stack
     // buffer instead of taking an `sret` pointer in `param 0` (`%rdi`), and load
@@ -86,10 +75,8 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         && (3..=6).contains(&gprs)
         && kfrc_cfg_ir::abi::sret_return_size(func) == Some(u64::from(gprs) * 8)
     {
-        let bytes = u32::from(gprs) * 8;
-        // Reserve this buffer only if wide-edge forwarding leaves memory uses.
-        let sret_off = -((align_up(isel.local_frame_bytes, 8) + bytes) as i32);
-        isel.wide_sret_slot = Some((sret_off, gprs));
+        // The ABI is known now. The offset depends on which buffers survive.
+        isel.wide_sret_slot = Some((0, gprs));
     }
 
     // Pre-allocate VRegs for all entry parameters and block params so cross-block uses resolve.
@@ -289,10 +276,24 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     }
 
     isel.prepare_wide_edges(&rpo);
-    if let Some((offset, _)) = isel.wide_sret_slot
+
+    // Assign frame offsets to live materialized StackSlots using interval coloring so
+    // non-overlapping local temporaries share `[rbp - off]` slots (keeping offsets in disp8!).
+    isel.max_local_slot_align = assign_colored_slot_offsets(
+        func,
+        &rpo,
+        &isel.wide_edges.dead_addrs,
+        &mut isel.slot_offsets,
+        &mut isel.local_frame_bytes,
+        (isel.has_simd || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
+            .then_some(&mut isel.narrow_written_slots),
+    );
+
+    if let Some((offset, gprs)) = &mut isel.wide_sret_slot
         && !isel.wide_edges.direct_sret
     {
-        isel.local_frame_bytes = offset.unsigned_abs();
+        isel.local_frame_bytes = align_up(isel.local_frame_bytes, 8) + u32::from(*gprs) * 8;
+        *offset = -(isel.local_frame_bytes as i32);
     }
     // Select in dominance order, lay out in hot/cold order. A cold hint
     // can mark a loop preheader without marking the loop. Selecting the

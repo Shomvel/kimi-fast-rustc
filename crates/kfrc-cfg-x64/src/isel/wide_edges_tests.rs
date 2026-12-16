@@ -152,6 +152,7 @@ fn wide_return_writes_only_on_the_observing_edge() {
             // without spilling all 4 words to stack at block 0.
             assert_eq!(stores(0), 0);
             assert_eq!(stores(1), 4);
+            assert_eq!(mf.local_frame_bytes, if output { 0 } else { 32 });
         }
         // Negative soundness check: an aliasing `Store` to `src` must inhibit forwarding.
         {
@@ -175,6 +176,7 @@ fn wide_return_writes_only_on_the_observing_edge() {
                 .filter(|i| matches!(i, MInst::Store { .. }))
                 .count();
             assert_eq!(entry_stores, 4);
+            assert!(mf.local_frame_bytes >= 32);
         }
     }
 }
@@ -446,6 +448,10 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
         ptr,
         ValueFact::NonNull,
     );
+    // Eliminating this oversized temporary must not impose stack
+    // realignment. The fallback still needs both its size and alignment.
+    f.slots[slot.0 as usize].size = 512;
+    f.slots[slot.0 as usize].align = 64;
     let (a, n) = f.push_extra(&[src.0]);
     f.append_inst(
         b,
@@ -481,8 +487,25 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
             ValueFact::Unknown,
         );
         f.set_term(b, Terminator::Return(Some(dst)));
+        for pin in [true, false] {
+            let mut kept = f.clone();
+            if pin {
+                kept.inst_mut(from).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+            } else {
+                kept.append_inst(
+                    b,
+                    InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                    ptr,
+                    ValueFact::NonNull,
+                );
+            }
+            kept.analyze_cfg_and_uses();
+            let mf = select_instructions(&LirFunction::try_seal(kept).unwrap());
+            assert_eq!((mf.local_frame_bytes, mf.max_local_slot_align), (512, 64));
+        }
         f.analyze_cfg_and_uses();
         let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
+        assert_eq!((mf.local_frame_bytes, mf.max_local_slot_align), (0, 8));
         let insts = &mf.blocks[0].insts;
         let returned = insts
             .iter()

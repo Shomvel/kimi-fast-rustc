@@ -6,6 +6,7 @@ use super::*;
 pub(super) fn assign_colored_slot_offsets(
     func: &Function,
     rpo: &[BlockId],
+    dead_addrs: &HashSet<ValueId>,
     slot_offsets: &mut Vec<i32>,
     local_frame_bytes: &mut u32,
     mut narrow: Option<&mut HashSet<usize>>,
@@ -24,6 +25,8 @@ pub(super) fn assign_colored_slot_offsets(
     let mut slot_has_addr = vec![false; n_slots];
     let mut access_count = vec![0u64; n_slots];
     let n_rpo = rpo.len();
+    let skip_forwarded = !dead_addrs.is_empty()
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_dead_slots");
 
     for (ri, &bb) in rpo.iter().enumerate() {
         let block = &func.blocks[bb.index()];
@@ -35,6 +38,12 @@ pub(super) fn assign_colored_slot_offsets(
             }
             match rec.op {
                 Opcode::SlotAddr => {
+                    // The wide-call plan proved that the entire address tree
+                    // is unused after forwarding. A second live SlotAddr for
+                    // the same storage still reserves the slot normally.
+                    if skip_forwarded && !rec.is_pinned() && dead_addrs.contains(&v) {
+                        continue;
+                    }
                     let si = rec.aux as usize;
                     if si < n_slots {
                         val_slot[v.index()] = Some((si, 0));
@@ -820,7 +829,9 @@ mod tests {
         let mut offsets = Vec::new();
         let mut bytes = 0;
         assert_eq!(
-            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes, None),
+            assign_colored_slot_offsets(
+                &f, &[entry], &HashSet::default(), &mut offsets, &mut bytes, None,
+            ),
             8
         );
         assert_eq!(bytes, 0);
@@ -840,7 +851,9 @@ mod tests {
             ValueFact::NonNull,
         );
         assert_eq!(
-            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes, None),
+            assign_colored_slot_offsets(
+                &f, &[entry], &HashSet::default(), &mut offsets, &mut bytes, None,
+            ),
             64
         );
         assert_eq!(bytes, 64);
