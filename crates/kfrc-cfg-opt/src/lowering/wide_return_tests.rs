@@ -1,6 +1,6 @@
 use super::*;
 use crate::reducers::{emit_scalar_const, intern_u64};
-use kfrc_body::{FunctionAbi, RecordedTypes, SizeAlign, TypeShape};
+use kfrc_body::{FunctionAbi, PassMode, RecordedTypes, SizeAlign, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{CalleeDecl, InstRec, StackSlotDecl, Terminator, ValueFact};
 

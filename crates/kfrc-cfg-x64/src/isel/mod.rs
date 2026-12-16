@@ -71,10 +71,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     // `PlaceAddress` MIR returns and raw `PassMode::Indirect`), allocate a callee-local stack
     // buffer instead of taking an `sret` pointer in `param 0` (`%rdi`), and load
     // `WIDE_RET_REGS[0..gprs]` at every `Terminator::Return`.
-    if let CallingConv::WideMultiRegReturn { gprs, xmms: 0 } = func.calling_conv
-        && (3..=6).contains(&gprs)
-        && kfrc_cfg_ir::abi::sret_return_size(func) == Some(u64::from(gprs) * 8)
-    {
+    if let Some(gprs) = func.wide_return_gprs() {
         // The ABI is known now. The offset depends on which buffers survive.
         isel.wide_sret_slot = Some((0, gprs));
     }

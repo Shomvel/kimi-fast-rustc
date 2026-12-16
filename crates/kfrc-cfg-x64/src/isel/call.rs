@@ -124,9 +124,7 @@ impl<'a> IselCtx<'a> {
         // `WideMultiRegReturn { gprs, xmms: 0 }` (either raw `PassMode::Indirect` or normalized
         // `PassMode::Direct`), omit `raw_args[0]` (`sret` ptr) from outgoing ABI regs, receive
         // `WIDE_RET_REGS[0..gprs]`, and store directly into `[dst_ptr + 8*k]`.
-        if let CallingConv::WideMultiRegReturn { gprs, xmms: 0 } = callee.calling_conv
-            && (3..=6).contains(&gprs)
-            && matches!(callee.abi.ret, PassMode::Indirect | PassMode::Direct)
+        if let Some(gprs) = callee.wide_return_gprs()
             && !raw_args.is_empty()
         {
             let dst_ptr = (!self.wide_edges.calls.contains_key(&v))

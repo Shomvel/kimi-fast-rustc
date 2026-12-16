@@ -8,6 +8,33 @@ use kfrc_body::{PassMode, TagEncoding, TyId, TypeOracle};
 use crate::ir::{CallingConv, Function, InstRec, Opcode, ValueFact, ValueId};
 use crate::summary::TrackedQueryOracle;
 
+impl CallingConv {
+    fn wide_gprs(self) -> Option<u8> {
+        match self {
+            Self::WideMultiRegReturn { gprs: n @ 3..=6, xmms: 0 } => Some(n),
+            _ => None,
+        }
+    }
+}
+
+impl crate::ir::CalleeDecl {
+    /// The first argument of a wide call names the caller's destination.
+    pub fn wide_return_gprs(&self) -> Option<u8> {
+        match self.abi.ret {
+            PassMode::Indirect | PassMode::Direct => self.calling_conv.wide_gprs(),
+            _ => None,
+        }
+    }
+}
+
+impl Function {
+    /// The callee must additionally prove the return place and all exits agree.
+    pub fn wide_return_gprs(&self) -> Option<u8> {
+        let words = self.calling_conv.wide_gprs()?;
+        (sret_return_size(self)? == u64::from(words) * 8).then_some(words)
+    }
+}
+
 /// Returns `Some(size_bytes)` when `func` uses an indirect `sret` destination pointer in
 /// `param 0` (either normalized `TypeShape::PlaceAddress { pointee }` return produced by
 /// `build_function`, or raw `PassMode::Indirect` used by synthetic IR tests) and every

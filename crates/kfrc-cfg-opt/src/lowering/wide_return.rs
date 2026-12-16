@@ -1,23 +1,14 @@
 //! Store a wide register return directly into the following copy's destination.
 //! Also expose wide callee stores to register selection after ABI lowering.
-use kfrc_body::{PassMode, TypeOracle};
+use kfrc_body::TypeOracle;
 use kfrc_cfg_ir::ir::{BlockId, CallingConv, Function, Opcode, Terminator, ValueId};
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
 /// An empty shared return hides the final stores from block-local register
 /// forwarding. Duplicate only the terminator, never its operands or any reads.
 pub(super) fn expose_returns(f: &mut Function) -> bool {
-    let CallingConv::WideMultiRegReturn {
-        gprs: gprs @ 3..=6,
-        xmms: 0,
-    } = f.calling_conv
-    else {
-        return false;
-    };
+    let Some(gprs) = f.wide_return_gprs() else { return false };
     let bytes = u32::from(gprs) * 8;
-    if kfrc_cfg_ir::abi::sret_return_size(f) != Some(u64::from(bytes)) {
-        return false;
-    }
     let dst = f.param_values[0];
     let mut changed = false;
     for i in 0..f.blocks.len() {
@@ -73,13 +64,7 @@ pub(super) fn forward(f: &mut Function) {
     {
         return;
     }
-    let mut addresses = vec![0u8; f.slots.len()];
-    for r in f.insts() {
-        if r.op == Opcode::SlotAddr && !r.is_dead() {
-            let n = &mut addresses[r.aux as usize];
-            *n = n.saturating_add(1);
-        }
-    }
+    let addresses = f.slot_address_counts(f.insts());
     f.recompute_uses();
     let mut changed = false;
     for bb in f.compute_rpo() {
@@ -107,19 +92,12 @@ pub(super) fn forward(f: &mut Function) {
             };
             let cr = f.inst(call);
             let callee = &f.callees[cr.aux as usize];
-            let CallingConv::WideMultiRegReturn {
-                gprs: gprs @ 3..=6,
-                xmms: 0,
-            } = callee.calling_conv
-            else {
-                continue;
-            };
+            let Some(gprs) = callee.wide_return_gprs() else { continue };
             let size = u32::from(gprs) * 8;
             // In this ABI the first operand is never passed to the callee.
             // The caller writes all words on return. A SysV sret callee could
             // observe the address, so it cannot use the same transformation.
-            if !matches!(callee.abi.ret, PassMode::Indirect | PassMode::Direct)
-                || f.extra_slice(cr.a, cr.b).first() != Some(&from)
+            if f.extra_slice(cr.a, cr.b).first() != Some(&from)
                 || scalar_const_u64(f, ValueId(n)) != Some(u64::from(size))
             {
                 continue;

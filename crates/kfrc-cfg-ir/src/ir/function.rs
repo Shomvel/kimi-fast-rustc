@@ -1060,6 +1060,18 @@ impl Function {
         self.retired_slots.get(slot.index()).copied().unwrap_or(false)
     }
 
+    /// Saturating count of live address definitions for each local slot.
+    pub fn slot_address_counts<'a>(&self, insts: impl IntoIterator<Item = &'a InstRec>) -> Vec<u8> {
+        let mut counts = vec![0u8; self.slots.len()];
+        for r in insts {
+            if r.op == Opcode::SlotAddr && !r.is_dead() {
+                let n = &mut counts[r.aux as usize];
+                *n = n.saturating_add(1);
+            }
+        }
+        counts
+    }
+
     #[inline]
     pub fn live_slot_count(&self) -> usize {
         (0..self.slots.len())
