@@ -549,6 +549,8 @@ fn frame_overlap(f: &Function, offsets: &[i32], a: u32, b: u32) -> bool {
 pub(super) enum DagMatch {
     /// A narrow store already discards all high bits of its source register.
     StoreLow { src: ValueId, bytes: u8 },
+    /// Only the low bytes of this operation reach its sole consumer.
+    LowBinOp { lhs: ValueId, rhs: ValueId },
     XmmLoad { load: ValueId, kind: crate::mir::XmmIntLoad },
     /// `Store(addr, BinOp(Load(addr), imm32))` -> `MInst::AluMI`
     RmwImm {
@@ -631,6 +633,22 @@ fn cover_absorbed_chain(
     }
 }
 
+// Removing a narrowing conversion is valid only when the consumer
+// discards the same high bits. Never bypass a signed widening cast.
+fn truncation_source(func: &Function, v: ValueId, bits: u8) -> Option<ValueId> {
+    let r = func.inst(v);
+    if r.op != Opcode::Cast || r.is_dead() || r.is_pinned() || r.uses != 1
+        || decode_cast(r.aux) != CastKind::IntToInt
+    {
+        return None;
+    }
+    let src = ValueId(r.a);
+    let TypeShape::Int { width: to, .. } = func.types.shape(func.ty(v)) else { return None };
+    let TypeShape::Int { width: from, .. } = func.types.shape(func.ty(src)) else { return None };
+    (to.bits(64) == bits && from.bits(64) > bits && from.bits(64) <= 64
+        && func.inst(src).op != Opcode::Const).then_some(src)
+}
+
 mod xmm;
 
 /// Run the V8 reverse-RPO block-local DAG pattern matcher on `block`.
@@ -686,15 +704,9 @@ pub(super) fn match_block_dag(
                     && bpos < pi
                 {
                     let brec = func.inst(val_id);
-                    if brec.op == Opcode::Cast && !brec.is_dead() && !brec.is_pinned()
-                        && brec.uses == 1 && !pre_skipped.contains(&val_id)
-                        && !plan.covered.contains(&val_id) && decode_cast(brec.aux) == CastKind::IntToInt
-                        && matches!(bits, 8 | 16 | 32)
-                        && matches!(func.types.shape(func.ty(val_id)), TypeShape::Int { .. })
-                        && let src = ValueId(brec.a)
-                        && let TypeShape::Int { width, .. } = func.types.shape(func.ty(src))
-                        && width.bits(64) > bits && width.bits(64) <= 64
-                        && func.inst(src).op != Opcode::Const
+                    if matches!(bits, 8 | 16 | 32)
+                        && !pre_skipped.contains(&val_id) && !plan.covered.contains(&val_id)
+                        && let Some(src) = truncation_source(func, val_id, bits)
                         && !kfrc_cfg_ir::PassEnv::get().is_disabled("store_low")
                     {
                         plan.covered.insert(val_id);
@@ -774,6 +786,28 @@ pub(super) fn match_block_dag(
                             cover_absorbed_chain(func, effects, &res.absorbed, &mut plan.covered);
                             matched_rmw = true;
                         }
+                    }
+                    // Prefer RMW and memory-source operations. Otherwise do the
+                    // arithmetic modulo the store width. The selected ALU ops
+                    // cannot move an input high bit into the low result.
+                    if !matched_rmw && matches!(bits, 8 | 16)
+                        && brec.op == Opcode::BinOp && brec.uses == 1
+                        && !brec.is_dead() && !brec.is_pinned()
+                        && !pre_skipped.contains(&val_id) && !plan.covered.contains(&val_id)
+                        && matches!(func.types.shape(func.ty(val_id)), TypeShape::Int { .. })
+                        && matches!(super::binop_to_alu(decode_binop(brec.aux), brec.is_signed()),
+                            Some(AluOp::Add | AluOp::Sub | AluOp::Imul | AluOp::And | AluOp::Or | AluOp::Xor))
+                        && [brec.a,brec.b].iter().all(|&x| func.inst(ValueId(x)).op != Opcode::Load)
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("store_low")
+                    {
+                        let [lhs, rhs] = [brec.a, brec.b].map(|raw| {
+                            let arg = ValueId(raw);
+                            if let Some(src) = truncation_source(func, arg, bits)
+                                && effects.inst_pos.contains_key(&arg)
+                                && !pre_skipped.contains(&arg) && plan.covered.insert(arg)
+                            { src } else { arg }
+                        });
+                        plan.matches.insert(val_id, DagMatch::LowBinOp { lhs, rhs });
                     }
                 }
                 if !matched_rmw {
@@ -1076,6 +1110,9 @@ impl<'a> IselCtx<'a> {
     /// Emit machine instruction(s) for a matched `DagMatch` root.
     pub(super) fn lower_dag_match(&mut self, v: ValueId, m: DagMatch, out: &mut Vec<MInst>) {
         match m {
+            DagMatch::LowBinOp { lhs, rhs } => {
+                self.lower_inst(v, None, None, Some((lhs,rhs)), out);
+            }
             DagMatch::StoreLow { src, bytes } => {
                 let store = self.func.inst(v);
                 let mem = self.select_mem_op(ValueId(store.a), store.aux as i32);

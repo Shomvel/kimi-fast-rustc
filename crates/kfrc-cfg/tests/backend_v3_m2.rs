@@ -995,6 +995,63 @@ fn scaled_index_combines_stride_without_rescaling_the_displacement() {
 }
 
 #[test]
+fn narrow_alu_stores_only_consume_low_bits() {
+    for (width, bytes) in [(IntegerWidth::W8, 1), (IntegerWidth::W16, 2)] {
+        for (op, shared) in [
+            (BinaryOp::Add, false), (BinaryOp::Sub, false), (BinaryOp::Mul, false),
+            (BinaryOp::BitXor, false), (BinaryOp::Shr, false), (BinaryOp::Add, true),
+        ] {
+            let (mut types, word, _, _, _, _, _, unit) = make_int_types();
+            let ty = types.intern(TypeShape::Int { width, signed: false },
+                Some(SizeAlign { size: bytes, align: bytes }));
+            let ptr = types.intern(TypeShape::RawPointer { pointee: word, mutability: Mutability::Mut },
+                Some(SizeAlign { size: 8, align: 8 }));
+            let mut f = Function::new("low_alu", FunctionAbi {
+                args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false,
+            }, word, types);
+            let addr = f.add_param(ptr, ValueFact::NonNull, 0);
+            let x = f.add_param(word, ValueFact::Unknown, 0);
+            let bb = f.new_block();
+            let alias = AliasDomain::SHARED_UNKNOWN;
+            let cast = encode_cast(CastKind::IntToInt);
+            f.append_inst(bb, InstRec::new(Opcode::Store, alias, 0, addr.0, x.0), unit, ValueFact::Unknown);
+            let a = f.append_inst(bb, InstRec::new(Opcode::Cast, AliasDomain::NONE, cast, x.0, 0), ty, ValueFact::Unknown);
+            let c = f.add_const(ConstData::Scalar(3));
+            let b = f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty, ValueFact::Const(3));
+            let val = f.append_inst(bb, InstRec::binop(op, false, a.0, b.0), ty, ValueFact::Unknown);
+            f.append_inst(bb, InstRec::new(Opcode::Store, alias, 1, addr.0, val.0), unit, ValueFact::Unknown);
+            let read = if shared {
+                InstRec::new(Opcode::Cast, AliasDomain::NONE, cast, val.0, 0)
+            } else {
+                InstRec::new(Opcode::Load, alias, 0, addr.0, 0)
+            };
+            let ret = f.append_inst(bb, read, word, ValueFact::Unknown);
+            f.set_term(bb, Terminator::Return(Some(ret)));
+            f.compile_tier = CompileTier::Tier2Hot;
+            f.analyze_cfg_and_uses();
+            let m = lower_to_x86_64(&kfrc_cfg_ir::LirFunction::try_seal(f).unwrap()).mfunc;
+            let mask = (1u64 << (8 * bytes)) - 1;
+            if !shared && op != BinaryOp::Shr {
+                assert!(!m.blocks[0].insts.iter().any(|i| matches!(i,
+                    MInst::AluRI { op: AluOp::And, imm, .. } if *imm as u64 == mask)));
+            }
+            for x in [0, 1, mask, mask + 1, 0xfedc_ba98_7654_3210, u64::MAX] {
+                let y = match op {
+                    BinaryOp::Add => x.wrapping_add(3),
+                    BinaryOp::Sub => x.wrapping_sub(3),
+                    BinaryOp::Mul => x.wrapping_mul(3),
+                    BinaryOp::BitXor => x ^ 3,
+                    BinaryOp::Shr => (x & mask) >> 3,
+                    _ => unreachable!(),
+                } & mask;
+                let want = if shared { y } else { (x & !(mask << 8)) | (y << 8) };
+                assert_eq!(eval_machine(&m, &[1024, x]).unwrap().0, want, "{op:?}, {bytes}, {x}");
+            }
+        }
+    }
+}
+
+#[test]
 fn subword_rmw_preserves_neighbors_and_tests_see_only_the_loaded_word() {
     use kfrc_cfg::ir::{JumpTarget, RangeU32};
     for (width, bytes) in [(IntegerWidth::W8, 1), (IntegerWidth::W16, 2)] {

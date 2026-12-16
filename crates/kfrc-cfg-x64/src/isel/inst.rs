@@ -6,6 +6,7 @@ impl<'a> IselCtx<'a> {
         v: ValueId,
         fused_load: Option<(ValueId, bool)>,
         fused_vec_load: Option<(ValueId, bool)>,
+        low_operands: Option<(ValueId, ValueId)>,
         out: &mut Vec<MInst>,
     ) {
         let rec = self.func.inst(v);
@@ -598,8 +599,7 @@ impl<'a> IselCtx<'a> {
             }
             Opcode::BinOp => {
                 let op = decode_binop(rec.aux);
-                let lhs_id = ValueId(rec.a);
-                let rhs_id = ValueId(rec.b);
+                let (lhs_id, rhs_id) = low_operands.unwrap_or((ValueId(rec.a), ValueId(rec.b)));
                 if let Some(is_f32) = self.float_bits_of_ty(self.func.ty(lhs_id)) {
                     let dst = self.vreg_of(v);
                     let lhs_f = self.ensure_float_vreg(lhs_id, is_f32, out);
@@ -1015,7 +1015,7 @@ impl<'a> IselCtx<'a> {
                             is_32,
                         });
                     }
-                    if narrow_info.is_some()
+                    if low_operands.is_none() && narrow_info.is_some()
                         && matches!(alu, AluOp::Add | AluOp::Sub | AluOp::Imul | AluOp::Shl)
                     {
                         self.emit_canonicalize_narrow_in_place(dst, dst_ty, out);

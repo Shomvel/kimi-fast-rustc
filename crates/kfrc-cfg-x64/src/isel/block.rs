@@ -1935,6 +1935,7 @@ impl<'a> IselCtx<'a> {
                 v,
                 fused_cmp_loads.get(&v).copied(),
                 fused_vec_loads.get(&v).copied(),
+                None,
                 &mut out,
             );
         }
