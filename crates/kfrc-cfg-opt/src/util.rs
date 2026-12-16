@@ -1,8 +1,49 @@
 //! Shared internal utilities for `kfrc-cfg-opt` passes (single source of truth).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, ValueFact, ValueId};
+use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
+use kfrc_cfg_ir::ir::{
+    BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+};
+
+/// An edge fact only. The caller must prove type compatibility, dominance
+/// and that any skipped loads, stores or repacking operations are safe.
+pub(crate) struct EqualityBranch {
+    pub cond: ValueId,
+    pub lhs: ValueId,
+    pub rhs: ValueId,
+    pub equal: JumpTarget,
+    pub other: JumpTarget,
+}
+
+impl EqualityBranch {
+    pub fn read(f: &Function, bb: BlockId) -> Option<Self> {
+        let Terminator::Branch { cond, then_target, else_target } = f.blocks[bb.index()].term else {
+            return None;
+        };
+        let cmp = f.inst(cond);
+        if cmp.op != Opcode::BinOp {
+            return None;
+        }
+        let (equal, other) = match decode_binop(cmp.aux) {
+            BinaryOp::Eq => (then_target, else_target),
+            BinaryOp::Ne => (else_target, then_target),
+            _ => return None,
+        };
+        Some(Self { cond, lhs: ValueId(cmp.a), rhs: ValueId(cmp.b), equal, other })
+    }
+
+    /// Keep a physical literal distinct from a value that merely has a known fact.
+    pub fn with_literal(&self, f: &Function) -> Option<(ValueId, ValueId)> {
+        if f.inst(self.lhs).op == Opcode::Const {
+            Some((self.rhs, self.lhs))
+        } else if f.inst(self.rhs).op == Opcode::Const {
+            Some((self.lhs, self.rhs))
+        } else {
+            None
+        }
+    }
+}
 
 /// Ordinary shifts wrap at the width of the left operand. On the defined
 /// inputs of unchecked shifts the same mask is an identity.

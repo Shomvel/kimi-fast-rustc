@@ -2,9 +2,9 @@
 //! local reloads and scalarized constructor arguments occur after lowering.
 //! Other predecessors still execute the original join.
 use kfrc_body::fx_hash::HashMap;
-use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
+use kfrc_body::{TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, JumpTarget, Opcode, Terminator, ValueId, decode_binop,
+    BlockId, ConstData, Function, JumpTarget, Opcode, Terminator, ValueId,
 };
 
 enum Source {
@@ -24,38 +24,16 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
     if b.is_feature_guard || b.insts.len() > 32 {
         return None;
     }
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = b.term
-    else {
-        return None;
-    };
-    if then_target.block == else_target.block || !b.insts.contains(&cond) {
+    let branch = crate::util::EqualityBranch::read(f, bb)?;
+    let (cond, equal, other) = (branch.cond, branch.equal, branch.other);
+    if equal.block == other.block || !b.insts.contains(&cond)
+        || [bb, BlockId(0)].contains(&equal.block) || [bb, BlockId(0)].contains(&other.block)
+    {
         return None;
     }
-    let cmp = f.inst(cond);
-    if cmp.op != Opcode::BinOp {
-        return None;
-    }
-    let (equal, other) = match decode_binop(cmp.aux) {
-        BinaryOp::Eq => (then_target, else_target),
-        BinaryOp::Ne => (else_target, then_target),
-        _ => return None,
-    };
-    if [bb, BlockId(0)].contains(&equal.block) || [bb, BlockId(0)].contains(&other.block) {
-        return None;
-    }
-    let (a, bval) = (ValueId(cmp.a), ValueId(cmp.b));
-    let (mut load, literal) = if f.inst(a).op == Opcode::Const {
-        (bval, a)
-    } else {
-        (a, bval)
-    };
+    let (mut load, literal) = branch.with_literal(f)?;
     let ty = f.ty(literal);
-    if f.inst(literal).op != Opcode::Const
-        || !matches!(f.types.shape(ty), TypeShape::Int { .. })
+    if !matches!(f.types.shape(ty), TypeShape::Int { .. })
         || !matches!(f.scalar_int_info(ty)?.0, 8 | 16 | 32 | 64)
     {
         return None;
@@ -189,16 +167,12 @@ fn uses_confined(
         count(v);
     }
     for &v in &b.insts {
-        if !f.inst(v).is_dead() {
-            f.for_each_operand(v, &mut count);
-        }
+        f.for_each_live_operand(v, &mut count);
     }
     if preds[g.other.block.index()] == [bb] {
         let other = &f.blocks[g.other.block.index()];
         for &v in &other.insts {
-            if !f.inst(v).is_dead() {
-                f.for_each_operand(v, &mut count);
-            }
+            f.for_each_live_operand(v, &mut count);
         }
         // Other uses (e.g. a return or a further successor) conservatively veto.
     }

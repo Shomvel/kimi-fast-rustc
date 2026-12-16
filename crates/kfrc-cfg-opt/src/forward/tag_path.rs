@@ -8,24 +8,11 @@ use super::*;
 mod tests;
 
 fn equality(f: &Function, bb: BlockId) -> Option<(ValueId, u64, JumpTarget, JumpTarget)> {
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = f.blocks[bb.index()].term
-    else {
-        return None;
-    };
-    let cmp = f.inst(cond);
-    if cmp.op != Opcode::BinOp || cmp.is_pinned() {
+    let branch = crate::util::EqualityBranch::read(f, bb)?;
+    if f.inst(branch.cond).is_pinned() {
         return None;
     }
-    let (eq, ne) = match decode_binop(cmp.aux) {
-        BinaryOp::Ne => (else_target, then_target),
-        BinaryOp::Eq => (then_target, else_target),
-        _ => return None,
-    };
-    let (lhs, rhs) = (ValueId(cmp.a), ValueId(cmp.b));
+    let (lhs, rhs) = (branch.lhs, branch.rhs);
     let (bits, signed) = f.scalar_int_info(f.ty(lhs))?;
     if !matches!(f.types.shape(f.ty(lhs)), TypeShape::Int { .. })
         || signed
@@ -34,7 +21,7 @@ fn equality(f: &Function, bb: BlockId) -> Option<(ValueId, u64, JumpTarget, Jump
     {
         return None;
     }
-    Some((lhs, const_scalar_of(f, rhs)?, eq, ne))
+    Some((lhs, const_scalar_of(f, rhs)?, branch.equal, branch.other))
 }
 
 // A scratch slot is invisible on a bypass only when every address use

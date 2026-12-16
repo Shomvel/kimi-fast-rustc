@@ -18,7 +18,7 @@
 use super::*;
 use kfrc_cfg_ir::ir::DomTree;
 
-use crate::util::const_scalar_of as scalar_const_of;
+use crate::util::{EqualityBranch, const_scalar_of as scalar_const_of};
 
 #[inline]
 fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
@@ -107,18 +107,13 @@ fn inst_may_clobber_slot_range(
 fn match_slot_tag_cmp(
     func: &Function,
     val_slot: &[Option<(SlotId, u64)>],
-    cond: ValueId,
-) -> Option<(BinaryOp, ValueId, SlotId, u64, u64, u64)> {
-    let cr = func.inst(cond);
-    if cr.is_dead() || cr.op != Opcode::BinOp || cr.is_pinned() {
+    branch: &EqualityBranch,
+) -> Option<(ValueId, SlotId, u64, u64, u64)> {
+    let cr = func.inst(branch.cond);
+    if cr.is_dead() || cr.is_pinned() {
         return None;
     }
-    let op = decode_binop(cr.aux);
-    if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-        return None;
-    }
-    let lhs = ValueId(cr.a);
-    let rhs = ValueId(cr.b);
+    let (lhs, rhs) = (branch.lhs, branch.rhs);
     let (load_v, k) = if let Some(kc) = scalar_const_of(func, rhs) {
         (lhs, kc)
     } else if let Some(kc) = scalar_const_of(func, lhs) {
@@ -140,7 +135,7 @@ fn match_slot_tag_cmp(
     };
     let (slot, base_off) = val_slot[lr.a as usize]?;
     let tag_off = base_off.checked_add(u64::from(lr.aux))?;
-    Some((op, load_v, slot, tag_off, width, k))
+    Some((load_v, slot, tag_off, width, k))
 }
 
 pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
@@ -192,19 +187,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
         };
         for &bb in &dom.rpo {
             let block = &func.blocks[bb.index()];
-            match &block.term {
-                Terminator::Return(Some(rv)) => mark_esc(*rv, &val_slot, &mut slot_escaped),
-                Terminator::Branch { cond, .. } => mark_esc(*cond, &val_slot, &mut slot_escaped),
-                Terminator::Switch { discriminant, .. } => {
-                    mark_esc(*discriminant, &val_slot, &mut slot_escaped);
-                }
-                _ => {}
-            }
-            block.term.for_each_target(|t| {
-                for &a in func.edge_arg_slice(t.args) {
-                    mark_esc(a, &val_slot, &mut slot_escaped);
-                }
-            });
+            func.for_each_term_operand(&block.term, |v| mark_esc(v, &val_slot, &mut slot_escaped));
             for &v in &block.insts {
                 let r = func.inst(v);
                 if r.is_dead() {
@@ -243,21 +226,9 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                 }
             };
             for &v in &func.blocks[bb.index()].insts {
-                if !func.inst(v).is_dead() {
-                    func.for_each_operand(v, &mut note);
-                }
+                func.for_each_live_operand(v, &mut note);
             }
-            match &func.blocks[bb.index()].term {
-                Terminator::Return(Some(rv)) => note(*rv),
-                Terminator::Branch { cond, .. } => note(*cond),
-                Terminator::Switch { discriminant, .. } => note(*discriminant),
-                _ => {}
-            }
-            func.blocks[bb.index()].term.for_each_target(|t| {
-                for &a in func.edge_arg_slice(t.args) {
-                    note(a);
-                }
-            });
+            func.for_each_term_operand(&func.blocks[bb.index()].term, note);
         }
 
         let mut threaded_round = false;
@@ -270,19 +241,12 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
             if !jb.params.is_empty() || jb.is_feature_guard {
                 continue;
             }
-            let Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } = jb.term
-            else {
+            let Some(branch) = EqualityBranch::read(func, join) else {
                 continue;
             };
-            if then_target.block == join
-                || else_target.block == join
-                || then_target.block == else_target.block
-                || !then_target.args.is_empty()
-                || !else_target.args.is_empty()
+            let (equal, other) = (branch.equal, branch.other);
+            if equal.block == join || other.block == join || equal.block == other.block
+                || !equal.args.is_empty() || !other.args.is_empty()
             {
                 continue;
             }
@@ -294,14 +258,14 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
             if rpreds.len() < 2 {
                 continue;
             }
-            let Some((cmp_op, tag_load, slot, tag_off, width, k)) = match_slot_tag_cmp(func, &val_slot, cond)
+            let Some((tag_load, slot, tag_off, width, k)) = match_slot_tag_cmp(func, &val_slot, &branch)
             else {
                 continue;
             };
             if slot.index() >= n_slots || slot_escaped[slot.index()] {
                 continue;
             }
-            if def_block[cond.index()] != Some(join) || def_block[tag_load.index()] != Some(join) {
+            if def_block[branch.cond.index()] != Some(join) || def_block[tag_load.index()] != Some(join) {
                 continue;
             }
 
@@ -521,14 +485,10 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         .collect();
                     if pred_rpreds.len() == 1 {
                         let guard_bb = pred_rpreds[0];
-                        if let Terminator::Branch {
-                            cond: gcond,
-                            then_target: gthen,
-                            else_target: gelse,
-                        } = func.blocks[guard_bb.index()].term
-                            && (gthen.block == pred) != (gelse.block == pred)
-                            && let Some((gop, gload, gslot, goff, gw, gk)) =
-                                match_slot_tag_cmp(func, &val_slot, gcond)
+                        if let Some(guard) = EqualityBranch::read(func, guard_bb)
+                            && (guard.equal.block == pred) != (guard.other.block == pred)
+                            && let Some((gload, gslot, goff, gw, gk)) =
+                                match_slot_tag_cmp(func, &val_slot, &guard)
                             && gslot == src_slot
                             && goff == src_off
                             && gw == width
@@ -560,10 +520,8 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                                 )
                             });
                             if !clobbered_in_guard && !clobbered_in_pred {
-                                let took_then = gthen.block == pred;
-                                let proves_eq_gk = (gop == BinaryOp::Eq) == took_then;
                                 let gk_masked = gk & mask;
-                                if proves_eq_gk {
+                                if guard.equal.block == pred {
                                     known_eq = Some(gk_masked == k_masked);
                                 } else if gk_masked == k_masked {
                                     known_eq = Some(false);
@@ -574,12 +532,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                 }
 
                 if let Some(is_eq) = known_eq {
-                    let cond_true = if cmp_op == BinaryOp::Eq {
-                        is_eq
-                    } else {
-                        !is_eq
-                    };
-                    let target = if cond_true { then_target } else { else_target };
+                    let target = if is_eq { equal } else { other };
                     to_thread.push((pred, target));
                 }
             }
@@ -606,36 +559,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                     if hoist_to_idom.contains(&orig) {
                         continue;
                     }
-                    let r = func.inst(orig);
-                    let ty = func.ty(orig);
-                    let fact = func.fact(orig);
-                    let sub = |v: ValueId| remap.get(&v).copied().unwrap_or(v);
-                    let mut nr = r;
-                    match nr.op {
-                        Opcode::CopyBytes => {
-                            let new_args: Vec<u32> = func
-                                .extra_slice(r.a, r.b)
-                                .iter()
-                                .map(|&raw| sub(ValueId(raw)).0)
-                                .collect();
-                            let (a, b) = func.push_extra(&new_args);
-                            nr.a = a;
-                            nr.b = b;
-                        }
-                        Opcode::FieldAddr | Opcode::Copy | Opcode::Cast | Opcode::Load => {
-                            nr.a = sub(ValueId(r.a)).0;
-                        }
-                        Opcode::BinOp => {
-                            nr.a = sub(ValueId(r.a)).0;
-                            nr.b = sub(ValueId(r.b)).0;
-                        }
-                        Opcode::Const
-                        | Opcode::SlotAddr
-                        | Opcode::StorageLive
-                        | Opcode::StorageDead => {}
-                        _ => {}
-                    }
-                    let nv = func.append_inst(pred, nr, ty, fact);
+                    let nv = func.clone_inst(pred, orig, |v| remap.get(&v).copied().unwrap_or(v));
                     remap.insert(orig, nv);
                 }
                 func.set_term(pred, Terminator::Goto(target));

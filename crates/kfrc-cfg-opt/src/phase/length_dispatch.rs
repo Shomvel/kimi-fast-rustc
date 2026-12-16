@@ -14,23 +14,11 @@ struct Arm {
 
 fn arm(f: &Function, guard: BlockId) -> Option<Arm> {
     let block = &f.blocks[guard.index()];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = block.term
-    else {
-        return None;
-    };
-    let r = f.inst(cond);
-    if r.op != Opcode::BinOp || block.is_feature_guard {
+    if block.is_feature_guard {
         return None;
     }
-    let (compare, miss) = match decode_binop(r.aux) {
-        BinaryOp::Eq => (then_target, else_target),
-        BinaryOp::Ne => (else_target, then_target),
-        _ => return None,
-    };
+    let branch = crate::util::EqualityBranch::read(f, guard)?;
+    let (compare, miss) = (branch.equal, branch.other);
     if !compare.args.is_empty() || !miss.args.is_empty() || compare.block == miss.block {
         return None;
     }
@@ -48,10 +36,10 @@ fn arm(f: &Function, guard: BlockId) -> Option<Arm> {
     }
     // Single-byte arms may already be scalar loads. The guard alone
     // determines which body runs; no inspection of that body's effects.
-    let (len, k) = if f.inst(ValueId(r.a)).op == Opcode::SliceLen {
-        (ValueId(r.a), ValueId(r.b))
+    let (len, k) = if f.inst(branch.lhs).op == Opcode::SliceLen {
+        (branch.lhs, branch.rhs)
     } else {
-        (ValueId(r.b), ValueId(r.a))
+        (branch.rhs, branch.lhs)
     };
     if f.inst(len).op != Opcode::SliceLen
         || f.scalar_int_info(f.ty(len)) != Some((64, false))

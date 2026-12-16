@@ -29,30 +29,14 @@ pub(super) fn redundant(
     {
         return None;
     }
-    let Terminator::Branch {
-        cond: test,
-        then_target,
-        else_target,
-    } = start.term
-    else {
-        return None;
-    };
-    let cmp = f.inst(test);
-    if cmp.op != Opcode::BinOp {
+    let branch = crate::util::EqualityBranch::read(f, p)?;
+    if branch.other.block != reload || branch.equal.block != g.equal.block {
         return None;
     }
-    let (eq, ne) = match decode_binop(cmp.aux) {
-        BinaryOp::Eq => (then_target, else_target),
-        BinaryOp::Ne => (else_target, then_target),
-        _ => return None,
-    };
-    if ne.block != reload || eq.block != g.equal.block {
-        return None;
-    }
-    let lhs = if ValueId(cmp.b) == g.literal {
-        ValueId(cmp.a)
-    } else if ValueId(cmp.a) == g.literal {
-        ValueId(cmp.b)
+    let lhs = if branch.rhs == g.literal {
+        branch.lhs
+    } else if branch.lhs == g.literal {
+        branch.rhs
     } else {
         return None;
     };
