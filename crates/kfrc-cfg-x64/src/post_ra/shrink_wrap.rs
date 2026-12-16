@@ -1,5 +1,7 @@
 //! Lightweight shrink-wrapping analysis and entry-move remapping for `encode`.
 
+pub(crate) mod diverging;
+
 use kfrc_body::fx_hash::HashMap;
 use crate::mir::{AluOp, MFunc, MInst, MemOp, PReg, Reg};
 
@@ -32,7 +34,9 @@ fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
         | MInst::MovFromXmm { dst, .. }
         | MInst::MovHiFromXmm { dst, .. } => reg_ok(*dst),
         MInst::MovToXmm { src, .. } | MInst::MovHiToXmm { src, .. } => reg_ok(*src),
-        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
+        MInst::AluRI { dst, lhs, .. }
+        | MInst::AddCarryImm { dst, lhs, .. }
+        | MInst::AdcRI { dst, lhs, .. } => {
             reg_ok(*dst) && reg_ok(*lhs)
         }
         MInst::AluRR { dst, lhs, rhs, .. }
@@ -111,7 +115,9 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
             *dst = map_r(*dst);
             *src = map_r(*src);
         }
-        MInst::AluRI { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
+        MInst::AluRI { dst, lhs, .. }
+        | MInst::AddCarryImm { dst, lhs, .. }
+        | MInst::AdcRI { dst, lhs, .. } => {
             *dst = map_r(*dst);
             *lhs = map_r(*lhs);
         }
@@ -223,6 +229,7 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
                     && (forbidden.contains(&PReg::Rcx) || forbidden.contains(&PReg::R11)))
         }
         MInst::AluRM { dst, .. }
+        | MInst::AddCarryImm { dst, .. }
         | MInst::AdcRI { dst, .. }
         | MInst::AdcRR { dst, .. }
         | MInst::UnaryNeg { dst, .. }

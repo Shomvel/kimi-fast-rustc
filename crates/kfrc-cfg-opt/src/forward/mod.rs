@@ -18,9 +18,12 @@
 //! 6. **Branch/Switch Folding, Jump Threading of Trivial Blocks, Cold TailMerge, and Linear DCE**.
 
 mod byte_demand;
+#[cfg(test)]
+mod byte_equality_tests;
 mod block_param_opt;
 mod cfg_simplify;
 mod join_snapshot;
+mod niche_join;
 mod inline;
 mod path_mem;
 mod reduce;
@@ -30,6 +33,7 @@ mod tag_path;
 
 pub use self::cfg_simplify::{cleanup_layout_cfg, merge_linear_blocks};
 pub use self::sroa::promote_local_slots;
+pub(crate) use self::block_param_opt::filter_edge_args;
 use self::block_param_opt::*;
 use self::cfg_simplify::*;
 use self::inline::*;
@@ -37,6 +41,7 @@ use self::path_mem::*;
 use self::reduce::*;
 
 use kfrc_body::fx_hash::HashMap;
+use std::collections::hash_map::Entry;
 use kfrc_body::{
     BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp,
 };
@@ -239,6 +244,54 @@ struct CachedMemVal {
     domain: AliasDomain,
 }
 
+/// A read-only call can still capture arguments. Conversely, a nocapture
+/// callee can overwrite them. Treat both effects independently, even after
+/// inlining (where the cloned instructions have already tracked escapes).
+fn apply_call_effects(
+    out: &Function,
+    args: impl Iterator<Item = ValueId>,
+    cache: &mut HashMap<MemLocKey, CachedMemVal>,
+    escape: &mut EscapeState,
+    no_write: bool,
+    nocapture: Option<u64>,
+    wide_ret: bool,
+) {
+    if no_write && nocapture.is_none() {
+        return;
+    }
+    let ipa = !PassEnv::get().is_disabled("ipa_fnattr");
+    let mut writers = Vec::new();
+    for (i, arg) in args.enumerate() {
+        let domain = out.value_ptr_alias(arg);
+        if domain.is_none() {
+            continue;
+        }
+        let frozen = ipa && out.is_freeze_shared_ref_val(arg);
+        if !no_write && !frozen && !cache.is_empty() {
+            writers.push(domain);
+        }
+        // Wide returns store the result locally; the sret pointer is never passed.
+        if let Some(mask) = nocapture
+            && !(wide_ret && i == 0)
+            && (i >= 64 || mask & (1 << i) == 0)
+        {
+            if frozen {
+                escape.mark_ro_escaped(domain);
+            } else {
+                escape.mark_escaped(domain);
+            }
+        }
+    }
+    if !no_write {
+        cache.retain(|_, cached| {
+            !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *escape)
+                && !writers
+                    .iter()
+                    .any(|&w| write_may_clobber_read(w, cached.domain, *escape))
+        });
+    }
+}
+
 /// Run one double-buffered Turboshaft-style fused forward pass (consuming `input` by value
 /// so `TypeTable`, `slots`, `symbols`, and `data_objects` are moved into `out` with zero cloning!).
 pub fn fused_forward_reduce(
@@ -280,8 +333,7 @@ fn fused_forward_reduce_impl(
     enable_inline: bool,
 ) -> (Function, ForwardStats) {
     let mut stats = ForwardStats::default();
-    let dom = DomTree::build(&input);
-    let input_preds = input.predecessors();
+    let (dom, input_preds) = DomTree::build_with_predecessors(&input);
     let inline_cfg = PassEnv::get();
     // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
     let mut reservations = if enable_inline {
@@ -301,6 +353,10 @@ fn fused_forward_reduce_impl(
         input.return_ty,
         std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
+    // Each sweep copies most surviving definitions into the new graph.
+    out.inst_table.reserve(input.num_insts());
+    out.blocks.reserve(dom.rpo.len());
+    out.consts.reserve(input.consts.len());
     out.calling_conv = input.calling_conv;
     out.compile_tier = input.compile_tier;
     out.is_nounwind = input.is_nounwind;
@@ -312,8 +368,6 @@ fn fused_forward_reduce_impl(
     out.heap_allocs = std::mem::take(&mut input.heap_allocs);
     out.owned_move_params = input.owned_move_params;
     out.frozen_ref_params = input.frozen_ref_params;
-    out.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
-    out.semantic_loops = std::mem::take(&mut input.semantic_loops);
     out.container_elem_info = input.container_elem_info;
     out.intrinsics = std::mem::take(&mut input.intrinsics);
     out.data_objects = std::mem::take(&mut input.data_objects);
@@ -383,32 +437,25 @@ fn fused_forward_reduce_impl(
     // Identify single-predecessor arms of wide dispatches (at least four cases)
     // so parsers / state machines (`ParserI::parse_with_comments`, `sparse::find_fwd_imp`) do not
     // explode `.text` by absorbing shared helpers into every rare arm.
-    let mut rare_blocks = vec![false; input.blocks.len()];
-    let mut caller_has_wide_switch = false;
-    {
-        let mut pred_cnt = vec![0u32; input.blocks.len()];
-        let mut switch_arm = vec![false; input.blocks.len()];
+    let mut rare_blocks = Vec::new();
+    if enable_inline {
         for &bb in &dom.rpo {
-            let term = &input.blocks[bb.index()].term;
-            term.for_each_target(|t| {
-                pred_cnt[t.block.index()] += 1;
-            });
-            if let Terminator::Switch { cases, otherwise, .. } = term
+            if let Terminator::Switch {
+                cases, otherwise, ..
+            } = &input.blocks[bb.index()].term
                 && cases.len() >= 4
             {
-                caller_has_wide_switch = true;
-                for &(_, t) in cases {
-                    switch_arm[t.block.index()] = true;
+                if rare_blocks.is_empty() {
+                    rare_blocks.resize(input.blocks.len(), false);
                 }
-                switch_arm[otherwise.block.index()] = true;
-            }
-        }
-        for bi in 0..input.blocks.len() {
-            if pred_cnt[bi] == 1 && switch_arm[bi] {
-                rare_blocks[bi] = true;
+                for &(_, t) in cases {
+                    rare_blocks[t.block.index()] = true;
+                }
+                rare_blocks[otherwise.block.index()] = true;
             }
         }
     }
+    let caller_has_wide_switch = !rare_blocks.is_empty();
     let mut inlined_per_callee: HashMap<String, u32> = HashMap::default();
     let mut hot_growth_used = 0u32;
     let mut ord_growth_used = 0u32;
@@ -418,6 +465,8 @@ fn fused_forward_reduce_impl(
     let input_live_insts = count_real_live_insts(input);
     let mut net_added_so_far: i32 = 0;
 
+    let mut reachable_preds = Vec::new();
+    let mut pred_news = Vec::new();
     for &old_bb in &dom.rpo {
         let Some(start_bb) = block_map[old_bb.index()] else {
             continue;
@@ -455,13 +504,20 @@ fn fused_forward_reduce_impl(
         let mut cur_bb = start_bb;
 
         // Inherit GVN map and dominator-scoped PathFacts from immediate dominator.
-        let (mut gvn, mut path_facts) = if dom.idom[old_bb.index()].is_valid()
-            && let Some(dom_new) = block_map[dom.idom[old_bb.index()].index()]
+        let parent = dom.idom[old_bb.index()];
+        let (mut gvn, mut path_facts) = if parent.is_valid()
+            && let Some(dom_new) = block_map[parent.index()]
         {
-            (
-                gvn_by_block[dom_new.index()].clone(),
-                path_by_block[dom_new.index()].clone(),
-            )
+            // Children are recorded and visited in input RPO. The final
+            // child owns the snapshot; skipped siblings only forgo a move.
+            // Memory, in contrast, can still be read by a later CFG join.
+            let gvn = &mut gvn_by_block[dom_new.index()];
+            let path = &mut path_by_block[dom_new.index()];
+            if dom.children[parent.index()].last() == Some(&old_bb) {
+                (std::mem::take(gvn), std::mem::take(path))
+            } else {
+                (gvn.clone(), path.clone())
+            }
         } else {
             (HashMap::default(), PathFacts::default())
         };
@@ -469,18 +525,20 @@ fn fused_forward_reduce_impl(
         // Cross-block alias-domain memory cache & single-predecessor edge refinement!
         // Forward predecessors must have emitted a live folded edge to `old_bb`; back-edges
         // (not yet visited in RPO) are conservatively kept live.
-        let reachable_preds: Vec<BlockId> = input_preds[old_bb.index()]
-            .iter()
-            .copied()
-            .filter(|&p| {
-                block_map[p.index()].is_some()
-                    && if dom.rpo_pos[p.index()] < my_rpo {
-                        live_fwd_preds[old_bb.index()].contains(&p)
-                    } else {
-                        true
-                    }
-            })
-            .collect();
+        let preds = &input_preds[old_bb.index()];
+        let in_rare_arm = caller_has_wide_switch
+            && rare_blocks[old_bb.index()]
+            && preds
+                .iter()
+                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
+                .take(2)
+                .count()
+                == 1;
+        reachable_preds.clear();
+        reachable_preds.extend(preds.iter().copied().filter(|&p| {
+            block_map[p.index()].is_some()
+                && (dom.rpo_pos[p.index()] >= my_rpo || live_fwd_preds[old_bb.index()].contains(&p))
+        }));
         let mut mem_cache: HashMap<MemLocKey, CachedMemVal> = if reachable_preds.len() == 1
             && dom.rpo_pos[reachable_preds[0].index()] < my_rpo
             && let Some(p_new) = block_map[reachable_preds[0].index()]
@@ -500,10 +558,12 @@ fn fused_forward_reduce_impl(
             // Intersect `mem_cache` across all visited predecessors of a non-loop join block:
             // any location holding the exact same SSA value on every incoming path dominates `old_bb`
             // and eliminates redundant reloads after diamond `if`/`match` chains (e.g. `semver`).
-            let pred_news: Vec<usize> = reachable_preds
-                .iter()
-                .filter_map(|&p| block_map[p.index()].map(|pn| pn.index()))
-                .collect();
+            pred_news.clear();
+            pred_news.extend(
+                reachable_preds
+                    .iter()
+                    .filter_map(|p| block_map[p.index()].map(|pn| pn.index())),
+            );
             let smallest_idx = pred_news
                 .iter()
                 .copied()
@@ -584,7 +644,7 @@ fn fused_forward_reduce_impl(
                 && !matches!(rec.op, Opcode::Const | Opcode::Param | Opcode::BlockParam)
                 && let Some(vals) = lat_values
                 && let Some(c) = vals[old_v.index()].as_const()
-                && out.scalar_int_info(ty).is_some()
+                && out.word_int_info(ty).is_some()
             {
                 let new_v = emit_const_scalar(&mut out, cur_bb, c, ty, &mut gvn);
                 let emitted = out.insts()[before_out_len..]
@@ -602,7 +662,9 @@ fn fused_forward_reduce_impl(
             //    (e.g. `hashbrown` key-equality) inline in the VERY SAME pass!
             let direct_callee_sym: Option<(String, Vec<ValueId>)> = if !enable_inline {
                 None
-            } else if rec.op == Opcode::Call {
+            } else if rec.op == Opcode::Call
+                && input.callees[rec.aux as usize].atomic_kind.is_none()
+            {
                 let sym = input.callees[rec.aux as usize].symbol.clone();
                 let args = input
                     .extra_slice(rec.a, rec.b)
@@ -673,7 +735,6 @@ fn fused_forward_reduce_impl(
                 }
                 let in_loop = input.blocks[old_bb.index()].loop_depth > 0;
                 let in_cold = input.blocks[old_bb.index()].infrequent();
-                let in_rare_arm = rare_blocks[old_bb.index()];
                 let owned_summary;
                 let summary = if let Some(s) = callees.get_summary(&callee_sym) {
                     s
@@ -778,28 +839,15 @@ fn fused_forward_reduce_impl(
                         }
                     }
                     cur_bb = cont_bb;
-                    if gvn_by_block.len() < out.blocks.len() {
-                        gvn_by_block.resize_with(out.blocks.len(), HashMap::default);
-                    }
-                    if summary.may_write_memory {
-                        mem_cache.retain(|_, cached| {
-                            cached.domain.is_frozen_or_const()
-                                || (!cached.domain.is_escaped(cur_escape)
-                                    && (cached.domain.is_local()
-                                        || cached.domain.unique_index().is_some())
-                                    && !args
-                                        .iter()
-                                        .any(|&a| out.value_ptr_alias(a) == cached.domain))
-                        });
-                    } else {
-                        mem_cache.retain(|_, cached| {
-                            !write_may_clobber_read(
-                                AliasDomain::SHARED_UNKNOWN,
-                                cached.domain,
-                                cur_escape,
-                            )
-                        });
-                    }
+                    apply_call_effects(
+                        &out,
+                        args.iter().copied(),
+                        &mut mem_cache,
+                        &mut cur_escape,
+                        summary.no_write,
+                        None,
+                        false,
+                    );
                     val_map[old_v.index()] = ret_val;
                     if rec.op == Opcode::CallIndirect {
                         stats.calls_devirtualized += 1;
@@ -856,19 +904,11 @@ fn fused_forward_reduce_impl(
             val_map[old_v.index()] = new_v;
         }
 
-        if cur_bb.index() >= gvn_by_block.len() {
-            gvn_by_block.resize_with(cur_bb.index() + 1, HashMap::default);
+        // Only start_bb is used as a key. Inlining can create new tail
+        // blocks, but they have no corresponding input dominator node.
+        if !dom.children[old_bb.index()].is_empty() {
+            gvn_by_block[start_bb.index()] = gvn;
         }
-        if start_bb.index() >= path_by_block.len() {
-            path_by_block.resize_with(start_bb.index() + 1, PathFacts::default);
-        }
-        if start_bb.index() >= mem_by_block.len() {
-            mem_by_block.resize_with(start_bb.index() + 1, HashMap::default);
-        }
-        if start_bb.index() >= escape_by_block.len() {
-            escape_by_block.resize_with(start_bb.index() + 1, || EscapeState::EMPTY);
-        }
-        gvn_by_block[start_bb.index()] = gvn;
         path_by_block[start_bb.index()] = path_facts;
         mem_by_block[start_bb.index()] = mem_cache;
         escape_by_block[start_bb.index()] = cur_escape;
@@ -1378,12 +1418,15 @@ fn fused_forward_reduce_impl(
     }
 
     // 4. Linear reverse DCE pass using the 1-byte saturating use count!
-    out.recompute_uses();
     let rpo_out = out.compute_rpo();
+    out.recompute_uses_in(&rpo_out);
+    let mut has_checked_binop = false;
+    let mut ops = Vec::new();
     for &bb in rpo_out.iter().rev() {
-        let insts = std::mem::take(&mut out.blocks[bb.index()].insts);
-        let mut kept = Vec::with_capacity(insts.len());
-        for &v in insts.iter().rev() {
+        let mut insts = std::mem::take(&mut out.blocks[bb.index()].insts);
+        let mut kept_start = insts.len();
+        for index in (0..insts.len()).rev() {
+            let v = insts[index];
             let rec = out.inst(v);
             let is_safe_dead_local_load = rec.op == Opcode::Load
                 && rec.uses == 0
@@ -1421,20 +1464,21 @@ fn fused_forward_reduce_impl(
             {
                 out.insts_mut()[v.index()].mark_dead();
                 // Decrement operand refcounts so cascading dead chains vanish in ONE sweep!
-                let mut ops = Vec::new();
                 out.for_each_operand(v, |op| ops.push(op));
-                for op in ops {
+                for op in ops.drain(..) {
                     if op.is_valid() && op.index() < out.num_insts() {
                         out.insts_mut()[op.index()].dec_use();
                     }
                 }
                 stats.dead_insts_removed += 1;
             } else {
-                kept.push(v);
+                has_checked_binop |= rec.op == Opcode::CheckedBinOp;
+                kept_start -= 1;
+                insts[kept_start] = v;
             }
         }
-        kept.reverse();
-        out.blocks[bb.index()].insts = kept;
+        insts.drain(..kept_start);
+        out.blocks[bb.index()].insts = insts;
     }
 
     let check_sub = PassEnv::get().verify_each_pass;
@@ -1446,7 +1490,10 @@ fn fused_forward_reduce_impl(
     chk(&out, "dce");
 
     // 4.2. Downgrade `CheckedBinOp` whose overflow flag is dead to plain wrapping `BinOp`!
-    downgrade_dead_overflow_binops(&mut out, &mut stats);
+    if has_checked_binop {
+        // DCE removed only instructions, so the traversal is still valid.
+        downgrade_dead_overflow_binops(&mut out, &rpo_out, &mut stats);
+    }
     chk(&out, "downgrade_dead_overflow");
 
     // 4.5. Prune Branch/Switch arms targeting pure `Unreachable` blocks (e.g. truncated `Assume(0)`
@@ -1488,7 +1535,7 @@ fn fused_forward_reduce_impl(
     eliminate_redundant_block_params(&mut out);
     chk(&out, "elim_redundant_bp");
 
-    // 8. Linear Block Coalescing (O(B) per merge): merge `bbA -> Goto(bbB(args))` whenever `bbB`
+    // 8. Linear Block Coalescing: merge `bbA -> Goto(bbB(args))` whenever `bbB`
     //    has a single predecessor (`bbA`), turning folded branch/inlined chains into straight-line blocks!
     merge_linear_blocks(&mut out);
     chk(&out, "merge_linear");
@@ -1503,8 +1550,7 @@ fn fused_forward_reduce_impl(
     compact_live_slots(&mut out);
     chk(&out, "compact_live_slots");
 
-    out.analyze_cfg_and_escapes();
-    out.recompute_uses();
+    out.analyze_cfg_and_uses();
     (out, stats)
 }
 
@@ -1678,12 +1724,7 @@ fn emit_const_scalar(
         c: 0,
         ty: ty.0,
     };
-    if let Some(&existing) = gvn.get(&key) {
-        return existing;
-    }
-    let id = out.append_inst(bb, rec, ty, ValueFact::Const(val));
-    gvn.insert(key, id);
-    id
+    *gvn.entry(key).or_insert_with(|| out.append_inst(bb, rec, ty, ValueFact::Const(val)))
 }
 
 fn emit_gvn_inst(
@@ -1695,22 +1736,43 @@ fn emit_gvn_inst(
     gvn: &mut HashMap<GvnKey, ValueId>,
     stats: &mut ForwardStats,
 ) -> ValueId {
+    if rec.is_pinned() {
+        return out.append_inst(bb, rec, ty, fact);
+    }
+    // Only an unconstrained definition can be weakened later. A value
+    // fact on an unchecked result may rely on its precondition.
+    let aux = if rec.op == Opcode::BinOp
+        && fact == ValueFact::Unknown
+        && let Some(base) = decode_binop(rec.aux).without_precondition()
+        && matches!(out.types.shape(ty), TypeShape::Int { .. })
+    {
+        encode_binop(base)
+    } else {
+        rec.aux
+    };
     let key = GvnKey {
         op: rec.op as u8,
         flags: rec.flags,
-        aux: rec.aux,
+        aux,
         a: rec.a,
         b: rec.b,
         c: 0,
         ty: ty.0,
     };
-    if let Some(&existing) = gvn.get(&key) {
-        stats.gvn_hits += 1;
-        return existing;
+    match gvn.entry(key) {
+        Entry::Occupied(entry) => {
+            let existing = *entry.get();
+            // Preserve the stronger instruction until a wrapping use
+            // actually appears. Never give that use a new precondition.
+            if rec.op == Opcode::BinOp && rec.aux == aux && out.inst(existing).aux != aux {
+                debug_assert_eq!(out.fact(existing), ValueFact::Unknown);
+                out.inst_mut(existing).aux = aux;
+            }
+            stats.gvn_hits += 1;
+            existing
+        }
+        Entry::Vacant(entry) => *entry.insert(out.append_inst(bb, rec, ty, fact)),
     }
-    let id = out.append_inst(bb, rec, ty, fact);
-    gvn.insert(key, id);
-    id
 }
 
 fn is_commutative(op: BinaryOp) -> bool {
@@ -1732,37 +1794,12 @@ fn is_commutative(op: BinaryOp) -> bool {
 
 /// Trace a function pointer value back to a static symbol name if it comes directly from
 /// `Opcode::SymbolAddr` or `ConstData::SymbolAddress { addend: 0 }` (through `Copy` / `Cast`).
-fn resolve_static_callee_symbol(func: &Function, mut v: ValueId) -> Option<String> {
-    for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            return None;
-        }
-        let rec = func.inst(v);
-        match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
-            Opcode::SymbolAddr => {
-                return func.symbols.get(rec.aux as usize).cloned();
-            }
-            Opcode::Const => {
-                if let Some(ConstData::SymbolAddress { symbol, addend: 0 }) =
-                    func.consts.get(rec.aux as usize)
-                {
-                    return func.symbols.get(symbol.index()).cloned();
-                }
-                return None;
-            }
-            _ => return None,
-        }
+fn resolve_static_callee_symbol(func: &Function, v: ValueId) -> Option<String> {
+    if !v.is_valid() || v.index() >= func.num_insts() {
+        return None;
     }
-    None
+    let (sym, off) = crate::module_opt::symbol_addr_of(func, v)?;
+    (off == 0).then_some(sym)
 }
 
 /// Returns `true` if `v` is a statically known function pointer OR a fat pointer

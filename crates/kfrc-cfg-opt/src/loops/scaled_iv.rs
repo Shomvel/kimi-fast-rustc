@@ -122,8 +122,7 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
     if pairs.is_empty() {
         return false;
     }
-    let dom = DomTree::build(f);
-    let preds = f.predecessors();
+    let (dom, preds) = DomTree::build_with_predecessors(f);
     let mut used = Vec::new();
     for (body, h, idx, next, current, bumped, k, base) in pairs {
         if used.contains(&h) || !dom.dominates(h, body) {
@@ -159,7 +158,7 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
         let ty = f.ty(current);
         let scaled = f.add_block_param(h, ty);
         let seed = base.unwrap_or_else(|| {
-            let zero = super::bump::alloc_scalar_const_in(f, 0, ty);
+            let zero = crate::util::alloc_scalar_const_in(f, 0, ty);
             f.blocks[pre.index()].insts.push(zero);
             zero
         });

@@ -19,7 +19,7 @@ impl Snapshot {
         join: BlockId,
         live: &[ValueId],
         preds: &[Vec<BlockId>],
-        uses: &HashMap<ValueId, Vec<BlockId>>,
+        uses: &UseBlocks,
     ) -> Option<Self> {
         if live.len() > 24
             || !live

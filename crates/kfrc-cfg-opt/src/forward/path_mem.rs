@@ -46,7 +46,7 @@ impl PathFacts {
         };
         if let Some(c) = self.known_const_of(cur) {
             let ty = out.ty(cur);
-            if out.scalar_int_info(ty).is_some() {
+            if out.word_int_info(ty).is_some() {
                 return emit_const_scalar(out, bb, c, ty, gvn);
             }
         }
@@ -122,6 +122,24 @@ impl PathFacts {
     pub(super) fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
         crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel))
             .max_u_of(v, None, depth)
+    }
+
+    /// Bound both operands independently of the result. In particular,
+    /// a strict comparison may exclude MAX without a constant bound.
+    pub(super) fn unsigned_sum_fits(&self, f: &Function, ty: TyId, a: ValueId, b: ValueId) -> bool {
+        let Some((bits, false)) = crate::util::integer(f, a) else {
+            return false;
+        };
+        if f.ty(a) != ty || crate::util::integer(f, b) != Some((bits, false)) {
+            return false;
+        }
+        let max = u64::MAX >> (64 - bits);
+        let q = crate::semantic::SemanticQuery::with_block_rel(f, &[], Some(&self.rel));
+        let upper = |v| {
+            let bound = q.max_u_of(v, None, 1).unwrap_or(max).min(max);
+            bound - u64::from(bound == max && !q.may_equal_const(v, max, None))
+        };
+        upper(a) <= max - upper(b)
     }
 
     pub(super) fn eval_cmp(
@@ -441,6 +459,7 @@ pub(super) fn fold_rodata_bytes(
                 }
                 if sa.size == 8
                     && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+                    && !out.weak_extern_symbols.contains(&r.target)
                     && matches!(
                         out.types.shape(ty),
                         TypeShape::Reference { .. }
@@ -471,6 +490,7 @@ pub(super) fn fold_rodata_bytes(
                         | TypeShape::Tuple(_)
                 )
                 && let Some(r) = relocs.iter().find(|r| r.offset as usize == off)
+                && !out.weak_extern_symbols.contains(&r.target)
                 && let Some(len_val) = read_le(off + 8, 8)
             {
                 return Some(RodataFold::FatPtr {
@@ -893,8 +913,7 @@ fn slice_view_observes_the_last_overlapping_store() {
         let value = f.append_inst(bb, InstRec::new(Opcode::Load, alias, 0, data.0, 0),
             byte, ValueFact::Unknown);
         f.set_term(bb, Terminator::Return(Some(value)));
-        f.analyze_cfg_and_escapes();
-        f.recompute_uses();
+        f.analyze_cfg_and_uses();
         let (out, _) = fused_forward_reduce(f, None, &NoCallees, false);
         assert_eq!(out.blocks[0].term, Terminator::Return(Some(out.param_values[expected])));
     }

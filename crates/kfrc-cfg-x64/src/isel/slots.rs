@@ -1,18 +1,34 @@
 use super::*;
 
+#[cfg(test)]
+mod late_read;
+
+/// Multiword buffers often feed word-at-a-time scans. Align their
+/// first byte so a scan need not peel a scalar prefix. Leave any
+/// leading gap reusable by smaller locals. Both placement passes
+/// must agree on the byte interval and on the base alignment.
+fn slot_layout(slot: &kfrc_cfg_ir::ir::StackSlotDecl, compact: bool) -> (u32, u32) {
+    let min = if compact { 1 } else { 8 };
+    let size = align_up(slot.size.max(min), slot.align.max(min));
+    let align = slot.align.max(if size >= 16 { 8 } else { min });
+    (align, size)
+}
+
 /// Color non-overlapping local `StackSlot` lifetimes into shared `[rbp - off]` frame intervals!
 /// Shrinks multi-temporary frames (e.g. sequential `?` error slots in parsers) by 4x-8x,
 /// turning 4-byte `disp32` `[rbp-0x1b0]` accesses into 1-byte `disp8` `[rbp-0x18]`.
 pub(super) fn assign_colored_slot_offsets(
     func: &Function,
     rpo: &[BlockId],
+    dead_addrs: &HashSet<ValueId>,
     slot_offsets: &mut Vec<i32>,
     local_frame_bytes: &mut u32,
-) -> u32 {
+    mut narrow: Option<&mut HashSet<usize>>,
+) -> (u32, bool) {
     let n_slots = func.slots.len();
     slot_offsets.resize(n_slots, 0);
     if n_slots == 0 {
-        return 8;
+        return (8, false);
     }
 
     // Track which slot(s) each SSA value derives from via `SlotAddr`/`Copy`/`PtrToPtr`/`FieldAddr`.
@@ -23,6 +39,8 @@ pub(super) fn assign_colored_slot_offsets(
     let mut slot_has_addr = vec![false; n_slots];
     let mut access_count = vec![0u64; n_slots];
     let n_rpo = rpo.len();
+    let skip_forwarded = !dead_addrs.is_empty()
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_dead_slots");
 
     for (ri, &bb) in rpo.iter().enumerate() {
         let block = &func.blocks[bb.index()];
@@ -34,6 +52,12 @@ pub(super) fn assign_colored_slot_offsets(
             }
             match rec.op {
                 Opcode::SlotAddr => {
+                    // The wide-call plan proved that the entire address tree
+                    // is unused after forwarding. A second live SlotAddr for
+                    // the same storage still reserves the slot normally.
+                    if skip_forwarded && !rec.is_pinned() && dead_addrs.contains(&v) {
+                        continue;
+                    }
                     let si = rec.aux as usize;
                     if si < n_slots {
                         val_slot[v.index()] = Some((si, 0));
@@ -77,6 +101,13 @@ pub(super) fn assign_colored_slot_offsets(
                 }
                 Opcode::Store => {
                     if let Some((si, _)) = val_slot[rec.a as usize] {
+                        // Reuse the same slot provenance walk for the 16B
+                        // store-to-load forwarding guard.
+                        if let Some(slots) = narrow.as_deref_mut()
+                            && (1..16).contains(&func.types.size_align(func.ty(ValueId(rec.b))).map_or(8, |sa| sa.size))
+                        {
+                            slots.insert(si);
+                        }
                         access_count[si] += weight;
                         slot_min[si] = slot_min[si].min(ri);
                         slot_max[si] = slot_max[si].max(ri);
@@ -404,15 +435,10 @@ pub(super) fn assign_colored_slot_offsets(
     });
 
     let mut max_local_slot_align = 8u32;
+    let mut shared_in_block = false;
     for si in order {
         let slot = &func.slots[si];
-        let (align, size) = if compact_pack {
-            let a = slot.align.max(1);
-            (a, align_up(slot.size.max(1), a))
-        } else {
-            let a = slot.align.max(8);
-            (a, align_up(slot.size.max(8), a))
-        };
+        let (align, size) = slot_layout(slot, compact_pack);
         max_local_slot_align = max_local_slot_align.max(align);
         let is_unbounded =
             slot_escaped[si] || slot.is_indirect_ret || slot_min[si] == usize::MAX;
@@ -436,9 +462,11 @@ pub(super) fn assign_colored_slot_offsets(
 
         let mut cand = 0u32;
         loop {
-            cand = align_up(cand, align);
-            let cand_end = cand + size;
+            // The slot starts at [rbp - cand_end] in a downward-growing frame.
+            let cand_end = align_up(cand + size, align);
+            cand = cand_end - size;
             let mut conflict_end = None;
+            let mut overlaps = false;
             for &(p_si, p_min, p_max, p_intra, p_lo, p_hi) in &placed {
                 let time_overlap =
                     if let Some(conflicts) = func.slots_have_verified_conflict(si, p_si) {
@@ -457,6 +485,9 @@ pub(super) fn assign_colored_slot_offsets(
                         }
                     };
                 let space_overlap = cand < p_hi && p_lo < cand_end;
+                // Distinct lifetimes may still share bytes inside one block.
+                // Only the final placement matters for subsequent load folding.
+                overlaps |= space_overlap && s_min <= p_max && p_min <= s_max;
                 if time_overlap && space_overlap {
                     conflict_end = Some(conflict_end.map_or(p_hi, |prev: u32| prev.max(p_hi)));
                 }
@@ -464,6 +495,7 @@ pub(super) fn assign_colored_slot_offsets(
             if let Some(next) = conflict_end {
                 cand = next;
             } else {
+                shared_in_block |= overlaps;
                 placed.push((si, s_min, s_max, s_intra, cand, cand_end));
                 *local_frame_bytes = (*local_frame_bytes).max(cand_end);
                 slot_offsets[si] = -(cand_end as i32);
@@ -483,7 +515,7 @@ pub(super) fn assign_colored_slot_offsets(
         );
     }
 
-    max_local_slot_align
+    (max_local_slot_align, shared_in_block)
 }
 
 /// Move *groups* of overlapping colored slots together, preserving the
@@ -508,13 +540,7 @@ fn prioritize_locals(
     for (i, (&disp, slot)) in offsets.iter().zip(&func.slots).enumerate() {
         if disp >= 0 { continue; }
         let hi = disp.unsigned_abs();
-        let (align, size) = if compact_pack {
-            let a = slot.align.max(1);
-            (a, align_up(slot.size.max(1), a))
-        } else {
-            let a = slot.align.max(8);
-            (a, align_up(slot.size.max(8), a))
-        };
+        let (align, size) = slot_layout(slot, compact_pack);
         let lo = hi - size;
         items.push((lo, hi, align, i));
     }
@@ -573,49 +599,6 @@ fn prioritize_locals(
         }
         order.reverse();
     }
-}
-
-/// Collect stack slot indices written by any `< 16B` store so 16-byte
-/// `LoadXmm128` avoids store-to-load forwarding (STLF) stalls on narrow-written slots.
-pub(super) fn compute_narrow_written_slots(func: &Function) -> HashSet<usize> {
-    let mut narrow = HashSet::default();
-    let mut val_slot: Vec<Option<usize>> = vec![None; func.num_insts()];
-    let rpo = func.compute_rpo();
-    for &bb in &rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some(rec.aux as usize),
-                Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
-                    val_slot[v.index()] = val_slot[rec.a as usize];
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    val_slot[v.index()] = val_slot[rec.a as usize];
-                }
-                Opcode::Store => {
-                    if let Some(si) = val_slot[rec.a as usize] {
-                        let sz = func
-                            .types
-                            .size_align(func.ty(ValueId(rec.b)))
-                            .map_or(8, |sa| sa.size);
-                        if sz > 0 && sz < 16 {
-                            narrow.insert(si);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    narrow
 }
 
 /// Merge identical terminating tail blocks (bare `Trap`, identical `Ret`, identical `TailCallDirect`,
@@ -692,7 +675,12 @@ pub(super) fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
 }
 
 /// Fast post-ISel dead virtual register elimination across Bank-0 GPR and Bank-1 Float/SIMD ops.
-pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc) {
+pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc, pair_loads: &[bool]) {
+    let pairs = if !pair_loads.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_pair_load") {
+        pair_loads
+    } else {
+        &[]
+    };
     let n = mfunc.vreg_count as usize;
     if n == 0 {
         return;
@@ -708,9 +696,13 @@ pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc) {
         let mut removed_any = false;
         for blk in &mut mfunc.blocks {
             let before = blk.insts.len();
-            blk.insts.retain(|inst| match pure_def_vreg(inst) {
-                Some(vr) => used[vr.0 as usize],
-                None => true,
+            blk.insts.retain(|inst| match inst {
+                MInst::Load { dst: Reg::Virt(v), bytes: 8, .. }
+                    if pairs.get(v.0 as usize) == Some(&true) => used[v.0 as usize],
+                _ => match pure_def_vreg(inst) {
+                    Some(vr) => used[vr.0 as usize],
+                    None => true,
+                },
             });
             if blk.insts.len() < before {
                 removed_any = true;
@@ -846,8 +838,10 @@ mod tests {
         let mut offsets = Vec::new();
         let mut bytes = 0;
         assert_eq!(
-            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes),
-            8
+            assign_colored_slot_offsets(
+                &f, &[entry], &HashSet::default(), &mut offsets, &mut bytes, None,
+            ),
+            (8, false)
         );
         assert_eq!(bytes, 0);
 
@@ -866,11 +860,44 @@ mod tests {
             ValueFact::NonNull,
         );
         assert_eq!(
-            assign_colored_slot_offsets(&f, &[entry], &mut offsets, &mut bytes),
-            64
+            assign_colored_slot_offsets(
+                &f, &[entry], &HashSet::default(), &mut offsets, &mut bytes, None,
+            ),
+            (64, false)
         );
         assert_eq!(bytes, 64);
         assert_eq!(offsets[1], -64);
+    }
+
+    #[test]
+    fn word_scans_start_aligned_and_small_locals_fill_the_gap() {
+        use kfrc_cfg_ir::{alias::AliasDomain, ir::{InstRec, StackSlotDecl}};
+        for size in [17, 23, 30, 63, 129, 255] {
+            let mut types = RecordedTypes::new();
+            let unit = types.intern_shape(TypeShape::Unit);
+            let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: unit });
+            let abi = FunctionAbi { args: vec![], ret: PassMode::Ignore, c_variadic: false };
+            let mut f = Function::new("scan", abi, unit, types);
+            let b = f.new_block();
+            for n in [size, 8 - size % 8] {
+                let alias = AliasDomain::local(f.slots.len() as u32);
+                let slot = f.add_slot(StackSlotDecl {
+                    size: n, align: 1, ty: unit, alias, is_indirect_ret: false,
+                });
+                f.append_inst(
+                    b, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                    ptr, ValueFact::NonNull,
+                );
+            }
+            let mut offsets = Vec::new();
+            let mut frame = 0;
+            assign_colored_slot_offsets(
+                &f, &[b], &HashSet::default(), &mut offsets, &mut frame, None,
+            );
+            assert_eq!(frame, size.next_multiple_of(8));
+            assert_eq!(offsets[0] % 8, 0);
+            assert_eq!(offsets[0] + size as i32, offsets[1]);
+        }
     }
 
     #[test]

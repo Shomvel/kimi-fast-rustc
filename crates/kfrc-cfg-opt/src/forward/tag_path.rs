@@ -93,7 +93,7 @@ pub(super) fn bypass(
     head: BlockId,
     dom: &DomTree,
     preds: &[Vec<BlockId>],
-    uses: &HashMap<ValueId, Vec<BlockId>>,
+    uses: &UseBlocks,
 ) -> Option<usize> {
     let (tag, k, eq, ne) = equality(f, head)?;
     let join = eq.block;
@@ -390,7 +390,7 @@ pub(super) fn split_retest(f: &mut Function, join: BlockId, preds: &[Vec<BlockId
 pub(super) fn sink_pack(
     f: &mut Function,
     bb: BlockId,
-    uses: &HashMap<ValueId, Vec<BlockId>>,
+    uses: &UseBlocks,
 ) -> Option<()> {
     let b = &f.blocks[bb.index()];
     let Terminator::Branch {

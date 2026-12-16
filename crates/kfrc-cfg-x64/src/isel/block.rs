@@ -1,4 +1,5 @@
 use super::*;
+use super::terminator::BitTest;
 
 impl<'a> IselCtx<'a> {
     pub(super) fn lower_block(
@@ -32,8 +33,7 @@ impl<'a> IselCtx<'a> {
                 if i == 0
                     && let Some((sret_off, _)) = self.wide_sret_slot
                 {
-                    let live = self.func.inst(pv).uses > 0;
-                    if live {
+                    if !self.wide_edges.direct_sret && self.func.inst(pv).uses > 0 {
                         let dst = self.vreg_of(pv);
                         out.push(MInst::SlotAddr {
                             dst: Reg::Virt(dst),
@@ -740,7 +740,8 @@ impl<'a> IselCtx<'a> {
         }
 
         // Backend v3 M2: Build O(N) block-local S4 effect-epoch & 1B AliasDomain writer map.
-        let effects = super::match_dag::BlockEffectMap::build(self.func, block);
+        let offsets = if self.shared_stack_bytes { &self.slot_offsets[..] } else { &[] };
+        let effects = super::match_dag::BlockEffectMap::build(self.func, block, offsets);
         let inst_pos = &effects.inst_pos;
         // Identify 128-bit values whose sole uses in the function extract only the low 64 bits
         // (`Cast(IntToInt)` to `<= 64`-bit or `ExtractWord(0)` from `legalize_i128`), allowing
@@ -796,7 +797,7 @@ impl<'a> IselCtx<'a> {
                 return None;
             }
             skipped_loads.insert(shift, ());
-            Some(super::terminator::BranchBitTest {
+            Some(BitTest {
                 bits: ValueId(sr.a),
                 index: ValueId(sr.b),
                 cc: if cc == CondCode::Ne {
@@ -804,21 +805,27 @@ impl<'a> IselCtx<'a> {
                 } else {
                     CondCode::Ae
                 },
-                is_128: false,
             })
         });
-        // Recognize 128-bit single-bit branch tests:
-        //   `((x: u128/i128 >> s) & 1) != 0` (or `== 0`, with or without truncating cast)
-        //   `(x: u128/i128 & (1 << s)) != 0` (or `== 0`)
-        // Lower directly to `test $64, s; cmovne x_hi, x_lo; bt s, word; jb/jae` (4 insns, 0 spills).
+        // Match single-bit predicates separately from raw mask values. Only
+        // a zero test may turn (x & (1 << s)) into the carry bit.
         let allow_u128_bt = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_u128_bt");
         let allow_u64_bt = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_u64_bt");
+        let allow_word_bt = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_word_bt");
         let match_bt_and = |and_v: ValueId,
                             allow_shl_mask: bool,
-                            allow_128: bool,
                             allow_64: bool,
                             skipped: &HashMap<ValueId, ()>|
-         -> Option<(ValueId, ValueId, bool, [ValueId; 3], usize)> {
+         -> Option<(ValueId, ValueId, [ValueId; 3], usize)> {
+            let supported = |x: ValueId| match self.func.types.shape(self.func.ty(x)) {
+                TypeShape::Int { width, .. } => match width.bits(64) {
+                    32 => allow_word_bt,
+                    64 => allow_64,
+                    128 => allow_u128_bt,
+                    _ => false,
+                },
+                _ => false,
+            };
             let ar = self.func.inst(and_v);
             if ar.is_dead()
                 || ar.is_pinned()
@@ -874,16 +881,10 @@ impl<'a> IselCtx<'a> {
                 if self.const_u128(idx).is_some() {
                     continue;
                 }
-                let is_128 = self.is_128_int(self.func.ty(x)).is_some();
-                let is_64 = !is_128
-                    && self
-                        .func
-                        .scalar_int_info(self.func.ty(x))
-                        .is_some_and(|(bits, _)| bits == 64);
-                if (is_128 && allow_128) || (is_64 && allow_64) {
+                if supported(x) {
                     extra[n_extra] = cur;
                     n_extra += 1;
-                    return Some((x, idx, is_128, extra, n_extra));
+                    return Some((x, idx, extra, n_extra));
                 }
             }
             // Form 2: `(x & (1 << s))` tested for `== 0 / != 0`.
@@ -907,22 +908,16 @@ impl<'a> IselCtx<'a> {
                     if self.const_u128(idx).is_some() {
                         continue;
                     }
-                    let is_128 = self.is_128_int(self.func.ty(x)).is_some();
-                    let is_64 = !is_128
-                        && self
-                            .func
-                            .scalar_int_info(self.func.ty(x))
-                            .is_some_and(|(bits, _)| bits == 64);
-                    if (is_128 && allow_128) || (is_64 && allow_64) {
+                    if supported(x) && self.func.ty(x) == self.func.ty(sh_v) {
                         let extra = [sh_v, ValueId::NONE, ValueId::NONE];
-                        return Some((x, idx, is_128, extra, 1));
+                        return Some((x, idx, extra, 1));
                     }
                 }
             }
             None
         };
         if bit_test.is_none()
-            && allow_u128_bt
+            && (allow_u128_bt || allow_word_bt)
             && let Terminator::Branch { cond, .. } = block.term
             && !shared.contains_key(&cond)
         {
@@ -979,15 +974,10 @@ impl<'a> IselCtx<'a> {
             }
             let and_r = self.func.inst(inner);
             if and_r.uses == 1
-                && let Some((bits, index, true, extra, n_extra)) =
-                    match_bt_and(inner, !saw_post_cast, true, false, &skipped_loads)
+                && let Some((bits, index, extra, n_extra)) =
+                    match_bt_and(inner, !saw_post_cast, allow_word_bt && allow_u64_bt, &skipped_loads)
             {
-                bit_test = Some(super::terminator::BranchBitTest {
-                    bits,
-                    index,
-                    cc,
-                    is_128: true,
-                });
+                bit_test = Some(BitTest { bits, index, cc });
                 skipped_loads.insert(inner, ());
                 for &sv in &extra_skip[..n_skip] {
                     skipped_loads.insert(sv, ());
@@ -1016,7 +1006,9 @@ impl<'a> IselCtx<'a> {
         // not just up to the BitAnd which originally consumed it.
         let mem_test = (|| {
             let Terminator::Branch { cond, .. } = block.term else { return None };
-            if shared.contains_key(&cond) { return None; }
+            // BT consumes the original register load. A memory BT would
+            // index adjacent words for out-of-range bit numbers.
+            if bit_test.is_some() || shared.contains_key(&cond) { return None; }
             let (and, cc) = if let Some(cmp) = fused_cmp_val {
                 let cr = self.func.inst(cmp);
                 if self.const_i32(ValueId(cr.b)) != Some(0) { return None; }
@@ -1038,18 +1030,16 @@ impl<'a> IselCtx<'a> {
                     || self.func.ty(load) != self.func.ty(mask)
                     || !matches!(self.func.scalar_int_info(self.func.ty(load)),Some((8|16|32|64,_))) { continue; }
                 if let Some(&pos) = inst_pos.get(&load)
-                    && effects.mem_safe_between(pos,block.insts.len(),lr.alias)
+                    && effects.mem_safe_between(self.func, pos, block.insts.len(), lr)
                 { return Some((and,load,mask,cc)); }
             }
             None
         })();
         if let Some((_,load,_,_)) = mem_test { skipped_loads.insert(load,()); }
-        // Wave 20 (`x64_cmp_mem_zero`): Fold direct `Branch(Load(bool/u8/u16/u32/u64))`
-        // (or `Branch(Not(Load(bool)))`) into `cmp[b/w/l/q] $0, mem; jne/je` outside loops.
-        // Inside hot loops (`loop_depth > 0`), `cmp mem, imm` cannot macro-fuse with `jcc` on
-        // x86-64/Zen 4, whereas `movzbl + test; jcc` macro-fuses to fewer uops (e.g. `httparse`).
+        // A single-use load compared only by the branch can stay in
+        // memory, including in a loop. Keep the original access width
+        // and require it to survive all effects up to the terminator.
         let branch_mem_zero: Option<(ValueId, CondCode)> = if allow_cmp_mem_zero
-            && block.loop_depth == 0
             && fused_cmp_val.is_none()
             && bit_test.is_none()
             && mem_test.is_none()
@@ -1088,7 +1078,7 @@ impl<'a> IselCtx<'a> {
                 && !skipped_loads.contains_key(&cur)
                 && !self.wide_edges.sub_loads.contains_key(&cur)
                 && let Some(&pos) = inst_pos.get(&cur)
-                && effects.mem_safe_between(pos, block.insts.len(), lr.alias)
+                && effects.mem_safe_between(self.func, pos, block.insts.len(), lr)
             {
                 skipped_loads.insert(cur, ());
                 if let Some(nv) = skipped_not {
@@ -1141,13 +1131,11 @@ impl<'a> IselCtx<'a> {
                 {
                     return None;
                 }
-                let allow_mem_zero_here = allow_cmp_mem_zero
-                    && (block.loop_depth == 0 || Some(v) != fused_cmp_val);
                 let eq = matches!(decode_binop(rec.aux), BinaryOp::Eq | BinaryOp::Ne);
                 let (bits, signed) = match self.func.scalar_int_info(self.func.ty(load)) {
-                    Some((1, false)) if allow_mem_zero_here => (8u8, false),
+                    Some((1, false)) if allow_cmp_mem_zero => (8u8, false),
                     Some((b @ (8 | 16 | 32 | 64), s)) => (b, s),
-                    None if allow_mem_zero_here
+                    None if allow_cmp_mem_zero
                         && eq
                         && self.func.types.size_align(self.func.ty(load)).is_some_and(|sa| sa.size == 1) =>
                     {
@@ -1157,11 +1145,11 @@ impl<'a> IselCtx<'a> {
                 };
                 if is_cast {
                     let (dest_bits, dest_signed) = match self.func.scalar_int_info(self.func.ty(cand)) {
-                        Some((1, false)) if allow_mem_zero_here => (8u8, false),
+                        Some((1, false)) if allow_cmp_mem_zero => (8u8, false),
                         Some(info) => info,
                         None => return None,
                     };
-                    if (!lhs && !(allow_mem_zero_here && eq))
+                    if (!lhs && !(allow_cmp_mem_zero && eq))
                         || bits > dest_bits || bits > 16 || cand_rec.is_pinned()
                         || decode_cast(cand_rec.aux) != CastKind::IntToInt || cand_rec.uses != 1
                         || !inst_pos.contains_key(&cand) { return None; }
@@ -1186,7 +1174,7 @@ impl<'a> IselCtx<'a> {
                     return None;
                 }
                 let pos = *inst_pos.get(&load)?;
-                (pos < exec_pos && effects.mem_safe_between(pos,exec_pos,lr.alias)).then_some(load)
+                (pos < exec_pos && effects.mem_safe_between(self.func, pos, exec_pos, lr)).then_some(load)
             };
             if let Some(load) = can_fuse(lhs_id,rhs_id,true) {
                 fused_cmp_loads.insert(v,(load,true));
@@ -1267,7 +1255,7 @@ impl<'a> IselCtx<'a> {
                 }
                 if let Some(&lpos) = inst_pos.get(&cur)
                     && lpos < pi
-                    && effects.mem_safe_between(lpos, pi, lrec.alias)
+                    && effects.mem_safe_between(self.func, lpos, pi, lrec)
                 {
                     return Some((cur, intermediates, n_inter));
                 }
@@ -1282,6 +1270,8 @@ impl<'a> IselCtx<'a> {
                     | Simd128Op::Add16
                     | Simd128Op::Add32
                     | Simd128Op::Add64
+                    | Simd128Op::MulLo16
+                    | Simd128Op::MulHiU16
                     | Simd128Op::CmpEq8
                     | Simd128Op::CmpEq16
                     | Simd128Op::CmpEq32
@@ -1413,7 +1403,7 @@ impl<'a> IselCtx<'a> {
                     let ilrec = self.func.inst(il);
                     let safe = inst_pos
                         .get(&il)
-                        .is_some_and(|&lpos| lpos < pi && effects.mem_safe_between(lpos, pi, ilrec.alias));
+                        .is_some_and(|&lpos| lpos < pi && effects.mem_safe_between(self.func, lpos, pi, ilrec));
                     if !safe {
                         continue;
                     }
@@ -1422,18 +1412,24 @@ impl<'a> IselCtx<'a> {
                 } else {
                     (ia, ib, Some(other_outer), None)
                 };
-                // Prefer placing a single-use operand in `src1` (tied to `dst`) for zero-move coalescing.
-                let (src1, src2, src3) = if self.func.inst(reg_a).uses == 1 {
-                    (reg_a, reg_b, reg_c)
-                } else if self.func.inst(reg_b).uses == 1 {
-                    (reg_b, reg_a, reg_c)
-                } else if let Some(rc) = reg_c
-                    && self.func.inst(rc).uses == 1
-                {
-                    (rc, reg_a, Some(reg_b))
-                } else {
-                    (reg_a, reg_b, reg_c)
+                // XOR is symmetric, but VPTERNLOG overwrites src1. Of two
+                // single-use products of the same accumulator, the later
+                // product can reuse the old accumulator's register. Tying
+                // the earlier one instead forces a copy on the backedge.
+                let prefer_late = block.loop_depth > 0
+                    && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_ternlog_tie");
+                let rank = |v: ValueId| {
+                    let single = self.func.inst(v).uses == 1;
+                    (single, if single && prefer_late { inst_pos.get(&v) } else { None })
                 };
+                let (mut src1, mut src2, mut src3) = (reg_a, reg_b, reg_c);
+                if rank(src2) > rank(src1) {
+                    std::mem::swap(&mut src1, &mut src2);
+                }
+                if let Some(rc) = reg_c && rank(rc) > rank(src1) {
+                    src3 = Some(src1);
+                    src1 = rc;
+                }
                 fused_vec_loads.remove(&v);
                 fused_vec_loads.remove(&inner_v);
                 skipped_loads.insert(inner_v, ());
@@ -1500,13 +1496,10 @@ impl<'a> IselCtx<'a> {
 
         let skipped_test_and = mem_test.map(|t| t.0).or_else(|| fused_test_and.map(|t| t.0));
 
-        // Value-producing 128-bit and 64-bit single-bit tests (`btq` + `setb`/`setae`),
-        // plus direct `Select(Ne/Eq(bt_val, 0), t, e)` -> `btq + cmovb/cmovae` fusion!
-        let mut fused_val_bt: HashMap<ValueId, (ValueId, ValueId, CondCode, bool)> =
-            HashMap::default();
-        let mut fused_select_bt: HashMap<ValueId, (ValueId, ValueId, CondCode, bool)> =
-            HashMap::default();
-        if allow_u128_bt || allow_u64_bt {
+        // Materialize a bit as SETcc or feed a select directly with BT's CF.
+        let mut fused_val_bt: HashMap<ValueId, BitTest> = HashMap::default();
+        let mut fused_select_bt: HashMap<ValueId, BitTest> = HashMap::default();
+        if allow_u128_bt || allow_u64_bt || allow_word_bt {
             // Upgrade `Select(Ne/Eq(bt_val, 0), t, e)` from `fused_select_cmps` directly into
             // `TestRI 64; CMov; Bt; CMov` (eliminating `SetCc` + `CmpRI 0`!).
             let sel_keys: Vec<(ValueId, ValueId, bool)> = fused_select_cmps
@@ -1551,10 +1544,9 @@ impl<'a> IselCtx<'a> {
                         inner = ValueId(ir.a);
                     }
                     if self.func.inst(inner).uses == 1
-                        && let Some((bits, index, is_128, extra, n_extra)) = match_bt_and(
+                        && let Some((bits, index, extra, n_extra)) = match_bt_and(
                             inner,
                             post_cast.is_none(),
-                            allow_u128_bt,
                             allow_u64_bt,
                             &skipped_loads,
                         )
@@ -1566,7 +1558,7 @@ impl<'a> IselCtx<'a> {
                         };
                         let cc = if inv { base_cc.invert() } else { base_cc };
                         fused_select_cmps.remove(&sel_v);
-                        fused_select_bt.insert(sel_v, (bits, index, cc, is_128));
+                        fused_select_bt.insert(sel_v, BitTest { bits, index, cc });
                         skipped_loads.insert(inner, ());
                         if let Some(pc) = post_cast {
                             skipped_loads.insert(pc, ());
@@ -1616,10 +1608,9 @@ impl<'a> IselCtx<'a> {
                             inner = ValueId(ir.a);
                         }
                         if self.func.inst(inner).uses == 1
-                            && let Some((bits, index, is_128, extra, n_extra)) = match_bt_and(
+                            && let Some((bits, index, extra, n_extra)) = match_bt_and(
                                 inner,
                                 post_cast.is_none(),
-                                allow_u128_bt,
                                 allow_u64_bt,
                                 &skipped_loads,
                             )
@@ -1629,7 +1620,7 @@ impl<'a> IselCtx<'a> {
                             } else {
                                 CondCode::B
                             };
-                            fused_val_bt.insert(v, (bits, index, cc, is_128));
+                            fused_val_bt.insert(v, BitTest { bits, index, cc });
                             skipped_loads.insert(inner, ());
                             if let Some(pc) = post_cast {
                                 skipped_loads.insert(pc, ());
@@ -1640,13 +1631,58 @@ impl<'a> IselCtx<'a> {
                         }
                     }
                 } else if bop == BinaryOp::BitAnd
-                    && let Some((bits, index, is_128, extra, n_extra)) =
-                        match_bt_and(v, false, allow_u128_bt, allow_u64_bt, &skipped_loads)
+                    && let Some((bits, index, extra, n_extra)) =
+                        match_bt_and(v, false, allow_u64_bt, &skipped_loads)
                 {
-                    fused_val_bt.insert(v, (bits, index, CondCode::B, is_128));
+                    fused_val_bt.insert(v, BitTest { bits, index, cc: CondCode::B });
                     for &sv in &extra[..n_extra] {
                         skipped_loads.insert(sv, ());
                     }
+                }
+            }
+        }
+        // A register BT takes its index modulo the word width. Peel only
+        // single-use local operations that preserve the low five/six bits.
+        // The original bounds guards and any shared index remain intact.
+        if allow_word_bt {
+            let index_int = |v| matches!(
+                self.func.types.shape(self.func.ty(v)),
+                TypeShape::Int { width, .. } if (8..=64).contains(&width.bits(64))
+            );
+            for bt in bit_test.iter_mut()
+                .chain(fused_val_bt.values_mut())
+                .chain(fused_select_bt.values_mut())
+            {
+                let Some((width @ (32 | 64), _)) = self.func.scalar_int_info(self.func.ty(bt.bits))
+                else { continue };
+                let mask = Some(u64::from(width - 1));
+                for _ in 0..4 {
+                    let idx = bt.index;
+                    let r = self.func.inst(idx);
+                    if r.uses != 1 || r.is_pinned() || r.is_dead() || !index_int(idx)
+                        || !inst_pos.contains_key(&idx) || skipped_loads.contains_key(&idx)
+                    {
+                        break;
+                    }
+                    let next = match r.op {
+                        Opcode::Copy => ValueId(r.a),
+                        Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => ValueId(r.a),
+                        Opcode::BinOp if decode_binop(r.aux) == BinaryOp::BitAnd => {
+                            if self.const_u64(ValueId(r.b)) == mask {
+                                ValueId(r.a)
+                            } else if self.const_u64(ValueId(r.a)) == mask {
+                                ValueId(r.b)
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    };
+                    if !index_int(next) || skipped_loads.contains_key(&next) {
+                        break;
+                    }
+                    skipped_loads.insert(idx, ());
+                    bt.index = next;
                 }
             }
         }
@@ -1719,36 +1755,13 @@ impl<'a> IselCtx<'a> {
             {
                 continue;
             }
-            if let Some(&(bits_id, idx_id, cc, is_128)) = fused_select_bt.get(&v) {
+            if let Some(&bt) = fused_select_bt.get(&v) {
                 let srec = self.func.inst(v);
                 let dst = self.vreg_of(v);
                 let t_id = ValueId(srec.a);
                 let e_id = ValueId(srec.b);
-                let rhs = Reg::Virt(self.vreg_of(idx_id));
-                if is_128 {
-                    let x_lo = self.vreg_of(bits_id);
-                    let x_hi = self.vreg_hi_or_zero(bits_id, &mut out);
-                    let word = self.alloc_vreg();
-                    out.push(MInst::TestRI {
-                        lhs: rhs,
-                        imm: 64,
-                        is_32: true,
-                    });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(word),
-                        cc: CondCode::Ne,
-                        src: Reg::Virt(x_hi),
-                        fallback: Reg::Virt(x_lo),
-                        is_32: false,
-                    });
-                    out.push(MInst::Bt {
-                        lhs: Reg::Virt(word),
-                        rhs,
-                    });
-                } else {
-                    let lhs = Reg::Virt(self.vreg_of(bits_id));
-                    out.push(MInst::Bt { lhs, rhs });
-                }
+                self.emit_bit_test(bt, &mut out);
+                let cc = bt.cc;
                 if let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id)) {
                     if tc == 1 && ec == 0 {
                         out.push(MInst::SetCc {
@@ -1783,33 +1796,10 @@ impl<'a> IselCtx<'a> {
                 });
                 continue;
             }
-            if let Some(&(bits_id, idx_id, cc, is_128)) = fused_val_bt.get(&v) {
+            if let Some(&bt) = fused_val_bt.get(&v) {
                 let dst = self.vreg_of(v);
-                let rhs = Reg::Virt(self.vreg_of(idx_id));
-                if is_128 {
-                    let x_lo = self.vreg_of(bits_id);
-                    let x_hi = self.vreg_hi_or_zero(bits_id, &mut out);
-                    let word = self.alloc_vreg();
-                    out.push(MInst::TestRI {
-                        lhs: rhs,
-                        imm: 64,
-                        is_32: true,
-                    });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(word),
-                        cc: CondCode::Ne,
-                        src: Reg::Virt(x_hi),
-                        fallback: Reg::Virt(x_lo),
-                        is_32: false,
-                    });
-                    out.push(MInst::Bt {
-                        lhs: Reg::Virt(word),
-                        rhs,
-                    });
-                } else {
-                    let lhs = Reg::Virt(self.vreg_of(bits_id));
-                    out.push(MInst::Bt { lhs, rhs });
-                }
+                self.emit_bit_test(bt, &mut out);
+                let cc = bt.cc;
                 out.push(MInst::SetCc {
                     dst: Reg::Virt(dst),
                     cc,
@@ -1945,6 +1935,7 @@ impl<'a> IselCtx<'a> {
                 v,
                 fused_cmp_loads.get(&v).copied(),
                 fused_vec_loads.get(&v).copied(),
+                None,
                 &mut out,
             );
         }

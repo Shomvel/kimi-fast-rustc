@@ -61,7 +61,7 @@ fn const_i32_of(func: &Function, v: ValueId) -> Option<i32> {
 #[inline]
 fn match_scaled_index(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     let rec = func.inst(v);
-    if rec.is_dead() || rec.op != Opcode::BinOp {
+    if rec.is_dead() || rec.is_pinned() || rec.op != Opcode::BinOp {
         return None;
     }
     let (bits, _) = func.scalar_int_info(func.ty(v))?;
@@ -110,6 +110,9 @@ fn rebase_const_base(
     }
     for _ in 0..6 {
         let rec = func.inst(base);
+        if rec.is_pinned() {
+            break;
+        }
         match rec.op {
             Opcode::Copy => {
                 absorbed.push(base);
@@ -206,6 +209,9 @@ pub(super) fn resolve_mem_addr(
     let mut absorbed: Vec<ValueId> = Vec::new();
     for _ in 0..8 {
         let arec = func.inst(addr);
+        if arec.is_pinned() {
+            break;
+        }
         match arec.op {
             Opcode::Copy => {
                 absorbed.push(addr);
@@ -422,7 +428,9 @@ pub(super) fn resolve_mem_addr(
 }
 
 /// Block-local memory effect epoch and 1B `AliasDomain` writer table (Backend v3 S4).
-pub(super) struct BlockEffectMap {
+pub(super) struct BlockEffectMap<'a> {
+    insts: &'a [ValueId],
+    shared_offsets: &'a [i32],
     pub inst_pos: HashMap<ValueId, usize>,
     /// Monotonically non-decreasing effect epoch at each instruction index (length = `block.insts.len() + 1`).
     epoch: Vec<u32>,
@@ -431,8 +439,8 @@ pub(super) struct BlockEffectMap {
     escape_out: EscapeState,
 }
 
-impl BlockEffectMap {
-    pub(super) fn build(func: &Function, block: &BlockData) -> Self {
+impl<'a> BlockEffectMap<'a> {
+    pub(super) fn build(func: &Function, block: &'a BlockData, shared_offsets: &'a [i32]) -> Self {
         let n = block.insts.len();
         let mut inst_pos: HashMap<ValueId, usize> =
             HashMap::with_capacity_and_hasher(n, Default::default());
@@ -450,16 +458,9 @@ impl BlockEffectMap {
             match rec.op {
                 Opcode::Store => {
                     cur_epoch += 1;
-                    writers.push((pi, rec.alias, false));
+                    writers.push((pi, func.memory_access_alias(rec), false));
                 }
-                Opcode::Call
-                | Opcode::CallIndirect
-                | Opcode::InlineAsm
-                | Opcode::CopyBytes
-                | Opcode::HeapAlloc
-                | Opcode::HeapFree
-                | Opcode::StorageLive
-                | Opcode::StorageDead => {
+                _ if rec.blocks_load_motion() => {
                     cur_epoch += 1;
                     writers.push((pi, AliasDomain::SHARED_UNKNOWN, true));
                 }
@@ -469,6 +470,8 @@ impl BlockEffectMap {
         epoch.push(cur_epoch);
 
         Self {
+            insts: &block.insts,
+            shared_offsets,
             inst_pos,
             epoch,
             writers,
@@ -486,14 +489,19 @@ impl BlockEffectMap {
     #[inline]
     pub(super) fn mem_safe_between(
         &self,
+        func: &Function,
         load_pos: usize,
         consumer_pos: usize,
-        load_alias: AliasDomain,
+        load: kfrc_cfg_ir::ir::InstRec,
     ) -> bool {
         debug_assert!(load_pos < consumer_pos);
+        if load.is_pinned() {
+            return false;
+        }
         if self.epoch[load_pos + 1] == self.epoch[consumer_pos] {
             return true;
         }
+        let load_alias = func.memory_access_alias(load);
         // Binary search first writer with `w_pos > load_pos`.
         let start = self.writers.partition_point(|&(wp, _, _)| wp <= load_pos);
         for &(wp, w_alias, hard_barrier) in &self.writers[start..] {
@@ -503,7 +511,10 @@ impl BlockEffectMap {
             if hard_barrier {
                 return false;
             }
-            if write_may_clobber_read(w_alias, load_alias, self.escape_out) {
+            if write_may_clobber_read(w_alias, load_alias, self.escape_out)
+                || (!self.shared_offsets.is_empty()
+                    && frame_overlap(func, self.shared_offsets, load.a, func.inst(self.insts[wp]).a))
+            {
                 return false;
             }
         }
@@ -511,11 +522,35 @@ impl BlockEffectMap {
     }
 }
 
+/// After coloring, non-aliasing locals may occupy overlapping frame bytes
+/// at different times. The lifetime markers have already been erased. A
+/// folded load must stay on its side of any write to that same storage.
+fn frame_overlap(f: &Function, offsets: &[i32], a: u32, b: u32) -> bool {
+    let region = |raw| {
+        let (root, _) = kfrc_cfg_ir::pointer::trace_base_offset_signed(f, ValueId(raw), 0);
+        let r = f.inst(root);
+        match r.op {
+            Opcode::SlotAddr => {
+                let i = r.aux as usize;
+                let lo = i64::from(offsets[i]);
+                Some(lo..lo + i64::from(f.slots[i].size))
+            }
+            // Cannot denote a local assigned to this frame by the allocator.
+            Opcode::Param | Opcode::SymbolAddr | Opcode::TlsAddr | Opcode::HeapAlloc => None,
+            // A phi, a dynamic index or a long address chain may hide a slot.
+            _ => Some(i64::MIN..i64::MAX),
+        }
+    };
+    matches!((region(a), region(b)), (Some(x), Some(y)) if x.start < y.end && y.start < x.end)
+}
+
 /// Fused DAG pattern selected for a root instruction in a basic block.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DagMatch {
     /// A narrow store already discards all high bits of its source register.
     StoreLow { src: ValueId, bytes: u8 },
+    /// Only the low bytes of this operation reach its sole consumer.
+    LowBinOp { lhs: ValueId, rhs: ValueId },
     XmmLoad { load: ValueId, kind: crate::mir::XmmIntLoad },
     /// `Store(addr, BinOp(Load(addr), imm32))` -> `MInst::AluMI`
     RmwImm {
@@ -587,7 +622,8 @@ fn cover_absorbed_chain(
     covered: &mut HashSet<ValueId>,
 ) {
     for &node in absorbed {
-        if effects.inst_pos.contains_key(&node) && func.inst(node).uses == 1 {
+        let rec = func.inst(node);
+        if effects.inst_pos.contains_key(&node) && rec.uses == 1 && !rec.is_pinned() {
             covered.insert(node);
         } else {
             // Stop at the first multi-use or cross-block node: its inputs are still needed
@@ -595,6 +631,22 @@ fn cover_absorbed_chain(
             break;
         }
     }
+}
+
+// Removing a narrowing conversion is valid only when the consumer
+// discards the same high bits. Never bypass a signed widening cast.
+fn truncation_source(func: &Function, v: ValueId, bits: u8) -> Option<ValueId> {
+    let r = func.inst(v);
+    if r.op != Opcode::Cast || r.is_dead() || r.is_pinned() || r.uses != 1
+        || decode_cast(r.aux) != CastKind::IntToInt
+    {
+        return None;
+    }
+    let src = ValueId(r.a);
+    let TypeShape::Int { width: to, .. } = func.types.shape(func.ty(v)) else { return None };
+    let TypeShape::Int { width: from, .. } = func.types.shape(func.ty(src)) else { return None };
+    (to.bits(64) == bits && from.bits(64) > bits && from.bits(64) <= 64
+        && func.inst(src).op != Opcode::Const).then_some(src)
 }
 
 mod xmm;
@@ -652,21 +704,15 @@ pub(super) fn match_block_dag(
                     && bpos < pi
                 {
                     let brec = func.inst(val_id);
-                    if brec.op == Opcode::Cast && !brec.is_dead() && !brec.is_pinned()
-                        && brec.uses == 1 && !pre_skipped.contains(&val_id)
-                        && !plan.covered.contains(&val_id) && decode_cast(brec.aux) == CastKind::IntToInt
-                        && matches!(bits, 8 | 16 | 32)
-                        && matches!(func.types.shape(func.ty(val_id)), TypeShape::Int { .. })
-                        && let src = ValueId(brec.a)
-                        && let TypeShape::Int { width, .. } = func.types.shape(func.ty(src))
-                        && width.bits(64) > bits && width.bits(64) <= 64
-                        && func.inst(src).op != Opcode::Const
+                    if matches!(bits, 8 | 16 | 32)
+                        && !pre_skipped.contains(&val_id) && !plan.covered.contains(&val_id)
+                        && let Some(src) = truncation_source(func, val_id, bits)
                         && !kfrc_cfg_ir::PassEnv::get().is_disabled("store_low")
                     {
                         plan.covered.insert(val_id);
                         plan.matches.insert(v, DagMatch::StoreLow { src, bytes: bits / 8 });
                     }
-                    if !brec.is_dead()
+                    if !brec.is_dead() && !brec.is_pinned()
                         && brec.op == Opcode::BinOp
                         && brec.uses == 1
                         && !pre_skipped.contains(&val_id)
@@ -694,7 +740,7 @@ pub(super) fn match_block_dag(
                             if lbits != bits {
                                 return None;
                             }
-                            if effects.mem_safe_between(lpos, pi, lrec.alias) {
+                            if effects.mem_safe_between(func, lpos, pi, lrec) {
                                 Some(lpos)
                             } else {
                                 None
@@ -741,6 +787,28 @@ pub(super) fn match_block_dag(
                             matched_rmw = true;
                         }
                     }
+                    // Prefer RMW and memory-source operations. Otherwise do the
+                    // arithmetic modulo the store width. The selected ALU ops
+                    // cannot move an input high bit into the low result.
+                    if !matched_rmw && matches!(bits, 8 | 16)
+                        && brec.op == Opcode::BinOp && brec.uses == 1
+                        && !brec.is_dead() && !brec.is_pinned()
+                        && !pre_skipped.contains(&val_id) && !plan.covered.contains(&val_id)
+                        && matches!(func.types.shape(func.ty(val_id)), TypeShape::Int { .. })
+                        && matches!(super::binop_to_alu(decode_binop(brec.aux), brec.is_signed()),
+                            Some(AluOp::Add | AluOp::Sub | AluOp::Imul | AluOp::And | AluOp::Or | AluOp::Xor))
+                        && [brec.a,brec.b].iter().all(|&x| func.inst(ValueId(x)).op != Opcode::Load)
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("store_low")
+                    {
+                        let [lhs, rhs] = [brec.a, brec.b].map(|raw| {
+                            let arg = ValueId(raw);
+                            if let Some(src) = truncation_source(func, arg, bits)
+                                && effects.inst_pos.contains_key(&arg)
+                                && !pre_skipped.contains(&arg) && plan.covered.insert(arg)
+                            { src } else { arg }
+                        });
+                        plan.matches.insert(val_id, DagMatch::LowBinOp { lhs, rhs });
+                    }
                 }
                 if !matched_rmw {
                     let res = resolve_mem_addr(func, slot_offsets, store_ptr, store_off);
@@ -768,7 +836,7 @@ pub(super) fn match_block_dag(
                     if !lrec.is_dead()
                         && lrec.op == Opcode::Load
                         && lrec.uses == 1
-                        && effects.mem_safe_between(lpos, pi, lrec.alias)
+                        && effects.mem_safe_between(func, lpos, pi, lrec)
                     {
                         let mem_ptr = ValueId(lrec.a);
                         let mem_off = lrec.aux as i32;
@@ -822,7 +890,7 @@ pub(super) fn match_block_dag(
                         if lbits != bits {
                             return false;
                         }
-                        effects.mem_safe_between(lpos, pi, lrec.alias)
+                        effects.mem_safe_between(func, lpos, pi, lrec)
                     };
                     let alu_mem = if check_mem_src(rhs_id, lhs_id) {
                         Some((lhs_id, rhs_id))
@@ -899,6 +967,7 @@ fn try_match_lea_3op(
             .inst_pos
             .get(&cand)
             .is_some_and(|&pos| pos < outer_pos)
+            && !func.inst(cand).is_pinned()
             && func.inst(cand).uses == 1
             && !pre_skipped.contains(&cand)
             && !covered.contains(&cand)
@@ -1041,6 +1110,9 @@ impl<'a> IselCtx<'a> {
     /// Emit machine instruction(s) for a matched `DagMatch` root.
     pub(super) fn lower_dag_match(&mut self, v: ValueId, m: DagMatch, out: &mut Vec<MInst>) {
         match m {
+            DagMatch::LowBinOp { lhs, rhs } => {
+                self.lower_inst(v, None, None, Some((lhs,rhs)), out);
+            }
             DagMatch::StoreLow { src, bytes } => {
                 let store = self.func.inst(v);
                 let mem = self.select_mem_op(ValueId(store.a), store.aux as i32);

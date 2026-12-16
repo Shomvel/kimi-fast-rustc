@@ -36,11 +36,13 @@ pub const WIDE_RET_REGS: [u8; 6] = [0, 2, 1, 6, 7, 8]; // rax, rdx, rcx, rsi, rd
 /// Lower a verified, sealed L2 [`LirFunction`] directly into x86-64 `MFunc` (no Cranelift!).
 pub fn select_instructions(func: &LirFunction) -> MFunc {
     let func: &Function = func;
+    let flags = func.compute_flags();
     let mut isel = IselCtx {
         func,
         val_to_vreg: vec![None; func.num_insts()],
         val_to_vreg_hi: vec![None; func.num_insts()],
         slot_offsets: Vec::with_capacity(func.slots.len()),
+        shared_stack_bytes: false,
         next_vreg: 0,
         vreg_classes: Vec::new(),
         next_synth_label: func.blocks.len() as u32,
@@ -52,36 +54,18 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         local_frame_bytes: 0,
         max_local_slot_align: 8,
         has_calls: false,
-        has_simd: func.compute_flags().has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD),
         narrow_written_slots: HashSet::default(),
         cur_block_is_cold: false,
         const_div_cache: HashMap::default(),
         rodata_xmm_cache: HashMap::default(),
         u128_hi_dead: HashSet::default(),
+        pair_loads: Vec::new(),
         wide_sret_slot: None,
         wide_edges: Default::default(),
     };
 
-    if !func.slots.is_empty()
-        && (isel.has_simd
-            || func
-                .compute_flags()
-                .has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
-    {
-        isel.narrow_written_slots = compute_narrow_written_slots(func);
-    }
-
     // Order blocks: HOT blocks first in RPO, COLD blocks pushed to the tail!
     let rpo = func.compute_rpo();
-
-    // Assign frame offsets to live materialized StackSlots using interval coloring so
-    // non-overlapping local temporaries share `[rbp - off]` slots (keeping offsets in disp8!).
-    isel.max_local_slot_align = assign_colored_slot_offsets(
-        func,
-        &rpo,
-        &mut isel.slot_offsets,
-        &mut isel.local_frame_bytes,
-    );
 
     // Pillar 2 `WideMultiRegReturn`: for 24..=48B `sret` returns (both normalized
     // `PlaceAddress` MIR returns and raw `PassMode::Indirect`), allocate a callee-local stack
@@ -91,10 +75,8 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         && (3..=6).contains(&gprs)
         && kfrc_cfg_ir::abi::sret_return_size(func) == Some(u64::from(gprs) * 8)
     {
-        let bytes = u32::from(gprs) * 8;
-        isel.local_frame_bytes = align_up(isel.local_frame_bytes, 8) + bytes;
-        let sret_off = -(isel.local_frame_bytes as i32);
-        isel.wide_sret_slot = Some((sret_off, gprs));
+        // The ABI is known now. The offset depends on which buffers survive.
+        isel.wide_sret_slot = Some((0, gprs));
     }
 
     // Pre-allocate VRegs for all entry parameters and block params so cross-block uses resolve.
@@ -294,19 +276,45 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     }
 
     isel.prepare_wide_edges(&rpo);
-    let mut ordered_blocks: Vec<BlockId> = Vec::with_capacity(rpo.len());
-    // ABI parameter binding belongs to entry, even for a cold function.
-    if let Some((&entry, rest)) = rpo.split_first() {
-        ordered_blocks.push(entry);
-        for cold in [false, true] {
-            ordered_blocks.extend(rest.iter().copied().filter(|bb| func.blocks[bb.index()].infrequent() == cold));
-        }
-    }
 
+    // Assign frame offsets to live materialized StackSlots using interval coloring so
+    // non-overlapping local temporaries share `[rbp - off]` slots (keeping offsets in disp8!).
+    (isel.max_local_slot_align, isel.shared_stack_bytes) = assign_colored_slot_offsets(
+        func,
+        &rpo,
+        &isel.wide_edges.dead_addrs,
+        &mut isel.slot_offsets,
+        &mut isel.local_frame_bytes,
+        (flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD)
+            || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
+            .then_some(&mut isel.narrow_written_slots),
+    );
+
+    if let Some((offset, gprs)) = &mut isel.wide_sret_slot
+        && !isel.wide_edges.direct_sret
+    {
+        isel.local_frame_bytes = align_up(isel.local_frame_bytes, 8) + u32::from(*gprs) * 8;
+        *offset = -(isel.local_frame_bytes as i32);
+    }
+    // Select in dominance order, lay out in hot/cold order. A cold hint
+    // can mark a loop preheader without marking the loop. Selecting the
+    // loop first would use unbound aliases (notably both PackWords lanes).
+    // Each stream looks ahead to its actual fallthrough in the final layout.
+    let rest = rpo.iter().copied().skip(1);
+    let mut hot = rest.clone().filter(|bb| !func.blocks[bb.index()].infrequent());
+    let mut cold = rest.filter(|bb| func.blocks[bb.index()].infrequent()).peekable();
+    let first_cold = cold.peek().copied();
+    let mut cold_blocks = Vec::new();
+    let mut mblocks = Vec::with_capacity(rpo.len());
     let func_allows_avx = func.target_features.allows_avx();
-    let mut mblocks = Vec::with_capacity(ordered_blocks.len());
-    for (pos, &bb) in ordered_blocks.iter().enumerate() {
-        let fallthrough = ordered_blocks.get(pos + 1).copied();
+    for (pos, &bb) in rpo.iter().enumerate() {
+        // Keep the ABI entry first even if the entire function is cold.
+        let (stream, fallthrough) = if pos != 0 && func.blocks[bb.index()].infrequent() {
+            cold.next();
+            (&mut cold_blocks, cold.peek().copied())
+        } else {
+            (&mut mblocks, hot.next().or(first_cold))
+        };
         let mut mb = isel.lower_block(bb, pos == 0, fallthrough);
         // Backend v3 M5 (S6): when a baseline function (`!func_allows_avx`) exits a
         // CPUID-guarded AVX2 block (`required_features & AVX2 != 0`) back to baseline
@@ -351,11 +359,11 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
                 mb.insts.insert(insert_pos, MInst::VZeroUpper);
             }
         }
-        mblocks.push(mb);
-        if !isel.extra_blocks.is_empty() {
-            mblocks.append(&mut isel.extra_blocks);
-        }
+        stream.push(mb);
+        // Trampolines can fall through to the following real block.
+        stream.append(&mut isel.extra_blocks);
     }
+    mblocks.append(&mut cold_blocks);
 
     debug_assert_eq!(isel.vreg_classes.len(), isel.next_vreg as usize);
     let ret_is_wide_vec = matches!(func.abi.ret, PassMode::Vector { bytes } if bytes > 16);
@@ -382,7 +390,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         is_nounwind: func.is_nounwind,
         section_tier: func.compile_tier.section_tier(),
     };
-    eliminate_dead_vreg_defs(&mut mfunc);
+    eliminate_dead_vreg_defs(&mut mfunc, &isel.pair_loads);
     merge_identical_tail_blocks(&mut mfunc);
     mfunc
 }
@@ -395,6 +403,8 @@ mod inst;
 mod int128;
 mod match_dag;
 mod mem;
+#[cfg(test)]
+mod pair_load_tests;
 mod simd;
 mod slots;
 mod terminator;
@@ -410,6 +420,7 @@ struct IselCtx<'a> {
     /// Optional second word VReg for `PackWords` / `ScalarPair` / `DualChannelResult` values.
     val_to_vreg_hi: Vec<Option<VReg>>,
     slot_offsets: Vec<i32>,
+    shared_stack_bytes: bool,
     next_vreg: u32,
     vreg_classes: Vec<RegClass>,
     next_synth_label: u32,
@@ -421,7 +432,6 @@ struct IselCtx<'a> {
     local_frame_bytes: u32,
     max_local_slot_align: u32,
     has_calls: bool,
-    has_simd: bool,
     narrow_written_slots: HashSet<usize>,
     cur_block_is_cold: bool,
     /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits, signed) -> q_vreg` so adjacent
@@ -433,6 +443,8 @@ struct IselCtx<'a> {
     rodata_xmm_cache: HashMap<(kfrc_cfg_ir::ir::SymbolId, i64), VReg>,
     /// Per-block 128-bit values whose sole uses truncate to `<= 64` bits (upper limb dead).
     u128_hi_dead: HashSet<ValueId>,
+    // VRegs that come from an unpinned, fully split two-word load.
+    pair_loads: Vec<bool>,
     /// Pillar 2 `WideMultiRegReturn`: callee-local `(rbp_neg_offset, gprs)` replacing `sret` param 0.
     wide_sret_slot: Option<(i32, u8)>,
     wide_edges: wide_edges::WideEdges,

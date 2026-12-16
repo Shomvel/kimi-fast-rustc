@@ -169,7 +169,11 @@ fn evaluate(f: &Function, seed: u64) -> Vec<u8> {
 fn check(shape: Shape) {
     let before = packet(shape);
     let mut after = before.clone();
-    run_narrow_and_inplace_copies(&mut after, &mut MemcpyOptStats::default());
+    run_narrow_and_inplace_copies(
+        &mut after,
+        &mut MemcpyOptStats::default(),
+        &before.compute_rpo(),
+    );
     verify_function(&before).unwrap();
     verify_function(&after).unwrap();
     for seed in [0, 0xdcee_b9a8_8070_4562, u64::MAX] {
@@ -225,4 +229,70 @@ fn dense_construction_preserves_payload_and_destination_trailer() {
 fn interrupted_and_overlapping_store_sequences_keep_the_snapshot() {
     check(Shape::Observed);
     check(Shape::HoleAndOverlap);
+}
+
+/// Regression for an inlined aggregate constructor. The predecessor owning
+/// the slot can be numbered *after* all its projected writes. It still
+/// dominates them. The direct prefix alone must never replace the copy.
+#[test]
+fn a_late_numbered_definition_preserves_every_projected_field() {
+    use kfrc_cfg_ir::ir::JumpTarget;
+    for depth in [1, 3, 12] {
+        let mut f = packet(Shape::Dense);
+        let entry = BlockId(0);
+        let body = f.new_block();
+        let mut base = f.blocks[0].insts[0];
+        let next = |block| {
+            Terminator::Goto(JumpTarget {
+                block,
+                args: Default::default(),
+            })
+        };
+        let tail = f.blocks[0].insts.split_off(2);
+        let mut prev = (0..depth).map(|_| f.new_block()).collect::<Vec<_>>();
+        let root = prev.pop().unwrap();
+        f.blocks[root.index()].insts = std::mem::take(&mut f.blocks[0].insts);
+        f.set_term(entry, next(root));
+        let mut block = root;
+        for to in prev.into_iter().rev() {
+            f.set_term(block, next(to));
+            block = to;
+            base = f.append_inst(
+                block,
+                InstRec::new(Opcode::Copy, AliasDomain::local(0), 0, base.0, 0),
+                f.ty(base),
+                ValueFact::NonNull,
+            );
+        }
+        f.set_term(block, next(body));
+        let field = f.append_inst(
+            body,
+            InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 48, base.0, 0),
+            f.ty(base),
+            ValueFact::NonNull,
+        );
+        for &v in &tail {
+            let r = f.inst_mut(v);
+            if r.op == Opcode::Store && r.alias == AliasDomain::local(0) && r.aux >= 48 {
+                r.a = field.0;
+                r.aux -= 48;
+            }
+        }
+        f.blocks[body.index()].insts.extend(tail);
+        f.set_term(body, Terminator::Return(Some(f.param_values[1])));
+        f.recompute_uses();
+        verify_function(&f).unwrap();
+        let before = f.clone();
+        let rpo = f.compute_rpo();
+        run_narrow_and_inplace_copies(&mut f, &mut MemcpyOptStats::default(), &rpo);
+        verify_function(&f).unwrap();
+        for n in [0, 0x1122334455667788, u64::MAX] {
+            let want = evaluate(&before, n);
+            assert_eq!(
+                &want[48..56],
+                &[0xac, 0x2e, 0x5c, 0x3f, 0x79, 0x27, 0xd3, 0x8b]
+            );
+            assert_eq!(evaluate(&f, n), want, "depth {depth}");
+        }
+    }
 }

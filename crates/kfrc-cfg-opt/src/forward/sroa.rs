@@ -1,6 +1,8 @@
 use super::*;
 use kfrc_cfg_ir::ir::SlotId;
 
+mod reaching;
+mod slot_join;
 mod subword;
 
 /// Return the byte size, signedness and register bank of a promotable scalar, pair or vector.
@@ -157,11 +159,25 @@ fn collect_pure_simd_leaves(
     }
 }
 
+fn integer_word(f: &Function, ty: TyId, bytes: u64) -> bool {
+    matches!(f.types.shape(ty), TypeShape::Int { width, .. } if u64::from(width.bits(64)) == 8 * bytes)
+        && f.types.size_align(ty).is_some_and(|sa| sa.size == bytes)
+}
+
+// No payload, padding, or offset between the integer and the whole object.
+fn whole_integer_tag(f: &Function, ty: TyId) -> Option<(TyId, &kfrc_body::TagEncoding)> {
+    let layout = f.types.enum_layout(ty)?;
+    let tag = layout.tag?;
+    let bytes = f.types.size_align(ty)?.size;
+    (tag.offset == 0 && bytes <= 8 && integer_word(f, tag.ty, bytes))
+        .then_some((tag.ty, &layout.encoding))
+}
+
 /// MIR can write a fieldless enum through its signed integer tag but read it as
 /// the enum followed by an integer cast. Give mem2reg the same access type on
 /// both sides. Only change the load when its entire representation is the tag
 /// and the cast is the only observer of that representation.
-fn normalize_tag_reads(func: &mut Function) {
+fn normalize_tag_reads(func: &mut Function, rpo: &[BlockId]) {
     let mut candidates = Vec::new();
     for block in &func.blocks {
         for &v in &block.insts {
@@ -178,25 +194,15 @@ fn normalize_tag_reads(func: &mut Function) {
                 continue;
             }
             let enum_ty = func.ty(src);
-            if let Some(layout) = func.types.enum_layout(enum_ty)
-                && matches!(layout.encoding, kfrc_body::TagEncoding::Direct { .. })
-                && let Some(tag) = layout.tag
-                && tag.offset == 0
-                && tag.ty == func.ty(v)
-                && matches!(func.types.shape(tag.ty), TypeShape::Int { .. })
-                && let (Some(a), Some(b)) = (
-                    func.types.size_align(enum_ty),
-                    func.types.size_align(tag.ty),
-                )
-                && a.size == b.size
-                && a.size <= 8
+            if let Some((tag, kfrc_body::TagEncoding::Direct { .. })) = whole_integer_tag(func, enum_ty)
+                && tag == func.ty(v)
             {
-                candidates.push((v, src, tag.ty));
+                candidates.push((v, src, tag));
             }
         }
     }
     if !candidates.is_empty() {
-        func.recompute_uses();
+        func.recompute_uses_in(rpo);
         for (cast, load, tag_ty) in candidates {
             if func.inst(load).uses == 1 {
                 func.set_ty(load, tag_ty);
@@ -204,6 +210,27 @@ fn normalize_tag_reads(func: &mut Function) {
                 *func.inst_mut(cast) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, load.0, 0);
             }
         }
+    }
+}
+
+// Splits and promotions change instructions, block parameters and edge
+// arguments, but never targets or their order. Keep the graph across rounds;
+// slot lifetime and access facts still have to be collected each time.
+struct SlotGraph {
+    dom: DomTree,
+    preds: Vec<Vec<BlockId>>,
+    reachable: Vec<bool>,
+    has_loop: bool,
+}
+
+impl SlotGraph {
+    fn new(func: &Function) -> Self {
+        let (dom, preds) = DomTree::build_with_predecessors(func);
+        let reachable = dom.rpo_pos.iter().map(|&pos| pos != u32::MAX).collect();
+        // A rebuilt forward graph inherits block depths but does not refresh
+        // the function-level loop flag until after this pass.
+        let has_loop = dom.rpo.iter().any(|bb| func.blocks[bb.index()].loop_depth != 0);
+        Self { dom, preds, reachable, has_loop }
     }
 }
 
@@ -216,11 +243,16 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
-    super::byte_demand::narrow_private_copies(func);
-    normalize_tag_reads(func);
+    let mut graph = SlotGraph::new(func);
+    if slot_join::split(func, &graph, stats) {
+        graph = SlotGraph::new(func);
+    }
+    let rpo = &graph.dom.rpo;
+    super::byte_demand::narrow_private_copies(func, rpo);
+    normalize_tag_reads(func, rpo);
     for _pass in 0..5 {
-        let split = sroa_split_slot_copies_and_pairs(func, stats);
-        let promoted = promote_local_slots_once(func, stats);
+        let split = sroa_split_slot_copies_and_pairs(func, stats, rpo);
+        let promoted = promote_local_slots_once(func, stats, &graph);
         if !split && !promoted {
             break;
         }
@@ -306,57 +338,161 @@ fn packed_i32_initializer(
     }))
 }
 
-/// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
-/// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
-///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
-/// 2. Splits constant-size `CopyBytes(dst, src, N)` (`1 <= N <= 64`) touching at least one local
-///    slot into exact per-field `Load`s followed by `Store`s (filling any padding gaps with
-///    aligned `{8,4,2,1}` integer chunks so every byte is preserved), eliminating the `CopyBytes`
-///    blocker so `promote_local_slots_once` can promote the entire temporary copy chain into SSA!
-pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStats) -> bool {
-    let n_slots = func.slots.len();
-    if n_slots == 0 {
-        return false;
-    }
-    let mut changed_any = false;
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W8,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
-    let u16_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W16,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
-    );
-    let u32_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W32,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-    );
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W64,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-    );
+/// Find short-lived raw snapshots without any field accesses to guide SROA.
+/// Keep the carrier opaque: even a copy through *const u64 may read uninitialized
+/// bytes. Only the producer-certified MaybeUninit wrapper admits those bytes.
+fn private_word_snapshots(
+    func: &Function,
+    rpo: &[BlockId],
+    exact: &[Option<(usize, u32)>],
+    blocked: &[bool],
+) -> HashMap<usize, TyId> {
+    use kfrc_cfg_ir::ir::inst_flags;
 
-    // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
-    // field layouts hop-by-hop before any unguided fallback runs.
-    for iter in 0..4 {
-        let guided_only = iter < 3;
-        let rpo = func.compute_rpo();
+    enum State {
+        Empty,
+        Saved(BlockId, usize),
+        Restored,
+    }
+    let mut slots = HashMap::default();
+    for (si, slot) in func.slots.iter().enumerate() {
+        if !blocked[si] && slot.alias.is_local() && matches!(slot.size, 1 | 2 | 4 | 8)
+            && let Some(inner) = func.types.semantic().maybe_uninit_inner(slot.ty)
+            && matches!(func.types.shape(inner), TypeShape::Int { .. })
+            && let Some(layout) = func.types.size_align(inner)
+            && layout.size == u64::from(slot.size)
+            && layout.align <= u64::from(slot.align)
+            && func.types.size_align(slot.ty) == Some(layout)
+        {
+            slots.insert(si, (inner, State::Empty));
+        }
+    }
+    if slots.is_empty() {
+        return HashMap::default();
+    }
+    for &bb in rpo {
+        let block = &func.blocks[bb.index()];
+        for (pos, &v) in block.insts.iter().enumerate() {
+            let r = func.inst(v);
+            if r.is_dead() || r.op == Opcode::Escape
+                || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::PtrToPtr)
+            {
+                continue;
+            }
+            // Escape is a marker on raw pointer formation. Reject actual address
+            // uses other than the two copies, including any further projections.
+            if r.op == Opcode::CopyBytes && !block.is_cold && r.b == 3
+                && r.flags == inst_flags::PINNED
+            {
+                let args = func.extra_slice(r.a, r.b);
+                let (dst, src) = (exact[args[0] as usize], exact[args[1] as usize]);
+                if let (Some((si, 0)), None) | (None, Some((si, 0))) = (dst, src)
+                    && let Some((inner, state)) = slots.get_mut(&si)
+                    && r.aux == func.slots[si].size
+                    && const_scalar_of(func, ValueId(args[2])) == Some(1)
+                    && exact[args[2] as usize].is_none()
+                    && args[..2].iter().all(|&a| matches!(
+                        func.types.shape(func.ty(ValueId(a))),
+                        TypeShape::RawPointer { pointee, .. } | TypeShape::PlaceAddress { pointee }
+                            if *pointee == *inner
+                    ))
+                {
+                    match (&*state, dst.is_some()) {
+                        (State::Empty, true) => {
+                            *state = State::Saved(bb, pos);
+                            continue;
+                        }
+                        (State::Saved(b, start), false) if *b == bb && pos - start <= 16
+                            && block.insts[start + 1..pos].iter().all(|&mid| {
+                                let m = func.inst(mid);
+                                m.is_dead() || !m.op.has_side_effects()
+                                    || matches!(m.op, Opcode::Escape | Opcode::Store)
+                            }) =>
+                        {
+                            *state = State::Restored;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            func.for_each_operand(v, |op| {
+                if let Some(Some((si, _))) = exact.get(op.index()) {
+                    slots.remove(si);
+                }
+            });
+        }
+        crate::module_opt::for_each_term_operand(func, &block.term, |op| {
+            if let Some(Some((si, _))) = exact.get(op.index()) {
+                slots.remove(si);
+            }
+        });
+    }
+    slots.into_iter().filter_map(|(si, (_, state))| {
+        matches!(state, State::Restored).then_some((si, func.slots[si].ty))
+    }).collect()
+}
+
+struct SplitAccess {
+    exact_slot_off: Vec<Option<(usize, u32)>>,
+    slot_acc: Vec<Vec<(u32, u32, TyId)>>,
+    slot_non_promotable: Vec<bool>,
+    slot_has_unsplittable_copy: Vec<bool>,
+    slot_has_non_pow2_access: Vec<bool>,
+    copy_blocks: Vec<BlockId>,
+    gate_subword: bool,
+}
+
+impl SplitAccess {
+    // Both pair and sub-word splitting require a narrower observation in
+    // the same slot. A CopyBytes can create one in a later round, so this
+    // predicate is local to the current access table.
+    fn needs_pair_scan(&self) -> bool {
+        self.slot_acc.iter().enumerate().any(|(i, accesses)| {
+            self.slot_has_non_pow2_access[i]
+                || accesses.split_first().is_some_and(|(first, rest)| {
+                    rest.iter().any(|other| other.1 != first.1)
+                })
+        })
+    }
+
+    fn collect(func: &Function, rpo: &[BlockId], slot_is_pure_simd_agg: &[bool]) -> Self {
+        let n_slots = func.slots.len();
+        let mut copy_blocks = Vec::new();
         let n_insts = func.num_insts();
         let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; n_insts];
-        for &bb in &rpo {
-            for &v in &func.blocks[bb.index()].insts {
+        // Collect observed `(off, sz, ty)` scalar/pair/vector accesses per slot AND track which slots
+        // are escaped / `is_indirect_ret` / oversized so we NEVER wastefully split
+        // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
+        // Stage 2b #5: Allow pure-SIMD aggregate slots up to 256B (e.g. `SlimAVX2<3>` 192B/96B)!
+        let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
+        let mut slot_non_promotable: Vec<bool> = func
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(si, s)| {
+                s.is_indirect_ret
+                    || func.is_slot_retired(SlotId(si as u32))
+                    || s.size == 0
+                    || (s.size > 64 && !slot_is_pure_simd_agg[si])
+            })
+            .collect();
+        let gate_subword = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_gate");
+        let mut slot_has_unsplittable_copy = vec![false; n_slots];
+        let mut slot_has_non_pow2_access = vec![false; n_slots];
+        let mark_escapes = |rec, offsets: &[Option<(usize, u32)>], escaped: &mut [bool]| {
+            func.for_each_rec_operand(rec, |op| {
+                if let Some(&Some((si, _))) = offsets.get(op.index()) {
+                    escaped[si] = true;
+                }
+            });
+        };
+        // A reachable SSA operand is defined earlier in RPO. Resolve the
+        // address at its definition and record consumers in the same walk;
+        // edge arguments can refer to the last instruction in the block.
+        for &bb in rpo {
+            let blk = &func.blocks[bb.index()];
+            for &v in &blk.insts {
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     continue;
@@ -410,67 +546,16 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             && let Some(off) = base_off.checked_add(delta32)
                         {
                             exact_slot_off[v.index()] = Some((si, off));
+                        } else {
+                            // A dynamic or overflowing index is an opaque use of its base.
+                            mark_escapes(rec, &exact_slot_off, &mut slot_non_promotable);
                         }
                     }
-                    _ => {}
-                }
-            }
-        }
-
-        // Collect observed `(off, sz, ty)` scalar/pair/vector accesses per slot AND track which slots
-        // are escaped / `is_indirect_ret` / oversized so we NEVER wastefully split
-        // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
-        // Stage 2b #5: Allow pure-SIMD aggregate slots up to 256B (e.g. `SlimAVX2<3>` 192B/96B)!
-        let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
-        let slot_is_pure_simd_agg: Vec<bool> = func
-            .slots
-            .iter()
-            .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
-            .collect();
-        let mut slot_non_promotable: Vec<bool> = func
-            .slots
-            .iter()
-            .enumerate()
-            .map(|(si, s)| {
-                s.is_indirect_ret
-                    || func.is_slot_retired(SlotId(si as u32))
-                    || s.size == 0
-                    || (s.size > 64 && !slot_is_pure_simd_agg[si])
-            })
-            .collect();
-        let gate_subword = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_gate");
-        let mut slot_has_unsplittable_copy = vec![false; n_slots];
-        let mut slot_has_non_pow2_access = vec![false; n_slots];
-        for &bb in &rpo {
-            let blk = &func.blocks[bb.index()];
-            if let Terminator::Return(Some(rv)) = blk.term
-                && let Some((si, _)) = exact_slot_off[rv.index()]
-            {
-                slot_non_promotable[si] = true;
-            }
-            blk.term.for_each_target(|t| {
-                for &arg in func.edge_arg_slice(t.args) {
-                    if let Some((si, _)) = exact_slot_off[arg.index()] {
-                        slot_non_promotable[si] = true;
-                    }
-                }
-            });
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                match rec.op {
-                    Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
-                    Opcode::IndexAddr if exact_slot_off[v.index()].is_some() => {}
-                    Opcode::Cast
-                        if matches!(
-                            decode_cast(rec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ) => {}
-                    Opcode::MakeAggregate if rec.b == 1 => {}
-                    Opcode::Field if rec.aux == 0 => {}
+                    Opcode::Escape => {}
                     Opcode::CopyBytes => {
+                        if rec.b >= 3 && !blk.is_cold && copy_blocks.last() != Some(&bb) {
+                            copy_blocks.push(bb);
+                        }
                         if gate_subword {
                             let sl = func.extra_slice(rec.a, rec.b);
                             if sl.len() >= 3 {
@@ -503,57 +588,129 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             }
                         }
                     }
-                    Opcode::Load => {
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
-                            if let Some(off) = base_off.checked_add(rec.aux) {
-                                let ty = func.ty(v);
-                                let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                                if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
-                                    if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
-                                        slot_acc[si].push((off, sz, ty));
-                                    }
-                                } else {
-                                    slot_has_non_pow2_access[si] = true;
-                                }
-                            } else {
-                                slot_has_non_pow2_access[si] = true;
-                            }
-                        }
-                    }
-                    Opcode::Store => {
-                        if let Some((si, _)) = exact_slot_off[rec.b as usize] {
-                            slot_non_promotable[si] = true;
-                        }
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
-                            if let Some(off) = base_off.checked_add(rec.aux) {
-                                let ty = func.ty(ValueId(rec.b));
-                                let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
-                                if matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
-                                    if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
-                                        slot_acc[si].push((off, sz, ty));
-                                    }
-                                } else {
-                                    slot_has_non_pow2_access[si] = true;
-                                }
-                            } else {
-                                slot_has_non_pow2_access[si] = true;
-                            }
-                        }
-                    }
-                    _ => {
-                        func.for_each_operand(v, |op| {
-                            if op.is_valid()
-                                && op.index() < exact_slot_off.len()
-                                && let Some((si, _)) = exact_slot_off[op.index()]
-                            {
+                    Opcode::Load | Opcode::Store => {
+                        let value = if rec.op == Opcode::Store {
+                            if let Some((si, _)) = exact_slot_off[rec.b as usize] {
                                 slot_non_promotable[si] = true;
                             }
-                        });
+                            ValueId(rec.b)
+                        } else {
+                            v
+                        };
+                        let Some((si, base_off)) = exact_slot_off[rec.a as usize] else {
+                            continue;
+                        };
+                        let ty = func.ty(value);
+                        let sz = kfrc_cfg_ir::summary::mem_access_bytes(func, ty);
+                        if let Some(off) = base_off.checked_add(rec.aux)
+                            && matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+                        {
+                            if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
+                                slot_acc[si].push((off, sz, ty));
+                            }
+                        } else {
+                            slot_has_non_pow2_access[si] = true;
+                        }
                     }
+                    _ => mark_escapes(rec, &exact_slot_off, &mut slot_non_promotable),
                 }
             }
+            if let Terminator::Return(Some(rv)) = blk.term
+                && let Some((si, _)) = exact_slot_off[rv.index()]
+            {
+                slot_non_promotable[si] = true;
+            }
+            blk.term.for_each_target(|t| {
+                for &arg in func.edge_arg_slice(t.args) {
+                    if let Some((si, _)) = exact_slot_off[arg.index()] {
+                        slot_non_promotable[si] = true;
+                    }
+                }
+            });
         }
 
+        Self {
+            exact_slot_off, slot_acc, slot_non_promotable, slot_has_unsplittable_copy,
+            slot_has_non_pow2_access, copy_blocks, gate_subword,
+        }
+    }
+}
+
+/// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
+/// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
+///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
+/// 2. Splits constant-size `CopyBytes(dst, src, N)` (`1 <= N <= 64`) touching at least one local
+///    slot into exact per-field `Load`s followed by `Store`s (filling any padding gaps with
+///    aligned `{8,4,2,1}` integer chunks so every byte is preserved), eliminating the `CopyBytes`
+///    blocker so `promote_local_slots_once` can promote the entire temporary copy chain into SSA!
+fn sroa_split_slot_copies_and_pairs(
+    func: &mut Function,
+    stats: &mut ForwardStats,
+    rpo: &[BlockId],
+) -> bool {
+    let n_slots = func.slots.len();
+    if n_slots == 0 {
+        return false;
+    }
+    let mut changed_any = false;
+    let u8_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W8,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
+    );
+    let u16_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W16,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
+    );
+    let u32_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W32,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
+    );
+    let u64_ty = func.types.intern(
+        TypeShape::Int {
+            width: kfrc_body::IntegerWidth::W64,
+            signed: false,
+        },
+        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+    );
+
+    // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
+    // field layouts hop-by-hop before any unguided fallback runs.
+    // Splitting changes instructions, never the CFG or slot declarations.
+    let slot_is_pure_simd_agg: Vec<bool> = func
+        .slots
+        .iter()
+        .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
+        .collect();
+    let mut new_insts = Vec::new();
+    let mut guided_left = 3;
+    let mut unchanged = None;
+    loop {
+        let guided_only = guided_left != 0;
+        let fallback = unchanged.is_some();
+        let analysis = unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, rpo, &slot_is_pure_simd_agg));
+        let SplitAccess {
+            exact_slot_off, slot_acc, slot_non_promotable, slot_has_unsplittable_copy,
+            slot_has_non_pow2_access, copy_blocks, gate_subword,
+        } = &analysis;
+        let gate_subword = *gate_subword;
+        let scan_pairs = !fallback && analysis.needs_pair_scan();
+        if !scan_pairs && copy_blocks.is_empty() {
+            break;
+        }
+        let snapshots = if !guided_only && !PassEnv::get().is_disabled("sroa_word_snapshot") {
+            private_word_snapshots(func, rpo, exact_slot_off, slot_non_promotable)
+        } else {
+            HashMap::default()
+        };
         let is_disjoint = |slices: &[(u32, u32, TyId)]| -> bool {
             let mut tmp: Vec<(u32, u32)> = slices.iter().map(|&(o, s, _)| (o, s)).collect();
             tmp.sort_by_key(|&(o, _)| o);
@@ -715,12 +872,14 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             };
 
         let mut iter_changed = false;
-        for &bb in &rpo {
-            let old_insts = func.blocks[bb.index()].insts.clone();
-            let mut new_insts = Vec::with_capacity(old_insts.len());
+        for &bb in if scan_pairs { rpo } else { copy_blocks } {
+            let len = func.blocks[bb.index()].insts.len();
+            new_insts.clear();
+            new_insts.reserve(len);
             let mut block_modified = false;
 
-            for v in old_insts {
+            for pos in 0..len {
+                let v = func.blocks[bb.index()].insts[pos];
                 let rec = func.inst(v);
                 if rec.is_dead() {
                     new_insts.push(v);
@@ -1025,9 +1184,15 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                             dst_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
                         let src_promotable =
                             src_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
+                        // Preserve the original read and write points. The external
+                        // addresses may overlap or change contents between copies.
+                        let snapshot = dst_slot.or(src_slot).and_then(|(si, _)| snapshots.get(&si));
                         let gather = |slot_opt: Option<(usize, u32)>| -> Vec<(u32, u32, TyId)> {
                             let mut out = Vec::new();
                             if let Some((si, base)) = slot_opt {
+                                if let Some(&ty) = snapshot {
+                                    return vec![(0, total, ty)];
+                                }
                                 for &(o, s, ty) in &slot_acc[si] {
                                     if o >= base && o.saturating_add(s) <= base + total {
                                         let rel = o - base;
@@ -1224,7 +1389,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
                                 let mut raw_plan: Vec<(u32, u32, TyId)> =
                                     Vec::with_capacity(plan.len() + 2);
                                 for &(rel_o, sz, chunk_ty) in &plan {
-                                    if func.vec_width_bits(chunk_ty).is_some() {
+                                    if snapshot.is_some() || func.vec_width_bits(chunk_ty).is_some() {
                                         raw_plan.push((rel_o, sz, chunk_ty));
                                         continue;
                                     }
@@ -1295,28 +1460,168 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             }
 
             if block_modified {
-                func.blocks[bb.index()].insts = new_insts;
+                std::mem::swap(&mut func.blocks[bb.index()].insts, &mut new_insts);
             }
         }
 
-        if iter_changed {
-            changed_any = true;
-            // Extend exact_slot_off next iteration if needed.
-        } else if !guided_only {
+        changed_any |= iter_changed;
+        // At a fixed point only the unguided CopyBytes fallback can differ.
+        if !guided_only || (!iter_changed && copy_blocks.is_empty()) {
             break;
+        }
+        if iter_changed {
+            guided_left -= 1;
+        } else {
+            // No instruction changed, so all slot facts still hold. Only
+            // blocks with a potential fallback copy need a final visit.
+            unchanged = Some(analysis);
+            guided_left = 0;
         }
     }
     changed_any
 }
 
-pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bool {
-    let n_slots = func.slots.len();
-    let dom = DomTree::build(func);
-    let preds = func.predecessors();
-    let mut in_rpo = vec![false; func.blocks.len()];
-    for &bb in &dom.rpo {
-        in_rpo[bb.index()] = true;
+// A raw pointer formation emits an Escape even when the only use is
+// the following full-width store into the same local. All pointer users
+// are also checked by the slot walk. Never ignore a standalone marker.
+fn private_raw_store(
+    f: &Function, addr: u32, tail: &[ValueId], single_use: impl Fn(ValueId) -> bool,
+) -> bool {
+    let [cast, store, ..] = *tail else { return false };
+    let ptr = f.inst(cast);
+    let st = f.inst(store);
+    ptr.op == Opcode::Cast && decode_cast(ptr.aux) == CastKind::PtrToPtr
+        && ptr.a == addr && !ptr.is_dead() && !ptr.is_pinned()
+        && matches!(f.types.shape(f.ty(cast)), TypeShape::RawPointer { .. })
+        && st.op == Opcode::Store && st.a == cast.0 && st.aux == 0 && !st.is_dead()
+        && single_use(cast)
+}
+
+/// The publishing block must be outside every cycle. A branch may also
+/// reach earlier accesses without a backedge to this block, so loop depth
+/// or layout order alone cannot prove that the memory version is final.
+fn is_last_slot_use(
+    func: &Function,
+    si: usize,
+    publish: BlockId,
+    inst: ValueId,
+    origins: &[Option<usize>],
+    mut accesses: impl Iterator<Item = BlockId>,
+    single_use: impl Fn(ValueId) -> bool,
+) -> bool {
+    let mut seen = vec![false; func.blocks.len()];
+    let mut work = vec![publish];
+    while let Some(bb) = work.pop() {
+        if seen[bb.index()] {
+            if bb == publish {
+                return false;
+            }
+            continue;
+        }
+        seen[bb.index()] = true;
+        func.blocks[bb.index()].term.for_each_target(|t| work.push(t.block));
     }
+    if accesses.any(|b| seen[b.index()]) {
+        return false;
+    }
+    // Keep a single, uninterrupted lifetime through the new store. Explicit
+    // escape markers may describe uses not visible in the ordinary def-use graph.
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let mut published = seen[bi] && bi != publish.index();
+        for (pos, &v) in block.insts.iter().enumerate() {
+            let rec = func.inst(v);
+            if rec.is_dead() {
+                continue;
+            }
+            if (rec.op == Opcode::Escape && origins.get(rec.a as usize) == Some(&Some(si))
+                && !(func.inst(inst).op == Opcode::Call && !published
+                    && private_raw_store(func, rec.a, &block.insts[pos + 1..], &single_use)))
+                || (rec.op == Opcode::StorageDead && rec.aux == si as u32 && !published)
+                || (rec.op == Opcode::StorageLive && rec.aux == si as u32 && bi == publish.index())
+            {
+                return false;
+            }
+            published |= v == inst;
+        }
+    }
+    true
+}
+
+// Mixed enum stores can share a neutral SSA word, never the semantic
+// discriminant or validity facts of a different enum.
+enum EnumWord {
+    Nullable,
+    Tags(Vec<u64>),
+}
+
+fn enum_word_join(
+    f: &Function,
+    stores: &[(BlockId, ValueId, ValueId, usize)],
+    join: BlockId,
+    load: ValueId,
+    bytes: u32,
+) -> Option<EnumWord> {
+    use kfrc_body::TagEncoding;
+    if f.inst(load).is_pinned()
+        || !stores.iter().all(|&(b, _, _, _)| {
+            b != join && matches!(f.blocks[b.index()].term, Terminator::Goto(t) if t.block == join)
+        })
+    {
+        return None;
+    }
+    let ty = f.ty(load);
+    let layout = f.types.enum_layout(ty)?;
+    let is_zero = |v: ValueId| {
+        matches!(f.types.shape(f.ty(v)), TypeShape::Int { signed: false, .. })
+            && f.scalar_literal(v) == Some(0)
+    };
+    if bytes == 8
+        && let TagEncoding::Niche {
+            untagged_variant,
+            niche_variants,
+            ..
+        } = &layout.encoding
+        && niche_variants.start() == niche_variants.end()
+        && cfg_simplify::excludes_zero_word(f, ty, *untagged_variant)
+        && stores.iter().any(|&(_, _, v, _)| is_zero(v))
+        && stores.iter().all(|&(_, _, v, _)| {
+            is_zero(v)
+                || matches!(
+                    f.types.shape(f.ty(v)),
+                    TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
+                )
+        })
+    {
+        return Some(EnumWord::Nullable);
+    }
+
+    // The entire stored object must be one integer tag. Do not invent
+    // padding, extract a payload, or turn pointers into integer literals.
+    if !matches!(whole_integer_tag(f, ty)?.1, TagEncoding::Direct { .. } | TagEncoding::Niche { .. }) {
+        return None;
+    }
+    let mask = kfrc_cfg_ir::abi::niche_tag_mask(&f.types, ty);
+    let mut tags = Vec::with_capacity(stores.len());
+    for &(_, _, v, _) in stores {
+        let r = f.inst(v);
+        let bits = if integer_word(f, f.ty(v), u64::from(bytes)) {
+            f.scalar_literal(v)?
+        } else if r.op == Opcode::MakeVariant
+            && r.b == 0
+            && let (_, TagEncoding::Direct { discriminants }) = whole_integer_tag(f, f.ty(v))?
+        {
+            *discriminants.get(r.aux as usize)?
+        } else {
+            return None;
+        };
+        tags.push(bits as u64 & mask);
+    }
+    Some(EnumWord::Tags(tags))
+}
+
+fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph: &SlotGraph) -> bool {
+    let n_slots = func.slots.len();
+    let SlotGraph { dom, preds, reachable: in_rpo, has_loop } = graph;
     let mut promoted_any = false;
 
     // Track exact `(slot_idx, const_byte_off)` through `SlotAddr`, `Copy`, `PtrToPtr`, and `FieldAddr`!
@@ -1326,8 +1631,57 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     let mut exact_slot_off: Vec<Option<(usize, u32)>> = vec![None; func.num_insts()];
     let mut any_slot_ptr: Vec<Option<usize>> = vec![None; func.num_insts()];
     let mut strict_field_ref: Vec<bool> = vec![false; func.num_insts()];
+    let mut ineligible = vec![false; n_slots];
+    // Wave E2 Field-Level Partial SROA: tracks escaped typed sub-field `(off, size)` intervals
+    // (from `&s.field` / `&mut s.field` at `off > 0`) so unescaped disjoint sibling fields
+    // still promote to SSA registers!
+    let mut escaped_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_slots];
+    // Wave E2 Cold-Branch Materialization (Lightweight PEA): tracks cold-only escape blocks
+    // where a slot escapes ONLY on cold error/panic branches so hot paths stay register-resident!
+    let mut cold_escape_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_slots];
+    // A final store of &slot or a call taking &slot can consume an SSA value:
+    // keep the original slot addressable, but materialize it only at publication.
+    let allow_late = !PassEnv::get().is_disabled("sroa_late_escape");
+    let late_call = allow_late && *has_loop && !PassEnv::get().is_disabled("sroa_final_call");
+    let mut publish = HashMap::default();
+    for (si, s) in func.slots.iter().enumerate() {
+        if s.is_indirect_ret || func.is_slot_retired(SlotId(si as u32)) || s.size == 0 {
+            ineligible[si] = true;
+        }
+    }
+    let typed_ref_pointee_size = |func: &Function, ty: TyId| -> Option<u32> {
+        if let TypeShape::Reference { pointee, .. } = func.types.shape(ty)
+            && let Some(sa) = func.types.size_align(*pointee)
+            && sa.size > 0
+            && sa.size <= u32::MAX as u64
+        {
+            Some(sa.size as u32)
+        } else {
+            None
+        }
+    };
+    // `(bb, inst, val, pos, byte_off, byte_size)`
+    let mut stores_of_slot: Vec<Vec<(BlockId, ValueId, ValueId, usize, u32, u32)>> =
+        vec![Vec::new(); n_slots];
+    // `(bb, inst, pos, byte_off, byte_size)`
+    let mut loads_of_slot: Vec<Vec<(BlockId, ValueId, usize, u32, u32)>> =
+        vec![Vec::new(); n_slots];
+    // Wave 1-B: Track `StorageLive(si)` positions per slot so undef-safe field SROA
+    // stops backward `live_in` propagation at fresh loop-iteration lifetimes (e.g.
+    // `Option<u8>` in `for j in 0..32u8`) without injecting phantom loop-header phis!
+    let mut storage_lives_of_slot: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); n_slots];
+
+    let same_size = |x, y| {
+        matches!(
+            (func.types.size_align(func.ty(x)), func.types.size_align(func.ty(y))),
+            (Some(a), Some(b)) if a.size == b.size
+        )
+    };
+    // SSA definitions dominate their uses. Propagate origins and classify
+    // their consumers in one RPO walk, including each terminator last.
     for &bb in &dom.rpo {
-        for &v in &func.blocks[bb.index()].insts {
+        let block = &func.blocks[bb.index()];
+        for (pos, &v) in block.insts.iter().enumerate() {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
@@ -1367,137 +1721,52 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                         strict_field_ref[v.index()] = true;
                     }
                 }
-                Opcode::MakeAggregate if rec.b == 1 => {
-                    let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-                    if func.types.size_align(func.ty(v)).map(|s| s.size)
-                        == func.types.size_align(func.ty(f0)).map(|s| s.size)
-                    {
-                        exact_slot_off[v.index()] = exact_slot_off[f0.index()];
-                        any_slot_ptr[v.index()] = any_slot_ptr[f0.index()];
-                    }
+                Opcode::MakeAggregate if rec.b == 1 && {
+                    let field = ValueId(func.extra_slice(rec.a, rec.b)[0]);
+                    same_size(v, field)
+                } => {
+                    let field = ValueId(func.extra_slice(rec.a, rec.b)[0]);
+                    exact_slot_off[v.index()] = exact_slot_off[field.index()];
+                    any_slot_ptr[v.index()] = any_slot_ptr[field.index()];
                 }
-                Opcode::Field if rec.aux == 0 => {
-                    let base = ValueId(rec.a);
-                    if func.types.size_align(func.ty(v)).map(|s| s.size)
-                        == func.types.size_align(func.ty(base)).map(|s| s.size)
-                    {
-                        exact_slot_off[v.index()] = exact_slot_off[base.index()];
-                        any_slot_ptr[v.index()] = any_slot_ptr[base.index()];
-                    }
-                }
-                Opcode::FieldAddr => {
+                Opcode::Field if rec.aux == 0 && same_size(v, ValueId(rec.a)) => {
+                    exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
                     any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
-                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                        && let Some(off) = base_off.checked_add(rec.aux)
-                    {
+                }
+                Opcode::FieldAddr | Opcode::IndexAddr => {
+                    let base = rec.a as usize;
+                    any_slot_ptr[v.index()] = any_slot_ptr[base];
+                    let Some((si, base_off)) = exact_slot_off[base] else { continue };
+                    let delta = if rec.op == Opcode::FieldAddr {
+                        Some(rec.aux)
+                    } else {
+                        const_scalar_of(func, ValueId(rec.b))
+                            .and_then(|idx| idx.checked_mul(u64::from(rec.aux)))
+                            .and_then(|n| u32::try_from(n).ok())
+                    };
+                    if let Some(off) = delta.and_then(|n| base_off.checked_add(n)) {
                         exact_slot_off[v.index()] = Some((si, off));
-                        strict_field_ref[v.index()] = strict_field_ref[rec.a as usize];
+                        strict_field_ref[v.index()] = strict_field_ref[base];
+                    } else {
+                        ineligible[si] = true;
                     }
                 }
-                Opcode::IndexAddr => {
-                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
-                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                        && let Some(idx) = const_scalar_of(func, ValueId(rec.b))
-                        && let Some(delta) = idx.checked_mul(u64::from(rec.aux))
-                        && let Ok(delta32) = u32::try_from(delta)
-                        && let Some(off) = base_off.checked_add(delta32)
-                    {
-                        exact_slot_off[v.index()] = Some((si, off));
-                        strict_field_ref[v.index()] = strict_field_ref[rec.a as usize];
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut ineligible = vec![false; n_slots];
-    // Wave E2 Field-Level Partial SROA: tracks escaped typed sub-field `(off, size)` intervals
-    // (from `&s.field` / `&mut s.field` at `off > 0`) so unescaped disjoint sibling fields
-    // still promote to SSA registers!
-    let mut escaped_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_slots];
-    // Wave E2 Cold-Branch Materialization (Lightweight PEA): tracks cold-only escape blocks
-    // where a slot escapes ONLY on cold error/panic branches so hot paths stay register-resident!
-    let mut cold_escape_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_slots];
-    for (si, s) in func.slots.iter().enumerate() {
-        if s.is_indirect_ret || func.is_slot_retired(SlotId(si as u32)) || s.size == 0 {
-            ineligible[si] = true;
-        }
-    }
-    let typed_ref_pointee_size = |func: &Function, ty: TyId| -> Option<u32> {
-        if let TypeShape::Reference { pointee, .. } = func.types.shape(ty)
-            && let Some(sa) = func.types.size_align(*pointee)
-            && sa.size > 0
-            && sa.size <= u32::MAX as u64
-        {
-            Some(sa.size as u32)
-        } else {
-            None
-        }
-    };
-    // `(bb, inst, val, pos, byte_off, byte_size)`
-    let mut stores_of_slot: Vec<Vec<(BlockId, ValueId, ValueId, usize, u32, u32)>> =
-        vec![Vec::new(); n_slots];
-    // `(bb, inst, pos, byte_off, byte_size)`
-    let mut loads_of_slot: Vec<Vec<(BlockId, ValueId, usize, u32, u32)>> =
-        vec![Vec::new(); n_slots];
-    // Wave 1-B: Track `StorageLive(si)` positions per slot so undef-safe field SROA
-    // stops backward `live_in` propagation at fresh loop-iteration lifetimes (e.g.
-    // `Option<u8>` in `for j in 0..32u8`) without injecting phantom loop-header phis!
-    let mut storage_lives_of_slot: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); n_slots];
-
-    for &bb in &dom.rpo {
-        let block = &func.blocks[bb.index()];
-        if let Terminator::Return(Some(rv)) = block.term
-            && let Some(si) = any_slot_ptr[rv.index()]
-        {
-            ineligible[si] = true;
-        }
-        block.term.for_each_target(|t| {
-            for &arg in func.edge_arg_slice(t.args) {
-                if let Some(si) = any_slot_ptr[arg.index()] {
-                    ineligible[si] = true;
-                }
-            }
-        });
-        for (pos, &v) in block.insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
+                Opcode::Escape => {}
                 Opcode::StorageLive => {
                     if (rec.aux as usize) < n_slots {
                         storage_lives_of_slot[rec.aux as usize].push((bb, pos));
                     }
                 }
                 Opcode::StorageDead => {}
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) => {}
-                Opcode::MakeAggregate
-                    if rec.b == 1 && {
-                        let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-                        func.types.size_align(func.ty(v)).map(|s| s.size)
-                            == func.types.size_align(func.ty(f0)).map(|s| s.size)
-                    } => {}
-                Opcode::Field
-                    if rec.aux == 0
-                        && func.types.size_align(func.ty(v)).map(|s| s.size)
-                            == func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size) => {}
-                Opcode::IndexAddr => {
-                    if exact_slot_off[v.index()].is_none()
-                        && let Some(si) = any_slot_ptr[rec.a as usize]
-                    {
-                        ineligible[si] = true;
-                    }
-                }
                 Opcode::Store => {
                     if let Some(si) = any_slot_ptr[rec.b as usize] {
-                        ineligible[si] = true;
+                        if !allow_late
+                            || exact_slot_off[rec.b as usize] != Some((si, 0))
+                            || !matches!(func.types.shape(func.slots[si].ty), TypeShape::Int { .. })
+                            || publish.insert(si, (bb, v)).is_some()
+                        {
+                            ineligible[si] = true;
+                        }
                     }
                     if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
                         // `exact_slot_off[rec.a]` already proves the store targets unescaped local
@@ -1554,6 +1823,14 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                                 if !escaped_ranges[si].contains(&(off, psz)) {
                                     escaped_ranges[si].push((off, psz));
                                 }
+                            } else if late_call && is_call && !is_cold_blk
+                                && !ineligible[si] && block.loop_depth == 0
+                                && matches!(func.slots[si].size, 1 | 2 | 4 | 8)
+                                && func.inst(op).op == Opcode::SlotAddr
+                            {
+                                if publish.insert(si, (bb, v)).is_some() {
+                                    ineligible[si] = true;
+                                }
                             } else if is_cold_blk {
                                 if !cold_escape_blocks[si].contains(&bb) {
                                     cold_escape_blocks[si].push(bb);
@@ -1566,6 +1843,71 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 }
             }
         }
+        if let Terminator::Return(Some(rv)) = block.term
+            && let Some(si) = any_slot_ptr[rv.index()]
+        {
+            ineligible[si] = true;
+        }
+        block.term.for_each_target(|t| {
+            for &arg in func.edge_arg_slice(t.args) {
+                if let Some(si) = any_slot_ptr[arg.index()] {
+                    ineligible[si] = true;
+                }
+            }
+        });
+    }
+
+    // Validate all publications on the same immutable IR. Only an Escape
+    // followed by a candidate private raw store needs current use counts.
+    if !publish.is_empty() {
+        let counts = std::cell::OnceCell::new();
+        let can_publish = |si: usize, bb: BlockId, inst: ValueId| {
+            let slot = &func.slots[si];
+            let stores = &stores_of_slot[si];
+            let loads = &loads_of_slot[si];
+            // The object may be a newtype. Preserve its address and use
+            // the actual integral access type throughout the SSA chain.
+            let Some(&(_, _, first, ..)) = stores.first() else { return false };
+            let word = func.ty(first);
+            if func.inst(inst).op == Opcode::Call {
+                if !matches!(func.types.shape(word), TypeShape::Int { .. })
+                    || !func.types.size_align(word).is_some_and(|sa| sa.size == u64::from(slot.size))
+                    || func.types.semantic().is_union(slot.ty)
+                    || func.types.semantic().is_enum(slot.ty)
+                {
+                    return false;
+                }
+            } else if word != slot.ty {
+                return false;
+            }
+            // Only whole, initialized integer words. Partial writes, another
+            // escape, or an access reachable after publication would need
+            // additional memory state. Require a loop to pay for the rewrite.
+            if !escaped_ranges[si].is_empty() || !cold_escape_blocks[si].is_empty()
+                || !slot.alias.is_local()
+                || !matches!(slot.size, 1 | 2 | 4 | 8)
+                || stores.len() < 2 || loads.is_empty()
+                || !stores.iter().any(|&(b, ..)| func.blocks[b.index()].loop_depth > 0)
+                || stores.iter().any(|&(_, _, val, _, off, sz)| {
+                    off != 0 || sz != slot.size || func.ty(val) != word
+                })
+                || loads.iter().any(|&(_, v, _, off, sz)| {
+                    off != 0 || sz != slot.size || func.ty(v) != word || func.inst(v).is_pinned()
+                })
+            {
+                return false;
+            }
+            is_last_slot_use(
+                func, si, bb, inst, &any_slot_ptr,
+                stores.iter().map(|s| s.0).chain(loads.iter().map(|l| l.0)),
+                |cast| counts.get_or_init(|| func.use_counts_and_visit(&dom.rpo, |_, _| {}))[cast.index()] == 1,
+            )
+        };
+        for (&si, &(bb, inst)) in &publish {
+            if !ineligible[si] && !can_publish(si, bb, inst) {
+                ineligible[si] = true;
+            }
+        }
     }
 
     let mut subword_plans = HashMap::default();
@@ -1575,6 +1917,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         }
         let has_field_escapes = !escaped_ranges[si].is_empty();
         let has_cold_escapes = !cold_escape_blocks[si].is_empty();
+        let publication = publish.get(&si).copied();
         // Case 0: Unescaped dead slot (0 loads across all offsets!) -> kill all stores & zero slot!
         if loads_of_slot[si].is_empty() && !has_field_escapes && !has_cold_escapes {
             for &(_, s_inst, _, _, _, _) in &stores_of_slot[si] {
@@ -1617,7 +1960,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         }
         if overlaps {
             if !has_field_escapes && !has_cold_escapes {
-                subword::plan(func, &dom, si, &mut fields, &stores_of_slot[si], &loads_of_slot[si],
+                subword::plan(func, dom, si, &mut fields, &stores_of_slot[si], &loads_of_slot[si],
                               &storage_lives_of_slot[si], &mut subword_plans);
             }
             continue;
@@ -1659,7 +2002,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         };
 
         // Promote each disjoint `(off, sz)` field independently!
-        let mut all_fields_promoted = !has_field_escapes && !has_cold_escapes;
+        let mut all_fields_promoted = !has_field_escapes && !has_cold_escapes && publication.is_none();
         for &(foff, fsz) in &fields {
             if escaped_ranges[si]
                 .iter()
@@ -1685,7 +2028,17 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             let mixed_enum = floads.iter().map(|&(_, l, _)| func.ty(l)).find(|&ty| func.types.semantic().is_enum(ty))
                 .is_some_and(|ty| fstores.iter().any(|&(_, _, v, _)| func.ty(v) != ty)
                     || floads.iter().any(|&(_, l, _)| func.ty(l) != ty));
-            if mixed_enum && (cold_pea_entries.is_some() || fstores.len() != 1) {
+            let enum_word = if mixed_enum && fstores.len() > 1
+                && let [(join, load, _)] = floads[..]
+                && all_fields_promoted && foff == 0 && matches!(fsz, 1 | 2 | 4 | 8)
+                && func.slots[si].ty == func.ty(load) && func.slots[si].size == fsz
+                && !PassEnv::get().is_disabled("sroa_niche_word")
+            {
+                enum_word_join(func, &fstores, join, load, fsz)
+            } else {
+                None
+            };
+            if mixed_enum && enum_word.is_none() && (cold_pea_entries.is_some() || fstores.len() != 1) {
                 all_fields_promoted = false;
                 continue;
             }
@@ -1843,7 +2196,9 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             };
             let all_compat = fstores.iter().all(|&(_, _, sv, _)| types_compatible(func.ty(sv)))
                 && floads.iter().all(|&(_, li, _)| load_compatible(func.ty(li)));
-            if !all_compat {
+            // Literal tags are rebuilt from complete physical bits, so
+            // the signedness of the original operands is immaterial.
+            if !all_compat && !matches!(enum_word, Some(EnumWord::Tags(_))) {
                 all_fields_promoted = false;
                 continue;
             }
@@ -1878,7 +2233,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 }
             }
 
-            if mixed_enum {
+            if mixed_enum && enum_word.is_none() {
                 all_fields_promoted = false;
                 continue;
             }
@@ -1891,14 +2246,8 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
 
             let n_blocks = func.blocks.len();
             let mut block_last_store: Vec<Option<ValueId>> = vec![None; n_blocks];
-            let mut block_first_store_pos: Vec<Option<usize>> = vec![None; n_blocks];
-            let mut block_last_store_pos: Vec<Option<usize>> = vec![None; n_blocks];
-            for &(s_bb, _, sv, s_pos) in &fstores {
+            for &(s_bb, _, sv, _) in &fstores {
                 block_last_store[s_bb.index()] = Some(sv);
-                if block_first_store_pos[s_bb.index()].is_none() {
-                    block_first_store_pos[s_bb.index()] = Some(s_pos);
-                }
-                block_last_store_pos[s_bb.index()] = Some(s_pos);
             }
             // Wave 1-B: For unescaped single-register scalar/vector local slots, `StorageLive(si)`
             // begins a fresh uninitialized lifetime (all fields become `undef`, soundly refined
@@ -1912,121 +2261,42 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     slot_layout,
                     Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
                 );
-            let mut block_last_sl_pos: Vec<Option<usize>> = vec![None; n_blocks];
+            let mut block_exit_is_sl_undef = vec![false; n_blocks];
             if use_sl_kills {
-                for &(sl_bb, sl_pos) in &storage_lives_of_slot[si] {
-                    block_last_sl_pos[sl_bb.index()] = Some(sl_pos);
+                let mut last_store = vec![None; n_blocks];
+                for &(bb, _, _, pos) in &fstores {
+                    last_store[bb.index()] = Some(pos);
+                }
+                for &(bb, pos) in &storage_lives_of_slot[si] {
+                    block_exit_is_sl_undef[bb.index()] = last_store[bb.index()].is_none_or(|st| pos > st);
                 }
             }
-            let block_exit_is_sl_undef: Vec<bool> = (0..n_blocks)
-                .map(|bi| {
-                    use_sl_kills
-                        && match (block_last_sl_pos[bi], block_last_store_pos[bi]) {
-                            (Some(sl), Some(st)) => sl > st,
-                            (Some(_), None) => true,
-                            _ => false,
-                        }
-                })
-                .collect();
-            let block_defines_exit = |bi: usize| -> bool {
-                block_last_store[bi].is_some() || block_exit_is_sl_undef[bi]
-            };
-
             let mut live_in = vec![false; n_blocks];
             let mut work = Vec::new();
             let mut used_sl_undef = false;
-            for &(l_bb, _, l_pos) in &floads {
-                let latest_store_before = fstores
-                    .iter()
-                    .filter(|&&(sb, _, _, sp)| sb == l_bb && sp < l_pos)
-                    .map(|&(_, _, _, sp)| sp)
-                    .max();
-                let latest_sl_before = if use_sl_kills {
-                    storage_lives_of_slot[si]
-                        .iter()
-                        .filter(|&&(slb, slp)| slb == l_bb && slp < l_pos)
-                        .map(|&(_, slp)| slp)
-                        .max()
-                } else {
-                    None
-                };
-                let dominated_in_bb = match (latest_store_before, latest_sl_before) {
-                    (Some(_), None) => true,
-                    (Some(st), Some(sl)) => {
-                        if sl > st {
-                            used_sl_undef = true;
-                        }
-                        true
+            if let Some((bb, _)) = publication {
+                // Virtual load at block entry. is_last_slot_use excludes any
+                // local writes in the publishing block itself.
+                live_in[bb.index()] = true;
+                work.push(bb);
+            }
+            use reaching::Source;
+            let resets = if use_sl_kills { &storage_lives_of_slot[si][..] } else { &[] };
+            let sources = || reaching::sources(&dom.rpo_pos, &fstores, resets, &floads);
+            for (bb, _, source) in sources() {
+                match source {
+                    Source::Input if !live_in[bb.index()] => {
+                        live_in[bb.index()] = true;
+                        work.push(bb);
                     }
-                    (None, Some(_)) => {
-                        used_sl_undef = true;
-                        true
-                    }
-                    (None, None) => false,
-                };
-                if !dominated_in_bb && !live_in[l_bb.index()] {
-                    live_in[l_bb.index()] = true;
-                    work.push(l_bb);
+                    Source::Reset => used_sl_undef = true,
+                    _ => {}
                 }
             }
-            let mut uninit_risk = false;
-            while let Some(bb) = work.pop() {
-                if bb == BlockId(0) {
-                    uninit_risk = true;
-                    break;
-                }
-                for &p in &preds[bb.index()] {
-                    if !in_rpo[p.index()] {
-                        continue;
-                    }
-                    if block_exit_is_sl_undef[p.index()] {
-                        used_sl_undef = true;
-                    } else if !block_defines_exit(p.index()) && !live_in[p.index()] {
-                        live_in[p.index()] = true;
-                        work.push(p);
-                    }
-                }
-            }
-
-            let mut def_available = vec![true; n_blocks];
-            def_available[0] = block_defines_exit(0);
-            loop {
-                let mut changed = false;
-                for &bb in &dom.rpo {
-                    if bb == BlockId(0) {
-                        continue;
-                    }
-                    let avail = if block_defines_exit(bb.index()) {
-                        true
-                    } else {
-                        let rpreds: Vec<BlockId> = preds[bb.index()]
-                            .iter()
-                            .copied()
-                            .filter(|p| in_rpo[p.index()])
-                            .collect();
-                        !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
-                    };
-                    if def_available[bb.index()] != avail {
-                        def_available[bb.index()] = avail;
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-            let all_live_defined = !uninit_risk
-                && (0..n_blocks).all(|b| {
-                    if !live_in[b] {
-                        return true;
-                    }
-                    let rpreds: Vec<BlockId> = preds[b]
-                        .iter()
-                        .copied()
-                        .filter(|p| in_rpo[p.index()])
-                        .collect();
-                    !rpreds.is_empty() && rpreds.iter().all(|p| def_available[p.index()])
-                });
+            used_sl_undef |= reaching::trace(
+                preds, in_rpo, &block_last_store, &block_exit_is_sl_undef, &mut live_in, work,
+            );
+            let all_live_defined = !live_in[0];
             let live_in_count = live_in.iter().filter(|&&b| b).count();
             let live_in_hits_loop_header = (0..n_blocks).any(|bi| {
                 live_in[bi]
@@ -2041,6 +2311,10 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 && (!used_sl_undef
                     || is_small_gpr_scalar
                     || (live_in_count <= 3 && !live_in_hits_loop_header && !live_in[0]));
+            if (publication.is_some() || enum_word.is_some()) && (!all_live_defined || used_sl_undef) {
+                all_fields_promoted = false;
+                continue;
+            }
             let can_fill_undef = !has_field_escapes
                 && !has_cold_escapes
                 && (if is_small_gpr_scalar {
@@ -2065,7 +2339,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             // A raw word *read* does not invalidate the provenance of the values
             // stored on every incoming edge. Mixed writes or an undef predecessor
             // still require a neutral representation (e.g. the null niche of None).
-            let written_nonzero = uniform_stores
+            let written_nonzero = enum_word.is_none() && uniform_stores
                 && !uniform_reads
                 && slot_layout.is_some_and(|(size, _, bank)| size <= 8 && bank == 0)
                 && !func.types.semantic().is_union(slot_ty)
@@ -2080,7 +2354,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
             } else if let Some((_, _, 1 | 2)) = slot_layout {
                 (slot_ty, ValueFact::Unknown)
             } else if let Some((sz, signed, 0)) = slot_layout {
-                let signed = if needs_undef_zero { false } else { signed };
+                let signed = signed && !needs_undef_zero && enum_word.is_none();
                 let neutral = match sz {
                     1 => func.types.intern(
                         TypeShape::Int {
@@ -2123,6 +2397,18 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     .unwrap_or(slot_ty);
                 (raw_fat, ValueFact::Unknown)
             };
+            // Reaching definitions above proved a store on every path.
+            // Only the last store on each edge is observable at the join.
+            if let Some(EnumWord::Tags(tags)) = enum_word.as_ref() {
+                for (&(b, _, v, _), &bits) in fstores.iter().zip(tags) {
+                    if block_last_store[b.index()] == Some(v)
+                        && (func.ty(v) != phi_ty || func.scalar_literal(v) != Some(u128::from(bits)))
+                    {
+                        block_last_store[b.index()] =
+                            Some(crate::reducers::emit_scalar_const(func, b, bits, phi_ty));
+                    }
+                }
+            }
             let undef_zero: Option<ValueId> = if needs_undef_zero {
                 let cid = func.consts.len() as u32;
                 let (cdata, cfact) = if func.vec_width_bits(phi_ty).is_some() {
@@ -2154,97 +2440,77 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                     entry_val[bb.index()] = Some(bp);
                 }
             }
-            let mut exit_val: Vec<Option<ValueId>> = vec![None; n_blocks];
             for &bb in &dom.rpo {
-                exit_val[bb.index()] = if block_exit_is_sl_undef[bb.index()] {
+                let out_v = if block_exit_is_sl_undef[bb.index()] {
                     undef_zero
                 } else {
                     block_last_store[bb.index()].or(entry_val[bb.index()])
                 };
-            }
-            for &bb in &dom.rpo {
                 let mut term = std::mem::replace(
                     &mut func.blocks[bb.index()].term,
                     Terminator::Unreachable,
                 );
-                let out_v = exit_val[bb.index()];
-                let mut wire = |t: &mut JumpTarget| {
+                term.for_each_target_mut(|t| {
                     if t.block != BlockId(0) && live_in[t.block.index()] {
-                        let v = out_v
-                            .or(undef_zero)
-                            .expect("verified live_in predecessor has exit_val");
-                        let mut args = func.edge_arg_slice(t.args).to_vec();
-                        args.push(v);
-                        t.args = func.push_edge_args(&args);
+                        let v = out_v.expect("verified live_in predecessor has exit_val");
+                        t.args = func.append_edge_arg(t.args, v);
                     }
-                };
-                match &mut term {
-                    Terminator::Goto(t) => wire(t),
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => {
-                        wire(then_target);
-                        wire(else_target);
-                    }
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => {
-                        for (_, t) in cases {
-                            wire(t);
-                        }
-                        wire(otherwise);
-                    }
-                    Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-                }
+                });
                 func.blocks[bb.index()].term = term;
             }
 
-            let mut store_set: HashMap<ValueId, ValueId> = HashMap::default();
-            for &(_, s_inst, sv, _) in &fstores {
-                store_set.insert(s_inst, sv);
+            if let Some((bb, inst)) = publication {
+                let value = entry_val[bb.index()].expect("defined at publication");
+                // The escaped address may have been cast to a different pointer
+                // type. Reuse the original slot with its own pointee and alias.
+                let alias = func.slots[si].alias;
+                let ptr_ty = func.types.intern(
+                    TypeShape::PlaceAddress { pointee: func.slots[si].ty },
+                    Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+                );
+                let addr = func.alloc_inst(
+                    InstRec::new(Opcode::SlotAddr, alias, si as u32, 0, 0),
+                    ptr_ty,
+                    ValueFact::NonNull,
+                );
+                let write = func.alloc_inst(
+                    InstRec::new(Opcode::Store, alias, 0, addr.0, value.0),
+                    func.ty(fstores[0].1),
+                    ValueFact::Unknown,
+                );
+                let block = &mut func.blocks[bb.index()];
+                let pos = block.insts.iter().position(|&v| v == inst).unwrap();
+                block.insts.splice(pos..pos, [addr, write]);
             }
-            let mut load_set: HashMap<ValueId, ()> = HashMap::default();
-            for &(_, l_inst, _) in &floads {
-                load_set.insert(l_inst, ());
+            for &(_, inst, _, _) in &fstores {
+                func.inst_table.get_mut(inst).mark_dead();
             }
-            for &bb in &dom.rpo {
-                let mut cur = entry_val[bb.index()];
-                let insts = func.blocks[bb.index()].insts.clone();
-                for v in insts {
-                    if let Some(&sv) = store_set.get(&v) {
-                        cur = Some(sv);
-                        func.inst_table.get_mut(v).mark_dead();
-                    } else if use_sl_kills
-                        && func.inst(v).op == Opcode::StorageLive
-                        && func.inst(v).aux == si as u32
-                    {
-                        cur = undef_zero;
-                    } else if load_set.contains_key(&v) {
-                        let src = cur.or(undef_zero).expect("verified load has reaching def");
-                        let needs_transmute = allow_signedness_cast
-                            && single_reg_layout(func, func.ty(v))
-                                != single_reg_layout(func, func.ty(src));
-                        if needs_transmute {
-                            func.insts_mut()[v.index()] = InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                                src.0,
-                                0,
-                            );
-                            func.facts_mut()[v.index()] = ValueFact::Unknown;
-                        } else {
-                            let alias = func.value_ptr_alias(src);
-                            func.insts_mut()[v.index()] =
-                                InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
-                            func.facts_mut()[v.index()] = func.fact(src);
-                        }
-                        stats.loads_forwarded += 1;
-                        promoted_any = true;
-                    }
+            for (bb, v, source) in sources() {
+                let src = match source {
+                    Source::Input => entry_val[bb.index()],
+                    Source::Written(value) => Some(value),
+                    Source::Reset => undef_zero,
+                }.expect("verified load has reaching def");
+                let needs_transmute = enum_word.is_some() || (allow_signedness_cast
+                    && single_reg_layout(func, func.ty(v))
+                        != single_reg_layout(func, func.ty(src)));
+                if needs_transmute {
+                    func.insts_mut()[v.index()] = InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::NONE,
+                        kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                        src.0,
+                        0,
+                    );
+                    func.facts_mut()[v.index()] = ValueFact::Unknown;
+                } else {
+                    let alias = func.value_ptr_alias(src);
+                    func.insts_mut()[v.index()] =
+                        InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
+                    func.facts_mut()[v.index()] = func.fact(src);
                 }
+                stats.loads_forwarded += 1;
+                promoted_any = true;
             }
         }
         if all_fields_promoted {

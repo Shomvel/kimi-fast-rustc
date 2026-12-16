@@ -759,3 +759,95 @@ fn a_hot_aggregate_return_can_pay_for_the_call_boundary() {
     sum.sret_bytes = 64;
     assert!(evaluate(&sum).should_inline());
 }
+
+#[test]
+fn alternate_result_arms_pay_full_clone_budget_in_a_hot_caller() {
+    use kfrc_cfg::ir::JumpTarget;
+    use kfrc_cfg::opt::forward::IncomingCalls;
+    let caller = make_caller_calling("visit", "update");
+    let mut callee = make_chain_fn("update", 0);
+    let x = callee.param_values[0];
+    let one = callee.blocks[0].insts[0];
+    let mut cases = Vec::new();
+    for i in 0..6 {
+        let block = callee.new_block();
+        let mut y = x;
+        for _ in 0..9 {
+            y = callee.append_inst(
+                block,
+                InstRec::binop(BinaryOp::Add, false, y.0, one.0),
+                callee.ty(x),
+                ValueFact::Unknown,
+            );
+        }
+        callee.set_term(block, Terminator::Return(Some(y)));
+        cases.push((
+            i,
+            JumpTarget {
+                block,
+                args: Default::default(),
+            },
+        ));
+    }
+    let otherwise = cases.pop().unwrap().1;
+    callee.blocks[0].term = Terminator::Switch {
+        discriminant: x,
+        cases,
+        otherwise,
+    };
+    callee.analyze_cfg_and_uses();
+    let mut sum = FunctionSummary::compute(&callee);
+    // Keep the code cost fixed while modeling an aggregate scratch return.
+    sum.sret_bytes = 48;
+    sum.param_sroa_discount[0] = 16;
+    let incoming = HashMap::from_iter([
+        (
+            "visit".into(),
+            IncomingCalls {
+                sites: 1,
+                distinct_callers: 1,
+                in_hot_loop: true,
+                private: true,
+            },
+        ),
+        (
+            "update".into(),
+            IncomingCalls {
+                sites: 2,
+                distinct_callers: 1,
+                in_hot_loop: false,
+                private: true,
+            },
+        ),
+    ]);
+    let provider = MapCalleeProvider {
+        bodies: &HashMap::default(),
+        summaries: &HashMap::default(),
+        incoming: Some(&incoming),
+        sole_call_sites: None,
+        no_inline: None,
+        always_inline: None,
+        hint_inline: None,
+        target_features: None,
+    };
+
+    let mut site = ordinary_site(&caller, &callee, &sum, 512);
+    site.arg_slot_mask = 1;
+    let eval = |s: &InlineSiteContext| InlinePolicy::evaluate(s, &provider, PassEnv::get());
+    let InlineDecision::Inline {
+        is_free: false,
+        net_growth,
+        ..
+    } = eval(&site)
+    else {
+        panic!("bounded alternate paths should fit")
+    };
+    // Only the cost estimate can use the average path. Growth must still
+    // cover the complete clone, even with no room left in the caller.
+    assert!(net_growth >= sum.emitted_hot.saturating_sub(5));
+    site.ord_growth_used = u32::MAX;
+    assert_eq!(
+        eval(&site),
+        InlineDecision::Reject(InlineRejectReason::CallerBudgetExhausted)
+    );
+}

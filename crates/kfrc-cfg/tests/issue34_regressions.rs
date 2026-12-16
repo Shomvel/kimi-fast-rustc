@@ -27,6 +27,9 @@ use kfrc_cfg_opt::lowering::{lower_sir_to_lir, post_lir::lir_cleanup};
 use kfrc_cfg_opt::memcpyopt::{run_memcpyopt, run_store_merge, run_straight_line_overwrite_dse};
 use kfrc_cfg_opt::reducers::run_slice_cmp;
 
+#[path = "issue34_regressions/splats.rs"]
+mod splats;
+
 fn std_types() -> (
     RecordedTypes,
     kfrc_body::TyId,

@@ -31,5 +31,9 @@ jobs:
         env:
           RUSTC_BOOTSTRAP: "1"
         run: |
-          cargo check --lib
+          cargo build --lib
           cargo test --lib
+      - name: Compare optimized code with stock rustc and unoptimized kfrc
+        working-directory: crates/rustc_codegen_kfrc
+        run: |
+          tests/semantic-facts/run.sh target/debug/librustc_codegen_kfrc.so "$RUNNER_TEMP/semantic-facts"

@@ -3,6 +3,9 @@
 
 mod cache;
 mod merge;
+mod path_cost;
+
+pub use path_cost::mean_hot_path;
 
 pub use self::cache::{CacheKey, CodeCache, QueryDeps, ShapeKey, TrackedQueryOracle, safe_icf_fingerprint};
 pub use self::merge::{MergedGroup, merge_parameterized_functions};
@@ -13,6 +16,29 @@ use kfrc_body::fx_hash::{FxHasher, HashMap};
 use kfrc_body::{PassMode, TyId, TypeOracle};
 
 use crate::ir::{ConstData, Function, Opcode, Terminator, ValueFact, ValueId};
+
+/// Distinguish scalar interpretations that affect lowering without using
+/// function-local type IDs or nominal names. Aggregate layout is checked
+/// separately by callers; the low 16 bits also fit the packed cast key.
+fn machine_type_tag(f: &Function, t: TyId) -> u32 {
+    use kfrc_body::TypeShape;
+    if let Some(bits) = f.vec_width_bits(t) {
+        return 0xC000 | u32::from(bits);
+    }
+    match f.types.shape(t) {
+        TypeShape::Float { bits } => 0x8000 | u32::from(*bits),
+        TypeShape::Bool => 0x4001,
+        TypeShape::Char => 0x4002,
+        _ => f.scalar_int_info(t).map_or_else(
+            || {
+                f.types
+                    .size_align(t)
+                    .map_or(0, |sa| 0x2000 | (sa.size.min(255) as u32))
+            },
+            |(b, s)| (u32::from(b) << 1) | u32::from(s),
+        ),
+    }
+}
 
 /// Hot/cold compilation tier (inspired by TPDE & `forge` `FuncFlags`, Issue #24 P0.5).
 ///
@@ -155,7 +181,6 @@ pub struct FunctionSummary {
     pub block_count: u32,
     pub has_loops: bool,
     pub is_pure: bool,
-    pub may_write_memory: bool,
     pub calls_external: bool,
     /// True if all calls inside this function are lightweight atomic/panic intrinsics
     /// (e.g. `core::sync::atomic::fence` / `atomic_compare_exchange`), never general sub-calls.
@@ -447,6 +472,15 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
 
 impl FunctionSummary {
     pub fn compute(func: &Function) -> Self {
+        Self::compute_with_callees(func, |_| None)
+    }
+
+    /// Publish a freshly optimized wrapper using already proven callee effects.
+    /// This does not imply purity, termination, or absence of traps.
+    pub fn compute_with_callees<'a>(
+        func: &Function,
+        lookup: impl Fn(&str) -> Option<&'a Self>,
+    ) -> Self {
         let scan = scan_local_effects_and_captures(func);
         let param_origin = &scan.param_origin;
         let mut live_insts = 0u32;
@@ -543,55 +577,7 @@ impl FunctionSummary {
                             crate::ir::decode_cast(rec.aux),
                             kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                         ));
-                let res_cost: u32 = match rec.op {
-                    Opcode::Copy
-                    | Opcode::Assume
-                    | Opcode::Escape
-                    | Opcode::StorageLive
-                    | Opcode::StorageDead
-                    | Opcode::PackWords
-                    | Opcode::ExtractWord
-                    | Opcode::MakeSlice
-                    | Opcode::SlicePtr
-                    | Opcode::SliceLen
-                    | Opcode::Const
-                    | Opcode::Param
-                    | Opcode::BlockParam
-                    | Opcode::SlotAddr => 0,
-                    Opcode::Cast
-                        if matches!(
-                            crate::ir::decode_cast(rec.aux),
-                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                        ) =>
-                    {
-                        0
-                    }
-                    Opcode::Load => {
-                        let sz = mem_access_bytes(func, func.ty(v));
-                        sz.div_ceil(8).clamp(1, 4)
-                    }
-                    Opcode::Store => {
-                        let sz = mem_access_bytes(func, func.ty(crate::ir::ValueId(rec.b)));
-                        sz.div_ceil(8).clamp(1, 4)
-                    }
-                    Opcode::CopyBytes => 4,
-                    Opcode::Call => {
-                        let callee = &func.callees[rec.aux as usize];
-                        if callee.atomic_kind.is_some() {
-                            2
-                        } else {
-                            4 + rec.b.min(6)
-                        }
-                    }
-                    Opcode::CallIndirect => 6 + rec.b.min(6),
-                    Opcode::InlineAsm => 4 + rec.b.min(6),
-                    Opcode::BinOp => match crate::ir::decode_binop(rec.aux) {
-                        kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem => 3,
-                        _ => 1,
-                    },
-                    Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => 1,
-                    _ => 1,
-                };
+                let res_cost = path_cost::residual_cost(func, v, rec);
                 let emitted_insts = match rec.op {
                     Opcode::BinOp => 1,
                     Opcode::Call | Opcode::CallIndirect => 1 + rec.b.min(6) / 2,
@@ -832,7 +818,10 @@ impl FunctionSummary {
         let has_fence_or_atomic = scan.has_fence_or_atomic;
         let has_general_call = scan.has_general_call;
         let is_pure = !may_write_memory && !may_trap && !calls_external;
-        let no_write = !may_write_memory && !has_fence_or_atomic && !calls_external;
+        let no_write = !scan.local_writes && !has_fence_or_atomic
+            && scan.direct_calls.iter().all(|(id, _)| {
+                lookup(&func.callees[*id].symbol).is_some_and(|s| s.no_write)
+            });
         let param_bits = if func.param_values.len() >= 64 {
             u64::MAX
         } else {
@@ -904,7 +893,6 @@ impl FunctionSummary {
             block_count: func.blocks.len() as u32,
             has_loops: func.has_loops,
             is_pure,
-            may_write_memory,
             calls_external,
             atomic_or_leaf_dispatcher: !has_general_call,
             switches_on_param,

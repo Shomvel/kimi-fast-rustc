@@ -92,7 +92,7 @@ fn variant_from_tag_value(el: &kfrc_body::EnumLayout, raw_tag: u64) -> Option<u3
 /// is proven to occupy strictly fewer bytes than `N`.
 pub(super) fn run_variant_copy_trim(
     func: &mut Function,
-    semantic: Option<&crate::semantic::SemanticAnalysis>,
+    cache: &mut crate::OptCache,
     stats: &mut MemcpyOptStats,
 ) {
     if kfrc_cfg_ir::PassEnv::get().is_disabled("variant_copy_trim") || func.slots.is_empty() {
@@ -107,56 +107,11 @@ pub(super) fn run_variant_copy_trim(
     }
 
     // 1. Map every pointer value derived from a local `SlotAddr` to `(SlotId, const_offset)`.
-    let nv = func.num_insts();
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; nv];
-    let mut def_block: Vec<BlockId> = vec![BlockId::NONE; nv];
-    for (bi, block) in func.blocks.iter().enumerate() {
-        let bb = BlockId(bi as u32);
-        for &p in &block.params {
-            if p.index() < nv {
-                def_block[p.index()] = bb;
-            }
-        }
-        for &v in &block.insts {
-            if v.index() < nv {
-                def_block[v.index()] = bb;
-            }
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some((SlotId(rec.aux), 0)),
-                Opcode::Copy => {
-                    if (rec.a as usize) < nv {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    if (rec.a as usize) < nv {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::FieldAddr => {
-                    if (rec.a as usize) < nv
-                        && let Some((sid, base_off)) = val_slot[rec.a as usize]
-                        && let Some(no) = base_off.checked_add(u64::from(rec.aux))
-                    {
-                        val_slot[v.index()] = Some((sid, no));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let val_slot = slot_offsets(func, cache.ir.rpo(func));
 
     // 2. Track per-slot mutation count/blocks and escape status so cross-block dominating tag
     //    proofs are ONLY trusted when the slot is never mutated outside blocks dominating the tag load.
+    let mut candidate = false;
     let n_slots = func.slots.len();
     let mut slot_mut_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_slots];
     let mut slot_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
@@ -184,6 +139,12 @@ pub(super) fn run_variant_copy_trim(
                 Opcode::CopyBytes => {
                     let args = func.extra_slice(rec.a, rec.b);
                     if args.len() >= 3 {
+                        if let Some((sid, 0)) = val_slot[args[1] as usize] {
+                            let slot = &func.slots[sid.index()];
+                            candidate |= slot.size >= 24
+                                && !func.types.is_union(slot.ty)
+                                && func.types.enum_layout(slot.ty).is_some();
+                        }
                         if let Some((sid, _)) = val_slot.get(args[0] as usize).copied().flatten() {
                             if !slot_mut_blocks[sid.index()].contains(&bb) {
                                 slot_mut_blocks[sid.index()].push(bb);
@@ -249,7 +210,16 @@ pub(super) fn run_variant_copy_trim(
         }
     }
 
+    if !candidate {
+        return;
+    }
     let dom = DomTree::build(func);
+    let env = kfrc_cfg_ir::PassEnv::get();
+    let semantic = if env.is_disabled("lattice") || env.is_disabled("semantic_query_wiring") {
+        None
+    } else {
+        Some(cache.semantic_with_dom(func, true, Some(&dom)))
+    };
     let owned_dr = if semantic.is_none_or(|s| s.dom_rel.is_none())
         && !crate::semantic::DomRelationTable::should_skip(func)
     {

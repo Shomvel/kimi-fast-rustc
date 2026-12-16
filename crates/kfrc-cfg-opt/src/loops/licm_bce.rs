@@ -181,6 +181,10 @@ pub(super) fn run_semantic_bce(
     }
 }
 
+mod available_reads;
+mod scan_fields;
+use scan_fields::hoist_scan_fields;
+
 /// Alias-Domain LICM:
 /// For each natural loop with a unique dominating preheader, hoists loop-invariant pure
 /// instructions and non-clobbered `Frozen`/`Unique` loads out of the loop body into the preheader.
@@ -191,20 +195,40 @@ pub(super) fn run_alias_licm(
     sem_vals: &[crate::semantic::SemanticVal],
     stats: &mut LoopOptStats,
 ) {
-    let preds = func.predecessors();
+    // Folding a guard may leave dead blocks pointing at a live latch.
+    // Walk precisely the graph used to build dominance; a reachable side
+    // entry must still fail the natural-loop check.
+    let mut preds = func.predecessors();
+    let mut dead_incoming = Vec::new();
+    if dom.rpo.len() != func.blocks.len() {
+        dead_incoming = vec![false; func.blocks.len()];
+        for (i, list) in preds.iter_mut().enumerate() {
+            let before = list.len();
+            list.retain(|p| dom.rpo_pos[p.index()] != u32::MAX);
+            dead_incoming[i] = list.len() != before;
+        }
+    }
     // Map every ValueId -> defining BlockId.
     let mut def_block = vec![BlockId::NONE; func.num_insts()];
+    let mut marked = Vec::new();
     for &p in &func.param_values {
         def_block[p.index()] = BlockId(0);
     }
-    for (bi, b) in func.blocks.iter().enumerate() {
-        let bb = BlockId(bi as u32);
+    for &bb in &dom.rpo {
+        let b = &func.blocks[bb.index()];
         for &p in &b.params {
             def_block[p.index()] = bb;
         }
         for &v in &b.insts {
-            if !func.inst(v).is_dead() {
+            let r = func.inst(v);
+            if !r.is_dead() {
                 def_block[v.index()] = bb;
+                if matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) {
+                    if marked.is_empty() {
+                        marked.resize(func.slots.len(), false);
+                    }
+                    marked[r.aux as usize] = true;
+                }
             }
         }
     }
@@ -215,9 +239,6 @@ pub(super) fn run_alias_licm(
         let mut outside_preds = Vec::new();
         let mut back_preds = Vec::new();
         for &p in &preds[header.index()] {
-            if dom.rpo_pos[p.index()] == u32::MAX {
-                continue;
-            }
             if dom.rpo_pos[p.index()] >= h_pos {
                 back_preds.push(p);
             } else {
@@ -238,11 +259,23 @@ pub(super) fn run_alias_licm(
             continue;
         };
 
+        // Previously an unreachable predecessor of a *body* block stopped
+        // loop discovery. In this case only recover immutable argument
+        // projections in pure scans. In particular don't extend the lifetime
+        // of loop-local objects, or move reads across updates and calls.
+        if !dead_incoming.is_empty()
+            && loop_blocks.iter().any(|&b| b != header && dead_incoming[b.index()])
+        {
+            hoist_scan_fields(func, preheader, &loop_blocks, &mut def_block, sem_vals, stats);
+            continue;
+        }
+
         // Collect all memory domains written inside the loop (and merged escape state).
         let mut written_domains: Vec<AliasDomain> = Vec::new();
         let mut loop_escape = func.blocks[header.index()].escape_in;
         let mut loop_has_call_or_fence = false;
         let mut loop_has_frozen_load = false;
+        let mut loop_changes_lifetime = false;
         for &lb in &loop_blocks {
             loop_escape = loop_escape.merge(func.blocks[lb.index()].escape_out);
             for &v in &func.blocks[lb.index()].insts {
@@ -255,7 +288,7 @@ pub(super) fn run_alias_licm(
                         loop_has_frozen_load = true;
                     }
                     Opcode::Store | Opcode::CopyBytes => {
-                        written_domains.push(rec.alias);
+                        written_domains.push(func.memory_access_alias(rec));
                     }
                     Opcode::Call => {
                         let cdecl = &func.callees[rec.aux as usize];
@@ -269,6 +302,9 @@ pub(super) fn run_alias_licm(
                     Opcode::CallIndirect | Opcode::InlineAsm => {
                         loop_has_call_or_fence = true;
                         written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                    }
+                    Opcode::StorageLive | Opcode::StorageDead => {
+                        loop_changes_lifetime = true;
                     }
                     Opcode::HeapFree => {
                         // L26: HeapFree invalidates heap memory; treat as write + call barrier.
@@ -294,147 +330,16 @@ pub(super) fn run_alias_licm(
             func.blocks[preheader.index()].term,
             Terminator::Goto(t) if t.block == header
         );
-        let mut loop_rpo: Vec<BlockId> = dom
-            .rpo
-            .iter()
-            .copied()
-            .filter(|b| loop_blocks.contains(b))
-            .collect();
-        if loop_rpo.is_empty() {
-            loop_rpo.push(header);
-        }
         let loop_is_read_only = written_domains.is_empty() && !loop_has_call_or_fence;
-        // Record `(norm_base, off, load_sz)` pairs already loaded in blocks dominating `preheader`
-        // so identical loads inside a read-only loop are proven dereferenceable even outside `header`
-        // (e.g. `dfa.special.max` and `dfa.tt.table.ptr` in `regex_automata::dfa::find_fwd_imp`!).
-        let mut dom_deref_loads: HashSet<(ValueId, u32, u64)> = HashSet::default();
+        let mut available = available_reads::AvailableReads::default();
         if loop_is_read_only || loop_has_frozen_load {
-            let norm_ptr = |f: &Function, mut p: ValueId, mut off: u32| -> (ValueId, u32) {
-                for _ in 0..6 {
-                    if !p.is_valid() || p.index() >= f.num_insts() {
-                        break;
-                    }
-                    let pr = f.inst(p);
-                    match pr.op {
-                        Opcode::Copy => p = ValueId(pr.a),
-                        Opcode::Cast
-                            if kfrc_cfg_ir::ir::decode_cast(pr.aux)
-                                == kfrc_body::CastKind::PtrToPtr =>
-                        {
-                            p = ValueId(pr.a);
-                        }
-                        Opcode::FieldAddr => {
-                            if let Some(no) = off.checked_add(pr.aux) {
-                                off = no;
-                                p = ValueId(pr.a);
-                            } else {
-                                break;
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                (p, off)
-            };
-            // L26: Walk strict dominator chain from entry -> preheader in dominance order
-            // and invalidate non-stack/non-rodata deref proofs whenever a `HeapFree` or
-            // potentially freeing call/asm occurs between the dominating Load and `preheader`!
-            let mut dom_chain = Vec::new();
-            let mut cur = preheader;
-            while cur.is_valid() {
-                dom_chain.push(cur);
-                if cur == BlockId(0) {
-                    break;
-                }
-                let next = dom.idom[cur.index()];
-                if !next.is_valid() || next == cur {
-                    break;
-                }
-                cur = next;
-            }
-            dom_chain.reverse();
-            for db in dom_chain {
-                for &v in &func.blocks[db.index()].insts {
-                    let r = func.inst(v);
-                    if r.is_dead() {
-                        continue;
-                    }
-                    match r.op {
-                        Opcode::Load => {
-                            if let Some(sz) = func.types.size_align(func.ty(v)).map(|sa| sa.size) {
-                                let (bp, bo) = norm_ptr(func, ValueId(r.a), r.aux);
-                                dom_deref_loads.insert((bp, bo, sz));
-                            }
-                        }
-                        Opcode::HeapFree | Opcode::CallIndirect | Opcode::InlineAsm => {
-                            dom_deref_loads.retain(|&(bp, _, _)| {
-                                bp.index() < func.num_insts()
-                                    && matches!(
-                                        func.inst(bp).op,
-                                        Opcode::SlotAddr | Opcode::SymbolAddr
-                                    )
-                            });
-                        }
-                        Opcode::Call => {
-                            let cdecl = &func.callees[r.aux as usize];
-                            let is_no_write = cdecl.atomic_kind.is_none()
-                                && callees.get_summary(&cdecl.symbol).is_some_and(|s| s.no_write);
-                            if !is_no_write {
-                                dom_deref_loads.retain(|&(bp, _, _)| {
-                                    bp.index() < func.num_insts()
-                                        && matches!(
-                                            func.inst(bp).op,
-                                            Opcode::SlotAddr | Opcode::SymbolAddr
-                                        )
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            available.collect(func, dom, &preds, preheader, callees);
         }
-        let load_dom_deref = |f: &Function, v: ValueId| -> bool {
-            if dom_deref_loads.is_empty() {
-                return false;
-            }
-            let r = f.inst(v);
-            let Some(sz) = f.types.size_align(f.ty(v)).map(|sa| sa.size) else {
-                return false;
-            };
-            let mut p = ValueId(r.a);
-            let mut off = r.aux;
-            for _ in 0..6 {
-                if !p.is_valid() || p.index() >= f.num_insts() {
-                    break;
-                }
-                let pr = f.inst(p);
-                match pr.op {
-                    Opcode::Copy => p = ValueId(pr.a),
-                    Opcode::Cast
-                        if kfrc_cfg_ir::ir::decode_cast(pr.aux)
-                            == kfrc_body::CastKind::PtrToPtr =>
-                    {
-                        p = ValueId(pr.a);
-                    }
-                    Opcode::FieldAddr => {
-                        if let Some(no) = off.checked_add(pr.aux) {
-                            off = no;
-                            p = ValueId(pr.a);
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            dom_deref_loads.contains(&(p, off, sz))
-        };
 
-        let mut hoisted_set = HashSet::default();
+        // collect_natural_loop already returns blocks in dominance order.
         for _sweep in 0..3 {
             let mut sweep_hoisted = 0u32;
-            for &lb in &loop_rpo {
+            for &lb in &loop_blocks {
                 let is_header = lb == header;
                 let lb_insts = func.blocks[lb.index()].insts.clone();
                 let mut remaining = Vec::with_capacity(lb_insts.len());
@@ -451,32 +356,28 @@ pub(super) fn run_alias_licm(
                     if rec.is_dead() {
                         continue;
                     }
-                    let may_trap_pure = rec.op == Opcode::BinOp
-                        && (decode_binop(rec.aux).may_trap()
-                            || matches!(
-                                decode_binop(rec.aux),
-                                BinaryOp::AddUnchecked
-                                    | BinaryOp::SubUnchecked
-                                    | BinaryOp::MulUnchecked
-                                    | BinaryOp::ShlUnchecked
-                                    | BinaryOp::ShrUnchecked
-                                    | BinaryOp::Offset
-                            ));
+                    let may_trap_pure = rec.op == Opcode::BinOp && {
+                        let op = decode_binop(rec.aux);
+                        op.may_trap() || op.without_precondition().is_some() || op == BinaryOp::Offset
+                    };
                     let header_safe = is_header && preheader_is_uncond && !header_seen_barrier;
                     let eligible = if rec.op.is_pure_for_gvn() && !rec.is_pinned() {
                         !may_trap_pure || header_safe
-                    } else if rec.op == Opcode::Load
+                    } else if rec.op == Opcode::Load && !rec.is_pinned()
+                        && (!loop_changes_lifetime || !func.memory_access_alias(rec).is_local())
                         && (header_safe
+                            || ((!loop_changes_lifetime || rec.alias.is_frozen_or_const())
+                                && (loop_is_read_only || rec.alias.is_frozen_or_const())
+                                && available.contains(func, v))
                             || crate::semantic::SemanticQuery::new(func, sem_vals, None)
-                                .is_speculatable_load(
+                                .can_move_load(
                                     lb,
                                     v,
                                     crate::semantic::SpecLoadMode::ReadOnlyLoop {
                                         loop_is_read_only,
                                     },
-                                )
-                            || ((loop_is_read_only || rec.alias.is_frozen_or_const())
-                                && load_dom_deref(func, v)))
+                                    &marked,
+                                ))
                     {
                         // P0-3: Hoist Frozen/ReadOnlyConst loads even across calls/writes,
                         // unescaped non-clobbered Unique/Local loads when call-free,
@@ -484,14 +385,14 @@ pub(super) fn run_alias_licm(
                         if loop_is_read_only || rec.alias.is_frozen_or_const() {
                             true
                         } else {
+                            let reader = func.memory_access_alias(rec);
                             let clobbered = written_domains
                                 .iter()
-                                .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
+                                .any(|&w| write_may_clobber_read(w, reader, loop_escape));
                             !clobbered
                                 && !loop_has_call_or_fence
-                                && (rec.alias.is_local()
-                                    || rec.alias.unique_index().is_some())
-                                && !rec.alias.is_escaped(loop_escape)
+                                && (reader.is_local() || reader.unique_index().is_some())
+                                && !reader.is_escaped(loop_escape)
                         }
                     } else {
                         false
@@ -501,14 +402,13 @@ pub(super) fn run_alias_licm(
                         let mut all_ops_outside = true;
                         func.for_each_operand(v, |op| {
                             let db = def_block[op.index()];
-                            if loop_blocks.contains(&db) && !hoisted_set.contains(&op) {
+                            if loop_blocks.contains(&db) {
                                 all_ops_outside = false;
                             }
                         });
                         if all_ops_outside {
                             func.blocks[preheader.index()].insts.push(v);
                             def_block[v.index()] = preheader;
-                            hoisted_set.insert(v);
                             stats.licm_hoisted += 1;
                             sweep_hoisted += 1;
                             lb_changed = true;
@@ -1127,3 +1027,5 @@ pub(super) fn run_loop_exit_sink(func: &mut Function, dom: &DomTree) -> u32 {
     total_sunk
 }
 
+#[cfg(test)]
+mod tests;

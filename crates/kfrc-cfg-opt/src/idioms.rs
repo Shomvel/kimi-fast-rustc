@@ -17,6 +17,10 @@ use kfrc_body::{
 };
 
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
+use crate::util::scalar_shift_count;
+
+#[cfg(test)]
+mod tests;
 use kfrc_cfg_ir::ir::{
     Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
 };
@@ -96,8 +100,8 @@ fn match_byte_extract(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
             BinaryOp::Shr | BinaryOp::ShrUnchecked
         )
         && let Some(sh) = const_u64(func, ValueId(srec.b))
+        && let Some(sh) = scalar_shift_count(func, ValueId(srec.a), sh)
         && sh % 8 == 0
-        && sh < 64
     {
         let src = ValueId(srec.a);
         if func.scalar_int_info(func.ty(src)).is_some_and(|(b, _)| b >= 16 && b <= 64) {
@@ -125,8 +129,8 @@ fn match_shifted_byte_load(
             BinaryOp::Shl | BinaryOp::ShlUnchecked
         )
         && let Some(sh) = const_u64(func, ValueId(rec.b))
+        && let Some(sh) = scalar_shift_count(func, ValueId(rec.a), sh)
         && sh % 8 == 0
-        && sh < 64
     {
         shift_byte = (sh / 8) as u8;
         cur = ValueId(rec.a);
@@ -149,6 +153,7 @@ fn match_shifted_byte_load(
     }
     let lrec = func.inst(load_v);
     if lrec.is_dead()
+        || lrec.is_pinned()
         || lrec.op != Opcode::Load
         || kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(load_v)) != 1
     {
@@ -157,7 +162,7 @@ fn match_shifted_byte_load(
     let &load_pos = pos_map.get(&load_v)?;
     let (base, base_off) = trace_ptr_const_off(func, ValueId(lrec.a))?;
     let total_off = base_off.checked_add(u64::from(lrec.aux))?;
-    Some((load_v, load_pos, base, total_off, lrec.alias, shift_byte))
+    Some((load_v, load_pos, base, total_off, func.memory_access_alias(lrec), shift_byte))
 }
 
 /// Recursively collect leaves of a `BitOr`/`BitOrDisjoint` tree (capped at 8 leaves) within the same block.
@@ -189,6 +194,9 @@ fn collect_bitor_leaves(
 /// Run Idiom #6 (Endian Load-Combine & Store-Combine) across all basic blocks of `func`.
 pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
     let mut stats = IdiomStats::default();
+    if !cfg!(target_endian = "little") {
+        return stats;
+    }
     let mut ty_cache: [Option<kfrc_body::TyId>; 4] = [None; 4]; // [u16, u32, u64, unit]
     let get_int_ty = |f: &mut Function, cache: &mut [Option<kfrc_body::TyId>; 4], bytes: u8| {
         let (idx, width) = match bytes {
@@ -324,7 +332,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                                 trace_ptr_const_off(func, ValueId(rec.a))
                             && let Some(total_off) = base_off.checked_add(u64::from(rec.aux))
                         {
-                            let key = (base_ptr, rec.alias, src_int);
+                            let key = (base_ptr, func.memory_access_alias(rec), src_int);
                             if active != Some(key) {
                                 flush_run(&mut active, &mut run, &mut plans, func);
                                 active = Some(key);
@@ -444,6 +452,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
             for (pos, &v) in old_insts.iter().enumerate().rev() {
                 let rec = func.inst(v);
                 if rec.is_dead()
+                    || rec.is_pinned()
                     || consumed_roots.contains_key(&v)
                     || rec.op != Opcode::BinOp
                     || !matches!(
@@ -514,18 +523,12 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                     }
                     match mr.op {
                         Opcode::Store => {
-                            if write_may_clobber_read(mr.alias, alias, block_escape) {
+                            if write_may_clobber_read(func.memory_access_alias(mr), alias, block_escape) {
                                 clobbered = true;
                                 break;
                             }
                         }
-                        Opcode::Call
-                        | Opcode::CallIndirect
-                        | Opcode::InlineAsm
-                        | Opcode::CopyBytes
-                        | Opcode::HeapAlloc
-                        | Opcode::HeapFree
-                        | Opcode::BoundsCheck => {
+                        _ if mr.blocks_load_motion() => {
                             clobbered = true;
                             break;
                         }
@@ -656,7 +659,7 @@ fn possible_one_bits(func: &Function, v: ValueId) -> u64 {
         match decode_binop(rec.aux) {
             BinaryOp::Shl | BinaryOp::ShlUnchecked => {
                 if let Some(sh) = const_u64(func, ValueId(rec.b))
-                    && sh < 64
+                    && let Some(sh) = scalar_shift_count(func, ValueId(rec.a), sh)
                 {
                     mask &= u64::MAX << sh;
                 }
@@ -695,7 +698,7 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
         let insts = func.blocks[bb.index()].insts.clone();
         for &v in insts.iter().rev() {
             let rec = func.inst(v);
-            if rec.is_dead() {
+            if rec.is_dead() || (rec.is_pinned() && rec.op != Opcode::Store) {
                 continue;
             }
             match rec.op {
@@ -766,7 +769,7 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                     }
                 }
                 Opcode::BinOp => {
-                    let Some((bits, _)) = func.scalar_int_info(func.ty(v)) else {
+                    let Some((bits @ 1..=64, _)) = func.scalar_int_info(func.ty(v)) else {
                         continue;
                     };
                     let full = int_width_mask(bits);

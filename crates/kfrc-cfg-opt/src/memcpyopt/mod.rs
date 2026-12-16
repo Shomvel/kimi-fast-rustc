@@ -30,6 +30,7 @@ mod word_prefix;
 pub(crate) use word_prefix::forward_word_prefixes;
 
 pub use self::copy_fwd::run_dead_slot_dse;
+pub(crate) use self::copy_fwd::run_dead_slot_dse_in;
 pub use self::inplace_nrvo::run_straight_line_overwrite_dse;
 pub use self::store_merge::run_store_merge;
 use self::copy_fwd::{run_copy_forwarding, run_dead_slot_write_dse};
@@ -75,46 +76,56 @@ pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
 /// patterns before `result_forward`, nor alter callee `sret` layouts / inline costs before
 /// Stage 2 inlining + SROA.
 pub fn run_memcpyopt_stage(func: &mut Function, post_inline: bool) -> MemcpyOptStats {
-    run_memcpyopt_stage_with_semantic(func, post_inline, None)
+    let mut cache = crate::OptCache::new(func);
+    let has_copies = func.has_opcode_flag(FuncFlags::HAS_COPY_BYTES);
+    run_memcpyopt_stage_cached(func, post_inline, &mut cache, has_copies)
 }
 
-/// Run the `memcpyopt` suite with an optional cached [`crate::semantic::SemanticAnalysis`]
-/// enabling Phase U4 `variant_copy_trim` on large local enum copies.
-pub fn run_memcpyopt_stage_with_semantic(
+/// Query the current graph, never a snapshot indexed by pre-forward ValueIds.
+pub(crate) fn run_memcpyopt_stage_cached(
     func: &mut Function,
     post_inline: bool,
-    semantic: Option<&crate::semantic::SemanticAnalysis>,
+    cache: &mut crate::OptCache,
+    has_copies: bool,
 ) -> MemcpyOptStats {
     let mut stats = MemcpyOptStats::default();
-    let flags = func.compute_flags();
 
+    // Consume the analysis before any store/slot rewrites can invalidate it.
+    if has_copies {
+        variant_trim::run_variant_copy_trim(func, cache, &mut stats);
+    }
     run_splat_store_coalesce(func, &mut stats);
     stats.narrow_or_inplace_copies += run_store_merge(func);
 
-    if flags.has(FuncFlags::HAS_COPY_BYTES) {
+    if has_copies {
         if !kfrc_cfg_ir::PassEnv::get().is_disabled("uninit_splat") {
             stats.dead_slot_writes_removed += uninit_splat::elide_uninit_splats(func);
         }
-        variant_trim::run_variant_copy_trim(func, semantic, &mut stats);
         if return_place::forward_return_stores(func) {
             stats.narrow_or_inplace_copies += 1;
         }
         run_copy_forwarding(func, &mut stats);
-        run_dead_slot_write_dse(func, &mut stats);
+        let rpo = cache.ir.rpo(func);
+        run_dead_slot_write_dse(func, &mut stats, rpo);
         if slot_tag_thread::run_slot_tag_threading(func, &mut stats) {
             run_copy_forwarding(func, &mut stats);
-            run_dead_slot_write_dse(func, &mut stats);
+            let rpo = cache.ir.rpo(func);
+            run_dead_slot_write_dse(func, &mut stats, rpo);
         }
-        run_narrow_and_inplace_copies(func, &mut stats);
+        // Threading can change the CFG. The remaining passes only rewrite
+        // instructions, so one fresh order covers all their provenance scans.
+        let rpo = cache.ir.rpo(func);
+        run_narrow_and_inplace_copies(func, &mut stats, rpo);
         if post_inline {
-            if sret_call_slot::run_sret_call_slot_elision(func, &mut stats) {
+            if sret_call_slot::run_sret_call_slot_elision(func, &mut stats, rpo) {
                 run_copy_forwarding(func, &mut stats);
             }
-            run_sret_nrvo(func, &mut stats);
+            run_sret_nrvo(func, &mut stats, rpo);
         }
-        run_dead_slot_write_dse(func, &mut stats);
+        run_dead_slot_write_dse(func, &mut stats, rpo);
     } else if !func.slots.is_empty() {
-        run_dead_slot_write_dse(func, &mut stats);
+        let rpo = cache.ir.rpo(func);
+        run_dead_slot_write_dse(func, &mut stats, rpo);
     }
 
     if stats.copies_forwarded > 0
@@ -122,9 +133,70 @@ pub fn run_memcpyopt_stage_with_semantic(
         || stats.dead_slot_writes_removed > 0
         || stats.tags_threaded > 0
     {
-        func.recompute_uses();
+        func.recompute_uses_in(cache.ir.rpo(func));
     }
     stats
+}
+
+/// Missing offsets do not imply a non-local pointer. In particular, an
+/// indexed projection can still name the exact domain being written.
+fn touches_slot(
+    f: &Function,
+    slot: SlotId,
+    source: Option<(SlotId, u64)>,
+    domain: AliasDomain,
+    escape: kfrc_cfg_ir::alias::EscapeState,
+) -> bool {
+    match source {
+        Some((id, _)) => id == slot,
+        None => {
+            let local = f.slots[slot.index()].alias;
+            local.is_none() || domain.is_none() || kfrc_cfg_ir::alias::may_alias(local, domain, escape)
+        }
+    }
+}
+
+/// Two independent non-overlapping copies through a temporary do not prove
+/// that the endpoints themselves are disjoint. In particular, two distinct
+/// raw parameters can point into overlapping ranges of the same allocation.
+fn disjoint_copy_endpoints(
+    dst: (Option<(SlotId, u64)>, AliasDomain),
+    src: (Option<(SlotId, u64)>, AliasDomain),
+    escape: kfrc_cfg_ir::alias::EscapeState,
+) -> bool {
+    match (dst, src) {
+        ((Some((d, _)), _), (Some((s, _)), _)) => d != s,
+        ((ds, d), (ss, s)) => {
+            (ds.is_some() || ss.is_some() || (!d.is_shared_unknown() && !s.is_shared_unknown()))
+                && !kfrc_cfg_ir::alias::may_alias(d, s, escape)
+        }
+    }
+}
+
+/// Map a projection only after its base has been visited. Inlining can put
+/// the SlotAddr in a higher-numbered dominator than the FieldAddr. Missing
+/// even one such projection can turn a full copy into a partial write.
+fn slot_offsets(func: &Function, rpo: &[BlockId]) -> Vec<Option<(SlotId, u64)>> {
+    let mut offsets: Vec<Option<(SlotId, u64)>> = vec![None; func.num_insts()];
+    for &bb in rpo {
+        for &v in &func.blocks[bb.index()].insts {
+            let r = func.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            offsets[v.index()] = match r.op {
+                Opcode::SlotAddr => Some((SlotId(r.aux), 0)),
+                Opcode::Copy => offsets[r.a as usize],
+                Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
+                    offsets[r.a as usize]
+                }
+                Opcode::FieldAddr => offsets[r.a as usize]
+                    .and_then(|(id, off)| Some((id, off.checked_add(u64::from(r.aux))?))),
+                _ => continue,
+            };
+        }
+    }
+    offsets
 }
 
 /// Canonical base pointer for contiguous store/copy-pair merging: either a direct
@@ -358,3 +430,5 @@ fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
 
 #[cfg(test)]
 mod contiguous_tests;
+#[cfg(test)]
+mod snapshot_tests;

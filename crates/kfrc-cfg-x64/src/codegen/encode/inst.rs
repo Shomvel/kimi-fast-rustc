@@ -10,13 +10,59 @@ use super::super::encode_simd::*;
 use super::EncodeCtx;
 use super::frame::{EpilogueShareMode, SHARED_EPILOGUE_LABEL};
 
+/// A high-byte MOVZX replaces a shift and a mask only if the mask
+/// overwrites the entire temporary and nobody consumes its flags.
+/// Any REX prefix would select SPL/BPL/SIL/DIL instead of AH/CH/DH/BH.
+#[inline]
+pub(super) fn emit_high_byte(bytes: &mut Vec<u8>, insts: &[MInst], live: &[bool]) -> bool {
+    let [
+        MInst::AluRI {
+            op: AluOp::Shr | AluOp::Sar,
+            dst: tmp,
+            lhs: Reg::Phys(src),
+            imm: 8,
+            ..
+        },
+        MInst::AluRI {
+            op: AluOp::And,
+            dst: Reg::Phys(dst),
+            lhs,
+            imm: 255,
+            ..
+        },
+        ..,
+    ] = insts
+    else {
+        return false;
+    };
+    if *tmp != *lhs
+        || *tmp != Reg::Phys(*dst)
+        || live[1]
+        || *src as u8 >= 4
+        || *dst as u8 >= 8
+        || *dst == PReg::Rsp
+        || kfrc_cfg_ir::PassEnv::get().is_disabled("x64_mask_movzx")
+    {
+        return false;
+    }
+    bytes.extend_from_slice(&[0x0f, 0xb6, modrm(3, *dst as u8, 4 + *src as u8)]);
+    true
+}
+
+/// Return the start of the final instruction if it can fuse with a
+/// following branch. A single machine op can expand to a move and ALU,
+/// or to a flag-preserving LEA/MOVZX with no fusion candidate.
 pub(super) fn emit_minst(
     ctx: &mut EncodeCtx<'_>,
     bi: usize,
     is_cold_block: bool,
-    inst: &MInst,
-    preserve_flags: bool,
-) {
+    insts: &[MInst],
+    i: usize,
+    flags_live: &[bool],
+) -> Option<usize> {
+    let mut fusion = None;
+    let inst = &insts[i];
+    let preserve_flags = flags_live[i];
     let mfunc = ctx.mfunc;
     let frame = ctx.frame;
     let use_vex_128 = frame.use_vex_128;
@@ -30,6 +76,10 @@ pub(super) fn emit_minst(
     let fixups = &mut ctx.fixups;
     let jump_tables = &mut ctx.jump_tables;
     let use_long_branch = &ctx.use_long_branch;
+
+    if let Some(dst) = super::flags::setcc_zero_first(&insts[i..]) {
+        emit_xor_r32_zero(bytes, dst);
+    }
 
                 match inst {
                 MInst::MovImm { dst, imm } => {
@@ -168,6 +218,7 @@ pub(super) fn emit_minst(
                             emit_rex(bytes, rex_w, 0, 0, d as u8);
                             bytes.push(0xF7);
                             bytes.push(modrm(3, 3, d as u8)); // neg d
+                            fusion = Some(bytes.len());
                             emit_alu_rr_w(bytes, rex_w, 0x01, d, l); // add d, l
                         } else {
                             // For commutative ops when `d == r && d != l`, execute `op d, l` directly
@@ -180,6 +231,9 @@ pub(super) fn emit_minst(
                                 }
                                 r
                             };
+                            if matches!(op, AluOp::Add | AluOp::Sub | AluOp::And) {
+                                fusion = Some(bytes.len());
+                            }
                             match op {
                                 AluOp::Add => emit_alu_rr_w(bytes, rex_w, 0x01, d, rhs_reg),
                                 AluOp::Sub => emit_alu_rr_w(bytes, rex_w, 0x29, d, rhs_reg),
@@ -213,7 +267,23 @@ pub(super) fn emit_minst(
                     } else {
                         !*is_32
                     };
-                    if *op == AluOp::Add && d != l && *imm != 0 {
+                    if *op == AluOp::And
+                        && matches!(*imm, 0xff | 0xffff)
+                        && !preserve_flags
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_mask_movzx")
+                    {
+                        // MOVZX to r32 clears the high half too, but unlike AND leaves EFLAGS intact.
+                        let (dst, src) = (d as u8, l as u8);
+                        let byte = *imm == 0xff;
+                        if byte && dst < 8 && (4..8).contains(&src) {
+                            // Without REX, SPL/BPL/SIL/DIL would read AH/CH/DH/BH.
+                            bytes.push(0x40);
+                        } else {
+                            emit_rex(bytes, false, dst, 0, src);
+                        }
+                        let opcode = if byte { 0xB6 } else { 0xB7 };
+                        bytes.extend_from_slice(&[0x0F, opcode, modrm(3, dst, src)]);
+                    } else if *op == AluOp::Add && d != l && *imm != 0 {
                         // Three-operand `lea d, [l + imm]` (3-4B vs 6-10B `mov d, l; add d, imm`)!
                         emit_mem_op(
                             bytes,
@@ -259,6 +329,9 @@ pub(super) fn emit_minst(
                     } else {
                         if d != l {
                             emit_mov_rr_w(bytes, rex_w, d, l);
+                        }
+                        if matches!(op, AluOp::Add | AluOp::Sub | AluOp::And) {
+                            fusion = Some(bytes.len());
                         }
                         match op {
                             AluOp::Add if *imm == 1 => {
@@ -444,27 +517,44 @@ pub(super) fn emit_minst(
                         }
                     }
                 }
-                MInst::Bt { lhs, rhs } => {
+                MInst::Bt { lhs, rhs, is_32 } => {
                     let (bits, index) = (phys(*lhs) as u8, phys(*rhs) as u8);
-                    emit_rex(bytes, true, index, 0, bits);
+                    emit_rex(bytes, !*is_32, index, 0, bits);
                     bytes.extend_from_slice(&[0x0f, 0xa3, modrm(3, index, bits)]);
                 }
                 MInst::CmpRR { lhs, rhs, is_32 } => {
+                    fusion = Some(bytes.len());
                     let l = phys(*lhs);
                     let r = phys(*rhs);
                     emit_alu_rr_w(bytes, !*is_32, 0x39, l, r);
                 }
                 MInst::CmpRI { lhs, imm, is_32 } => {
+                    fusion = Some(bytes.len());
                     let l = phys(*lhs);
                     let rex_w = !*is_32;
                     if *imm == 0 {
                         // `test r32/r64, r32/r64` (2-3 bytes, smaller & faster than `cmp r, 0`!)
                         emit_alu_rr_w(bytes, rex_w, 0x85, l, l);
+                    } else if (128..=255).contains(imm)
+                        && super::flags::can_compare_byte(insts, i, flags_live, *lhs)
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_cmp_byte")
+                    {
+                        // Values >= 128 otherwise need imm32 (83 /7 sign-extends its imm8).
+                        if l == PReg::Rax {
+                            bytes.extend_from_slice(&[0x3C, *imm as u8]);
+                        } else {
+                            let r = l as u8;
+                            if r >= 4 {
+                                bytes.push(0x40 | (r >> 3)); // SPL..DIL and R8B..R15B
+                            }
+                            bytes.extend_from_slice(&[0x80, modrm(3, 7, r), *imm as u8]);
+                        }
                     } else {
                         emit_alu_ri_w(bytes, rex_w, 7, l, *imm);
                     }
                 }
                 MInst::TestRI { lhs, imm, is_32 } => {
+                    fusion = Some(bytes.len());
                     let l = phys(*lhs);
                     if *imm >= 0 && *imm <= 255 {
                         // Compact 8-bit `testb $imm8, r8` (2B for `al`, 3-4B for other regs)!
@@ -497,11 +587,13 @@ pub(super) fn emit_minst(
                     mem_is_lhs,
                     bytes: w,
                 } => {
+                    fusion = Some(bytes.len());
                     let r = phys(*reg);
                     let opcode = if *mem_is_lhs { 0x39 } else { 0x3B };
                     emit_int_mem_reg(bytes, *w, opcode, r as u8, *mem);
                 }
                 MInst::TestRM { reg, mem, bytes: w } => {
+                    fusion = Some(bytes.len());
                     emit_int_mem_reg(bytes,*w,0x85,phys(*reg) as u8,*mem);
                 }
                 MInst::TestMI { mem, imm, bytes: w } => {
@@ -568,24 +660,11 @@ pub(super) fn emit_minst(
                     emit_int_mem_reg(bytes,*w,opcode,s as u8,*mem);
                 }
                 MInst::SetCc { dst, cc } => {
-                    let d = phys(*dst);
-                    if (d as u8) >= 4 {
-                        bytes.push(0x40 | (((d as u8) >> 3) & 1));
+                    if i > 0 && super::flags::setcc_zero_first(&insts[i - 1..]).is_some() {
+                        emit_setcc_byte(bytes, phys(*dst), *cc);
+                    } else {
+                        emit_setcc_zext(bytes, phys(*dst), *cc);
                     }
-                    bytes.push(0x0F);
-                    bytes.push(0x90 + cc_code(*cc));
-                    bytes.push(modrm(3, 0, d as u8));
-                    // `movzbl r32, r8` automatically zero-extends to 64 bits without REX.W!
-                    let need_byte_rex = (d as u8) >= 4;
-                    if need_byte_rex {
-                        let rex = 0x40
-                            | (if (d as u8) >= 8 { 4 } else { 0 })
-                            | (if (d as u8) >= 8 { 1 } else { 0 });
-                        bytes.push(rex);
-                    }
-                    bytes.push(0x0F);
-                    bytes.push(0xB6);
-                    bytes.push(modrm(3, d as u8, d as u8));
                 }
                 MInst::CMov {
                     dst,
@@ -870,9 +949,9 @@ pub(super) fn emit_minst(
                     bytes.push(modrm(3, 4, t as u8));
                 }
                 MInst::Ret { .. } => {
-                    if Some(bi) == fast_no_epilogue_bi {
+                    if frame.exit_frames.is_some() || Some(bi) == fast_no_epilogue_bi {
                         bytes.push(0xC3); // bare shrink-wrapped fast-path `ret`!
-                        return;
+                        return None;
                     }
                     let participates = match epilogue_share {
                         EpilogueShareMode::None => false,
@@ -903,7 +982,7 @@ pub(super) fn emit_minst(
                                 bytes.push(0);
                             }
                             ctx.branch_idx += 1;
-                            return;
+                            return None;
                         }
                         label_offsets.insert(SHARED_EPILOGUE_LABEL, bytes.len());
                     }
@@ -1308,6 +1387,16 @@ pub(super) fn emit_minst(
                         }
                         bytes.extend_from_slice(&[0x0F, 0xB6, modrm(3, c as u8, c as u8)]);
                     }
+                }
+                MInst::AddCarryImm { dst, lhs, imm } => {
+                    let d = phys(*dst);
+                    let l = phys(*lhs);
+                    if d != l {
+                        emit_mov_rr(bytes, d, l);
+                    }
+                    // INC/DEC preserve CF; LEA preserves all flags.
+                    fusion = Some(bytes.len());
+                    emit_alu_ri_w(bytes, true, 0, d, *imm);
                 }
                 MInst::AdcRR { dst, lhs, rhs } => {
                     let d = phys(*dst);
@@ -1754,4 +1843,5 @@ pub(super) fn emit_minst(
                 }
                 MInst::ParallelCopy(_) | MInst::SlotAddr { .. } => {}
             }
+    fusion
 }

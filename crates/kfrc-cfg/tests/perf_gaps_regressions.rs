@@ -193,6 +193,102 @@ fn test_gap1_simd_shuffles_128_and_256_eval_and_encode() {
 }
 
 #[test]
+fn low_vector_lanes_use_the_same_signed_switch_keys_as_scalar_loads() {
+    for (width, splat) in [
+        (IntegerWidth::W8, Simd128Op::Splat8),
+        (IntegerWidth::W16, Simd128Op::Splat16),
+        (IntegerWidth::W32, Simd128Op::Splat32),
+    ] {
+        let bits = width.bits(64);
+        let n = u64::from(bits / 8);
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let lane = types.intern(
+            TypeShape::Int {
+                width,
+                signed: true,
+            },
+            Some(SizeAlign { size: n, align: n }),
+        );
+        let min = u64::MAX << (bits - 1);
+        for op in [Some(splat), Some(Simd128Op::ScalarToVecZero), None] {
+            let abi = FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            };
+            let mut f = Function::new("signed_lane", abi, word, types.clone());
+            let input = f.add_param(lane, ValueFact::Unknown, 0);
+            let vector = f.intern_simd_ty(lane, (16 / n) as u16);
+            let entry = f.new_block();
+            let packed = if let Some(op) = op {
+                InstRec::new(
+                    Opcode::VecUnary,
+                    AliasDomain::NONE,
+                    encode_simd_op(op),
+                    input.0,
+                    0,
+                )
+            } else {
+                let k = f.add_const(ConstData::Scalar(u128::MAX));
+                InstRec::new(Opcode::Const, AliasDomain::NONE, k.0, 0, 0)
+            };
+            let v = f.append_inst(entry, packed, vector, ValueFact::Unknown);
+            let extract = InstRec::new(
+                Opcode::VecUnary,
+                AliasDomain::NONE,
+                encode_simd_op(Simd128Op::ExtractLane0),
+                v.0,
+                0,
+            );
+            let disc = f.append_inst(entry, extract, lane, ValueFact::Unknown);
+            let [other, negative, smallest] = [0, 1, 2].map(|value| {
+                let block = f.new_block();
+                let k = f.add_const(ConstData::Scalar(value));
+                let r = InstRec::new(Opcode::Const, AliasDomain::NONE, k.0, 0, 0);
+                let result = f.append_inst(block, r, word, ValueFact::Const(value as u64));
+                f.set_term(block, Terminator::Return(Some(result)));
+                JumpTarget {
+                    block,
+                    args: RangeU32::EMPTY,
+                }
+            });
+            f.set_term(
+                entry,
+                Terminator::Switch {
+                    discriminant: disc,
+                    cases: vec![(u64::MAX, negative), (min, smallest)],
+                    otherwise: other,
+                },
+            );
+            f.analyze_cfg_and_uses();
+            let (opt, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+            for ir in [f, opt] {
+                let lir = lower_sir_to_lir(SirFunction::new(ir.clone())).unwrap();
+                let m = lower_to_x86_64(&lir).mfunc;
+                for (arg, expected) in [(u64::MAX, 1), (min, 2), (0, 0), (1, 0)] {
+                    let want = if op.is_none() { 1 } else { expected };
+                    let result =
+                        eval_function(&ir, &[EvalValue::Scalar(arg)], &HashMap::default()).unwrap();
+                    assert_eq!(result.value, EvalValue::Scalar(want), "{bits} {op:?} {arg}");
+                    assert_eq!(
+                        eval_machine(&m, &[arg]).unwrap().0,
+                        want,
+                        "{bits} {op:?} {arg}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_gap1_half_f16c_lane0_store_promote_and_extract_eliminates_stack_roundtrip() {
     let mut types = RecordedTypes::default();
     let u16_ty = types.intern(
@@ -501,6 +597,61 @@ fn test_gap4_const_bounds_check_coalescing_and_len_guard() {
 }
 
 #[test]
+fn a_shared_comparison_branches_on_its_own_flags() {
+    let mut types = RecordedTypes::new();
+    let boolean = types.intern_shape(TypeShape::Bool);
+    for signed in [false, true] {
+        let word = types.intern_shape(TypeShape::Int { width: IntegerWidth::W64, signed });
+        for switch in [false, true] {
+            for clobber in [false, true] {
+                let abi = FunctionAbi {
+                    args: vec![PassMode::Direct; 2],
+                    ret: PassMode::Direct,
+                    c_variadic: false,
+                };
+                let mut f = Function::new("shared", abi, boolean, types.clone());
+                let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
+                let [entry, yes, no] = [(); 3].map(|_| f.new_block());
+                let cond = f.append_inst(
+                    entry, InstRec::binop(BinaryOp::Lt, signed, x.0, y.0),
+                    boolean, ValueFact::Unknown,
+                );
+                let fallback = if clobber {
+                    f.append_inst(
+                        entry, InstRec::binop(BinaryOp::Lt, signed, y.0, x.0),
+                        boolean, ValueFact::Unknown,
+                    )
+                } else {
+                    let c = f.add_const(ConstData::Scalar(0));
+                    f.append_inst(
+                        entry, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                        boolean, ValueFact::Const(0),
+                    )
+                };
+                let edge = |block| JumpTarget { block, args: RangeU32::EMPTY };
+                f.set_term(entry, if switch {
+                    Terminator::Switch {
+                        discriminant: cond, cases: vec![(0, edge(no))], otherwise: edge(yes),
+                    }
+                } else {
+                    Terminator::Branch { cond, then_target: edge(yes), else_target: edge(no) }
+                });
+                f.set_term(yes, Terminator::Return(Some(cond)));
+                f.set_term(no, Terminator::Return(Some(fallback)));
+                f.analyze_cfg_and_uses();
+                let lir = kfrc_cfg_ir::LirFunction::try_seal(f).unwrap();
+                let m = lower_to_x86_64(&lir).mfunc;
+                for (a, b) in [(0, 0), (1, 2), (2, 1), (u64::MAX, 1), (0, 1 << 63)] {
+                    let less = if signed { (a as i64) < (b as i64) } else { a < b };
+                    let expected = less || (clobber && a != b);
+                    assert_eq!(eval_machine(&m, &[a, b]).unwrap().0, u64::from(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
     let mut types = RecordedTypes::default();
     let i32_ty = types.intern(
@@ -647,10 +798,40 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
                         else_target: target(on_clear),
                     }
                 };
-                branch.blocks[on_carry.index()].term = Terminator::Return(Some(if shared { ovf } else { pb }));
+                let fallback = if shared {
+                    ovf
+                } else if uses_result {
+                    let k = if switch { 0 } else { 0x8000_0000_0000_0003u64 };
+                    let c = branch.add_const(ConstData::Scalar(k.into()));
+                    branch.append_inst(
+                        bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                        u64_ty, ValueFact::Const(k),
+                    )
+                } else {
+                    pb
+                };
+                branch.blocks[on_carry.index()].term = Terminator::Return(Some(fallback));
                 // With no numeric result or boolean materialization, only Jcc
                 // observes the arithmetic. The flag producer must survive DCE.
                 branch.blocks[on_clear.index()].term = Terminator::Return(Some(if uses_result { prod } else { pa }));
+                if uses_result && !shared {
+                    // Ordinary SIR lowering can sink the constant past Jcc.
+                    // Exercise the encoder with it still inside the live CF range.
+                    let mut direct = branch.clone();
+                    direct.analyze_cfg_and_uses();
+                    let lir = kfrc_cfg_ir::LirFunction::try_seal(direct).unwrap();
+                    let lowered = lower_to_x86_64(&lir);
+                    let body = &lowered.mfunc.blocks[0].insts;
+                    let producer = body.iter().position(|i| matches!(i,
+                        MInst::MulWide { .. } | MInst::AddCarry { .. })).unwrap();
+                    let jump = body.iter().position(|i| matches!(i, MInst::Jcc { .. })).unwrap();
+                    assert!(body[producer + 1..jump].iter().any(|i| matches!(i, MInst::MovImm { .. })), "{body:?}");
+                    if switch {
+                        // mov r32, 0 (B8+rd), never xor r32, r32 while CF is live.
+                        assert!(lowered.encoded.bytes.windows(5).any(|w|
+                            matches!(w, [0xb8..=0xbf, 0, 0, 0, 0])), "{:02x?}", lowered.encoded.bytes);
+                    }
+                }
                 let lir = lower_sir_to_lir(SirFunction::new(branch)).unwrap();
                 let lowered = lower_to_x86_64(&lir);
                 let entry = &lowered.mfunc.blocks[0].insts;
@@ -665,8 +846,90 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
                 }
                 for (a, b) in [(0, 0), (1, u64::MAX), (2, u64::MAX), (1 << 32, 1 << 32), (u64::MAX, u64::MAX), (4, 3)] {
                     let (x, carry) = if op == BinaryOp::MulWithOverflow { u64::overflowing_mul(a, b) } else { u64::overflowing_add(a, b) };
-                    let want = if carry { if shared { 1 } else { b } } else if uses_result { x } else { a };
+                    let want = match (carry, shared, uses_result, switch) {
+                        (true, true, _, _) => 1,
+                        (true, _, false, _) => b,
+                        (true, _, _, true) => 0,
+                        (true, _, _, false) => 0x8000_0000_0000_0003,
+                        (false, _, true, _) => x,
+                        _ => a,
+                    };
                     assert_eq!(eval_machine(&lowered.mfunc, &[a, b]).unwrap().0, want);
+                }
+            }
+        }
+        // An immediate ADD must set CF even when only the branch needs
+        // the result. Half-open signed imm32 boundaries must fall back to RR.
+        for k in [
+            1u64,
+            127,
+            128,
+            i32::MAX as u64,
+            1 << 31,
+            u32::MAX as u64,
+            u64::MAX,
+            (-128i64) as u64,
+            i32::MIN as u64,
+            (i32::MIN as u64) - 1,
+        ] {
+            for flipped in [false, true] {
+                let mut branch = f.clone();
+                let c = branch.add_const(ConstData::Scalar(k.into()));
+                let val = branch.alloc_inst(
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                    u64_ty,
+                    ValueFact::Const(k),
+                );
+                branch.blocks[0].insts.insert(0, val);
+                let (x, y) = if flipped { (val, pa) } else { (pa, val) };
+                *branch.inst_mut(ovf_pair) = InstRec::new(
+                    Opcode::CheckedBinOp,
+                    AliasDomain::NONE,
+                    encode_binop(BinaryOp::AddWithOverflow),
+                    x.0,
+                    y.0,
+                );
+                let on_carry = branch.new_block();
+                let on_clear = branch.new_block();
+                let edge = |block| JumpTarget {
+                    block,
+                    args: RangeU32::EMPTY,
+                };
+                branch.set_term(
+                    bb0,
+                    Terminator::Branch {
+                        cond: ovf,
+                        then_target: edge(on_carry),
+                        else_target: edge(on_clear),
+                    },
+                );
+                branch.set_term(on_carry, Terminator::Return(Some(pb)));
+                branch.set_term(
+                    on_clear,
+                    Terminator::Return(Some(if flipped { pa } else { prod })),
+                );
+                let lir = lower_sir_to_lir(SirFunction::new(branch)).unwrap();
+                let lowered = lower_to_x86_64(&lir);
+                let entry = &lowered.mfunc.blocks[0].insts;
+                assert_eq!(
+                    entry.iter().any(|i| matches!(i, MInst::AddCarryImm { .. })),
+                    i32::try_from(k as i64).is_ok(),
+                    "{entry:?}"
+                );
+                for a in [0, 1, !k, (!k).wrapping_add(1), u64::MAX] {
+                    let (sum, carry) = a.overflowing_add(k);
+                    let want = if carry {
+                        42
+                    } else if flipped {
+                        a
+                    } else {
+                        sum
+                    };
+                    assert_eq!(
+                        eval_machine(&lowered.mfunc, &[a, 42]).unwrap().0,
+                        want,
+                        "a={a} k={k} flipped={flipped}"
+                    );
                 }
             }
         }

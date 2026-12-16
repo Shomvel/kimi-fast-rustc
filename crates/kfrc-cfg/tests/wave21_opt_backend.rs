@@ -417,6 +417,52 @@ fn wave21_inline_fixed_copy_wide_128b_avx2_and_avx512() {
         }),
     );
 
+    // A partial recent store should split only the overlapping part of a
+    // long copy, even when it is not in the first source cache line.
+    for offset in [0u32, 56, 64, 120, 192, 248] {
+        let mut f = Function::new("copy_after_store", direct_abi(3, false), u64_ty, types.clone());
+        f.target_features = TargetFeatureSet::baseline().with_known_bits(
+            TargetFeatureSet::AVX | TargetFeatureSet::AVX2 | TargetFeatureSet::AVX512F,
+        );
+        let [src, dst] = [(); 2].map(|_| f.add_param(ptr_u8, ValueFact::NonNull, 256));
+        let value = f.add_param(u64_ty, ValueFact::Unknown, 0);
+        let b = f.new_block();
+        let c = f.add_const(ConstData::Scalar(256));
+        let n = f.append_inst(
+            b, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            u64_ty, ValueFact::Const(256),
+        );
+        f.append_inst(
+            b, InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, offset, src.0, value.0),
+            u64_ty, ValueFact::Unknown,
+        );
+        let (a, len) = f.push_extra(&[dst.0, src.0, n.0]);
+        f.append_inst(
+            b, InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, a, len),
+            u64_ty, ValueFact::Unknown,
+        );
+        f.set_term(b, Terminator::Return(None));
+        f.analyze_cfg_and_uses();
+        let m = select_instructions(&LirFunction::try_seal(f).unwrap());
+        let mut wide = 0;
+        let mut covered = 0;
+        for inst in &m.blocks[0].insts {
+            let (mem, bytes) = match inst {
+                MInst::LoadVecWide { mem, is_512, .. } => {
+                    wide += usize::from(*is_512);
+                    (mem, if *is_512 { 64 } else { 32 })
+                }
+                MInst::LoadXmm128 { mem, .. } => (mem, 16),
+                MInst::Load { mem, bytes, .. } => (mem, u32::from(*bytes)),
+                _ => continue,
+            };
+            assert_eq!(mem.disp as u32, covered);
+            assert!(bytes <= 8 || covered >= offset + 8 || covered + bytes <= offset);
+            covered += bytes;
+        }
+        assert_eq!((covered, wide), (256, 3), "offset {offset}");
+    }
+
     for (name, feat_bits, expect_512) in [
         (
             "copy_128_avx2",
@@ -501,7 +547,8 @@ fn wave21_inline_fixed_copy_wide_128b_avx2_and_avx512() {
             ValueFact::Const(128),
         );
         // Copy 1: narrow-written `s_src` -> `s_mid` (scalar STLF-safe), then
-        // Copy 2: non-narrow-written `s_mid` -> `s_dst` (must use wide YMM/ZMM!).
+        // Copy 2: the first cache line of `s_mid` is outside the recent
+        // store window. Keep the wide YMM/ZMM path for this long transfer.
         let (es1, el1) = f.push_extra(&[mid.0, src.0, len_v.0]);
         f.append_inst(
             bb0,

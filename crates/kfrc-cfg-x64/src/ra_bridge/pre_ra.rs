@@ -369,6 +369,76 @@ pub(super) fn block_succ_indices(
     out
 }
 
+/// A folded memory operand can keep the old pointer live past its
+/// increment. Schedule the flag-neutral increment after the access so
+/// allocation can coalesce the old and new loop-carried pointers.
+/// Runs in strict SSA: a virtual base cannot be redefined in the window.
+pub(super) fn sink_pointer_updates(insts: &mut [MInst]) {
+    for i in (0..insts.len()).rev() {
+        let MInst::Lea {
+            dst: dst @ Reg::Virt(_),
+            mem: MemOp { base: base @ Reg::Virt(_), index: None, disp },
+        } = insts[i] else {
+            continue;
+        };
+        if disp == 0 {
+            continue;
+        }
+        let mut last = i;
+        for (j, inst) in insts.iter().enumerate().skip(i + 1).take(12) {
+            if !matches!(inst,
+                MInst::Load { .. } | MInst::LoadSx { .. } | MInst::Store { .. }
+                | MInst::StoreImm { .. } | MInst::LoadFloat { .. } | MInst::StoreFloat { .. }
+                | MInst::LoadXmm128 { .. } | MInst::StoreXmm128 { .. }
+                | MInst::LoadVecWide { .. } | MInst::StoreVecWide { .. }
+                | MInst::SimdWideXmm { .. } | MInst::Vpternlogq512 { .. }
+                | MInst::AluRR { .. } | MInst::AluRI { .. } | MInst::AluRM { .. }
+                | MInst::Mov { .. } | MInst::MovImm { .. }
+            ) {
+                break;
+            }
+            let mut consumes_result = false;
+            inst.for_each_use_reg(|reg| consumes_result |= reg == dst);
+            if consumes_result {
+                break;
+            }
+            inst.for_each_mem_op(|m| {
+                if m.base == base {
+                    last = j;
+                }
+            });
+        }
+        if last > i {
+            insts[i..=last].rotate_left(1);
+        }
+    }
+}
+
+/// Fold the second LEA of a compound stride into its sole memory use.
+/// Only virtual inputs: slot/stack operands require later frame fixups.
+fn fold_indexed_access(insts: &mut [MInst], reads: &[u32]) -> bool {
+    let [MInst::Lea { dst: Reg::Virt(addr), mem: expr }, next, ..] = insts else {
+        return false;
+    };
+    if !matches!(expr.base, Reg::Virt(_))
+        || !matches!(expr.index, Some((Reg::Virt(_), 1 | 2 | 4 | 8)))
+        || reads.get(addr.0 as usize) != Some(&1)
+    {
+        return false;
+    }
+    let mem = match next {
+        MInst::CmpRM { mem, .. } | MInst::CmpMI { mem, .. }
+        | MInst::Load { mem, .. } | MInst::LoadSx { mem, .. } => mem,
+        _ => return false,
+    };
+    if mem.base != Reg::Virt(*addr) || mem.index.is_some() {
+        return false;
+    }
+    let Some(disp) = expr.disp.checked_add(mem.disp) else { return false };
+    *mem = MemOp {disp, ..*expr};
+    true
+}
+
 /// Fuse `AddCarry(lo, Some(c)) + Add(..., c)` into `AddCarry(lo, None) + AdcRI / AdcRR`
 /// before Wimmer allocation (preserving hardware `addq` + `adcq` carry-chain codegen).
 pub(super) fn fuse_add_carry_adc(mfunc: &mut MFunc) {
@@ -385,10 +455,17 @@ pub(super) fn fuse_add_carry_adc(mfunc: &mut MFunc) {
             });
         }
     }
+    let fold_index = !kfrc_cfg_ir::PassEnv::get().is_disabled("indexed_access");
     for blk in &mut mfunc.blocks {
         let mut i = 0;
         let mut out = Vec::with_capacity(blk.insts.len());
         while i < blk.insts.len() {
+            if fold_index && matches!(blk.insts[i], MInst::Lea {..})
+                && fold_indexed_access(&mut blk.insts[i..], &read_count)
+            {
+                i += 1;
+                continue;
+            }
             if let MInst::AddCarry {
                 dst_lo,
                 carry: Some(Reg::Virt(c_vr)),
@@ -1173,4 +1250,77 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
         mfunc.vreg_classes.resize(next_vreg as usize, RegClass::Int);
     }
     mfunc.outgoing_stack_bytes = align_up(max_outgoing_bytes, frame_stack_align);
+}
+
+#[test]
+fn pointer_update_can_cross_an_old_base_load_but_not_a_new_index_use() {
+    let [base, next, tmp, dst] = [0, 1, 2, 3].map(|n| Reg::Virt(VReg(n)));
+    let advance = MInst::Lea { dst: next, mem: MemOp::base_disp(base, 64) };
+    let load = MInst::Load { dst, mem: MemOp::base_disp(base, 56), bytes: 8 };
+    let mut code = [advance.clone(), load.clone()];
+    sink_pointer_updates(&mut code);
+    assert_eq!(code, [load.clone(), advance.clone()]);
+
+    let indexed = MInst::Load {
+        dst: tmp,
+        mem: MemOp { base, index: Some((next, 1)), disp: 0 },
+        bytes: 8,
+    };
+    for barrier in [indexed, MInst::Jmp { target: 1 }] {
+        let mut code = [advance.clone(), barrier, load.clone()];
+        let original = code.clone();
+        sink_pointer_updates(&mut code);
+        assert_eq!(code, original);
+    }
+}
+
+#[test]
+fn indexed_operand_requires_a_single_use_and_encodable_displacement() {
+    let [base, idx, addr, key] = [0, 1, 2, 3].map(|i| Reg::Virt(VReg(i)));
+    for (uses, displacement, index, allowed) in [
+        (1, -9, None, true),
+        (2, -9, None, false),
+        (1, i32::MAX, None, false),
+        (1, 0, Some((idx, 2)), false),
+    ] {
+        let mut code = [
+            MInst::Lea {
+                dst: addr,
+                mem: MemOp {
+                    base,
+                    index: Some((idx, 4)),
+                    disp: 8,
+                },
+            },
+            MInst::CmpRM {
+                reg: key,
+                mem: MemOp {
+                    base: addr,
+                    index,
+                    disp: displacement,
+                },
+                mem_is_lhs: true,
+                bytes: 4,
+            },
+        ];
+        let original = code.clone();
+        assert_eq!(fold_indexed_access(&mut code, &[1, 1, uses, 1]), allowed);
+        if allowed {
+            assert_eq!(
+                code[1],
+                MInst::CmpRM {
+                    reg: key,
+                    mem: MemOp {
+                        base,
+                        index: Some((idx, 4)),
+                        disp: -1
+                    },
+                    mem_is_lhs: true,
+                    bytes: 4
+                }
+            );
+        } else {
+            assert_eq!(code, original);
+        }
+    }
 }

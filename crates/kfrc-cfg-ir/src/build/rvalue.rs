@@ -1,5 +1,7 @@
 use super::*;
 
+mod pointer_cmp;
+
 impl<'a> BlockLowerCtx<'a> {
     pub(super) fn emit_binop(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TyId) -> ValueId {
         if op == BinaryOp::Offset {
@@ -178,6 +180,17 @@ impl<'a> BlockLowerCtx<'a> {
             Rvalue::BinaryOp(op, lhs, rhs) => {
                 let l = self.lower_operand(lhs)?;
                 let r = self.lower_operand(rhs)?;
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Cmp)
+                {
+                    let wide = pointer_cmp::wide(self.func, self.func.ty(l));
+                    if wide != pointer_cmp::wide(self.func, self.func.ty(r)) {
+                        return Err(BuildError::new("comparison of wide and thin pointers"));
+                    }
+                    if wide {
+                        return Ok(pointer_cmp::emit(self.func, self.bb, *op, [l, r], self.usize_ty, dst_ty));
+                    }
+                }
                 Ok(self.emit_binop(*op, l, r, dst_ty))
             }
             Rvalue::UnaryOp(op, operand) => {
@@ -606,7 +619,7 @@ impl<'a> BlockLowerCtx<'a> {
                             let norm = crate::eval::mask_or_sext(*bits as u64, w, signed);
                             (ConstData::Scalar(u128::from(norm)), ValueFact::Const(norm))
                         } else {
-                            (ConstData::Scalar(*bits), ValueFact::Const(*bits as u64))
+                            (ConstData::Scalar(*bits), ValueFact::from_scalar(*bits))
                         }
                     }
                     ConstantKind::ZeroSized | ConstantKind::Function(_) => {
@@ -619,14 +632,22 @@ impl<'a> BlockLowerCtx<'a> {
                                 symbol: sid,
                                 addend: *addend,
                             },
-                            ValueFact::NonNull,
+                            if self.func.is_weak_extern_symbol(sid) {
+                                ValueFact::Unknown
+                            } else {
+                                ValueFact::NonNull
+                            },
                         )
                     }
+                };
+                let alias = match &data {
+                    ConstData::SymbolAddress { symbol, .. } => self.func.symbol_alias(*symbol),
+                    _ => AliasDomain::NONE,
                 };
                 let const_id = self.func.add_const(data);
                 Ok(self.func.append_inst(
                     self.bb,
-                    InstRec::new(Opcode::Const, AliasDomain::READONLY_CONST, const_id.0, 0, 0),
+                    InstRec::new(Opcode::Const, alias, const_id.0, 0, 0),
                     c.ty,
                     fact,
                 ))

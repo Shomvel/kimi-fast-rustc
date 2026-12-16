@@ -12,7 +12,7 @@ fn mask(off: u32, width: u32) -> Option<u64> {
     Some((u64::MAX >> (64 - width)) << off)
 }
 
-pub(super) fn narrow_private_copies(f: &mut Function) {
+pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
     if !f
         .insts()
         .iter()
@@ -33,7 +33,7 @@ pub(super) fn narrow_private_copies(f: &mut Function) {
         })
         .collect();
     let mut sites = Vec::new();
-    for bb in f.compute_rpo() {
+    for &bb in rpo {
         for &v in &f.blocks[bb.index()].insts {
             let r = f.inst(v);
             if r.is_dead() {
@@ -60,7 +60,7 @@ pub(super) fn narrow_private_copies(f: &mut Function) {
                             .types
                             .size_align(f.ty(v))
                             .and_then(|s| u32::try_from(s.size).ok());
-                        demand[slot] |= if r.is_pinned() || !r.alias.is_local() {
+                        demand[slot] |= if r.is_pinned() || f.memory_access_alias(r) != f.slots[slot].alias {
                             u64::MAX
                         } else {
                             off.checked_add(r.aux)
@@ -144,8 +144,9 @@ pub(super) fn narrow_private_copies(f: &mut Function) {
         }
         let mut stores = Vec::new();
         let mut insts = Vec::new();
-        let src_alias =
-            roots[src.index()].map_or(AliasDomain::SHARED_UNKNOWN, |(s, _)| f.slots[s].alias);
+        let src_alias = roots[src.index()]
+            .map_or_else(|| f.ptr_access_alias(src), |(s, _)| f.slots[s].alias);
+        let dst_alias = f.memory_access_alias(f.inst(v));
         for (at, w) in plan {
             let width = match w {
                 8 => IntegerWidth::W64,
@@ -170,7 +171,7 @@ pub(super) fn narrow_private_copies(f: &mut Function) {
             );
             insts.push(read);
             stores.push(f.alloc_inst(
-                InstRec::new(Opcode::Store, f.inst(v).alias, at, dst.0, read.0),
+                InstRec::new(Opcode::Store, dst_alias, at, dst.0, read.0),
                 f.ty(v),
                 ValueFact::Unknown,
             ));
@@ -240,7 +241,7 @@ fn forward_last_move(
                 match r.op {
                     Opcode::FieldAddr | Opcode::Copy
                         if roots.get(v.index()).is_some_and(Option::is_some) => {}
-                    Opcode::Load if !r.is_pinned() && r.alias.is_local() => {
+                    Opcode::Load if !r.is_pinned() && f.memory_access_alias(r) == f.slots[id].alias => {
                         if id == dst {
                             let Some(offset) = off.checked_add(r.aux) else {
                                 valid = false;

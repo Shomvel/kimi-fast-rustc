@@ -125,3 +125,222 @@ fn guard_polarity_and_payload_lifetime() {
         }
     }
 }
+
+#[test]
+fn selected_integer_is_nonzero_only_under_the_proven_comparison() {
+    for (op, swapped, can_fold) in [
+        (BinaryOp::Gt, false, true),
+        (BinaryOp::Le, true, true),
+        (BinaryOp::Lt, false, false), // x == 0 takes the unproven arm
+        (BinaryOp::Ge, true, false),
+    ] {
+        let mut types = RecordedTypes::new();
+        let ty = types.intern_shape(TypeShape::Int {
+            width: IntegerWidth::W8,
+            signed: false,
+        });
+        let bit = types.intern_shape(TypeShape::Bool);
+        let mut f = Function::new(
+            "branch_on_select",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            ty,
+            types,
+        );
+        let x = f.add_param(ty, ValueFact::Unknown, 0);
+        let [entry, yes, no] = std::array::from_fn(|_| f.new_block());
+        let [zero, k] = [0u64, 128].map(|n| {
+            let c = f.add_const(ConstData::Scalar(n.into()));
+            f.append_inst(
+                entry,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                ty,
+                ValueFact::Const(n),
+            )
+        });
+        let guard = f.append_inst(
+            entry,
+            InstRec::binop(op, false, x.0, k.0),
+            bit,
+            ValueFact::Unknown,
+        );
+        let (t, e) = if swapped { (zero, x) } else { (x, zero) };
+        let v = f.append_inst(
+            entry,
+            InstRec::new(Opcode::Select, AliasDomain::NONE, guard.0, t.0, e.0),
+            ty,
+            ValueFact::Unknown,
+        );
+        let edge = |block| JumpTarget {
+            block,
+            args: Default::default(),
+        };
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: v,
+                then_target: edge(yes),
+                else_target: edge(no),
+            },
+        );
+        f.set_term(yes, Terminator::Return(Some(v)));
+        f.set_term(no, Terminator::Return(Some(k)));
+        let original = f.clone();
+        crate::lowering::post_lir::lir_cleanup(&mut f);
+        verify_function(&f).unwrap();
+        let Terminator::Branch { cond, .. } = f.blocks[0].term else {
+            panic!()
+        };
+        assert_eq!(cond, if can_fold { guard } else { v });
+        for n in 0..=255 {
+            let run = |f| {
+                eval_function(f, &[EvalValue::Scalar(n)], &Default::default())
+                    .unwrap()
+                    .value
+            };
+            assert_eq!(run(&original), run(&f));
+        }
+    }
+}
+
+#[test]
+fn sentinel_payload_only_on_the_proven_edge() {
+    for flipped in [false, true] {
+        for equal in [false, true] {
+            for proven in [false, true] {
+                let mut types = RecordedTypes::new();
+                let ty = types.intern_shape(TypeShape::Int {
+                    width: IntegerWidth::W8,
+                    signed: false,
+                });
+                let bit = types.intern_shape(TypeShape::Bool);
+                let mut f = Function::new(
+                    "maybe_byte",
+                    FunctionAbi {
+                        args: vec![PassMode::Direct; 2],
+                        ret: PassMode::Direct,
+                        c_variadic: false,
+                    },
+                    ty,
+                    types,
+                );
+                let guard = f.add_param(bit, ValueFact::Unknown, 0);
+                let x = f.add_param(
+                    ty,
+                    if proven {
+                        ValueFact::UnsignedRange { min: 0, max: 254 }
+                    } else {
+                        ValueFact::Unknown
+                    },
+                    0,
+                );
+                let [entry, yes, no, good, bad] = [(); 5].map(|_| f.new_block());
+                let [k, len, zero] = [255u64, 8, 0].map(|value| {
+                    let c = f.add_const(ConstData::Scalar(value.into()));
+                    f.append_inst(
+                        entry,
+                        InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                        ty,
+                        ValueFact::Const(value),
+                    )
+                });
+                let select = |f: &mut Function, cond: ValueId, a: ValueId, b: ValueId| {
+                    f.append_inst(
+                        entry,
+                        InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, a.0, b.0),
+                        ty,
+                        ValueFact::Unknown,
+                    )
+                };
+                let (tag, n) = if flipped {
+                    (
+                        select(&mut f, guard, k, x),
+                        select(&mut f, guard, zero, len),
+                    )
+                } else {
+                    (
+                        select(&mut f, guard, x, k),
+                        select(&mut f, guard, len, zero),
+                    )
+                };
+                let nonempty = f.append_inst(
+                    entry,
+                    InstRec::binop(BinaryOp::Ne, false, tag.0, k.0),
+                    bit,
+                    ValueFact::Unknown,
+                );
+                let actual = select(&mut f, nonempty, n, zero);
+                let op = if equal { BinaryOp::Eq } else { BinaryOp::Ne };
+                let cmp = f.append_inst(
+                    entry,
+                    InstRec::binop(op, false, k.0, tag.0),
+                    bit,
+                    ValueFact::Unknown,
+                );
+                let edge = |block| JumpTarget {
+                    block,
+                    args: Default::default(),
+                };
+                let (t, e) = if equal { (no, yes) } else { (yes, no) };
+                f.set_term(
+                    entry,
+                    Terminator::Branch {
+                        cond: cmp,
+                        then_target: edge(t),
+                        else_target: edge(e),
+                    },
+                );
+                let check = f.append_inst(
+                    yes,
+                    InstRec::binop(BinaryOp::Eq, false, actual.0, len.0),
+                    bit,
+                    ValueFact::Unknown,
+                );
+                f.set_term(
+                    yes,
+                    Terminator::Branch {
+                        cond: check,
+                        then_target: edge(good),
+                        else_target: edge(bad),
+                    },
+                );
+                f.set_term(no, Terminator::Return(Some(actual)));
+                f.set_term(good, Terminator::Return(Some(len)));
+                f.set_term(bad, Terminator::Return(Some(k)));
+                let original = f.clone();
+                assert!(niche::fold(&mut f));
+                let Terminator::Branch { cond, .. } = f.blocks[entry.index()].term else {
+                    panic!()
+                };
+                assert_eq!(cond, if proven { guard } else { cmp });
+                assert_eq!(f.inst(check).a, len.0);
+                crate::lowering::post_lir::lir_cleanup(&mut f);
+                verify_function(&f).unwrap();
+                for b in 0..=1 {
+                    for byte in 0..=if proven { 254 } else { 255 } {
+                        let args = [EvalValue::Scalar(b), EvalValue::Scalar(byte)];
+                        let run = |fun| {
+                            eval_function(fun, &args, &Default::default())
+                                .unwrap()
+                                .value
+                                .as_u64()
+                                .unwrap()
+                        };
+                        assert_eq!(run(&f), run(&original));
+                        assert_eq!(
+                            run(&f),
+                            if (b != 0) != flipped && byte != 255 {
+                                8
+                            } else {
+                                0
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -192,6 +192,34 @@ fn scratch_slice_credit(ctx: &InlineSiteContext<'_>) -> u32 {
     }).take(12).count() as u32
 }
 
+/// Updating a cursor in a small local stack object
+/// exposes the caller's stores to scalar replacement. In particular a
+/// decoder may return after consuming one unit; its other arms do not
+/// all run. Keep the normal text growth and repetition budgets.
+fn local_cursor(ctx: &InlineSiteContext<'_>) -> bool {
+    use kfrc_body::{Mutability, TypeShape};
+    use kfrc_cfg_ir::pointer::trace_slot_offset;
+
+    let s = ctx.summary;
+    if ctx.in_loop || ctx.in_cold || ctx.in_rare_arm || ctx.repeat_count != 0
+        || ctx.projected_insts > 512 || ctx.arg_slot_mask != 1 || ctx.args.len() != 1
+        || s.calls_external || s.has_loops || s.no_write || s.slot_count != 0
+        || s.live_insts > 80 || s.emitted_hot > 64 || s.residual_cold_cost != 0
+        || s.sret_bytes != 0 || s.param_sroa_discount[0] < 8
+    {
+        return false;
+    }
+    let callee = ctx.callee_fn;
+    if !matches!(callee.types.shape(callee.ty(callee.param_values[0])),
+        TypeShape::Reference { mutability: Mutability::Mut, .. })
+    {
+        return false;
+    }
+    let Some((slot, 0)) = trace_slot_offset(ctx.caller, ctx.args[0]) else { return false };
+    let local = &ctx.caller.slots[slot.index()];
+    !local.is_indirect_ret && local.size <= 16
+}
+
 /// Shape accepted by the nested inliner, before checking the actual call's ABI
 /// and other hard guardrails.
 pub(crate) fn tiny_nested_leaf(s: &FunctionSummary, always_inline: bool) -> bool {
@@ -1091,7 +1119,45 @@ impl InlinePolicy {
         let copies = if in_loop { 1 + ctx.repeat_count as usize } else { call_sites_total.max(1) };
         let duplication = if is_sole { 0.0 } else { 1.0 - 1.0 / copies as f64 };
         let growth = (footprint - f64::from(savings)).max(0.0);
-        let local_cost = f64::from(effective_hot_cost) * penalty + cold_penalty;
+        // A loop can repeatedly materialize a small aggregate only to
+        // dispatch on its tag. For an acyclic producer with a single
+        // direct site, charge the average hot path plus a footprint
+        // allowance. No profile is available, so retain half of each
+        // estimate, and still reserve the full copy below.
+        let mut hot_work = f64::from(effective_hot_cost);
+        if in_loop && !in_cold && !in_rare_arm && !is_drop_glue
+            && ctx.repeat_count == 0 && ctx.inline_depth == 0
+            && incoming.is_some_and(|i| i.sites == 1)
+            && (1..=32).contains(&summary.sret_bytes) && ctx.arg_slot_mask & 1 != 0
+            && !summary.has_loops && !summary.is_self_recursive && !summary.calls_drop_glue
+            && summary.slot_count <= 8 && summary.live_insts <= 192
+            && merged_insts <= 512 && ctx.pruned_residual_preview.is_none()
+            && hot_work > hot_ins && !inline_cfg.is_disabled("inline_path_cost")
+            && let Some(path) = kfrc_cfg_ir::summary::mean_hot_path(ctx.callee_fn)
+        {
+            hot_work = hot_work.min((path + hot_ins) * 0.5);
+        }
+        if local_cursor(ctx) && !inline_cfg.is_disabled("inline_cursor")
+            && let Some(path) = kfrc_cfg_ir::summary::mean_hot_path(ctx.callee_fn)
+        {
+            hot_work = hot_work.min(path);
+        }
+        // A small result producer reached through a hot caller can fill
+        // several mutually exclusive error payloads. Charge the executed
+        // path, not all payloads on every invocation. Keep the physical
+        // duplication charge and reserve the complete clone below.
+        if inherited_hot && !is_drop_glue && ctx.repeat_count == 0 && ctx.inline_depth == 0
+            && incoming.is_some_and(|i| i.private && i.distinct_callers == 1 && i.sites <= 2)
+            && ctx.arg_slot_mask & 1 != 0 && (24..=48).contains(&summary.sret_bytes)
+            && !summary.has_loops && !summary.is_self_recursive && !summary.calls_drop_glue
+            && summary.slot_count == 0 && summary.live_insts <= 80 && summary.block_count <= 24
+            && summary.residual_cold_cost <= 12 && merged_insts <= 768
+            && ctx.pruned_residual_preview.is_none() && !inline_cfg.is_disabled("inline_result_path")
+            && let Some(path) = kfrc_cfg_ir::summary::mean_hot_path(ctx.callee_fn)
+        {
+            hot_work = hot_work.min(path);
+        }
+        let local_cost = hot_work * penalty + cold_penalty;
         // The small-loop premium and the fanout premium price the same cloned
         // body. Use the larger premium, then add the independent frame cost.
         // Cold instructions execute less often but occupy the full text when

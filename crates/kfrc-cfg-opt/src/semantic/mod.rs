@@ -11,7 +11,7 @@ pub use dom_rel::{BlockRelations, DomRelationTable, SemanticQuery, SpecLoadMode}
 pub use facts::{SemanticFacts, SemanticVal};
 
 use kfrc_body::{BinaryOp, ScalarValidity, TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{ConstData, DomTree, Function, Opcode, ValueFact, ValueId, decode_binop};
+use kfrc_cfg_ir::ir::{DomTree, Function, Opcode, ValueFact, ValueId, decode_binop};
 
 /// Epoch-cacheable whole-function semantic analysis bundle (`SemanticVal` lattice +
 /// lazily constructed `DomRelationTable`), consumed by mid-end passes via [`SemanticQuery`].
@@ -64,6 +64,157 @@ impl SemanticAnalysis {
     }
 }
 
+/// Array lengths are type constants. Only a *reference* proves that the
+/// entire pointee fits within one object; raw metadata is any usize.
+pub(crate) fn slice_len_facts(func: &Function, src: ValueId) -> Option<SemanticFacts> {
+    let shape = func.types.shape(func.ty(src));
+    let pointee = match shape {
+        TypeShape::Array { length, .. } => return Some(SemanticFacts::constant(*length)),
+        TypeShape::Reference { pointee, .. }
+        | TypeShape::RawPointer { pointee, .. }
+        | TypeShape::PlaceAddress { pointee } => *pointee,
+        _ => return None,
+    };
+    let size = match func.types.shape(pointee) {
+        TypeShape::Array { length, .. } => return Some(SemanticFacts::constant(*length)),
+        _ if !matches!(shape, TypeShape::Reference { .. }) => return None,
+        TypeShape::Slice { element } => func.types.size_align(*element)?.size,
+        TypeShape::Str => 1,
+        _ => return None,
+    };
+    Some(SemanticFacts::unsigned_range(
+        0,
+        (i64::MAX as u64).checked_div(size)?,
+    ))
+}
+
+/// Field indices are logical, ExtractWord indices physical. Unknown layouts
+/// cannot justify propagating a field's facts into a machine word.
+fn projection_offset(func: &Function, v: ValueId) -> Option<u64> {
+    let rec = func.inst(v);
+    match rec.op {
+        Opcode::SlicePtr => Some(0),
+        Opcode::SliceLen => Some(8),
+        Opcode::ExtractWord => Some(u64::from(rec.aux) * 8),
+        Opcode::Field => field_offset(func, ValueId(rec.a), rec.aux, func.ty(v)),
+        _ => None,
+    }
+}
+
+pub(crate) fn field_offset(
+    func: &Function,
+    base: ValueId,
+    field: u32,
+    ty: kfrc_body::TyId,
+) -> Option<u64> {
+    let field = func
+        .types
+        .aggregate(func.ty(base))?
+        .fields
+        .get(field as usize)?;
+    (func.types.size_align(field.ty)?.size == func.types.size_align(ty)?.size)
+        .then_some(field.offset)
+}
+
+pub(crate) fn projection_word(func: &Function, v: ValueId) -> Option<usize> {
+    let offset = projection_offset(func, v)?;
+    if func.types.size_align(func.ty(v))?.size != 8 {
+        return None;
+    }
+    match offset {
+        0 => Some(0),
+        8 => Some(1),
+        _ => None,
+    }
+}
+
+/// Read the two physical words of a constructor. Only fat pointers have
+/// implicit data/metadata order; ordinary structs can reorder their fields.
+pub(crate) fn pair_words(func: &Function, v: ValueId) -> Option<[ValueId; 2]> {
+    let rec = func.inst(v);
+    match rec.op {
+        Opcode::MakeSlice | Opcode::PackWords => Some([ValueId(rec.a), ValueId(rec.b)]),
+        Opcode::MakeAggregate if rec.b == 2 => {
+            let fields = func.extra_slice(rec.a, rec.b);
+            let mut words = [ValueId(fields[0]), ValueId(fields[1])];
+            if !words.iter().all(|&w| func.types.size_align(func.ty(w)).is_some_and(|s| s.size == 8)) {
+                return None;
+            }
+            let ty = func.ty(v);
+            if let Some(agg) = func.types.aggregate(ty) {
+                let [a, b] = agg.fields.as_slice() else { return None };
+                if func.types.size_align(a.ty)?.size != 8 || func.types.size_align(b.ty)?.size != 8 {
+                    return None;
+                }
+                match (a.offset, b.offset) {
+                    (0, 8) => {}
+                    (8, 0) => words.swap(0, 1),
+                    _ => return None,
+                }
+            } else if !matches!(
+                func.types.shape(ty),
+                TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
+            ) || func.types.size_align(ty)?.size != 16
+            {
+                return None;
+            }
+            Some(words)
+        }
+        _ => None,
+    }
+}
+
+fn projection_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
+    let rec = func.inst(v);
+    let src = ValueId(rec.a);
+    if !src.is_valid() || src.index() >= func.num_insts() {
+        return None;
+    }
+    let src_ty = func.ty(src);
+    let ty = func.ty(v);
+    let offset = projection_offset(func, v)?;
+    let size = func.types.size_align(ty)?.size;
+    let validity = !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts");
+    if offset == 0 && size == 8 && matches!(func.types.shape(src_ty), TypeShape::Reference { .. }) {
+        let align = if validity {
+            guaranteed_ref_align(func, src_ty)
+        } else {
+            1
+        };
+        return Some(SemanticFacts::non_null_ref(align, 0));
+    }
+    if !validity {
+        return None;
+    }
+    let ScalarValidity::Pair {
+        first,
+        second,
+        second_offset,
+    } = func.types.scalar_validity(src_ty)?
+    else {
+        return None;
+    };
+    // A machine-word extraction can span both scalars of a packed
+    // aggregate, even when a later consumer narrows the result.
+    if rec.op == Opcode::ExtractWord && second_offset < 8 {
+        return None;
+    }
+    let vr = if offset == 0 && size <= second_offset {
+        first?
+    } else if offset == second_offset {
+        second?
+    } else {
+        return None;
+    };
+    if !(1..=8).contains(&size) || size * 8 != u64::from(vr.bits()) || vr.is_full() {
+        return None;
+    }
+    Some(SemanticFacts::from_valid_range_typed(
+        vr,
+        !is_unsigned_valid_range_ty(func, ty, 4),
+    ))
+}
+
 /// Unified boundary seeder (`TypeValiditySeeder`): derives sound Rust type validity facts
 /// for `Param`, `Load`, Rust-ABI `Call`, `ExtractWord`/`Field` (`ScalarValidity::Pair`),
 /// `SliceLen`, `BinaryOp::Cmp`, and `Discriminant`.
@@ -81,66 +232,11 @@ pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
     }
 
     match rec.op {
-        Opcode::SliceLen => {
-            let src = ValueId(rec.a);
-            let elem_sz = match func.types.shape(func.ty(src)) {
-                TypeShape::Reference { pointee, .. }
-                | TypeShape::RawPointer { pointee, .. }
-                | TypeShape::PlaceAddress { pointee } => match func.types.shape(*pointee) {
-                    TypeShape::Slice { element } => {
-                        func.types.size_align(*element).map_or(1, |sa| sa.size)
-                    }
-                    TypeShape::Str => 1,
-                    _ => 1,
-                },
-                _ => 1,
-            };
-            if elem_sz > 0 {
-                let max_len = (i64::MAX as u64) / elem_sz;
-                return Some(SemanticFacts::unsigned_range(0, max_len));
-            }
-            None
-        }
+        Opcode::SliceLen => slice_len_facts(func, ValueId(rec.a)),
         Opcode::BinOp if decode_binop(rec.aux) == BinaryOp::Cmp => {
             Some(SemanticFacts::ordering())
         }
-        Opcode::ExtractWord | Opcode::Field => {
-            let lane = rec.aux;
-            if lane > 1 {
-                return None;
-            }
-            let src = ValueId(rec.a);
-            if !src.is_valid() || src.index() >= func.num_insts() {
-                return None;
-            }
-            let src_ty = func.ty(src);
-            if let Some(ScalarValidity::Pair { first, second, .. }) =
-                func.types.scalar_validity(src_ty)
-            {
-                let range_opt = if lane == 0 { first } else { second };
-                if let Some(vr) = range_opt {
-                    let dst_bits = func.types.size_align(ty).map_or(0, |sa| sa.size * 8);
-                    if dst_bits == u64::from(vr.bits()) {
-                        let is_signed = !is_unsigned_valid_range_ty(func, ty, 4);
-                        return Some(SemanticFacts::from_valid_range_typed(vr, is_signed));
-                    }
-                }
-            }
-            // Fat reference data pointer (`lane == 0`) inherits non-null + pointee alignment.
-            if lane == 0
-                && let TypeShape::Reference { pointee, .. } = func.types.shape(src_ty)
-            {
-                let align = match func.types.shape(*pointee) {
-                    TypeShape::Slice { element } => {
-                        func.types.size_align(*element).map_or(1, |sa| sa.align)
-                    }
-                    TypeShape::Str => 1,
-                    _ => func.types.size_align(*pointee).map_or(1, |sa| sa.align),
-                };
-                return Some(SemanticFacts::non_null_ref(align, 0));
-            }
-            None
-        }
+        Opcode::ExtractWord | Opcode::Field => projection_facts(func, v),
         Opcode::Param => {
             let mut f = seed_from_ty(func, ty)?;
             if let Some(pi) = func.param_values.iter().position(|&p| p == v)
@@ -226,19 +322,29 @@ pub fn guaranteed_ref_align(func: &Function, ty: kfrc_body::TyId) -> u64 {
     func.types.guaranteed_ref_align(ty)
 }
 
+// Preserve aggregate variant facts, but never interpret a wide integer
+// as its low word, even when an old lattice or side-column fact is present.
+#[inline]
+fn fact_mask(func: &Function, v: ValueId) -> Option<u64> {
+    match func.scalar_int_info(func.ty(v)) {
+        Some((bits @ 1..=64, _)) => Some(u64::MAX >> (64 - bits)),
+        Some(_) => None,
+        None => Some(u64::MAX),
+    }
+}
+
 /// Single value-level fact query unifying `vals[v]`, `seed_value_facts`, `Function::fact(v)`
 /// (width-masked), and `Opcode::Const` (width-masked).
 pub fn value_facts(func: &Function, vals: &[SemanticVal], v: ValueId) -> SemanticFacts {
     if !v.is_valid() || v.index() >= func.num_insts() {
         return SemanticFacts::UNCONSTRAINED;
     }
+    let Some(width_mask) = fact_mask(func, v) else {
+        return SemanticFacts::UNCONSTRAINED;
+    };
     if v.index() < vals.len() {
         return vals[v.index()].facts();
     }
-    let width_mask = func
-        .scalar_int_info(func.ty(v))
-        .filter(|&(b, _)| b > 0 && b < 64)
-        .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
     let mut f = seed_value_facts(func, v).unwrap_or(SemanticFacts::UNCONSTRAINED);
     let ir_fact = match func.fact(v) {
         ValueFact::Const(c) => Some(SemanticFacts::constant(c & width_mask)),
@@ -252,12 +358,10 @@ pub fn value_facts(func: &Function, vals: &[SemanticVal], v: ValueId) -> Semanti
     {
         f = m;
     }
-    let rec = func.inst(v);
-    if !rec.is_dead()
-        && rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(s)) = func.consts.get(rec.aux as usize)
+    if let Some(bits) = func.scalar_literal(v)
+        && let Ok(c) = u64::try_from(bits)
     {
-        let cf = SemanticFacts::constant((*s as u64) & width_mask);
+        let cf = SemanticFacts::constant(c & width_mask);
         f = f.meet(cf).unwrap_or(cf);
     }
     f
@@ -269,25 +373,10 @@ pub fn const_u64_with_vals(func: &Function, vals: &[SemanticVal], v: ValueId) ->
     if !v.is_valid() || v.index() >= func.num_insts() {
         return None;
     }
-    let width_mask = func
-        .scalar_int_info(func.ty(v))
-        .filter(|&(b, _)| b > 0 && b < 64)
-        .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
-    if v.index() < vals.len()
-        && let Some(c) = vals[v.index()].as_const()
-    {
-        return Some(c & width_mask);
-    }
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c & width_mask);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(s)) = func.consts.get(rec.aux as usize)
-    {
-        return Some((*s as u64) & width_mask);
-    }
-    None
+    let width_mask = fact_mask(func, v)?;
+    let c = vals.get(v.index()).and_then(|sv| sv.as_const())
+        .or_else(|| crate::util::const_scalar_of(func, v))?;
+    Some(c & width_mask)
 }
 
 /// Derive base `SemanticFacts` from a Rust `TyId` alone (used at value boundaries and widening).

@@ -178,18 +178,17 @@ fn wave6a_slot_tag_thread_and_cross_block_copy_fwd_collapse_wide_result_diamond(
     let v_ret0 = f.append_inst(bb_ret_err, InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0), u64_ty, ValueFact::Const(0));
     f.set_term(bb_ret_err, Terminator::Return(Some(v_ret0)));
 
-    let run_eval = |func: &Function, tag: u64| -> (u64, Vec<u64>, Vec<u64>) {
+    let run_eval = |func: &Function, tag: u64, overlap: bool| -> (u64, Vec<u64>, Vec<u64>) {
         let mut mem = Memory::new();
-        let src = mem.alloc(128, 8);
-        let dst_ok = mem.alloc(128, 8);
-        let dst_err = mem.alloc(128, 8);
+        let src = mem.alloc(144, 8);
+        let dst_ok = if overlap { src + 16 } else { mem.alloc(128, 8) };
+        let dst_err = if overlap { src + 8 } else { mem.alloc(128, 8) };
+        mem.write_bytes(dst_ok, &[0; 128]).unwrap();
+        mem.write_bytes(dst_err, &[0; 128]).unwrap();
         mem.write_u64(src, tag).unwrap();
         for i in 1..16u64 {
             mem.write_u64(src + i * 8, 0x1000 + i * 17).unwrap();
-            mem.write_u64(dst_ok + (i - 1) * 8, 0).unwrap();
-            mem.write_u64(dst_err + i * 8, 0).unwrap();
         }
-        mem.write_u64(dst_err, 0).unwrap();
         let res = eval_function_with_memory(
             func,
             &[
@@ -209,8 +208,8 @@ fn wave6a_slot_tag_thread_and_cross_block_copy_fwd_collapse_wide_result_diamond(
         (rv, ok_words, err_words)
     };
 
-    let exp_ok = run_eval(&f, ok_tag);
-    let exp_err = run_eval(&f, 7);
+    let cases = [(ok_tag, false), (7, false), (ok_tag, true), (7, true)];
+    let expected = cases.map(|(tag, overlap)| run_eval(&f, tag, overlap));
 
     let (opt, _st) = optimize_function(f, &NoCallees, OptConfig::default());
     kfrc_cfg_ir::verify::verify_function(&opt).expect("optimized IR must verify");
@@ -227,8 +226,18 @@ fn wave6a_slot_tag_thread_and_cross_block_copy_fwd_collapse_wide_result_diamond(
         live_copies <= 3,
         "expected <= 3 CopyBytes after 6A copy_fwd_dom + slot_tag_thread, got {live_copies}"
     );
-    assert_eq!(run_eval(&opt, ok_tag), exp_ok);
-    assert_eq!(run_eval(&opt, 7), exp_err);
+    // The evaluator uses a temporary for CopyBytes, so also check the IR's
+    // non-overlap contract. Raw inputs and outputs may refer to one buffer.
+    for &v in opt.blocks.iter().flat_map(|b| &b.insts) {
+        let r = opt.inst(v);
+        if r.op == Opcode::CopyBytes && !r.is_dead() {
+            let args = opt.extra_slice(r.a, r.b);
+            assert!(args[..2].iter().any(|&ptr| {
+                kfrc_cfg_ir::pointer::trace_slot_offset(&opt, kfrc_cfg_ir::ir::ValueId(ptr)).is_some()
+            }));
+        }
+    }
+    assert_eq!(cases.map(|(tag, overlap)| run_eval(&opt, tag, overlap)), expected);
 }
 
 #[test]

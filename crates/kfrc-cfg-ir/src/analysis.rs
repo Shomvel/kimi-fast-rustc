@@ -23,10 +23,6 @@ pub struct AnalysisCache {
     rpo: Option<(u32, Vec<BlockId>)>,
     escapes: Option<((u32, u32), Vec<(EscapeState, EscapeState)>)>,
     lattice_clean: Option<(u64, u32, u32)>,
-    memcpyopt_clean: Option<(u64, u32, u32, u32)>,
-    dse_clean: Option<(u64, u32, u32, u32)>,
-    store_coalesce_clean: Option<(u64, u32, u32, u32)>,
-    pub skipped: u32,
 }
 
 impl AnalysisCache {
@@ -46,9 +42,6 @@ impl AnalysisCache {
             self.rpo = None;
             self.escapes = None;
             self.lattice_clean = None;
-            self.memcpyopt_clean = None;
-            self.dse_clean = None;
-            self.store_coalesce_clean = None;
         }
     }
 
@@ -59,9 +52,6 @@ impl AnalysisCache {
         self.rpo = None;
         self.escapes = None;
         self.lattice_clean = None;
-        self.memcpyopt_clean = None;
-        self.dse_clean = None;
-        self.store_coalesce_clean = None;
     }
 
     /// Return cached `DomTree` (keyed by `(graph_id, cfg_epoch)`).
@@ -174,74 +164,5 @@ impl AnalysisCache {
     pub fn mark_lattice_fresh(&mut self, func: &Function) {
         self.sync_graph(func);
         self.lattice_clean = Some((func.graph_id, func.cfg_epoch, func.def_epoch));
-    }
-
-    #[inline]
-    pub fn is_memcpyopt_fresh(&mut self, func: &Function) -> bool {
-        self.sync_graph(func);
-        self.memcpyopt_clean
-            == Some((
-                func.graph_id,
-                func.cfg_epoch,
-                func.mem_epoch,
-                func.slot_epoch,
-            ))
-    }
-
-    #[inline]
-    pub fn mark_memcpyopt_fresh(&mut self, func: &Function) {
-        self.sync_graph(func);
-        self.memcpyopt_clean = Some((
-            func.graph_id,
-            func.cfg_epoch,
-            func.mem_epoch,
-            func.slot_epoch,
-        ));
-    }
-
-    #[inline]
-    pub fn is_dse_fresh(&mut self, func: &Function) -> bool {
-        self.sync_graph(func);
-        self.dse_clean
-            == Some((
-                func.graph_id,
-                func.cfg_epoch,
-                func.mem_epoch,
-                func.slot_epoch,
-            ))
-    }
-
-    #[inline]
-    pub fn mark_dse_fresh(&mut self, func: &Function) {
-        self.sync_graph(func);
-        self.dse_clean = Some((
-            func.graph_id,
-            func.cfg_epoch,
-            func.mem_epoch,
-            func.slot_epoch,
-        ));
-    }
-
-    #[inline]
-    pub fn is_store_coalesce_fresh(&mut self, func: &Function) -> bool {
-        self.sync_graph(func);
-        self.store_coalesce_clean
-            == Some((
-                func.graph_id,
-                func.cfg_epoch,
-                func.mem_epoch,
-                func.slot_epoch,
-            ))
-    }
-
-    #[inline]
-    pub fn mark_store_coalesce_fresh(&mut self, func: &Function) {
-        self.sync_graph(func);
-        self.store_coalesce_clean = Some((
-            func.graph_id,
-            func.cfg_epoch,
-            func.mem_epoch,
-            func.slot_epoch,
-        ));
     }
 }

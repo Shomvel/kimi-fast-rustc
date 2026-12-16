@@ -1,3 +1,4 @@
+use crate::util::alloc_scalar_const_in;
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, IntegerWidth, SizeAlign, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
@@ -319,15 +320,6 @@ pub(super) fn natural_loop_blocks(_func: &Function, dom: &DomTree, preds: &[Vec<
     in_loop
 }
 
-pub(super) fn alloc_scalar_const_in(func: &mut Function, val: u64, ty: kfrc_body::TyId) -> ValueId {
-    let cid = func.add_const(ConstData::Scalar(u128::from(val)));
-    func.alloc_inst(
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-        ty,
-        ValueFact::Const(val),
-    )
-}
-
 pub(super) fn intern_u64(func: &mut Function) -> kfrc_body::TyId {
     func.types.intern(
         TypeShape::Int {
@@ -351,8 +343,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
 
     // Up to 8 rounds so edge-splitting refreshes DomTree cleanly.
     for _round in 0..8 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
 
         // Collect `(n, header, param, c)` candidates passed on a backedge to `header`.
         let mut cands: Vec<(ValueId, BlockId, ValueId, i64)> = Vec::new();
@@ -696,8 +687,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
     }
 
     if rewrites > 0 {
-        func.analyze_cfg_and_escapes();
-        func.recompute_uses();
+        func.analyze_cfg_and_uses();
     }
     rewrites
 }

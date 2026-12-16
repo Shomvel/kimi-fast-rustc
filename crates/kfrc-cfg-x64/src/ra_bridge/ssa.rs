@@ -5,6 +5,8 @@ use super::operands::{
 };
 use super::pre_ra::block_succ_indices;
 
+mod exit_index;
+
 #[derive(Clone, Copy)]
 enum EntryUndefInit {
     GprPhys(PReg, VReg),
@@ -99,12 +101,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
     let succs: Vec<Vec<usize>> = (0..n_blocks)
         .map(|bi| block_succ_indices(&mfunc.blocks, bi, &label_to_idx))
         .collect();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
-    for (bi, ss) in succs.iter().enumerate() {
-        for &s in ss {
-            preds[s].push(bi);
-        }
-    }
+    let preds = crate::flow::predecessors(&succs);
 
     // 1. Identify all virtual registers (Bank 0 & Bank 1) and compute multi-def set.
     let mut def_count = vec![0u32; n_orig];
@@ -166,7 +163,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
 
     // Also include any single-def vreg used without a dominating def (e.g. entry param
     // when `uses` was stale, or uninitialized high-word path).
-    let idom = compute_idom(n_blocks, &preds, &succs);
+    let idom = crate::flow::compute_idom(&preds, &succs).idom;
     let dominates = |a: usize, mut b: usize| -> bool {
         if a == b {
             return true;
@@ -663,6 +660,9 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         .into_iter()
         .map(|ps| ps.into_iter().map(|(_, pv)| pv).collect())
         .collect();
+    if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_exit_index") {
+        exit_index::sink(&mut mfunc.blocks, &preds, &block_args, next_vreg as usize);
+    }
     (block_params, block_args)
 }
 
@@ -774,66 +774,4 @@ fn emit_phys_parallel_copy_xmm(
             XmmOperand::Virt(sv),
         ));
     }
-}
-
-/// Standard Cooper-Harvey-Kennedy iterative dominator tree over `0..n_blocks`.
-fn compute_idom(n_blocks: usize, preds: &[Vec<usize>], succs: &[Vec<usize>]) -> Vec<usize> {
-    // Compute RPO order from block 0.
-    let mut visited = vec![false; n_blocks];
-    let mut postorder = Vec::with_capacity(n_blocks);
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    visited[0] = true;
-    while let Some((b, si)) = stack.pop() {
-        if si < succs[b].len() {
-            stack.push((b, si + 1));
-            let s = succs[b][si];
-            if !visited[s] {
-                visited[s] = true;
-                stack.push((s, 0));
-            }
-        } else {
-            postorder.push(b);
-        }
-    }
-    postorder.reverse();
-    let rpo = postorder;
-    let mut rpo_num = vec![usize::MAX; n_blocks];
-    for (pos, &b) in rpo.iter().enumerate() {
-        rpo_num[b] = pos;
-    }
-
-    let mut idom = vec![usize::MAX; n_blocks];
-    idom[0] = 0;
-    let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
-        while b1 != b2 {
-            while rpo_num[b1] > rpo_num[b2] {
-                b1 = idom[b1];
-            }
-            while rpo_num[b2] > rpo_num[b1] {
-                b2 = idom[b2];
-            }
-        }
-        b1
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in rpo.iter().skip(1) {
-            let mut new_idom = usize::MAX;
-            for &p in &preds[b] {
-                if idom[p] != usize::MAX {
-                    if new_idom == usize::MAX {
-                        new_idom = p;
-                    } else {
-                        new_idom = intersect(p, new_idom, &idom);
-                    }
-                }
-            }
-            if new_idom != usize::MAX && idom[b] != new_idom {
-                idom[b] = new_idom;
-                changed = true;
-            }
-        }
-    }
-    idom
 }

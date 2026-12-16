@@ -39,7 +39,9 @@ fn val_from_type(func: &Function, ty: kfrc_body::TyId) -> SemanticVal {
 
 #[inline]
 fn val_from_fact(func: &Function, ty: kfrc_body::TyId, fact: ValueFact) -> SemanticVal {
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
+    if matches!(func.types.shape(ty), TypeShape::Float { .. })
+        || func.scalar_int_info(ty).is_some_and(|(bits, _)| bits > 64)
+    {
         return SemanticVal::Bottom;
     }
     match fact {
@@ -95,6 +97,12 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
     const MAX_ROUNDS: u32 = 12;
 
     let mut scoped_inputs = Vec::new();
+    // Reachability and block arguments only flow forward on a DAG. The
+    // first sweep is already final unless an executable edge points to
+    // a block whose turn has passed. Track those edges directly; cached
+    // loop metadata may be stale after inlining or branch threading.
+    let mut visited = vec![false; n_blocks];
+    let mut back_edge = false;
     while changed && iterations < MAX_ROUNDS {
         changed = false;
         iterations += 1;
@@ -102,6 +110,9 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         let widen_to_bottom = iterations >= MAX_ROUNDS - 2;
 
         for &bb in &rpo {
+            if iterations == 1 {
+                visited[bb.index()] = true;
+            }
             if !reachable[bb.index()] {
                 continue;
             }
@@ -125,8 +136,14 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                         scoped_inputs.push((x, std::mem::replace(&mut vals[x.index()], narrower)));
                     }
                 }
-                let next = eval_inst_lattice(func, v, &vals, semantic_v2);
                 let cur = vals[v.index()];
+                if cur == SemanticVal::Bottom {
+                    continue;
+                }
+                let next = eval_inst_lattice(func, v, &vals, semantic_v2);
+                if cur == next {
+                    continue;
+                }
                 let joined = cur.join(next);
                 let merged = if joined == cur {
                     cur
@@ -152,11 +169,14 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
             }
 
             // Propagate reachability and block-argument values along feasible outgoing edges only.
-            let propagate_edge = |target_bb: BlockId,
+            let mut propagate_edge = |target_bb: BlockId,
                                   args: &[ValueId],
                                   reachable: &mut [bool],
                                   vals: &mut [SemanticVal],
                                   changed: &mut bool| {
+                if iterations == 1 && visited[target_bb.index()] {
+                    back_edge = true;
+                }
                 if !reachable[target_bb.index()] {
                     reachable[target_bb.index()] = true;
                     *changed = true;
@@ -165,6 +185,9 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                 for (&pid, &aid) in dst_params.iter().zip(args.iter()) {
                     let incoming = vals[aid.index()];
                     let cur = vals[pid.index()];
+                    if cur == SemanticVal::Bottom || cur == incoming {
+                        continue;
+                    }
                     let joined = cur.join(incoming);
                     let merged = if joined == cur {
                         cur
@@ -390,6 +413,9 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                 vals[x.index()] = original.join(vals[x.index()]);
             }
         }
+        if !back_edge {
+            changed = false;
+        }
     }
 
     // Soundness guard: if fixpoint did not converge within `MAX_ROUNDS`, newly widened
@@ -403,22 +429,21 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
     // Write lightweight `ValueFact` projections back to `func.facts` side column (for
     // `kfrc-cfg-x64` and legacy passes), verifying 5D self-consistency under `KFRC_VERIFY=1`.
     let verify = pass_env.verify;
+    let signed_nonneg_proj = !pass_env.is_disabled("signed_nonneg_fact_proj");
     for (i, &sv) in vals.iter().enumerate() {
+        let SemanticVal::Known(facts) = sv else { continue };
         let v = ValueId(i as u32);
         let ty = func.ty(v);
         let shape = func.types.shape(ty);
-        if verify
-            && let SemanticVal::Known(f) = sv
-        {
+        if verify {
             debug_assert!(
-                f.is_consistent_for_shape(shape),
+                facts.is_consistent_for_shape(shape),
                 "SemanticFacts inconsistent for {:?} ({:?}): {:?}",
                 v,
                 shape,
-                f
+                facts
             );
         }
-        let signed_nonneg_proj = !pass_env.is_disabled("signed_nonneg_fact_proj");
         let strictly_nonneg = matches!(
             (func.scalar_int_info(ty), sv),
             (Some((bits, true)), SemanticVal::Known(f))
@@ -551,7 +576,7 @@ fn eval_inst_lattice(
                 {
                     SemanticVal::Bottom
                 } else {
-                    SemanticVal::constant(*c as u64)
+                    u64::try_from(*c).map_or(SemanticVal::Bottom, SemanticVal::constant)
                 }
             }
             ConstData::ZeroSized => SemanticVal::constant(0),
@@ -726,50 +751,13 @@ fn eval_inst_lattice(
             }
         }
         Opcode::SliceLen => {
-            let mut base = ValueId(rec.a);
-            for _ in 0..6 {
-                let brec = func.inst(base);
-                if brec.op == Opcode::Copy
-                    || (brec.op == Opcode::Cast
-                        && matches!(
-                            decode_cast(brec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ))
-                {
-                    base = ValueId(brec.a);
-                } else {
-                    break;
-                }
-            }
-            let brec = func.inst(base);
-            if brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords {
-                vals[brec.b as usize]
-            } else if brec.op == Opcode::MakeAggregate && brec.b >= 2 {
-                let fields = func.extra_slice(brec.a, brec.b);
-                vals[fields[1] as usize]
+            let src = ValueId(rec.a);
+            let base = crate::module_opt::peel_copy_cast(func, src);
+            if let Some([_, len]) = crate::semantic::pair_words(func, base) {
+                vals[len.index()]
             } else {
-                // Static array length from type shape (`[T; N]` or `&[T; N]`), or non-ZST
-                // Rust slice upper bound `0..=isize::MAX / elem_size` (excluding ZST `&[()]`).
-                let slice_shape = match func.types.shape(func.ty(ValueId(rec.a))) {
-                    TypeShape::Array { length, .. } => return SemanticVal::constant(*length),
-                    TypeShape::Reference { pointee, .. }
-                    | TypeShape::RawPointer { pointee, .. } => func.types.shape(*pointee),
-                    other => other,
-                };
-                match slice_shape {
-                    TypeShape::Array { length, .. } => SemanticVal::constant(*length),
-                    TypeShape::Str => SemanticVal::range(0, i64::MAX as u64),
-                    TypeShape::Slice { element } => {
-                        if let Some(sa) = func.types.size_align(*element)
-                            && sa.size > 0
-                        {
-                            SemanticVal::range(0, (i64::MAX as u64) / sa.size)
-                        } else {
-                            SemanticVal::Bottom
-                        }
-                    }
-                    _ => SemanticVal::Bottom,
-                }
+                crate::semantic::slice_len_facts(func, src)
+                    .map_or(SemanticVal::Bottom, SemanticVal::from_facts)
             }
         }
         Opcode::SlicePtr => {
@@ -1110,9 +1098,9 @@ fn eval_inst_lattice(
                 eval_checked_binop_field_lattice(func, brec, rec.aux, vals)
                     .unwrap_or_else(|| val_from_type(func, func.ty(v)))
             } else if (brec.op == Opcode::PackWords || brec.op == Opcode::MakeSlice)
-                && rec.aux <= 1
+                && let Some(word) = crate::semantic::projection_word(func, v)
             {
-                vals[if rec.aux == 0 { brec.a } else { brec.b } as usize]
+                vals[if word == 0 { brec.a } else { brec.b } as usize]
             } else if brec.op == Opcode::MakeAggregate {
                 let fields = func.extra_slice(brec.a, brec.b);
                 if let Some(&raw) = fields.get(rec.aux as usize) {
@@ -1123,27 +1111,7 @@ fn eval_inst_lattice(
             } else {
                 val_from_type(func, func.ty(v))
             };
-            let agg_ty = func.ty(ValueId(rec.a));
-            let base_sv = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
-                && let Some(agg) = func.types.aggregate(agg_ty)
-                && let Some(field) = agg.fields.get(rec.aux as usize)
-                && let Some(pair_sv) =
-                    pair_lane_lattice(func, agg_ty, field.offset, func.ty(v), false)
-            {
-                base_sv.meet(pair_sv)
-            } else {
-                base_sv
-            };
-            if rec.aux == 0 && matches!(func.types.shape(agg_ty), TypeShape::Reference { .. }) {
-                let align = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts") {
-                    guaranteed_ref_align(func, agg_ty)
-                } else {
-                    1
-                };
-                base_sv.meet(SemanticVal::non_null_ref(align, 0))
-            } else {
-                base_sv
-            }
+            seed_value_facts(func, v).map_or(base_sv, |f| base_sv.meet(SemanticVal::from_facts(f)))
         }
         Opcode::VecUnary => {
             let src_bits = func
@@ -1173,25 +1141,8 @@ fn eval_inst_lattice(
             {
                 return sv;
             }
-            let agg_ty = func.ty(ValueId(rec.a));
-            let mut sv = val_from_type(func, func.ty(v));
-            if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
-                && rec.aux <= 1
-                && let Some(pair_sv) =
-                    pair_lane_lattice(func, agg_ty, u64::from(rec.aux) * 8, func.ty(v), true)
-            {
-                sv = sv.meet(pair_sv);
-            }
-            if rec.aux == 0 && matches!(func.types.shape(agg_ty), TypeShape::Reference { .. }) {
-                let align = if !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts") {
-                    guaranteed_ref_align(func, agg_ty)
-                } else {
-                    1
-                };
-                sv.meet(SemanticVal::non_null_ref(align, 0))
-            } else {
-                sv
-            }
+            let sv = val_from_type(func, func.ty(v));
+            seed_value_facts(func, v).map_or(sv, |f| sv.meet(SemanticVal::from_facts(f)))
         }
         Opcode::Call => {
             // Skip Rust bool/enum narrowing for unmangled `extern "C"` FFI calls, while still
@@ -1458,34 +1409,19 @@ fn eval_binop_abstract(
                 lmax.min(type_max) >> eff_rmin,
             )
         }
-        BinaryOp::Shl if !signed && rmax < u64::from(bits) => {
-            if rmin == rmax && lmax <= (type_max >> rmin) {
-                SemanticVal::range(lmin << rmin, lmax << rmin)
-            } else {
-                narrow_default()
-            }
-        }
-        BinaryOp::ShlUnchecked if !signed => {
-            let max_shift = u64::from(bits).saturating_sub(1);
-            if rmin == rmax && rmin <= max_shift {
+        BinaryOp::Shl | BinaryOp::ShlUnchecked if !signed => {
+            if rmin == rmax && rmin < u64::from(bits) {
                 let shift = rmin as u32;
-                let low_zero = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
+                // Unchecked constrains the count, not the bits shifted out.
+                // Once any input may wrap, even a nonzero input can yield zero.
+                let low_zero = (1u64 << shift) - 1;
                 let mut f = SemanticFacts::UNCONSTRAINED;
                 f.known_zero = low_zero | (!type_max);
-                let umin = if lmin <= (type_max >> shift) {
-                    lmin << shift
+                if lmax <= (type_max >> shift) {
+                    f.umin = lmin << shift;
+                    f.umax = lmax << shift;
                 } else {
-                    0
-                };
-                let umax = if lmax <= (type_max >> shift) {
-                    (lmax << shift) & type_max
-                } else {
-                    type_max & !low_zero
-                };
-                f.umin = umin.min(umax);
-                f.umax = umax;
-                if f.umin == f.umax {
-                    f.known_one = f.umin;
+                    f.umax = !f.known_zero;
                 }
                 SemanticVal::from_facts(f)
             } else {
@@ -1606,52 +1542,6 @@ fn eval_binop_abstract(
         }
         _ => SemanticVal::Bottom,
     }
-}
-
-fn lattice_from_valid_range(
-    func: &Function,
-    val_ty: kfrc_body::TyId,
-    vr: kfrc_body::ScalarValidRange,
-) -> Option<SemanticVal> {
-    if vr.bits() == 0 || vr.bits() > 64 || vr.is_full() {
-        return None;
-    }
-    let is_signed = !is_unsigned_valid_range_ty(func, val_ty, 4);
-    Some(SemanticVal::from_facts(
-        SemanticFacts::from_valid_range_typed(vr, is_signed),
-    ))
-}
-
-fn pair_lane_lattice(
-    func: &Function,
-    agg_ty: kfrc_body::TyId,
-    byte_offset: u64,
-    lane_ty: kfrc_body::TyId,
-    is_extract_word: bool,
-) -> Option<SemanticVal> {
-    let kfrc_body::ScalarValidity::Pair {
-        first,
-        second,
-        second_offset,
-    } = func.types.scalar_validity(agg_ty)?
-    else {
-        return None;
-    };
-    let vr = if byte_offset == 0 {
-        if is_extract_word && second_offset < 8 {
-            return None;
-        }
-        first?
-    } else if byte_offset == second_offset {
-        second?
-    } else {
-        return None;
-    };
-    let lane_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, lane_ty);
-    if lane_bytes == 0 || u64::from(lane_bytes) * 8 != u64::from(vr.bits()) {
-        return None;
-    }
-    lattice_from_valid_range(func, lane_ty, vr)
 }
 
 /// Evaluate `Field(CheckedBinOp, 0|1)` / `ExtractWord(CheckedBinOp, 0|1)` in the SCCP lattice:
@@ -1799,4 +1689,25 @@ fn eval_checked_binop_field_lattice(
         }
     }
     None
+}
+
+#[test]
+fn left_shift_only_preserves_order_until_the_first_wrap() {
+    for op in [BinaryOp::Shl, BinaryOp::ShlUnchecked] {
+        for shift in 1..8 {
+            let limit = 255 >> shift;
+            for max in [limit, limit + 1, 255] {
+                let result = eval_binop_abstract(
+                    op, SemanticVal::range(1, max), SemanticVal::constant(shift), 8, false, true,
+                ).facts();
+                assert_eq!(result.umin, if max == limit { 1 << shift } else { 0 });
+                for x in 1..=max {
+                    let actual = (x << shift) & 255;
+                    assert!((result.umin..=result.umax).contains(&actual));
+                    assert_eq!(actual & result.known_zero, 0);
+                    assert_eq!(actual & result.known_one, result.known_one);
+                }
+            }
+        }
+    }
 }

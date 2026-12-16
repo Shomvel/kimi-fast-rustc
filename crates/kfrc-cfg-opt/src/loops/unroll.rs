@@ -412,8 +412,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
     stats: &mut LoopOptStats,
 ) {
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
         // Lazily build the reverse parameter index once when a bound needs it.
         let owners = std::cell::OnceCell::<HashMap<ValueId, (usize, usize)>>::new();
@@ -949,8 +948,7 @@ pub(super) fn run_bounded_div_loop_unroll(
         return;
     }
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
 
         for header in dom.rpo.clone() {
@@ -1378,8 +1376,7 @@ pub(super) fn run_runtime_unroll_4x(
     // Recompute DomTree/predecessors after each unrolled loop so newly inserted `fast_bb`
     // blocks never cause stale `dom.rpo_pos` indexing on a subsequent loop in the same function!
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
         let candidates: Vec<BlockId> = dom.rpo.clone();
         for bb in candidates {
@@ -1768,7 +1765,14 @@ pub(super) fn run_runtime_unroll_4x(
             fast_params.push(func.add_block_param(fast_bb, func.ty(p)));
         }
 
-        // Unroll `unroll_factor` copies of `live_insts` (skipping the dead intermediate `cond` comparisons!).
+        // The new latch replaces the branch, not uses of its condition as data.
+        // Include live-outs just lifted to the exit edge, and do not rely on
+        // use counts left over from before loop rotation or earlier unrolls.
+        let mut carries_cond =
+            back_args.contains(&cond) || func.edge_arg_slice(exit_t.args).contains(&cond);
+        for &v in &live_insts {
+            func.for_each_operand(v, |arg| carries_cond |= arg == cond);
+        }
         let mut cur_in: Vec<ValueId> = fast_params.clone();
         let mut iter_cur_in: Vec<Vec<ValueId>> = Vec::with_capacity(unroll_factor as usize + 1);
         iter_cur_in.push(cur_in.clone());
@@ -1779,7 +1783,7 @@ pub(super) fn run_runtime_unroll_4x(
                 map.insert(p, val);
             }
             for &iv in &live_insts {
-                if iv == cond {
+                if iv == cond && !carries_cond {
                     continue;
                 }
                 let cloned = clone_inst_into_block(func, fast_bb, iv, &map);
@@ -1828,14 +1832,24 @@ pub(super) fn run_runtime_unroll_4x(
                     && ![x0, x1, x2, x3].contains(&a3)
                     && func.scalar_int_info(func.ty(acc_bp)).is_some()
                 {
-                    // Ensure `a1, a2, a3` are ONLY used by the chain `a1 -> a2 -> a3 -> a4`.
+                    // Only this accumulator and the final sum on the exit edge
+                    // are rewritten below. An edge can also observe a prefix
+                    // (e.g. the value *before* the last iteration's addition).
+                    let chain = [a1, a2, a3, a4];
+                    if cur_in.iter().enumerate().any(|(i, v)| i != pi && chain.contains(v))
+                        || func.edge_arg_slice(exit_t.args).iter().any(|arg| {
+                            last_map.get(arg).is_some_and(|v| chain[..3].contains(v))
+                        })
+                    {
+                        continue;
+                    }
                     let mut chain_only = true;
                     for &fv in &func.blocks[fast_bb.index()].insts {
                         if fv == a2 || fv == a3 || fv == a4 || func.inst(fv).is_dead() {
                             continue;
                         }
                         func.for_each_operand(fv, |op| {
-                            if op == a1 || op == a2 || op == a3 {
+                            if chain.contains(&op) {
                                 chain_only = false;
                             }
                         });

@@ -460,8 +460,11 @@ pub(super) fn reduce_single_inst(
             {
                 return folded;
             }
-            if (brec.op == Opcode::MakeSlice || brec.op == Opcode::PackWords) && rec.aux <= 1 {
-                let chosen = ValueId(if rec.aux == 0 { brec.a } else { brec.b });
+            if matches!(brec.op, Opcode::MakeSlice | Opcode::PackWords)
+                && out.types.size_align(ty).is_some_and(|s| s.size == 8)
+                && let Some(off @ (0 | 8)) = crate::semantic::field_offset(out, base, rec.aux, ty)
+            {
+                let chosen = ValueId(if off == 0 { brec.a } else { brec.b });
                 if let Some(coerced) = coerce_extracted_value(out, bb, chosen, ty, gvn, stats) {
                     stats.aggregates_folded += 1;
                     return coerced;
@@ -722,30 +725,12 @@ pub(super) fn reduce_single_inst(
 
         Opcode::SlicePtr => {
             let base = resolve_val(val_map, ValueId(rec.a));
-            let mut cur = base;
-            for _ in 0..6 {
-                let crec = out.inst(cur);
-                if crec.op == Opcode::Copy
-                    || (crec.op == Opcode::Cast
-                        && matches!(
-                            decode_cast(crec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ))
-                {
-                    cur = ValueId(crec.a);
-                } else {
-                    break;
-                }
-            }
-            let crec = out.inst(cur);
-            if crec.op == Opcode::MakeSlice || crec.op == Opcode::PackWords {
+            let cur = crate::module_opt::peel_copy_cast(out, base);
+            if let Some([ptr, _]) = crate::semantic::pair_words(out, cur)
+                && let Some(value) = coerce_extracted_value(out, bb, ptr, ty, gvn, stats)
+            {
                 stats.aggregates_folded += 1;
-                return ValueId(crec.a);
-            }
-            if crec.op == Opcode::MakeAggregate && crec.b >= 1 {
-                let fields = out.extra_slice(crec.a, crec.b);
-                stats.aggregates_folded += 1;
-                return ValueId(fields[0]);
+                return value;
             }
             emit_gvn_inst(
                 out,
@@ -760,44 +745,16 @@ pub(super) fn reduce_single_inst(
 
         Opcode::SliceLen => {
             let base = resolve_val(val_map, ValueId(rec.a));
-            let mut cur = base;
-            for _ in 0..6 {
-                let crec = out.inst(cur);
-                if crec.op == Opcode::Copy
-                    || (crec.op == Opcode::Cast
-                        && matches!(
-                            decode_cast(crec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ))
-                {
-                    cur = ValueId(crec.a);
-                } else {
-                    break;
-                }
-            }
-            let crec = out.inst(cur);
-            if crec.op == Opcode::MakeSlice || crec.op == Opcode::PackWords {
+            let cur = crate::module_opt::peel_copy_cast(out, base);
+            if let Some([_, len]) = crate::semantic::pair_words(out, cur)
+                && let Some(value) = coerce_extracted_value(out, bb, len, ty, gvn, stats)
+            {
                 stats.aggregates_folded += 1;
-                return ValueId(crec.b);
+                return value;
             }
-            if crec.op == Opcode::MakeAggregate && crec.b >= 2 {
-                let fields = out.extra_slice(crec.a, crec.b);
-                stats.aggregates_folded += 1;
-                return ValueId(fields[1]);
-            }
-            // Also fold static array length (`[T; N]` / `&[T; N]`) directly to `Const(N)`!
-            let static_len = match out.types.shape(out.ty(base)) {
-                TypeShape::Array { length, .. } => Some(*length),
-                TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. } => {
-                    if let TypeShape::Array { length, .. } = out.types.shape(*pointee) {
-                        Some(*length)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(len) = static_len {
+            if let Some(len) =
+                crate::semantic::slice_len_facts(out, base).and_then(|f| f.as_const())
+            {
                 stats.aggregates_folded += 1;
                 return emit_const_scalar(out, bb, len, ty, gvn);
             }
@@ -1534,8 +1491,8 @@ pub(super) fn reduce_single_inst(
                     // `(x >> a) >> b -> x >> (a + b)`, `(x << a) << b -> x << (a + b)`,
                     // `(zext_narrow(x) << a) >> b -> x << (a - b) / x >> (b - a)`,
                     // `(x & m1) & m2 -> x & (m1 & m2)`.
-                    BinaryOp::Shr | BinaryOp::ShrUnchecked if !rec.is_signed() => {
-                        let bits = out.scalar_int_info(ty).map_or(64, |(b, _)| b) as u64;
+                    BinaryOp::Shr | BinaryOp::ShrUnchecked if !rec.is_signed() && rc < int_bits_u64 => {
+                        let bits = int_bits_u64;
                         let lrec = out.inst(l);
                         // Unsigned `(lo | (hi << rc)) >> rc -> hi` when `lo < (1 << rc)` and
                         // `hi` fits in `bits - rc` unsigned bits (zero-cost SROA bit-unpack).
@@ -1545,7 +1502,6 @@ pub(super) fn reduce_single_inst(
                                 BinaryOp::BitOr | BinaryOp::BitOrDisjoint
                             )
                             && rc > 0
-                            && rc < bits
                         {
                             let fits_below = |val: ValueId, shift: u64| -> bool {
                                 let r = out.inst(val);
@@ -1620,10 +1576,10 @@ pub(super) fn reduce_single_inst(
                                 return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                             }
                             // `(zext(narrow) << a) >> b`: safe when `narrow_bits + a <= bits`.
-                            if matches!(lop, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
+                            if matches!(lop, BinaryOp::Shl | BinaryOp::ShlUnchecked) && prev_c < bits {
                                 let base = ValueId(lrec.a);
                                 let base_fits = match out.inst(base).op {
-                                    Opcode::Cast => {
+                                    Opcode::Cast if decode_cast(out.inst(base).aux) == CastKind::IntToInt => {
                                         let src_ty = out.ty(ValueId(out.inst(base).a));
                                         out.scalar_int_info(src_ty).is_some_and(|(sb, sgn)| {
                                             !sgn && (sb as u64) + prev_c <= bits
@@ -1631,7 +1587,7 @@ pub(super) fn reduce_single_inst(
                                     }
                                     _ => match out.fact(base) {
                                         ValueFact::UnsignedRange { max, .. } => {
-                                            prev_c < bits && max <= (u64::MAX >> (64 - bits + prev_c))
+                                            max <= (u64::MAX >> (64 - bits + prev_c))
                                         }
                                         _ => false,
                                     },
@@ -1668,7 +1624,7 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     BinaryOp::Shl | BinaryOp::ShlUnchecked => {
-                        let bits = out.scalar_int_info(ty).map_or(64, |(b, _)| b) as u64;
+                        let bits = int_bits_u64;
                         let lrec = out.inst(l);
                         if lrec.op == Opcode::BinOp
                             && matches!(
@@ -2098,7 +2054,6 @@ pub(super) fn reduce_single_inst(
             // - `Offset(p, 0) -> p`
             // - `Eq/Ne(Offset(p, a), Offset(p, b)) -> Eq/Ne(a, b)` ONLY when both have identical base `p`
             //   and known NON-ZERO element stride (`elem_size > 0`, NEVER for ZST `elem_size == 0`!)
-            // - `ShlUnchecked(x, s & (bits - 1))` / `ShrUnchecked(x, s & (bits - 1))` -> strip mask
             if op == BinaryOp::Offset {
                 if let Some(c2) = const_scalar_of(out, r) {
                     if c2 == 0 {
@@ -2198,6 +2153,17 @@ pub(super) fn reduce_single_inst(
             if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                 let lrec = out.inst(l);
                 let rrec = out.inst(r);
+                // p == p.add(limit - offset) iff limit == offset for a
+                // unit byte stride, even when the arithmetic wraps.
+                if (matches!(lrec.op, Opcode::Cast | Opcode::IndexAddr)
+                    || matches!(rrec.op, Opcode::Cast | Opcode::IndexAddr))
+                    && let Some((a, b)) = byte_range_bounds(out, l, r)
+                    && !PassEnv::get().is_disabled("byte_equality")
+                {
+                    stats.constants_folded += 1;
+                    let cmp = InstRec::binop(op, false, a.0, b.0);
+                    return emit_gvn_inst(out, bb, cmp, ty, fact, gvn, stats);
+                }
                 if lrec.op == Opcode::BinOp
                     && rrec.op == Opcode::BinOp
                     && decode_binop(lrec.aux) == BinaryOp::Offset
@@ -2238,13 +2204,14 @@ pub(super) fn reduce_single_inst(
                     && decode_binop(rrec.aux) == BinaryOp::BitAnd
                     && const_scalar_of(out, ValueId(rrec.b)) == Some(u64::from(bits - 1))
                 {
-                    let mut nrec = InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(op),
-                        l.0,
-                        rrec.a,
-                    );
+                    // Removing the count mask is only valid if the replacement
+                    // shift itself wraps. An unchecked shift would require s < bits.
+                    let wrapping = if op == BinaryOp::ShlUnchecked {
+                        BinaryOp::Shl
+                    } else {
+                        BinaryOp::Shr
+                    };
+                    let mut nrec = InstRec::binop(wrapping, rec.is_signed(), l.0, rrec.a);
                     nrec.flags = rec.flags;
                     stats.constants_folded += 1;
                     return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
@@ -2254,7 +2221,9 @@ pub(super) fn reduce_single_inst(
             // `(x + y) - x -> y`, `(y + x) - x -> y`, `x - (x - y) -> y`, `(x - y) + y -> x`!
             // Directly folds `SliceLen(&buf[i..i + 32]) = (i + 32) - i -> 32`, crushing chunk BCE!
             if is_int_64 && matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
-                if let Some(index) = byte_address_difference(out, l, r, ty) {
+                if let Some(index) = byte_address_difference(out, l, r)
+                    && out.ty(index) == ty
+                {
                     stats.constants_folded += 1;
                     return index;
                 }
@@ -2355,6 +2324,14 @@ pub(super) fn reduce_single_inst(
                 cb.0,
             );
             nrec.flags = rec.flags;
+            // A range on the result can be retained on the wrapping form
+            // only when the inputs already rule out overflow.
+            if final_op == BinaryOp::AddUnchecked && !rec.is_signed() && !rec.is_pinned()
+                && matches!(fact, ValueFact::UnsignedRange { .. })
+                && path_facts.unsigned_sum_fits(out, ty, ca, cb)
+            {
+                nrec.aux = encode_binop(BinaryOp::Add);
+            }
             let fact = if final_op == BinaryOp::Sub && !rec.is_signed()
                 && fact == ValueFact::Unknown
                 && matches!(out.types.shape(ty), TypeShape::Int { signed: false, .. })
@@ -2364,11 +2341,7 @@ pub(super) fn reduce_single_inst(
             } else {
                 fact
             };
-            if nrec.is_pinned() {
-                out.append_inst(bb, nrec, ty, fact)
-            } else {
-                emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats)
-            }
+            emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats)
         }
 
         Opcode::UnaryOp => {
@@ -3028,13 +3001,10 @@ pub(super) fn reduce_single_inst(
                     AliasDomain::READONLY_CONST
                 } else if is_protected_frozen {
                     rec.alias
-                } else if rec.alias.is_none()
-                    || addr_dom == AliasDomain::SHARED_UNKNOWN
-                    || out.inst(addr).op == Opcode::Load
-                {
+                } else if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
                     AliasDomain::SHARED_UNKNOWN
                 } else {
-                    rec.alias
+                    out.access_alias_at(rec.alias, addr)
                 };
             let load_fact = if fact != ValueFact::Unknown {
                 fact
@@ -3059,13 +3029,10 @@ pub(super) fn reduce_single_inst(
             // Storing a pointer value into memory escapes its pointed-to domain!
             cur_escape.mark_escaped(out.value_ptr_alias(val));
             let addr_dom = out.value_ptr_alias(addr);
-            let writer_dom = if rec.alias.is_none()
-                || addr_dom == AliasDomain::SHARED_UNKNOWN
-                || out.inst(addr).op == Opcode::Load
-            {
+            let writer_dom = if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
                 AliasDomain::SHARED_UNKNOWN
             } else {
-                rec.alias
+                out.access_alias_at(rec.alias, addr)
             };
             let (norm_base, norm_off) = normalize_mem_base_off(out, addr, rec.aux);
             let w_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, out.ty(val));
@@ -3153,13 +3120,12 @@ pub(super) fn reduce_single_inst(
                             stats.constants_folded += 1;
                             return emit_const_scalar(out, bb, 0, ty, gvn);
                         }
-                        Some(&ConstData::Scalar(c))
-                            if out.scalar_int_info(ty).is_some_and(|(b, _)| b <= 64) =>
-                        {
-                            let (bits, _) = out.scalar_int_info(ty).unwrap();
-                            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-                            stats.constants_folded += 1;
-                            return emit_const_scalar(out, bb, (c as u64) & mask, ty, gvn);
+                        Some(&ConstData::Scalar(c)) => {
+                            if let Some((bits, signed)) = out.word_int_info(ty) {
+                                let value = kfrc_cfg_ir::eval::mask_or_sext(c as u64, bits, signed);
+                                stats.constants_folded += 1;
+                                return emit_const_scalar(out, bb, value, ty, gvn);
+                            }
                         }
                         _ => {}
                     }
@@ -3439,30 +3405,14 @@ pub(super) fn reduce_single_inst(
                     } else {
                         None
                     };
-                    // Rust 1.94+ allocator unstable-shim marker is an empty `ret` function emitted
-                    // by `allocator.rs` before `__rust_alloc`; folding it away matches LLVM's
-                    // inlining of the empty `ret` and removes spurious call barriers in PEA/loops.
-                    if mapped.is_empty()
-                        && (callee.symbol == "__rust_no_alloc_shim_is_unstable_v2"
-                            || callee
-                                .symbol
-                                .ends_with("___rust_no_alloc_shim_is_unstable_v2"))
-                    {
-                        stats.constants_folded += 1;
-                        let cid = out.add_const(ConstData::ZeroSized);
-                        return out.append_inst(
-                            bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                            ty,
-                            ValueFact::Unknown,
-                        );
-                    }
                     if let Some(s) = summary {
                         // Stage 3 ③ (Blueprint §4.1 ③ / ④): Interprocedural pure constant-return,
                         // identity passthrough, and parameter-relation `FastExitRule` call elision!
+                        // A constant on all normal exits says nothing about divergence.
                         if s.is_pure
+                            && !s.has_loops
                             && let ValueFact::Const(c) = s.return_fact
-                            && out.scalar_int_info(ty).is_some()
+                            && out.word_int_info(ty).is_some()
                         {
                             stats.constants_folded += 1;
                             return emit_const_scalar(out, bb, c, ty, gvn);
@@ -3475,7 +3425,7 @@ pub(super) fn reduce_single_inst(
                             return ValueId(arg_raw);
                         }
                         if let Some(rule) = s.fast_exit
-                            && out.scalar_int_info(ty).is_some()
+                            && out.word_int_info(ty).is_some()
                             && eval_fast_exit_proven(out, &mapped, rule)
                         {
                             stats.constants_folded += 1;
@@ -3483,60 +3433,25 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     let ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
-                    let is_pure_alloc_sym = |sym: &str| {
-                        sym == "__rust_alloc"
-                            || sym == "__rust_alloc_zeroed"
-                            || sym == "malloc"
-                            || sym == "calloc"
-                            || sym.contains("exchange_malloc")
-                    };
                     let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
-                    let no_write = summary.is_some_and(|s| s.no_write)
-                        || (ipa_fnattr && is_pure_alloc_sym(&callee.symbol));
+                    let no_write = summary.map_or_else(
+                        || ipa_fnattr && crate::is_allocator_call(out, &callee, &mapped, ty),
+                        |s| s.no_write,
+                    );
                     let is_wide_ret = matches!(
                         callee.calling_conv,
                         kfrc_cfg_ir::ir::CallingConv::WideMultiRegReturn { .. }
                     );
-                    let mut arg_domains: Vec<AliasDomain> = Vec::new();
-                    for (ai, &arg_raw) in mapped.iter().enumerate() {
-                        let arg_v = ValueId(arg_raw);
-                        let dom = out.value_ptr_alias(arg_v);
-                        let is_ro_freeze = ipa_fnattr && out.is_freeze_shared_ref_val(arg_v);
-                        if !dom.is_none() && !is_ro_freeze {
-                            arg_domains.push(dom);
-                        }
-                        // Wave 2-A: Under `WideMultiRegReturn`, arg 0 (`sret` slot) is NEVER
-                        // passed to the callee — the caller writes the returned registers into
-                        // it locally on return, so arg 0 cannot escape through the call!
-                        if !(is_wide_ret && ai == 0)
-                            && (ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0)
-                        {
-                            if is_ro_freeze {
-                                cur_escape.mark_ro_escaped(dom);
-                            } else {
-                                cur_escape.mark_escaped(dom);
-                            }
-                        }
-                    }
+                    apply_call_effects(
+                        out,
+                        mapped.iter().copied().map(ValueId),
+                        mem_cache,
+                        cur_escape,
+                        no_write,
+                        Some(nocapture_mask),
+                        is_wide_ret,
+                    );
                     nrec.aux = out.add_callee(callee).0;
-                    // Non-atomic `no_write` callees cannot modify any caller-visible memory,
-                    // keeping `mem_cache` completely alive across pure/readonly helper calls!
-                    // Writing callees clobber `SharedUnknown` PLUS any pointer domain passed as an arg
-                    // (even if that argument is `nocapture`, the callee may still write through it!).
-                    if !no_write {
-                        mem_cache.retain(|_, cached| {
-                            if write_may_clobber_read(
-                                AliasDomain::SHARED_UNKNOWN,
-                                cached.domain,
-                                *cur_escape,
-                            ) {
-                                return false;
-                            }
-                            !arg_domains.iter().any(|&w| {
-                                write_may_clobber_read(w, cached.domain, *cur_escape)
-                            })
-                        });
-                    }
                 } else if rec.op == Opcode::CallIndirect {
                     // Lightweight devirtualization (`devirt`): if the indirect callee pointer
                     // resolved to a known static `SymbolAddr(sym)` (e.g., `hashbrown` key-equality
@@ -3555,39 +3470,15 @@ pub(super) fn reduce_single_inst(
                         });
                         let (cstart, clen) = out.push_extra(&call_args);
                         let summary = callees.get_summary(&sym_name);
-                        let ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
-                        let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
-                        let no_write = summary.is_some_and(|s| s.no_write);
-                        let mut arg_domains: Vec<AliasDomain> = Vec::new();
-                        for (ai, &arg_raw) in call_args.iter().enumerate() {
-                            let arg_v = ValueId(arg_raw);
-                            let dom = out.value_ptr_alias(arg_v);
-                            let is_ro_freeze = ipa_fnattr && out.is_freeze_shared_ref_val(arg_v);
-                            if !dom.is_none() && !is_ro_freeze {
-                                arg_domains.push(dom);
-                            }
-                            if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
-                                if is_ro_freeze {
-                                    cur_escape.mark_ro_escaped(dom);
-                                } else {
-                                    cur_escape.mark_escaped(dom);
-                                }
-                            }
-                        }
-                        if !no_write {
-                            mem_cache.retain(|_, cached| {
-                                if write_may_clobber_read(
-                                    AliasDomain::SHARED_UNKNOWN,
-                                    cached.domain,
-                                    *cur_escape,
-                                ) {
-                                    return false;
-                                }
-                                !arg_domains.iter().any(|&w| {
-                                    write_may_clobber_read(w, cached.domain, *cur_escape)
-                                })
-                            });
-                        }
+                        apply_call_effects(
+                            out,
+                            call_args.iter().copied().map(ValueId),
+                            mem_cache,
+                            cur_escape,
+                            summary.is_some_and(|s| s.no_write),
+                            Some(summary.map_or(0, |s| s.nocapture_mask)),
+                            false,
+                        );
                         stats.calls_devirtualized += 1;
                         return out.append_inst(
                             bb,
@@ -3618,21 +3509,17 @@ pub(super) fn reduce_single_inst(
                         )
                     });
                 } else if rec.op == Opcode::CopyBytes {
-                    let dst_dom = mapped
-                        .first()
-                        .map(|&r| out.ptr_access_alias(ValueId(r)))
-                        .unwrap_or(AliasDomain::SHARED_UNKNOWN);
+                    let dst = mapped.first().copied().map(ValueId);
+                    let dst_dom = dst.map_or(AliasDomain::SHARED_UNKNOWN, |v| out.ptr_access_alias(v));
                     let unescaped_local_dst =
                         dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
-                    let w_dom = if unescaped_local_dst {
+                    nrec.alias = if unescaped_local_dst {
                         dst_dom
-                    } else if rec.alias.is_none() {
-                        AliasDomain::SHARED_UNKNOWN
                     } else {
-                        rec.alias
+                        dst.map_or(AliasDomain::SHARED_UNKNOWN, |v| out.access_alias_at(rec.alias, v))
                     };
                     mem_cache.retain(|_, cached| {
-                        !write_may_clobber_read(w_dom, cached.domain, *cur_escape)
+                        !write_may_clobber_read(nrec.alias, cached.domain, *cur_escape)
                             && (dst_dom.is_none()
                                 || !write_may_clobber_read(dst_dom, cached.domain, *cur_escape))
                             && (unescaped_local_dst
@@ -3971,28 +3858,15 @@ pub(super) fn reduce_single_inst(
                             && crec.b == 2
                             && rec.aux <= 1
                         {
-                            // L15: Map `ExtractWord(word_idx)` to a `MakeAggregate` field ONLY
-                            // when the recorded layout confirms exact byte offsets `(0, 8)`.
-                            let agg_ty = out.ty(cur);
-                            let off0 = kfrc_cfg_ir::abi::field_byte_offset_in(
-                                &out.types, agg_ty, None, 0,
-                            );
-                            let off1 = kfrc_cfg_ir::abi::field_byte_offset_in(
-                                &out.types, agg_ty, None, 1,
-                            );
-                            let fs = out.extra_slice(crec.a, crec.b);
-                            let f0_sz = out.types.size_align(out.ty(ValueId(fs[0]))).map(|s| s.size);
-                            let chosen_opt = match (off0, off1) {
-                                (Some(0), Some(8)) => Some(ValueId(fs[rec.aux as usize])),
-                                (Some(8), Some(0)) => Some(ValueId(fs[1 - rec.aux as usize])),
-                                (None, None) if f0_sz == Some(8) => {
-                                    Some(ValueId(fs[rec.aux as usize]))
-                                }
-                                _ => None,
-                            };
-                            if let Some(chosen) = chosen_opt
-                                && let Some(coerced) =
-                                    coerce_extracted_value(out, bb, chosen, ty, gvn, stats)
+                            if let Some(words) = crate::semantic::pair_words(out, cur)
+                                && let Some(coerced) = coerce_extracted_value(
+                                    out,
+                                    bb,
+                                    words[rec.aux as usize],
+                                    ty,
+                                    gvn,
+                                    stats,
+                                )
                             {
                                 stats.aggregates_folded += 1;
                                 return coerced;
@@ -4078,6 +3952,7 @@ pub(super) fn reduce_single_inst(
                                                 BinaryOp::Shl | BinaryOp::ShlUnchecked
                                             )
                                             && const_scalar_of(out, ValueId(r.b))
+                                                .and_then(|sh| crate::util::scalar_shift_count(out, ValueId(r.a), sh))
                                                 .is_some_and(|sh| sh >= u64::from(dst_bits))
                                     };
                                     let (oa, ob) = (ValueId(srec.a), ValueId(srec.b));
@@ -4174,12 +4049,28 @@ pub(super) fn reduce_single_inst(
     }
 }
 
+fn byte_range_bounds(out: &Function, l: ValueId, r: ValueId) -> Option<(ValueId, ValueId)> {
+    let delta = byte_address_difference(out, l, r).or_else(|| byte_address_difference(out, r, l))?;
+    let diff = out.inst(delta);
+    if diff.op != Opcode::BinOp
+        || diff.is_dead()
+        || diff.is_pinned()
+        || !matches!(decode_binop(diff.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+    {
+        return None;
+    }
+    let (a, b) = (ValueId(diff.a), ValueId(diff.b));
+    [a, b]
+        .iter()
+        .all(|&v| matches!(out.types.shape(out.ty(v)), TypeShape::Int { width, .. } if width.bits(64) == 64))
+        .then_some((a, b))
+}
+
 /// Integerized byte addresses still obey (base + index) - base == index.
 fn byte_address_difference(
     out: &Function,
     end: ValueId,
     base: ValueId,
-    ty: TyId,
 ) -> Option<ValueId> {
     if !matches!(out.inst(end).op, Opcode::Copy | Opcode::Cast | Opcode::IndexAddr) {
         return None;
@@ -4207,8 +4098,8 @@ fn byte_address_difference(
         return None;
     }
     let index = ValueId(addr.b);
-    if out.ty(index) == ty
-        && matches!(out.types.shape(ty), TypeShape::Int { .. })
+    let ty = out.ty(index);
+    if matches!(out.types.shape(ty), TypeShape::Int { .. })
         && out.scalar_int_info(ty)?.0 == 64
         && address_bits(ValueId(addr.a))? == address_bits(base)?
     {

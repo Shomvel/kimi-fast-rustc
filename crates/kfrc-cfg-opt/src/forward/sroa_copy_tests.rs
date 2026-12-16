@@ -118,9 +118,10 @@ fn keep_fragmented_copy_without_losing_unpromoted_bytes() {
         (16, true, false, false),  // single-vector return
     ] {
         let (mut f, copy) = copy_through_tagged_slot(bytes, byte_tag, write_fields);
-        sroa_split_slot_copies_and_pairs(&mut f, &mut ForwardStats::default());
+        let graph = SlotGraph::new(&f);
+        sroa_split_slot_copies_and_pairs(&mut f, &mut ForwardStats::default(), &graph.dom.rpo);
         assert_eq!(!f.inst(copy).is_dead(), retain);
-        promote_local_slots_once(&mut f, &mut ForwardStats::default());
+        promote_local_slots_once(&mut f, &mut ForwardStats::default(), &graph);
         f.recompute_uses();
         verify_function(&f).unwrap();
         let data: Vec<_> = (0..bytes)
@@ -289,7 +290,8 @@ fn only_private_typed_copies_can_drop_demand_free_bytes() {
         if typed {f.inst_mut(first).flags |= kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;}
         let raw = *f.blocks[0].insts.last().unwrap();
         if !outgoing { f.mark_dead(raw); }
-        super::super::byte_demand::narrow_private_copies(&mut f);
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
         assert_eq!(f.inst(first).is_dead(), narrowed);
         let mut memory = Memory::new();
         let from = memory.alloc(32,1);
@@ -299,6 +301,30 @@ fn only_private_typed_copies_can_drop_demand_free_bytes() {
         let ret=eval_function_with_memory(&f,&[EvalValue::Scalar(from),EvalValue::Scalar(to)],&Default::default(),&mut memory).unwrap();
         assert_eq!(ret.value,EvalValue::Scalar(131));
         if outgoing {assert_eq!(memory.read_bytes(to,32).unwrap(),bytes);}
+    }
+}
+
+#[test]
+fn a_split_copy_keeps_the_source_and_destination_domains_separate() {
+    for source in [AliasDomain::unique(1), AliasDomain::NONE, AliasDomain::frozen(0)] {
+        let (mut f, first) = copy_through_tagged_slot(32, true, false);
+        let src = f.param_values[0];
+        f.inst_mut(src).alias = source;
+        f.inst_mut(first).flags |= kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;
+        f.inst_mut(first).alias = AliasDomain::SHARED_UNKNOWN;
+        let raw = *f.blocks[0].insts.last().unwrap();
+        f.mark_dead(raw);
+        let field = *f.blocks[0].insts.iter().find(|&&v| f.inst(v).op == Opcode::Load).unwrap();
+        f.inst_mut(field).alias = AliasDomain::SHARED_UNKNOWN;
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
+        assert!(f.inst(first).is_dead());
+        let store = f.blocks[0].insts.iter().map(|&v| f.inst(v))
+            .find(|r| r.op == Opcode::Store).unwrap();
+        let load = f.inst(ValueId(store.b));
+        assert_eq!(store.alias, AliasDomain::local(0));
+        assert_eq!((load.op, load.a), (Opcode::Load, src.0));
+        assert_eq!(load.alias, if source.is_none() { AliasDomain::SHARED_UNKNOWN } else { source });
     }
 }
 
@@ -328,7 +354,8 @@ fn a_move_reader_stops_at_source_reinitialization() {
             };
             f.blocks[0].insts.insert(i+3,val);
         }
-        super::super::byte_demand::narrow_private_copies(&mut f);
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
         assert_eq!(f.inst(field).a==addr.0,boundary==0);
     }
 }
@@ -345,7 +372,8 @@ fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
         f.blocks[0].insts.insert(pos,field);
         f.extra[r.a as usize]=field.0;
         f.inst_mut(site).flags|=kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;
-        super::super::byte_demand::narrow_private_copies(&mut f);
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
         assert!(!f.inst(site).is_dead(),"raw observers retain every copied byte at {off}");
     }
 }
@@ -456,5 +484,191 @@ fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
             };
             assert_eq!(run(&f), run(&old));
         }
+    }
+}
+
+/// Two fieldless constructors and an integer niche all return through
+/// the same slot. Their physical tags differ from both variant indices.
+#[test]
+fn promote_whole_enum_tags_only_with_initialized_inputs() {
+    use crate::reducers::{emit_scalar_const, plain_target as edge};
+    use kfrc_body::{EnumLayout, FieldLayout, TagEncoding};
+    use kfrc_cfg_ir::ir::inst_flags;
+
+    for (width, signed_literals) in [
+        IntegerWidth::W8,
+        IntegerWidth::W16,
+        IntegerWidth::W32,
+        IntegerWidth::W64,
+    ]
+    .into_iter()
+    .flat_map(|w| [(w, false), (w, true)])
+    {
+        let mut types = RecordedTypes::new();
+        let size = u64::from(width.bits(64) / 8);
+        let niche = 1u64 << (width.bits(64) - 1);
+        let sa = Some(SizeAlign { size, align: size });
+        let word = types.intern(
+            TypeShape::Int {
+                width,
+                signed: false,
+            },
+            sa,
+        );
+        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let signed = types.intern(
+            TypeShape::Int {
+                width,
+                signed: true,
+            },
+            sa,
+        );
+        let inner = types.intern(
+            TypeShape::Adt {
+                name: "Inner".into(),
+            },
+            sa,
+        );
+        let outer = types.intern(
+            TypeShape::Adt {
+                name: "MaybeInner".into(),
+            },
+            sa,
+        );
+        let tag = Some(FieldLayout {
+            ty: word,
+            offset: 0,
+        });
+        types.record_semantic_enum(inner, vec![7, 51]);
+        types.record_semantic_enum(outer, vec![0, 1]);
+        types.enums.insert(
+            inner,
+            EnumLayout {
+                tag,
+                encoding: TagEncoding::Direct {
+                    discriminants: vec![7, 51],
+                },
+            },
+        );
+        types.enums.insert(
+            outer,
+            EnumLayout {
+                tag,
+                encoding: TagEncoding::Niche {
+                    untagged_variant: 0,
+                    niche_variants: 1..=1,
+                    niche_start: niche.into(),
+                },
+            },
+        );
+        let ptr = types.intern(
+            TypeShape::PlaceAddress { pointee: outer },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            "enum_join",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            outer,
+            types,
+        );
+        let input = f.add_param(word, ValueFact::Unknown, 0);
+        let [entry, left, right, other, join] = std::array::from_fn(|_| f.new_block());
+        let alias = AliasDomain::local(0);
+        let slot = f.add_slot(StackSlotDecl {
+            ty: outer,
+            size: size as u32,
+            align: size as u32,
+            alias,
+            is_indirect_ret: false,
+        });
+        let addr = f.append_inst(
+            entry,
+            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+            ptr,
+            ValueFact::Unknown,
+        );
+        f.set_term(
+            entry,
+            Terminator::Switch {
+                discriminant: input,
+                cases: vec![(0, edge(left)), (1, edge(right))],
+                otherwise: edge(other),
+            },
+        );
+        for (idx, b) in [left, right, other].into_iter().enumerate() {
+            let v = if signed_literals {
+                // Memory strips sign extension even when all incoming
+                // values already have the same signed integer type.
+                let bits = [7, 51, niche.wrapping_neg()][idx];
+                emit_scalar_const(&mut f, b, bits, signed)
+            } else if b == other {
+                emit_scalar_const(&mut f, b, niche, word)
+            } else {
+                f.append_inst(
+                    b,
+                    InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, idx as u32, 0, 0),
+                    inner,
+                    ValueFact::KnownVariant(idx as u32),
+                )
+            };
+            f.append_inst(
+                b,
+                InstRec::new(Opcode::Store, alias, 0, addr.0, v.0),
+                unit,
+                ValueFact::Unknown,
+            );
+            f.set_term(b, Terminator::Goto(edge(join)));
+        }
+        let read = f.append_inst(
+            join,
+            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
+            outer,
+            ValueFact::Unknown,
+        );
+        f.set_term(join, Terminator::Return(Some(read)));
+        f.analyze_cfg_and_escapes();
+        verify_function(&f).unwrap();
+
+        let mut promoted = f.clone();
+        promote_local_slots(&mut promoted, &mut ForwardStats::default());
+        verify_function(&promoted).unwrap();
+        assert!(promoted.is_slot_retired(slot));
+        for mut ir in [f.clone(), promoted] {
+            crate::lowering::lower_data_to_lir_in_place(&mut ir, false);
+            verify_function(&ir).unwrap();
+            for (arg, expect) in [(0, 7), (1, 51), (2, niche)] {
+                let r = kfrc_cfg_ir::eval::eval_function(
+                    &ir,
+                    &[EvalValue::Scalar(arg)],
+                    &HashMap::default(),
+                )
+                .unwrap();
+                assert_eq!(r.value, EvalValue::Scalar(expect));
+            }
+        }
+        let refuse = |mut ir: Function| {
+            ir.analyze_cfg_and_escapes();
+            promote_local_slots(&mut ir, &mut ForwardStats::default());
+            assert!(!ir.is_slot_retired(slot));
+        };
+        let mut pinned = f.clone();
+        pinned.inst_mut(read).flags |= inst_flags::PINNED;
+        refuse(pinned);
+        let mut reset = f.clone();
+        reset.append_inst(
+            other,
+            InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0),
+            unit,
+            ValueFact::Unknown,
+        );
+        refuse(reset);
+        let mut missing = f;
+        let store = missing.blocks[other.index()].insts.pop().unwrap();
+        missing.inst_mut(store).mark_dead();
+        refuse(missing);
     }
 }

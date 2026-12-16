@@ -22,6 +22,7 @@ use kfrc_cfg_ir::ir::{
 
 
 pub mod pea;
+pub(crate) mod prefix_lut;
 pub mod slice_cmp;
 pub mod smallcopy;
 pub mod switch_lut;
@@ -39,22 +40,12 @@ pub struct ScalarExtStats {
     pub smallcopies_inlined: u32,
     pub slice_cmps_inlined: u32,
     pub switches_lut_lowered: u32,
+    pub prefix_tables: u32,
     pub heap_copies_forwarded: u32,
     pub tag_regions_split: u32,
 }
 
-pub(crate) fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c as u64);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let ConstData::Scalar(c) = func.consts[rec.aux as usize]
-    {
-        return Some(c as u64);
-    }
-    None
-}
+pub(crate) use crate::util::const_scalar_of as scalar_const_u64;
 
 pub(crate) fn plain_target(block: BlockId) -> JumpTarget {
     JumpTarget {

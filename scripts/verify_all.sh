@@ -92,8 +92,10 @@ active_suites=(
     p0-entry
     p0-scalar
     p3-semver
+    packed-integers
     program-data
     scalar-abi
+    semantic-facts
     static-loads
     storage-representation
     switches

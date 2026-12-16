@@ -1,6 +1,6 @@
 //! Resolve call targets and map MIR arguments to the rustc call ABI.
 
-use super::Converter;
+use super::{BufferOwner, Converter};
 use kfrc_body::{
     Callee, Constant, ConstantKind, FieldIndex, HeapAllocDecl, HeapAllocKind, Operand, PassMode,
     Place, ProjectionElem, Rvalue, Terminator,
@@ -38,6 +38,7 @@ impl<'tcx> Converter<'tcx> {
         instance: Instance<'tcx>,
         extra_args: Option<&'tcx ty::List<ty::Ty<'tcx>>>,
     ) -> Result<Callee, String> {
+        crate::constants::require_direct_linkage(self.tcx, instance.def_id())?;
         if extra_args.is_none() {
             let (symbol, abi, hints) = {
                 let mut cache = self.cache.borrow_mut();
@@ -205,13 +206,61 @@ impl<'tcx> Converter<'tcx> {
             // normal call to the AVX2-gated stdarch callee so it verifies cleanly standalone
             // and inlines once the wrapper is inlined into an AVX2 caller.
             if let Some(cont_bb) = target.as_ref().map(block)
-                && matches!(
-                    self.tcx.crate_name(instance.def_id().krate).as_str(),
-                    "core" | "std" | "core_arch"
-                )
-                && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
-                && self.tcx.def_path_str(instance.def_id()).contains("arch::")
+                && let Some(item_name) = super::stdarch_intrinsic(self.tcx, instance.def_id())
             {
+                // The 256-bit stdarch wrapper itself only requires AVX.
+                // A caller with AVX2 can select the lane before inlining it.
+                let view_bits = match item_name.as_str() {
+                    "_mm256_castsi256_si128"
+                    | "_mm256_castps256_ps128"
+                    | "_mm256_castpd256_pd128" => 256,
+                    "_mm512_castsi512_si128"
+                    | "_mm512_castps512_ps128"
+                    | "_mm512_castpd512_pd128" => 512,
+                    _ => 0,
+                };
+                if view_bits != 0
+                    && self.cfg_supports_simd_wide(view_bits)
+                    && !kfrc_cfg::PassEnv::get().is_disabled("simd_lane_view")
+                    && self
+                        .tcx
+                        .lang_items()
+                        .sized_trait()
+                        .is_some_and(|t| t.krate == instance.def_id().krate)
+                    && let [src] = converted.as_slice()
+                    && let [input] = fn_sig.inputs()
+                    && self
+                        .simd_type_any(*input)
+                        .is_ok_and(|t| t.lanes * t.bits == u64::from(view_bits))
+                    && self
+                        .simd_type_any(fn_sig.output())
+                        .is_ok_and(|t| t.lanes * t.bits == 128)
+                {
+                    let dest = self.place(*destination)?;
+                    self.builder
+                        .push_statement(kfrc_body::StatementKind::Assign(
+                            dest,
+                            Rvalue::SimdWide {
+                                bits: view_bits,
+                                op: kfrc_body::Simd128Op::Extract128(0),
+                                args: vec![*src],
+                            },
+                        ));
+                    return Ok(Terminator::Goto(cont_bb));
+                }
+                // stdarch implements unsigned high multiply by widening each
+                // u16 lane to u32, multiplying, shifting, then truncating. Keep
+                // the native width: a 256-bit input otherwise creates 512-bit
+                // intermediates in an AVX2-only function.
+                let native_mulhi = |width: u64| {
+                    let out = fn_sig.output();
+                    !kfrc_cfg::PassEnv::get().is_disabled("simd_mulhi16")
+                        && self.tcx.lang_items().sized_trait().is_some_and(|sized| {
+                            sized.krate == instance.def_id().krate
+                        })
+                        && fn_sig.inputs() == [out, out]
+                        && self.simd_type(out).is_ok_and(|t| t.lanes * t.bits == width)
+                };
                 let imm8_const = || {
                     instance
                         .args
@@ -247,6 +296,9 @@ impl<'tcx> Converter<'tcx> {
                     }
                 } else if converted.len() == 2 {
                     let op_128 = match item_name.as_str() {
+                        "_mm_mulhi_epu16" if native_mulhi(128) => {
+                            Some(kfrc_body::Simd128Op::MulHiU16)
+                        }
                         "_mm_unpacklo_epi64" => Some(kfrc_body::Simd128Op::PunpcklQdq),
                         "_mm_unpackhi_epi64" => Some(kfrc_body::Simd128Op::PunpckhQdq),
                         _ => None,
@@ -389,6 +441,9 @@ impl<'tcx> Converter<'tcx> {
                         return Ok(Terminator::Goto(cont_bb));
                     }
                     let simple_op = match item_name.as_str() {
+                        "_mm256_mulhi_epu16" if native_mulhi(256) => {
+                            Some(kfrc_body::Simd128Op::MulHiU16)
+                        }
                         "_mm256_max_epu8" => Some(kfrc_body::Simd128Op::MaxU8),
                         "_mm256_min_epu8" => Some(kfrc_body::Simd128Op::MinU8),
                         "_mm256_max_epi8" => Some(kfrc_body::Simd128Op::MaxS8),
@@ -467,7 +522,6 @@ impl<'tcx> Converter<'tcx> {
             }
             self.maybe_record_heap_alloc_decl(
                 instance,
-                symbol,
                 *destination,
                 &mir.local_decls,
                 converted.len(),
@@ -520,7 +574,6 @@ impl<'tcx> Converter<'tcx> {
     fn maybe_record_heap_alloc_decl(
         &mut self,
         callee_inst: Instance<'tcx>,
-        symbol: &str,
         destination: mir::Place<'tcx>,
         local_decls: &mir::LocalDecls<'tcx>,
         arg_count: usize,
@@ -531,62 +584,44 @@ impl<'tcx> Converter<'tcx> {
         }
         let is_exchange_malloc = self
             .tcx
-            .is_lang_item(callee_inst.def_id(), rustc_hir::LangItem::ExchangeMalloc)
-            || symbol.ends_with("exchange_malloc");
-        let is_std_alloc = symbol == "__rust_alloc"
-            || (symbol.contains("___rustc") && symbol.ends_with("12___rust_alloc"));
-        let is_std_alloc_zeroed = symbol == "__rust_alloc_zeroed"
-            || (symbol.contains("___rustc") && symbol.ends_with("19___rust_alloc_zeroed"));
+            .is_lang_item(callee_inst.def_id(), rustc_hir::LangItem::ExchangeMalloc);
+        use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Attr;
+        let flags = self.tcx.codegen_fn_attrs(callee_inst.def_id()).flags;
+        let is_std_alloc = flags.contains(Attr::ALLOCATOR);
+        let is_std_alloc_zeroed = flags.contains(Attr::ALLOCATOR_ZEROED);
         if !is_exchange_malloc && !is_std_alloc && !is_std_alloc_zeroed {
             return;
         }
 
-        let enclosing_path = self.tcx.def_path_str(self.instance.def_id());
-        let is_growable_buf = enclosing_path.contains("raw_vec::")
-            || enclosing_path.contains("RawVec")
-            || enclosing_path.contains("alloc::vec::")
-            || enclosing_path.contains("alloc::string::");
-        let kind = if is_exchange_malloc {
-            HeapAllocKind::BoxedObject
-        } else if is_growable_buf {
-            HeapAllocKind::GrowableBuf
-        } else {
-            HeapAllocKind::RawBytes
-        };
-
-        let is_allocator_ty = |t: ty::Ty<'tcx>| -> bool {
-            if let ty::Adt(adt_def, _) = *t.kind() {
-                let p = self.tcx.def_path_str(adt_def.did());
-                return p == "alloc::alloc::Global"
-                    || p.ends_with("::Global")
-                    || p.contains("alloc::alloc::");
-            }
-            false
-        };
-
-        let mut elem_rustc_ty: Option<ty::Ty<'tcx>> = None;
-        if enclosing_path.contains("alloc::string::String") {
-            elem_rustc_ty = Some(self.tcx.types.u8);
-        } else if is_exchange_malloc || is_growable_buf {
-            for t in self.instance.args.types() {
-                let mono_t = self.monomorphize(t);
-                if !is_allocator_ty(mono_t) {
-                    elem_rustc_ty = Some(mono_t);
-                    break;
-                }
-            }
-        }
-        if elem_rustc_ty.is_none() {
-            let dst_ty = self.monomorphize(destination.ty(local_decls, self.tcx).ty);
-            if let Some(inner) = dst_ty.boxed_ty() {
-                elem_rustc_ty = Some(inner);
-            } else if let ty::RawPtr(inner, _) = *dst_ty.kind()
-                && inner != self.tcx.types.u8
+        let (kind, elem_rustc_ty) = match (is_exchange_malloc, self.buffer) {
+            (false, BufferOwner::Typed(element)) => (HeapAllocKind::GrowableBuf, Some(element)),
+            (false, BufferOwner::Erased) => (HeapAllocKind::GrowableBuf, None),
+            // MIR lowers Box::new<T> to exchange_malloc returning *mut u8.
+            // Only this constructor proves the allocated type from its arguments.
+            (true, _)
+                if self
+                    .tcx
+                    .is_diagnostic_item(rustc_span::sym::box_new, self.instance.def_id()) =>
             {
-                elem_rustc_ty = Some(inner);
+                (
+                    HeapAllocKind::BoxedObject,
+                    Some(self.instance.args.type_at(0)),
+                )
             }
-        }
-
+            _ => {
+                let kind = if is_exchange_malloc {
+                    HeapAllocKind::BoxedObject
+                } else {
+                    HeapAllocKind::RawBytes
+                };
+                let dst_ty = self.monomorphize(destination.ty(local_decls, self.tcx).ty);
+                let element = match *dst_ty.kind() {
+                    ty::RawPtr(inner, _) if inner != self.tcx.types.u8 => Some(inner),
+                    _ => dst_ty.boxed_ty(),
+                };
+                (kind, element)
+            }
+        };
         let typing_env = TypingEnv::fully_monomorphized();
         let (elem_ty, elem_needs_drop) = match elem_rustc_ty {
             Some(et) => {

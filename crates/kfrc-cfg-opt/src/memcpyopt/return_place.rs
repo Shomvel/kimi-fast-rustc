@@ -27,17 +27,15 @@ pub(crate) fn forward_final_return(f: &mut Function) -> bool {
     })
 }
 
-// A by-value ABI pair is already captured at function entry. In particular
-// the unchanged input slice on a fallback path needs no staging copy.
-fn pair_snapshot(f: &Function, value: ValueId) -> bool {
-    use kfrc_body::PassMode;
+// Both words of a by-value ABI pair are captured at the definition,
+// including a slice returned by a call. A pointer to a place is not a
+// snapshot, even if its pointee has exactly the same layout.
+pub(super) fn pair_snapshot(f: &Function, value: ValueId) -> bool {
     let r = f.inst(value);
     match r.op {
         Opcode::PackWords | Opcode::Const => true,
-        Opcode::Param => matches!(
-            f.abi.args.get(r.aux as usize),
-            Some(PassMode::Pair | PassMode::ScalarPair(_))
-        ),
+        Opcode::Param => f.abi.args.get(r.aux as usize).is_some_and(|arg| arg.is_pair()),
+        Opcode::Call => f.callees.get(r.aux as usize).is_some_and(|c| c.abi.ret.is_pair()),
         _ => false,
     }
 }
@@ -449,6 +447,87 @@ mod tests {
         assert_eq!(expected, (0x1122334455667788, 16));
         assert!(forward_final_return(&mut f));
         assert_eq!(run(&f), expected);
+    }
+
+    #[test]
+    fn same_block_call_pair_replays_both_words_at_copy_time() {
+        use crate::memcpyopt::inplace_nrvo::run_narrow_and_inplace_copies;
+        use kfrc_cfg_ir::ir::CalleeDecl;
+
+        let Fixture { mut f, build, addr, old, n, record, dst, .. } = fixture();
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct; 2],
+            ret: PassMode::Pair,
+            c_variadic: false,
+        };
+        let mut pair = Function::new("pair", abi.clone(), record, f.types.clone());
+        let entry = pair.new_block();
+        let lo = pair.add_param(f.ty(old), ValueFact::Unknown, 0);
+        let hi = pair.add_param(f.ty(n), ValueFact::Unknown, 0);
+        let words = pair.append_inst(
+            entry,
+            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, lo.0, hi.0),
+            record,
+            ValueFact::Unknown,
+        );
+        pair.set_term(entry, Terminator::Return(Some(words)));
+        let callee = f.add_callee(CalleeDecl {
+            symbol: pair.symbol.clone(),
+            abi,
+            calling_conv: pair.calling_conv,
+            atomic_kind: None,
+        });
+        let (a, b) = f.push_extra(&[old.0, n.0]);
+        let value = f.append_inst(
+            build,
+            InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, a, b),
+            record,
+            ValueFact::Unknown,
+        );
+        let store = f.append_inst(
+            build,
+            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, addr.0, value.0),
+            record,
+            ValueFact::Unknown,
+        );
+        let ret = f.blocks.pop().unwrap();
+        f.set_term(build, Terminator::Return(Some(dst)));
+        f.blocks[build.index()].insts.extend(ret.insts);
+        let optimize = |f: &mut Function| {
+            let mut stats = MemcpyOptStats::default();
+            let rpo = f.compute_rpo();
+            run_narrow_and_inplace_copies(f, &mut stats, &rpo);
+            stats.narrow_or_inplace_copies
+        };
+        let mut indirect = f.clone();
+        indirect.callees[0].abi.ret = PassMode::Indirect;
+        assert_eq!(optimize(&mut indirect), 0);
+        let mut outside = f.clone();
+        outside.inst_mut(store).aux = 1;
+        assert_eq!(optimize(&mut outside), 0);
+        let mut restarted = f.clone();
+        let marker = restarted.alloc_inst(
+            InstRec::new(Opcode::StorageLive, AliasDomain::local(0), 0, 0, 0),
+            f.ty(store),
+            ValueFact::Unknown,
+        );
+        let pos = restarted.blocks[0].insts.len() - 1;
+        restarted.blocks[0].insts.insert(pos, marker);
+        assert_eq!(optimize(&mut restarted), 0);
+
+        let evaluate = |f: &Function| {
+            let mut mem = Memory::new();
+            let p = mem.alloc(16, 8);
+            mem.write_u64(p, 0x1122_3344_5566_7788).unwrap();
+            let mut callees = HashMap::default();
+            callees.insert(pair.symbol.clone(), &pair);
+            eval_function_with_memory(f, &[EvalValue::Scalar(p)], &callees, &mut mem).unwrap();
+            [0, 8].map(|off| mem.read_u64(p + off).unwrap())
+        };
+        let expected = evaluate(&f);
+        assert_eq!(expected, [0x1122_3344_5566_7788, 16]);
+        assert_eq!(optimize(&mut f), 1);
+        assert_eq!(evaluate(&f), expected);
     }
 
     #[test]

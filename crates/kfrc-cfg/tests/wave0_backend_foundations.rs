@@ -205,6 +205,7 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
         unit_ty,
         ValueFact::Unknown,
     );
+    let no_copy = f.clone();
     let c64_id = f.add_const(ConstData::Scalar(64));
     let c64 = f.append_inst(
         bb,
@@ -219,6 +220,125 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
         unit_ty,
         ValueFact::Unknown,
     );
+
+    // An external source can be read wide even though the destination
+    // has narrow stores. The reverse copy from s1, however, immediately
+    // follows the scalar expansion of the 64-byte copy above.
+    let mut external = no_copy.clone();
+    external.abi.args.push(PassMode::Direct);
+    let param = external.add_param(ptr_ty, ValueFact::NonNull, 64);
+    for (base, src, wide) in [(&external, param, true), (&f, a1, false)] {
+        for n in [15u64, 16, 17, 24, 31, 32, 33, 47] {
+            let mut g = base.clone();
+            let count = g.add_const(ConstData::Scalar(n.into()));
+            let len = g.append_inst(
+                bb, InstRec::new(Opcode::Const, AliasDomain::NONE, count.0, 0, 0),
+                u64_ty, ValueFact::Const(n),
+            );
+            let (start, size) = g.push_extra(&[a0.0, src.0, len.0]);
+            g.append_inst(
+                bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, start, size),
+                unit_ty, ValueFact::Unknown,
+            );
+            let result = g.append_inst(
+                bb, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a0.0, 0),
+                u64_ty, ValueFact::Unknown,
+            );
+            g.set_term(bb, Terminator::Return(Some(result)));
+            g.analyze_cfg_and_uses();
+            let lir = LirFunction::try_seal(g).unwrap();
+            let m = kfrc_cfg_x64::isel::select_instructions(&lir);
+            let stores = m.blocks.iter().flat_map(|b| &b.insts)
+                .filter(|i| matches!(i, MInst::StoreXmm128 { .. })).count();
+            assert_eq!(stores as u64, if wide { n / 16 } else { 0 }, "copy length {n}, wide={wide}");
+        }
+    }
+
+    // A 16-byte vector copied eight bytes forward over its own source must
+    // read the old upper half. A second consumer still needs the entire vector.
+    // Also exercise the ordinary vector path (no CopyBytes or vector
+    // arithmetic). Only the CopyBytes variant enables the narrow-slot scan.
+    for (with_copy, shared) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut g = if with_copy {
+            f.clone()
+        } else {
+            no_copy.clone()
+        };
+
+        let vec = g.intern_simd_ty(u8_ty, 16);
+        let local = AliasDomain::local(0);
+        let c = g.add_const(ConstData::Scalar(12345));
+        let hi = g.append_inst(
+            bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            u64_ty,
+            ValueFact::Const(12345),
+        );
+        g.append_inst(
+            bb,
+            InstRec::new(Opcode::Store, local, 8, a0.0, hi.0),
+            unit_ty,
+            ValueFact::Unknown,
+        );
+        let pair = g.append_inst(
+            bb,
+            InstRec::new(Opcode::Load, local, 0, a0.0, 0),
+            vec,
+            ValueFact::Unknown,
+        );
+        g.append_inst(
+            bb,
+            InstRec::new(Opcode::Store, local, 8, a0.0, pair.0),
+            unit_ty,
+            ValueFact::Unknown,
+        );
+        if shared {
+            g.append_inst(
+                bb,
+                InstRec::new(Opcode::Store, local, 32, a0.0, pair.0),
+                unit_ty,
+                ValueFact::Unknown,
+            );
+        }
+        let off = if shared { 32 } else { 8 };
+        let [a, b] = [off, off + 8].map(|disp| {
+            g.append_inst(
+                bb,
+                InstRec::new(Opcode::Load, local, disp, a0.0, 0),
+                u64_ty,
+                ValueFact::Unknown,
+            )
+        });
+        let mix = g.append_inst(
+            bb,
+            InstRec::binop(BinaryOp::BitXor, false, a.0, b.0),
+            u64_ty,
+            ValueFact::Unknown,
+        );
+        g.set_term(bb, Terminator::Return(Some(mix)));
+        g.analyze_cfg_and_uses();
+        let lir = LirFunction::try_seal(g).unwrap();
+        let m = kfrc_cfg_x64::isel::select_instructions(&lir);
+        assert_eq!(
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i, MInst::MovHiToXmm { .. })),
+            with_copy && shared
+        );
+        assert_eq!(
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i, MInst::StoreXmm128 { .. })),
+            !with_copy || shared
+        );
+        let m = lower_to_x86_64(&lir).mfunc;
+        for x in [0, 1, 1 << 63, u64::MAX] {
+            assert_eq!(eval_machine(&m, &[x]).unwrap().0, x ^ 12345);
+        }
+    }
+
     let loaded = f.append_inst(
         bb,
         InstRec::new(Opcode::Load, AliasDomain::local(1), 56, a1.0, 0),

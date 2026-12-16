@@ -67,6 +67,24 @@ pub struct LoopOptStats {
     pub heap_elided_to_stack: u32,
     pub perceus_reuses: u32,
     pub loop_perceus_hoisted: u32,
+    pub exit_sunk: u32,
+}
+
+impl LoopOptStats {
+    pub fn changed(&self) -> bool {
+        self.bounds_checks_eliminated != 0
+            || self.licm_hoisted != 0
+            || self.loops_rotated != 0
+            || self.scalars_promoted != 0
+            || self.loops_runrolled != 0
+            || self.loops_unrolled != 0
+            || self.loops_idiom_lowered != 0
+            || self.loops_vectorized != 0
+            || self.heap_elided_to_stack != 0
+            || self.perceus_reuses != 0
+            || self.loop_perceus_hoisted != 0
+            || self.exit_sunk != 0
+    }
 }
 
 /// Callee-aware hot-loop and heap-elision passes using interprocedural `fnattr`
@@ -114,9 +132,6 @@ pub fn optimize_loops_and_heap_with_semantic(
             let lp = heap_opt::run_loop_carried_perceus(func, callees);
             if lp > 0 {
                 stats.loop_perceus_hoisted += lp;
-                func.bump_cfg_epoch();
-                func.bump_mem_epoch();
-                func.bump_def_epoch();
                 if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(func) {
                     panic!("verify post-loop_perceus `{}` failed: {e}", func.symbol);
                 }
@@ -131,11 +146,11 @@ pub fn optimize_loops_and_heap_with_semantic(
             let sem_snap = if sem_wiring && !env.is_disabled("lattice") {
                 opt_cache
                     .as_deref_mut()
-                    .map(|c| c.semantic(func, true).clone())
+                    .map(|c| c.semantic_with_dom(func, true, Some(&dom)))
             } else {
                 None
             };
-            run_semantic_bce(func, &dom, sem_snap.as_ref(), &mut stats);
+            run_semantic_bce(func, &dom, sem_snap, &mut stats);
             env.post_pass(func, "bce");
         }
         return stats;
@@ -155,18 +170,16 @@ pub fn optimize_loops_and_heap_with_semantic(
         {
             opt_cache
                 .as_deref_mut()
-                .map(|c| c.semantic(func, true).clone())
+                .map(|c| c.semantic_with_dom(func, true, Some(&dom)))
         } else if sem_wiring && !env.is_disabled("lattice") {
             opt_cache
                 .as_deref()
                 .and_then(|c| c.semantic_if_fresh(func))
-                .cloned()
         } else {
             None
         };
-        if scev::run_scev_bce(func, &dom, sem_snap.as_ref(), &mut stats) {
-            func.analyze_cfg_and_escapes();
-            func.recompute_uses();
+        if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
+            func.analyze_cfg_and_uses();
             func.bump_cfg_epoch();
             func.bump_def_epoch();
             dom_dirty = true;
@@ -202,21 +215,19 @@ pub fn optimize_loops_and_heap_with_semantic(
         {
             opt_cache
                 .as_deref_mut()
-                .map(|c| c.semantic(func, true).clone())
+                .map(|c| c.semantic_with_dom(func, true, Some(&dom)))
         } else if sem_wiring && !env.is_disabled("lattice") {
             opt_cache
                 .as_deref()
                 .and_then(|c| c.semantic_if_fresh(func))
-                .cloned()
         } else {
             None
         };
         if flags.has(FuncFlags::HAS_BOUNDS_CHECK) {
-            run_semantic_bce(func, &dom, sem_snap.as_ref(), &mut stats);
+            run_semantic_bce(func, &dom, sem_snap, &mut stats);
         }
-        if scev::run_scev_bce(func, &dom, sem_snap.as_ref(), &mut stats) {
-            func.analyze_cfg_and_escapes();
-            func.recompute_uses();
+        if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
+            func.analyze_cfg_and_uses();
             func.bump_cfg_epoch();
             func.bump_def_epoch();
             dom_dirty = true;
@@ -232,12 +243,11 @@ pub fn optimize_loops_and_heap_with_semantic(
             opt_cache
                 .as_deref()
                 .and_then(|c| c.semantic_if_fresh(func))
-                .map(|s| s.vals.clone())
-                .unwrap_or_default()
+                .map_or(&[][..], |s| s.vals.as_slice())
         } else {
-            Vec::new()
+            &[]
         };
-        run_alias_licm(func, &dom, callees, &sem_vals, &mut stats);
+        run_alias_licm(func, &dom, callees, sem_vals, &mut stats);
         env.post_pass(func, "licm");
     }
     if !env.is_disabled("promote") {
@@ -343,6 +353,7 @@ pub fn optimize_loops_and_heap_with_semantic(
         }
         let sunk = run_loop_exit_sink(func, &dom);
         if sunk > 0 {
+            stats.exit_sunk += sunk;
             func.bump_def_epoch();
         }
         env.post_pass(func, "loop_exit_sink");

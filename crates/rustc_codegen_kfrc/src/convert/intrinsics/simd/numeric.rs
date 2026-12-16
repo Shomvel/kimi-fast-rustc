@@ -29,6 +29,14 @@ impl<'tcx> Converter<'tcx> {
                 ("simd_sub", 16, _) => Some((kfrc_body::Simd128Op::Sub16, false)),
                 ("simd_sub", 32, _) => Some((kfrc_body::Simd128Op::Sub32, false)),
                 ("simd_sub", 64, _) => Some((kfrc_body::Simd128Op::Sub64, false)),
+                ("simd_mul", 16, _) if !kfrc_cfg::PassEnv::get().is_disabled("simd_mullo16") => {
+                    Some((kfrc_body::Simd128Op::MulLo16, false))
+                }
+                ("simd_saturating_sub", _, _) if kfrc_cfg::PassEnv::get().is_disabled("simd_sat_sub") => None,
+                ("simd_saturating_sub", 8, false) => Some((kfrc_body::Simd128Op::SatSubU8, false)),
+                ("simd_saturating_sub", 16, false) => Some((kfrc_body::Simd128Op::SatSubU16, false)),
+                ("simd_saturating_sub", 8, true) => Some((kfrc_body::Simd128Op::SatSubS8, false)),
+                ("simd_saturating_sub", 16, true) => Some((kfrc_body::Simd128Op::SatSubS16, false)),
                 ("simd_eq", 8, _) => Some((kfrc_body::Simd128Op::CmpEq8, false)),
                 ("simd_eq", 16, _) => Some((kfrc_body::Simd128Op::CmpEq16, false)),
                 ("simd_eq", 32, _) => Some((kfrc_body::Simd128Op::CmpEq32, false)),
@@ -96,6 +104,11 @@ impl<'tcx> Converter<'tcx> {
                                     | kfrc_body::Simd128Op::Sub16
                                     | kfrc_body::Simd128Op::Sub32
                                     | kfrc_body::Simd128Op::Sub64
+                                    | kfrc_body::Simd128Op::MulLo16
+                                    | kfrc_body::Simd128Op::SatSubU8
+                                    | kfrc_body::Simd128Op::SatSubU16
+                                    | kfrc_body::Simd128Op::SatSubS8
+                                    | kfrc_body::Simd128Op::SatSubS16
                                     | kfrc_body::Simd128Op::CmpEq8
                                     | kfrc_body::Simd128Op::CmpEq16
                                     | kfrc_body::Simd128Op::CmpEq32

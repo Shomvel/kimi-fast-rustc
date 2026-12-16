@@ -324,8 +324,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
     }
 
     if clones > 0 {
-        func.analyze_cfg_and_escapes();
-        func.recompute_uses();
+        func.analyze_cfg_and_uses();
     }
     clones
 }

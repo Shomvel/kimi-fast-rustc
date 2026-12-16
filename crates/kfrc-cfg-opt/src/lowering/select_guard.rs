@@ -152,5 +152,7 @@ pub(super) fn fold(f: &mut Function) {
     }
 }
 
+pub(super) mod niche;
+
 #[cfg(test)]
 mod tests;

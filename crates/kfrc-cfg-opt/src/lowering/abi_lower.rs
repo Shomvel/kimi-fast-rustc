@@ -1008,7 +1008,9 @@ pub(crate) fn extract_and_erase_storage_lifetimes(func: &mut Function) -> bool {
         }
     }
 
-    for (bi, blk) in func.blocks.iter().enumerate() {
+    for bb in func.compute_rpo() {
+        let bi = bb.index();
+        let blk = &func.blocks[bi];
         for (pos, &v) in blk.insts.iter().enumerate() {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -1334,7 +1336,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                 let tv = func.alloc_inst(
                                     InstRec::new(Opcode::Const, AliasDomain::NONE, tc.0, 0, 0),
                                     tag_ty,
-                                    ValueFact::Const(niche_bits as u64),
+                                    ValueFact::from_scalar(niche_bits),
                                 );
                                 new_insts.push(tv);
                                 store_value_to_slot(

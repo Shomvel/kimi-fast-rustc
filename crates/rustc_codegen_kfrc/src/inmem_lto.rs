@@ -203,28 +203,8 @@ pub(crate) fn server_session_nonce() -> u64 {
     })
 }
 
-/// Scan an `.rlib` archive for any `__kfrc_inmem_deferred_<crate_id>[_<nonce>]` stub marker.
-pub(crate) fn scan_rlib_deferred_marker(rlib_path: &Path) -> Option<(u64, Option<u64>)> {
-    let bytes = fs::read(rlib_path).ok()?;
-    let prefix = b"__kfrc_inmem_deferred_";
-    let pos = bytes
-        .windows(prefix.len())
-        .position(|w| w == prefix)?;
-    let tail = &bytes[pos + prefix.len()..];
-    let end = tail
-        .iter()
-        .position(|&b| !(b.is_ascii_hexdigit() || b == b'_'))
-        .unwrap_or(tail.len());
-    let text = std::str::from_utf8(&tail[..end]).ok()?;
-    if let Some((cid_s, nonce_s)) = text.split_once('_') {
-        let cid = u64::from_str_radix(cid_s, 16).ok()?;
-        let nonce = u64::from_str_radix(nonce_s, 16).ok()?;
-        Some((cid, Some(nonce)))
-    } else {
-        let cid = u64::from_str_radix(text, 16).ok()?;
-        Some((cid, None))
-    }
-}
+mod deferred_marker;
+use deferred_marker::scan_rlib_deferred_marker;
 
 impl InMemCratePlan {
     pub(crate) fn disabled(crate_id: u64) -> Self {
@@ -630,41 +610,15 @@ pub(crate) fn materialize_deferred_unit(
             all_data.insert(obj.symbol.clone(), obj);
         }
     }
-    let mut surviving_fns = surviving_fns;
-    let mut surviving_data: Vec<_> = data_order
+    let surviving_data: Vec<_> = data_order
         .into_iter()
         .filter_map(|s| all_data.remove(&s))
         .collect();
 
     let name = format!("kfrc_deferred_{}_{:016x}", unit.crate_name, unit.crate_id);
     let path = out_dir.join(format!("{name}.rcgu.o"));
-    let needs_cpu_caps = surviving_fns.iter().any(|f| {
-        f.function
-            .relocations
-            .iter()
-            .any(|r| r.target == kfrc_cfg::codegen::runtime::CPU_CAPS_SYMBOL)
-    });
-    let bytes = if needs_cpu_caps
-        && !surviving_data
-            .iter()
-            .any(|d| d.symbol == kfrc_cfg::codegen::runtime::CPU_CAPS_SYMBOL)
-    {
-        let (init_fn, caps_data) = kfrc_cfg::codegen::runtime::emit_cpu_caps_runtime_shim();
-        surviving_fns.push(ObjectFunction {
-            function: init_fn,
-            binding: SymbolBinding::Weak { hidden: true },
-        });
-        surviving_data.push(caps_data);
-        let empty_weak = kfrc_body::fx_hash::HashSet::default();
-        kfrc_object::write_object_with_init_array(
-            &surviving_fns,
-            &surviving_data,
-            &empty_weak,
-            &[kfrc_cfg::codegen::runtime::CPU_CAPS_INIT_SYMBOL],
-        )
-    } else {
-        kfrc_object::write_object_with_data(&surviving_fns, &surviving_data)
-    }
+    let weak = crate::emission::weak_imports(&unit.s_irs);
+    let bytes = crate::emission::write_cgu_object(surviving_fns, surviving_data, &weak, None)
     .map_err(|e| format!("kfrc-inmem-lto: materializing {}: {e}", unit.crate_name))?;
     fs::write(&path, bytes)
         .map_err(|e| format!("kfrc-inmem-lto: writing {}: {e}", path.display()))?;

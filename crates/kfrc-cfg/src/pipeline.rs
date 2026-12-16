@@ -91,6 +91,8 @@ pub struct CratePipelineOutput {
     /// Post-RA exact physical clobber masks for crate-internal functions (Backend v3 M2 / Pillar 2 IPRA).
     pub ipra_clobbers: HashMap<String, IpraClobberMask>,
     pub total_inlined: u32,
+    /// Previously finished functions receiving only a local pass after IPA.
+    pub ipa_revisits: usize,
     pub shape_dedup: usize,
     pub frozen_statics: usize,
     pub atomic_loads_downgraded: usize,
@@ -896,7 +898,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                             &provider,
                             OptConfig::pre_inline_fast(),
                         );
-                        let new_sum = FunctionSummary::compute(&opt_f);
+                        let new_sum =
+                            FunctionSummary::compute_with_callees(&opt_f, |s| snap_sums.get(s));
                         // Preparing a wrapper should expose simplifications, not
                         // publish an expanded call chain with a much larger frame
                         // before its caller's arguments and budget are available.
@@ -990,8 +993,10 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         atomic_loads_downgraded = d;
     }
     let all_data_ref: Option<&HashMap<String, DataObject>> = all_data.as_deref();
+    // A pre-optimized body predates IPA facts. Only invalidate that shortcut
+    // for functions actually changed by a module pass.
+    let mut mod_opt_touched: HashSet<String> = HashSet::default();
     if optimize {
-        let mut mod_opt_touched: HashSet<String> = HashSet::default();
         if !pass_env.is_disabled("devirt") {
             let cha_opt = (!cha_table.is_empty()).then_some(&cha_table);
             for (sym, func) in &mut s_irs {
@@ -1103,6 +1108,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     // initial-frontier roots.
     let mut lowered_map: HashMap<String, crate::LirFunction> = HashMap::default();
     let mut total_inlined = 0u32;
+    let mut ipa_revisits = 0;
     let mut initial_syms: Vec<String> = Vec::new();
     let mut queued: HashSet<String> = HashSet::default();
     if optimize {
@@ -1179,6 +1185,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let shared_target_features = Arc::new(target_feature_masks);
     let shared_incoming = Arc::new(final_incoming);
     let shared_cha = Arc::new(cha_table);
+    let mod_opt_touched = Arc::new(mod_opt_touched);
     let opt_cfg = OptConfig {
         optimize,
         inline,
@@ -1213,6 +1220,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             let shared_target_features = shared_target_features.clone();
             let shared_incoming = shared_incoming.clone();
             let shared_cha = shared_cha.clone();
+            let mod_opt_touched = mod_opt_touched.clone();
             move |(sym, owned_func)| {
                 let provider = MapCalleeProvider {
                     bodies: &shared_irs,
@@ -1237,23 +1245,30 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 let is_internal = shared_internal.contains(&sym);
                 let is_addr_taken = shared_addr.contains(&sym);
                 let cha_opt = (!shared_cha.is_empty()).then_some(shared_cha.as_ref());
-                let (lowered, inlined) = crate::optimize_and_lower_prepared_function_with_cha(
+                let stage = if !pre_opt {
+                    crate::Preparation::Initial
+                } else if mod_opt_touched.contains(&sym) {
+                    crate::Preparation::ChangedByIpa
+                } else {
+                    crate::Preparation::Ready
+                };
+                let (lowered, inlined, revisited) = crate::lower_prepared(
                     func,
                     &provider,
-                    &shared_sums,
                     is_internal,
                     is_addr_taken,
-                    pre_opt,
+                    stage,
                     opt_cfg,
                     cha_opt,
                 )
                 .map_err(|e| format!("{sym}: {e}"))?;
-                Ok::<_, String>((sym, lowered, inlined))
+                Ok::<_, String>((sym, lowered, inlined, revisited))
             }
         });
 
         for res in lowered_results {
-            let (sym, lowered, inlined) = res.map_err(|e| format!("kfrc-cfg: {e}"))?;
+            let (sym, lowered, inlined, revisited) = res.map_err(|e| format!("kfrc-cfg: {e}"))?;
+            ipa_revisits += usize::from(revisited);
             total_inlined += inlined;
             if optimize {
                 for_each_referenced_symbol(&lowered, |target| {
@@ -1271,6 +1286,18 @@ pub fn run_crate_pipeline<E: ParExecutor>(
 
     // Reclaim S-IR memory before Phase 2b/2c.
     drop(shared_irs);
+
+    if optimize && !has_pending_asm && !pass_env.is_disabled("ipa_sra") {
+        crate::opt::module_opt::promote_private_arguments(
+            &mut lowered_map, &internal_symbols, &address_taken,
+            |s| root_symbols.contains(s) || import_only_symbols.contains(s) || adapter_targets.contains(s),
+        ).map_err(|e| format!("kfrc-cfg: argument promotion: {e}"))?;
+    }
+
+    if optimize && !pass_env.is_disabled("reuse_returned_calls") {
+        crate::opt::module_opt::reuse_returned_calls(&mut lowered_map, &internal_symbols, &address_taken)
+            .map_err(|e| format!("kfrc-cfg: repeated call: {e}"))?;
+    }
 
     // Phase 2b: Crate-wide Parameterized Safe Function Merging (MergeFunctions).
     let mut shape_dedup = 0usize;
@@ -1618,6 +1645,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         merged_data_objects,
         ipra_clobbers,
         total_inlined,
+        ipa_revisits,
         shape_dedup,
         frozen_statics,
         atomic_loads_downgraded,

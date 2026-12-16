@@ -442,6 +442,19 @@ impl FuncFlags {
     pub const HAS_MEMOPS: u16 = 1 << 8;
 
     #[inline]
+    const fn for_opcode(op: Opcode) -> u16 {
+        match op {
+            Opcode::CopyBytes => Self::HAS_COPY_BYTES,
+            Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => Self::HAS_SIMD,
+            Opcode::HeapAlloc | Opcode::HeapFree => Self::HAS_HEAP_OPS,
+            Opcode::BoundsCheck => Self::HAS_BOUNDS_CHECK,
+            Opcode::Call | Opcode::CallIndirect => Self::HAS_CALLS,
+            Opcode::Load | Opcode::Store => Self::HAS_MEMOPS,
+            _ => 0,
+        }
+    }
+
+    #[inline]
     pub const fn has(self, bit: u16) -> bool {
         (self.0 & bit) != 0
     }
@@ -702,6 +715,17 @@ impl Function {
         }
     }
 
+    /// Short-circuit a pass gate that only needs opcode flags. Like
+    /// compute_flags, ignore dead records and records detached from blocks.
+    #[inline]
+    pub fn has_opcode_flag(&self, mask: u16) -> bool {
+        assert_eq!(mask & (FuncFlags::HAS_I128 | FuncFlags::HAS_LOOPS | FuncFlags::HAS_SWITCH), 0);
+        self.blocks.iter().any(|b| b.insts.iter().any(|&v| {
+            let r = self.inst(v);
+            !r.is_dead() && FuncFlags::for_opcode(r.op) & mask != 0
+        }))
+    }
+
     /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions.
     pub fn compute_flags(&self) -> FuncFlags {
         let mut flags = FuncFlags::EMPTY;
@@ -730,17 +754,7 @@ impl Function {
                 if rec.is_dead() {
                     continue;
                 }
-                match rec.op {
-                    Opcode::CopyBytes => flags.set(FuncFlags::HAS_COPY_BYTES),
-                    Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
-                        flags.set(FuncFlags::HAS_SIMD)
-                    }
-                    Opcode::HeapAlloc | Opcode::HeapFree => flags.set(FuncFlags::HAS_HEAP_OPS),
-                    Opcode::BoundsCheck => flags.set(FuncFlags::HAS_BOUNDS_CHECK),
-                    Opcode::Call | Opcode::CallIndirect => flags.set(FuncFlags::HAS_CALLS),
-                    Opcode::Load | Opcode::Store => flags.set(FuncFlags::HAS_MEMOPS),
-                    _ => {}
-                }
+                flags.set(FuncFlags::for_opcode(rec.op));
                 if matches!(
                     self.types.shape(self.ty(v)),
                     TypeShape::Int { width, .. } if width.bits(64) == 128
@@ -1033,9 +1047,31 @@ impl Function {
         RangeU32::new(start, args.len() as u32)
     }
 
+    /// Copy a possibly shared edge argument list and append one new lane.
+    #[inline]
+    pub fn append_edge_arg(&mut self, old: RangeU32, value: ValueId) -> RangeU32 {
+        let start = self.edge_args.len() as u32;
+        self.edge_args.extend_from_within(old.as_usize_range());
+        self.edge_args.push(value);
+        self.bump_cfg_epoch();
+        RangeU32::new(start, old.len + 1)
+    }
+
     #[inline]
     pub fn edge_arg_slice(&self, range: RangeU32) -> &[ValueId] {
         &self.edge_args[range.as_usize_range()]
+    }
+
+    /// Exact literal bits, without consulting inferred facts or narrowing to a word.
+    #[inline]
+    pub fn scalar_literal(&self, v: ValueId) -> Option<u128> {
+        let r = self.insts().get(v.index())?;
+        if r.op == Opcode::Const && !r.is_dead()
+            && let ConstData::Scalar(bits) = self.consts.get(r.aux as usize)?
+        {
+            return Some(*bits);
+        }
+        None
     }
 
     #[inline]
@@ -1053,6 +1089,52 @@ impl Function {
         self.symbols
             .get(sid.index())
             .is_some_and(|name| self.weak_extern_symbols.contains(name))
+    }
+
+    /// Bytes safe for compile-time table evaluation. A symbol must denote a
+    /// single, non-interposable definition without relocations or TLS.
+    pub fn readonly_table(&self, name: &str) -> Option<&[u8]> {
+        if !cfg!(target_endian = "little") || self.weak_extern_symbols.contains(name) {
+            return None;
+        }
+        let mut defs = self.data_objects.iter().filter(|o| o.symbol == name);
+        let data = defs.next()?;
+        (data.shareable_table() && defs.next().is_none()).then_some(data.bytes.as_slice())
+    }
+
+    /// A constant address is not proof of immutable storage. Only known local
+    /// data can establish this domain; other symbols may alias writable memory.
+    pub fn symbol_alias(&self, sid: SymbolId) -> AliasDomain {
+        let name = &self.symbols[sid.index()];
+        if self.data_objects.iter().any(|o| {
+            o.symbol == *name
+                && o.binding == kfrc_body::DataBinding::Local
+                && !o.writable
+                && !o.thread_local
+        }) {
+            AliasDomain::READONLY_CONST
+        } else {
+            AliasDomain::SHARED_UNKNOWN
+        }
+    }
+
+    /// Materialize a relocated address without inheriting the storage domain
+    /// of the table or parameter that supplied it.
+    pub fn alloc_symbol_address(&mut self, name: &str, addend: i64, ty: TyId) -> ValueId {
+        let symbol = self.intern_symbol(name);
+        let alias = self.symbol_alias(symbol);
+        let fact = if self.is_weak_extern_symbol(symbol) {
+            ValueFact::Unknown
+        } else {
+            ValueFact::NonNull
+        };
+        let rec = if addend == 0 {
+            InstRec::new(Opcode::SymbolAddr, alias, symbol.0, 0, 0)
+        } else {
+            let cid = self.add_const(ConstData::SymbolAddress { symbol, addend });
+            InstRec::new(Opcode::Const, alias, cid.0, 0, 0)
+        };
+        self.alloc_inst(rec, ty, fact)
     }
 
     #[inline]
@@ -1227,8 +1309,13 @@ impl Function {
     }
 
     /// Iterate all operand `ValueId`s referenced by instruction `v`.
-    pub fn for_each_operand(&self, v: ValueId, mut f: impl FnMut(ValueId)) {
-        let rec = self.inst(v);
+    pub fn for_each_operand(&self, v: ValueId, f: impl FnMut(ValueId)) {
+        self.for_each_rec_operand(self.inst(v), f);
+    }
+
+    /// Visit the operands of a record already fetched from this function.
+    #[inline]
+    pub fn for_each_rec_operand(&self, rec: InstRec, mut f: impl FnMut(ValueId)) {
         match rec.op {
             Opcode::Param
             | Opcode::BlockParam
@@ -1405,50 +1492,64 @@ impl Function {
 
     /// Recompute exact saturating 1-byte use counts for all live instructions and terminators.
     pub fn recompute_uses(&mut self) {
-        let rpo = self.compute_rpo();
+        self.recompute_uses_in(&self.compute_rpo());
+    }
+
+    /// Count uses with an existing traversal of exactly the reachable blocks.
+    /// The order can be reused across changes to instructions and edge arguments,
+    /// but must be rebuilt after any change to reachability.
+    pub fn recompute_uses_in(&mut self, rpo: &[BlockId]) {
+        self.recompute_uses_and_visit(rpo, |_, _| {});
+    }
+
+    /// Collect additional per-use information in the same traversal as
+    /// saturated SSA use counts. Edges belong to their source block.
+    pub fn recompute_uses_and_visit(
+        &mut self,
+        rpo: &[BlockId],
+        visit: impl FnMut(BlockId, ValueId),
+    ) {
+        let counts = self.use_counts_and_visit(rpo, visit);
+        for (rec, c) in self.insts_mut().iter_mut().zip(counts) {
+            rec.uses = c;
+        }
+    }
+
+    /// Saturating counts for a read-only snapshot of the reachable blocks.
+    /// Discard after changing instructions or edges.
+    pub fn use_counts_and_visit(
+        &self,
+        rpo: &[BlockId],
+        mut visit: impl FnMut(BlockId, ValueId),
+    ) -> Vec<u8> {
         let mut counts = vec![0u8; self.num_insts()];
-        for &bb in &rpo {
+        for &bb in rpo {
             let block = &self.blocks[bb.index()];
+            let mut note = |v: ValueId| {
+                if let Some(count) = counts.get_mut(v.index()) {
+                    *count = count.saturating_add(1);
+                    visit(bb, v);
+                }
+            };
             for &v in &block.insts {
-                if self.inst(v).is_dead() {
-                    continue;
+                let rec = self.inst(v);
+                if !rec.is_dead() {
+                    self.for_each_rec_operand(rec, &mut note);
                 }
-                self.for_each_operand(v, |op| {
-                    if op.is_valid() && op.index() < counts.len() {
-                        counts[op.index()] = counts[op.index()].saturating_add(1);
-                    }
-                });
             }
-            match &block.term {
-                Terminator::Branch { cond, .. } => {
-                    if cond.is_valid() {
-                        counts[cond.index()] = counts[cond.index()].saturating_add(1);
-                    }
-                }
-                Terminator::Switch { discriminant, .. } => {
-                    if discriminant.is_valid() {
-                        counts[discriminant.index()] =
-                            counts[discriminant.index()].saturating_add(1);
-                    }
-                }
-                Terminator::Return(Some(v)) => {
-                    if v.is_valid() {
-                        counts[v.index()] = counts[v.index()].saturating_add(1);
-                    }
-                }
+            match block.term {
+                Terminator::Branch { cond: v, .. }
+                | Terminator::Switch { discriminant: v, .. }
+                | Terminator::Return(Some(v)) => note(v),
                 _ => {}
             }
             block.term.for_each_target(|t| {
                 for &arg in self.edge_arg_slice(t.args) {
-                    if arg.is_valid() {
-                        counts[arg.index()] = counts[arg.index()].saturating_add(1);
-                    }
+                    note(arg);
                 }
             });
         }
-        for (rec, c) in self.insts_mut().iter_mut().zip(counts) {
-            rec.uses = c;
-        }
+        counts
     }
 
     /// Compute Reverse Post-Order (RPO) of reachable blocks starting from `BlockId(0)`.
@@ -1456,36 +1557,82 @@ impl Function {
         if self.blocks.is_empty() {
             return Vec::new();
         }
-        let n = self.blocks.len();
-        let mut visited = vec![false; n];
-        let mut postorder = Vec::with_capacity(n);
-        let mut stack: Vec<(BlockId, usize)> = vec![(BlockId(0), 0)];
-        visited[0] = true;
-
-        let mut succs_cache: Vec<Vec<BlockId>> = Vec::with_capacity(n);
-        for b in &self.blocks {
-            let mut s = Vec::new();
-            b.term.for_each_target(|t| s.push(t.block));
-            succs_cache.push(s);
+        if self.blocks.len() == 1 {
+            return vec![BlockId(0)];
         }
-
-        while let Some((bb, idx)) = stack.last_mut() {
-            let cur = *bb;
-            let succs = &succs_cache[cur.index()];
-            if *idx < succs.len() {
-                let next = succs[*idx];
-                *idx += 1;
-                if !visited[next.index()] {
-                    visited[next.index()] = true;
-                    stack.push((next, 0));
-                }
-            } else {
-                postorder.push(cur);
-                stack.pop();
+        // Save just the pending successor, not a cursor which forces us to
+        // decode every branch again after returning from each child. Only
+        // a switch may have an unbounded number of remaining targets.
+        enum Pending {
+            Finish,
+            Second(BlockId),
+            Cases(usize),
+        }
+        let mut visited = vec![false; self.blocks.len()];
+        let mut order = Vec::with_capacity(self.blocks.len());
+        let mut stack = Vec::with_capacity(self.blocks.len());
+        let mut next = Some(BlockId(0));
+        loop {
+            if let Some(bb) = next
+                && !visited[bb.index()]
+            {
+                visited[bb.index()] = true;
+                let (first, rest) = match &self.blocks[bb.index()].term {
+                    Terminator::Goto(t) => (t.block, Pending::Finish),
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => (then_target.block, Pending::Second(else_target.block)),
+                    Terminator::Switch {
+                        cases, otherwise, ..
+                    } => match cases.first() {
+                        Some((_, t)) => (t.block, Pending::Cases(1)),
+                        None => (otherwise.block, Pending::Finish),
+                    },
+                    Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {
+                        order.push(bb);
+                        next = None;
+                        continue;
+                    }
+                };
+                stack.push((bb, rest));
+                next = Some(first);
+                continue;
             }
+            let Some((bb, rest)) = stack.last_mut() else {
+                break;
+            };
+            next = match rest {
+                Pending::Finish => {
+                    order.push(*bb);
+                    stack.pop();
+                    None
+                }
+                Pending::Second(target) => {
+                    let target = *target;
+                    *rest = Pending::Finish;
+                    Some(target)
+                }
+                Pending::Cases(i) => {
+                    let Terminator::Switch {
+                        cases, otherwise, ..
+                    } = &self.blocks[bb.index()].term
+                    else {
+                        unreachable!()
+                    };
+                    if let Some((_, t)) = cases.get(*i) {
+                        *i += 1;
+                        Some(t.block)
+                    } else {
+                        *rest = Pending::Finish;
+                        Some(otherwise.block)
+                    }
+                }
+            };
         }
-        postorder.reverse();
-        postorder
+        order.reverse();
+        order
     }
 
     /// Compute predecessor lists for all blocks.
@@ -1503,19 +1650,46 @@ impl Function {
     /// Flow-sensitive forward dataflow pass computing `escape_in`/`escape_out` bitsets
     /// and classifying cold blocks + loop detection.
     pub fn analyze_cfg_and_escapes(&mut self) {
+        self.analyze_cfg_in(&self.compute_rpo());
+    }
+
+    /// Both analyses need the same set of reachable blocks.
+    pub fn analyze_cfg_and_uses(&mut self) {
         let rpo = self.compute_rpo();
+        self.analyze_cfg_in(&rpo);
+        self.recompute_uses_in(&rpo);
+    }
+
+    /// Compute loop and escape facts alongside dominance without rebuilding
+    /// the traversal, block positions or predecessors.
+    pub fn analyze_cfg_with_dominators(&mut self) -> (DomTree, Vec<Vec<BlockId>>) {
+        let (dom, preds) = DomTree::build_with_predecessors(self);
+        self.analyze_cfg_order(&dom.rpo, &dom.rpo_pos, Some(&preds));
+        (dom, preds)
+    }
+
+    fn analyze_cfg_in(&mut self, rpo: &[BlockId]) {
         let mut rpo_pos = vec![u32::MAX; self.blocks.len()];
         for (pos, &bb) in rpo.iter().enumerate() {
             rpo_pos[bb.index()] = pos as u32;
         }
 
+        self.analyze_cfg_order(rpo, &rpo_pos, None);
+    }
+
+    fn analyze_cfg_order(
+        &mut self,
+        rpo: &[BlockId],
+        rpo_pos: &[u32],
+        preds: Option<&[Vec<BlockId>]>,
+    ) {
         // 1. Detect back-edges (`succ_rpo <= cur_rpo`) and loop headers.
         let mut has_loops = false;
         for bb in &mut self.blocks {
             bb.loop_depth = 0;
         }
         let mut back_edges: Vec<(BlockId, BlockId)> = Vec::new();
-        for &bb in &rpo {
+        for &bb in rpo {
             let cur_pos = rpo_pos[bb.index()];
             self.blocks[bb.index()].term.for_each_target(|t| {
                 let succ_pos = rpo_pos[t.block.index()];
@@ -1529,14 +1703,21 @@ impl Function {
         self.single_natural_loop = back_edges.first().is_some_and(|&(_, header)|
             back_edges.iter().all(|&(_, target)| target == header));
 
-        let preds = self.predecessors();
-
         // Mark natural loop bodies by walking predecessors from back-edge tail to header.
         if has_loops {
+            let fresh;
+            let preds = match preds {
+                Some(preds) => preds,
+                None => {
+                    fresh = self.predecessors();
+                    &fresh
+                }
+            };
+            let mut work = Vec::new();
+            let mut in_loop = vec![false; self.blocks.len()];
             for (tail, header) in back_edges {
-                let mut in_loop = vec![false; self.blocks.len()];
+                in_loop.fill(false);
                 in_loop[header.index()] = true;
-                let mut work = Vec::new();
                 if !in_loop[tail.index()] {
                     in_loop[tail.index()] = true;
                     work.push(tail);
@@ -1561,36 +1742,50 @@ impl Function {
             }
         }
 
-        // 2. Flow-sensitive escape dataflow (monotone bitwise OR over RPO until fixpoint).
+        // All escape transitions only set bits. Scan instructions once;
+        // on a backedge, union the new incoming bits with the previous
+        // output instead of reinterpreting the entire block.
         for b in &mut self.blocks {
             b.escape_in = EscapeState::EMPTY;
             b.escape_out = EscapeState::EMPTY;
         }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &bb in &rpo {
-                let mut ein = EscapeState::EMPTY;
-                for &p in &preds[bb.index()] {
-                    if rpo_pos[p.index()] != u32::MAX {
-                        ein = ein.merge(self.blocks[p.index()].escape_out);
-                    }
-                }
+        let mut incoming = vec![EscapeState::EMPTY; self.blocks.len()];
+        let mut first = true;
+        loop {
+            let mut revisit = false;
+            for &bb in rpo {
+                let i = bb.index();
+                let block = &self.blocks[i];
+                let ein = incoming[i];
                 let mut eout = ein;
-                for &v in &self.blocks[bb.index()].insts {
-                    let rec = self.inst(v);
-                    if !rec.is_dead() {
+                if first {
+                    for &v in &block.insts {
                         self.mark_inst_escapes(v, &mut eout);
                     }
+                    self.mark_term_escapes(bb, &mut eout);
+                } else {
+                    if ein == block.escape_in {
+                        continue;
+                    }
+                    eout = eout.merge(block.escape_out);
                 }
-                self.mark_term_escapes(bb, &mut eout);
-                let b = &mut self.blocks[bb.index()];
-                if b.escape_in != ein || b.escape_out != eout {
-                    b.escape_in = ein;
-                    b.escape_out = eout;
-                    changed = true;
+                if eout != block.escape_out {
+                    block.term.for_each_target(|t| {
+                        let j = t.block.index();
+                        let merged = incoming[j].merge(eout);
+                        if incoming[j] != merged {
+                            incoming[j] = merged;
+                            revisit |= rpo_pos[j] <= rpo_pos[i];
+                        }
+                    });
+                    self.blocks[i].escape_out = eout;
                 }
+                self.blocks[i].escape_in = ein;
             }
+            if !revisit {
+                break;
+            }
+            first = false;
         }
 
         // 3. Cold-path propagation (backward pass: any block whose every successor is cold
@@ -1648,6 +1843,38 @@ impl Function {
         } else {
             dom
         }
+    }
+
+    /// Reconcile an access with its rewritten pointer. A load's tag describes
+    /// its container, never the pointer it returned. An unstamped parameter
+    /// (NONE) alone is not evidence against an explicit access annotation.
+    #[inline]
+    pub fn access_alias_at(&self, recorded: AliasDomain, addr: ValueId) -> AliasDomain {
+        let address = self.value_ptr_alias(addr);
+        if recorded.is_local() {
+            if address.is_local() || address.unique_index().is_some() {
+                return address;
+            }
+            if !address.is_none() || addr.index() >= self.num_insts() || self.inst(addr).op == Opcode::Load {
+                return AliasDomain::SHARED_UNKNOWN;
+            }
+        }
+        recorded.through(address)
+    }
+
+    /// Effective read or destination domain after operand substitution.
+    #[inline]
+    pub fn memory_access_alias(&self, rec: InstRec) -> AliasDomain {
+        debug_assert!(matches!(rec.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes));
+        let addr = if rec.op == Opcode::CopyBytes {
+            let Some(&dst) = self.extra_slice(rec.a, rec.b).first() else {
+                return AliasDomain::SHARED_UNKNOWN;
+            };
+            dst
+        } else {
+            rec.a
+        };
+        self.access_alias_at(rec.alias, ValueId(addr))
     }
 
     /// Single source of truth for flow-sensitive escape transitions:
@@ -1869,6 +2096,12 @@ impl Function {
         scalar_int_info_in(&self.types, ty)
     }
 
+    /// Integer or thin pointer representable by the word-sized fact domain.
+    #[inline]
+    pub fn word_int_info(&self, ty: TyId) -> Option<(u8, bool)> {
+        self.scalar_int_info(ty).filter(|&(bits, _)| (1..=64).contains(&bits))
+    }
+
     /// Return `Some(128 | 256 | 512)` iff `ty` is a first-class SSA `TypeShape::Simd` vector.
     /// Non-standard `#[repr(simd)]` widths (e.g. 64-bit `i8x8`) return `None`.
     #[inline]
@@ -1959,6 +2192,11 @@ pub struct DomTree {
 
 impl DomTree {
     pub fn build(func: &Function) -> Self {
+        Self::build_with_predecessors(func).0
+    }
+
+    /// Return the predecessor lists already built by the dominator solver.
+    pub fn build_with_predecessors(func: &Function) -> (Self, Vec<Vec<BlockId>>) {
         let n = func.blocks.len();
         let rpo = func.compute_rpo();
         let mut rpo_pos = vec![u32::MAX; n];
@@ -2016,12 +2254,13 @@ impl DomTree {
             idom[rpo[0].index()] = BlockId::NONE;
         }
 
-        Self {
+        let dom = Self {
             rpo,
             rpo_pos,
             idom,
             children,
-        }
+        };
+        (dom, preds)
     }
 
     pub fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {

@@ -6,22 +6,35 @@
 //!    `BoundsCheck`, `HeapAlloc`, 3-arg `HeapFree`, `Assume`, `Escape`) directly against
 //!    `&RecordedTypes` (zero `TrackedQueryOracle` / `RefCell<QueryDeps>` overhead).
 //! 2. `legalize::legalize_i128`: legalizes 128-bit integer ops into 64-bit `(lo, hi)` pairs.
-//! 3. `post_lir::run_post_lir`: 3-step L2 cleanup (`lir_cleanup` → `cleanup_layout_cfg` → `fsched`).
+//! 3. `post_lir::run_post_lir`: simplify L-IR, resolve slot lifetimes and schedule.
 //! 4. `LirFunction::try_seal`: unconditional L-IR verification & sealing gate (L49).
 
 pub mod abi_lower;
+mod cached_field;
 mod checked_tuple;
 mod guarded_args;
+mod matchers;
 mod result_layout;
 pub mod post_lir;
 mod sret_edge;
 mod stored_guard;
 mod range_pair;
+mod range_table;
+mod ordered_scan;
+mod ordering_join;
+mod scan_range;
+mod loop_offset;
+mod step_join;
+mod pair_guard;
+mod byte_scan;
+mod cold_store;
 mod select_guard;
+mod stored_select;
+mod peel_checked;
 mod wide_return;
 
 use kfrc_body::fx_hash::HashMap;
-use kfrc_cfg_ir::ir::{FuncFlags, Function, Opcode};
+use kfrc_cfg_ir::ir::{Function, Opcode};
 use kfrc_cfg_ir::summary::{FunctionSummary, QueryDeps, TrackedQueryOracle};
 use kfrc_cfg_ir::verify::VerifyError;
 use kfrc_cfg_ir::{LirFunction, PassEnv, SirFunction};
@@ -70,8 +83,12 @@ pub fn lower_data_to_lir_in_place(data: &mut Function, optimize: bool) {
     if optimize && !env.is_disabled("wide_return_copy") {
         wide_return::forward(data);
     }
+    if optimize && !env.is_disabled("range_table") {
+        range_table::fold(data);
+    }
     abi_lower::lower_abi_and_semantics(data);
-    if data.compute_flags().has(FuncFlags::HAS_I128) && !env.is_disabled("legalize") {
+    // legalize_i128 already checks whether any 128-bit value is present.
+    if !env.is_disabled("legalize") {
         let leg = crate::legalize::legalize_i128(data);
         if leg.ops_legalized > 0 {
             env.post_pass(data, "legalize");

@@ -8,6 +8,9 @@ use kfrc_body::{PassMode, TyId, TypeOracle, TypeShape};
 use crate::ir::{CallingConv, Function, Opcode, Terminator, ValueFact};
 use super::mem_access_bytes;
 
+#[cfg(test)]
+mod tests;
+
 /// Output of Parameterized Safe Function Merging (`MergeFunctions`, Issue #24 P1.2).
 pub struct MergedGroup {
     pub helper: Function,
@@ -270,30 +273,24 @@ impl<'a> CanonView<'a> {
                 };
                 (wc, is_32_val(ty), c32)
             }
+            // Checked arithmetic takes its width and signedness from the
+            // input, not the pair result. Intrinsics do the same; a float
+            // conversion additionally depends on its result type.
+            Opcode::CheckedBinOp => {
+                let lhs = f.ty(crate::ir::ValueId(rec.a));
+                (wc, super::machine_type_tag(f, lhs), 0)
+            }
+            Opcode::IntIntrinsic | Opcode::FloatIntrinsic => {
+                let arg = f.extra_slice(rec.a, rec.b).first()
+                    .map_or(ty, |&raw| f.ty(crate::ir::ValueId(raw)));
+                (wc, super::machine_type_tag(f, arg), super::machine_type_tag(f, ty))
+            }
             Opcode::Cast => {
                 // L7: Distinguish CastKind, source/dest signedness, width, and float family so
                 // e.g. `f64 -> i64` and `f64 -> u64` are NEVER merged into one helper!
                 let src_ty = f.ty(crate::ir::ValueId(rec.a));
-                let encode_ty_sig = |t: TyId| -> u32 {
-                    if let Some(bits) = f.vec_width_bits(t) {
-                        return 0xC000 | u32::from(bits);
-                    }
-                    match f.types.shape(t) {
-                        TypeShape::Float { bits } => 0x8000 | u32::from(*bits),
-                        TypeShape::Bool => 0x4001,
-                        TypeShape::Char => 0x4002,
-                        _ => f.scalar_int_info(t).map_or_else(
-                            || {
-                                f.types
-                                    .size_align(t)
-                                    .map_or(0, |sa| 0x2000 | (sa.size.min(255) as u32))
-                            },
-                            |(b, s)| (u32::from(b) << 1) | u32::from(s),
-                        ),
-                    }
-                };
-                let src_sig = encode_ty_sig(src_ty);
-                let dst_sig = encode_ty_sig(ty);
+                let src_sig = super::machine_type_tag(f, src_ty);
+                let dst_sig = super::machine_type_tag(f, ty);
                 let sig_a = ((rec.aux & 0xFF) << 16) | (src_sig & 0xFFFF);
                 (wc, sig_a, dst_sig)
             }
@@ -873,7 +870,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
     let mut group_id = 0usize;
     let mut claimed: kfrc_body::fx_hash::HashSet<String> = kfrc_body::fx_hash::HashSet::default();
 
-    for sym in live_order {
+    'canonical: for sym in live_order {
         if claimed.contains(sym) {
             continue;
         }
@@ -892,6 +889,17 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
         // Exact 0-diff cross-CGU duplicates (`diffs.is_empty()`) are STILL merged cleanly.
         let canon_fn: &Function = funcs[sym].borrow();
         let is_cold_tier = canon_fn.compile_tier == crate::ir::CompileTier::Tier0Cold;
+        let direct_cap = if is_cold_tier {
+            reg_holes_cap.min(2)
+        } else {
+            reg_holes_cap
+        };
+        let min_live = |holes: usize| match (is_cold_tier, holes > direct_cap) {
+            (true, false) => 12 + holes,
+            (true, true) => 18 + holes,
+            (false, false) => 22 + holes * 3,
+            (false, true) => 40 + holes * 2,
+        };
         let has_hot_loop = canon_fn
             .blocks
             .iter()
@@ -1008,6 +1016,13 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 }
             }
             if all_valid && logical_count >= 1 && logical_count <= max_holes {
+                // Appending a member can split equal columns but never coalesce
+                // distinct ones. The cost is monotone even at the descriptor
+                // boundary. Abandon this entire group, not just this candidate:
+                // keeping the prefix would change the greedy merge decision.
+                if canon_view.total_live < min_live(logical_count) {
+                    continue 'canonical;
+                }
                 union_diffs = trial_union;
                 members.push(cand.clone());
             }
@@ -1044,24 +1059,8 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             continue;
         }
 
-        let use_desc_table = num_holes > reg_holes_cap || (is_cold_tier && num_holes > 2);
-        // Only merge when the body is big enough to easily outweigh `members.len()` thunks!
-        let min_live = if num_holes == 0 {
-            10
-        } else if use_desc_table {
-            if is_cold_tier {
-                18 + num_holes
-            } else {
-                40 + num_holes * 2
-            }
-        } else if is_cold_tier {
-            12 + num_holes
-        } else {
-            22 + num_holes * 3
-        };
-        if canon_view.total_live < min_live {
-            continue;
-        }
+        // CanonView::build already checks the minimum size for exact duplicates.
+        let use_desc_table = num_holes > direct_cap;
 
         for m in &members {
             claimed.insert(m.clone());
@@ -1124,8 +1123,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 );
             }
         }
-        helper.analyze_cfg_and_escapes();
-        helper.recompute_uses();
+        helper.analyze_cfg_and_uses();
 
         // Build 1-block sibling tail-call wrapper for every member (including `canon`)!
         let mut wrappers = Vec::with_capacity(members.len());
@@ -1229,7 +1227,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                                     0,
                                 ),
                                 hole_ty,
-                                ValueFact::Const(*c as u64),
+                                ValueFact::from_scalar(*c),
                             )
                         }
                         HoleValue::SymAddr(s, addend) => {
@@ -1300,8 +1298,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             } else {
                 Some(call_v)
             });
-            w.analyze_cfg_and_escapes();
-            w.recompute_uses();
+            w.analyze_cfg_and_uses();
             wrappers.push((m_sym.clone(), w, desc_obj));
         }
 

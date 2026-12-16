@@ -8,7 +8,9 @@ fn random_programs() {
         let nregs = 4 + (seed % 5) as usize;
         let p = gen_prog(seed, nregs);
         let p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
-        let e = env(nregs);
+        // Exercise both spill strategies independently of block shuffling.
+        let mut e = env(nregs);
+        e.has_pair_ldst = seed & 2 != 0;
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\nblocks {:?}\n{}", listing.join("\n"), p.f.blocks, ra.dump());
@@ -29,7 +31,9 @@ fn random_programs_with_cold_blocks() {
         let mut p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
         let mut rng = Rng(seed ^ 0x517c_c1b7_2722_0a95);
         p.f.block_cold = (0..p.f.blocks.len()).map(|b| b != 0 && rng.below(4) == 0).collect();
-        let e = env(nregs);
+        // Exercise both spill strategies independently of block shuffling.
+        let mut e = env(nregs);
+        e.has_pair_ldst = seed & 2 != 0;
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\nblocks {:?}\ncold {:?}\n{}", listing.join("\n"), p.f.blocks, p.f.block_cold, ra.dump());

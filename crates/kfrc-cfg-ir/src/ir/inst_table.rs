@@ -21,6 +21,14 @@ pub enum ValueFact {
     NonNull,
 }
 
+impl ValueFact {
+    /// A wide scalar must not be represented by its low word alone.
+    #[inline]
+    pub fn from_scalar(bits: u128) -> Self {
+        u64::try_from(bits).map_or(Self::Unknown, Self::Const)
+    }
+}
+
 /// Encapsulates the 16-byte `InstRec` + `tys` + `facts` SoA columnar pools so their
 /// lengths can never diverge. Strictly preserves the 16-byte cache-line density of
 /// `InstRec` (never merged into an AoS struct).

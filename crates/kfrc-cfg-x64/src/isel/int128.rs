@@ -923,12 +923,28 @@ impl<'a> IselCtx<'a> {
             BinaryOp::AddWithOverflow | BinaryOp::Add => {
                 // Idiom #12: Hardware `CF`/`OF` flag fusion (`add + setc/seto`) for 32/64-bit!
                 if !signed && bits == 64 {
-                    out.push(MInst::AddCarry {
-                        dst_lo: Reg::Virt(dst),
-                        carry: None,
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
+                    // ADD r64, imm32 sign-extends. Keep shared large constants
+                    // in registers rather than duplicating four literal bytes.
+                    let immediate = |v| self.const_i32(v).filter(|&n| {
+                        i8::try_from(n).is_ok() || self.func.inst(v).uses <= 1
                     });
+                    if let Some((lhs, imm)) = immediate(rhs_id).map(|k| (a, k))
+                        .or_else(|| immediate(lhs_id).map(|k| (b, k)))
+                        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_carry_imm")
+                    {
+                        out.push(MInst::AddCarryImm {
+                            dst: Reg::Virt(dst),
+                            lhs: Reg::Virt(lhs),
+                            imm,
+                        });
+                    } else {
+                        out.push(MInst::AddCarry {
+                            dst_lo: Reg::Virt(dst),
+                            carry: None,
+                            lhs: Reg::Virt(a),
+                            rhs: Reg::Virt(b),
+                        });
+                    }
                     out.push(MInst::SetCc { dst: Reg::Virt(ovf), cc: CondCode::B });
                 } else if !signed && bits == 32 {
                     out.push(MInst::AluOverflow {

@@ -726,7 +726,7 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
         ValueFact::Const(999),
     );
     // Clobbering store between Load and Add!
-    bad.append_inst(
+    let clobber = bad.append_inst(
         bb0,
         InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p0.0, v999.0),
         unit_ty,
@@ -748,6 +748,20 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
     bad.compile_tier = CompileTier::Tier2Hot;
     bad.analyze_cfg_and_escapes();
     bad.recompute_uses();
+
+    // Late address substitution may expose a single local behind two
+    // differently tagged accesses. Neither direction permits sinking.
+    for read_is_local in [true, false] {
+        let mut mixed = bad.clone();
+        let local = AliasDomain::local(s0.0);
+        mixed.slots[s0.0 as usize].alias = local;
+        mixed.inst_mut(p0).alias = local;
+        mixed.inst_mut(if read_is_local { old_val } else { clobber }).alias = local;
+        mixed.analyze_cfg_and_uses();
+        let lir = lower_sir_to_lir(SirFunction::new(mixed)).unwrap();
+        let mach = lower_to_x86_64(&lir);
+        assert_eq!(eval_machine(&mach.mfunc, &[10, 20]).unwrap().0, 30);
+    }
 
     let bad_lir = lower_sir_to_lir(SirFunction::new(bad)).expect("seal bad");
     let bad_mach = lower_to_x86_64(&bad_lir);
@@ -976,6 +990,63 @@ fn scaled_index_combines_stride_without_rescaling_the_displacement() {
         }));
         for (i, want) in [(0, 42), (1, 89), (1 << 63, 42)] {
             assert_eq!(eval_machine(&lowered.mfunc, &[1024, i]).unwrap().0, want);
+        }
+    }
+}
+
+#[test]
+fn narrow_alu_stores_only_consume_low_bits() {
+    for (width, bytes) in [(IntegerWidth::W8, 1), (IntegerWidth::W16, 2)] {
+        for (op, shared) in [
+            (BinaryOp::Add, false), (BinaryOp::Sub, false), (BinaryOp::Mul, false),
+            (BinaryOp::BitXor, false), (BinaryOp::Shr, false), (BinaryOp::Add, true),
+        ] {
+            let (mut types, word, _, _, _, _, _, unit) = make_int_types();
+            let ty = types.intern(TypeShape::Int { width, signed: false },
+                Some(SizeAlign { size: bytes, align: bytes }));
+            let ptr = types.intern(TypeShape::RawPointer { pointee: word, mutability: Mutability::Mut },
+                Some(SizeAlign { size: 8, align: 8 }));
+            let mut f = Function::new("low_alu", FunctionAbi {
+                args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false,
+            }, word, types);
+            let addr = f.add_param(ptr, ValueFact::NonNull, 0);
+            let x = f.add_param(word, ValueFact::Unknown, 0);
+            let bb = f.new_block();
+            let alias = AliasDomain::SHARED_UNKNOWN;
+            let cast = encode_cast(CastKind::IntToInt);
+            f.append_inst(bb, InstRec::new(Opcode::Store, alias, 0, addr.0, x.0), unit, ValueFact::Unknown);
+            let a = f.append_inst(bb, InstRec::new(Opcode::Cast, AliasDomain::NONE, cast, x.0, 0), ty, ValueFact::Unknown);
+            let c = f.add_const(ConstData::Scalar(3));
+            let b = f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty, ValueFact::Const(3));
+            let val = f.append_inst(bb, InstRec::binop(op, false, a.0, b.0), ty, ValueFact::Unknown);
+            f.append_inst(bb, InstRec::new(Opcode::Store, alias, 1, addr.0, val.0), unit, ValueFact::Unknown);
+            let read = if shared {
+                InstRec::new(Opcode::Cast, AliasDomain::NONE, cast, val.0, 0)
+            } else {
+                InstRec::new(Opcode::Load, alias, 0, addr.0, 0)
+            };
+            let ret = f.append_inst(bb, read, word, ValueFact::Unknown);
+            f.set_term(bb, Terminator::Return(Some(ret)));
+            f.compile_tier = CompileTier::Tier2Hot;
+            f.analyze_cfg_and_uses();
+            let m = lower_to_x86_64(&kfrc_cfg_ir::LirFunction::try_seal(f).unwrap()).mfunc;
+            let mask = (1u64 << (8 * bytes)) - 1;
+            if !shared && op != BinaryOp::Shr {
+                assert!(!m.blocks[0].insts.iter().any(|i| matches!(i,
+                    MInst::AluRI { op: AluOp::And, imm, .. } if *imm as u64 == mask)));
+            }
+            for x in [0, 1, mask, mask + 1, 0xfedc_ba98_7654_3210, u64::MAX] {
+                let y = match op {
+                    BinaryOp::Add => x.wrapping_add(3),
+                    BinaryOp::Sub => x.wrapping_sub(3),
+                    BinaryOp::Mul => x.wrapping_mul(3),
+                    BinaryOp::BitXor => x ^ 3,
+                    BinaryOp::Shr => (x & mask) >> 3,
+                    _ => unreachable!(),
+                } & mask;
+                let want = if shared { y } else { (x & !(mask << 8)) | (y << 8) };
+                assert_eq!(eval_machine(&m, &[1024, x]).unwrap().0, want, "{op:?}, {bytes}, {x}");
+            }
         }
     }
 }

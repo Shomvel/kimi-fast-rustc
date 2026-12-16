@@ -63,8 +63,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         return Err(BuildError::new("body has no basic blocks"));
     }
     let return_ty = body.return_ty();
-    let orig_abi = body.abi.clone();
-    let norm_abi = normalize_abi(&orig_abi);
+    let orig_abi = &body.abi;
+    let norm_abi = normalize_abi(orig_abi);
     let has_sret = orig_abi.ret == PassMode::Indirect;
     let mut func = Function::new(
         body.symbol.clone(),
@@ -73,6 +73,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         body.types.clone(),
     );
     func.data_objects = body.data_objects.clone();
+    func.weak_extern_symbols
+        .clone_from(&body.weak_extern_symbols);
     func.container_elem_info = body.container_elem_info;
 
     let usize_ty = func.types.intern_shape(TypeShape::Int {
@@ -168,11 +170,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         if enable_protectors {
             if let Some(uid) = alias.unique_index() {
                 func.protected_unique_mask |= 1u64 << uid;
-            } else if alias.is_frozen_or_const() && alias != AliasDomain::READONLY_CONST {
-                let fid = alias.0 - 128;
-                if fid < 64 {
-                    func.protected_frozen_mask |= 1u64 << fid;
-                }
+            } else if let Some(fid) = alias.frozen_index() {
+                func.protected_frozen_mask |= 1u64 << fid;
             }
         }
         let val = func.alloc_inst(rec, param_ty, fact);
@@ -188,6 +187,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     // 3. Compute MIR block RPO, dominator tree, and live-in sets for SSA locals.
     let mir_rpo = compute_body_rpo(body);
+    func.blocks.reserve(mir_rpo.len());
+    func.inst_table.reserve(body.statements.len() + mir_rpo.len());
     let mut mir_to_cfg: Vec<Option<BlockId>> = vec![None; body.blocks.len()];
     for &mbb in &mir_rpo {
         let cbb = func.new_block();
@@ -201,8 +202,6 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     // Join blocks (in-degree >= 2) get block params for each live-in SSA local.
     let mut block_param_locals: Vec<Vec<LocalId>> = vec![Vec::new(); func.blocks.len()];
-    let mut block_param_values: Vec<HashMap<LocalId, ValueId>> =
-        vec![HashMap::default(); func.blocks.len()];
 
     for &mbb in &mir_rpo {
         let cbb = mir_to_cfg[mbb.index()].unwrap();
@@ -219,9 +218,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     bits &= bits - 1;
                     let local = LocalId((w * 64 + tz) as u32);
                     let ty = body.locals[local.index()].ty;
-                    let pval = func.add_block_param(cbb, ty);
+                    func.add_block_param(cbb, ty);
                     block_param_locals[cbb.index()].push(local);
-                    block_param_values[cbb.index()].insert(local, pval);
                 }
             }
         }
@@ -348,14 +346,14 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         mir_block: BodyBlockId,
     }
     let mut expectations = HashMap::default();
-    let mut pending_terms: Vec<PendingTerm> = Vec::new();
+    let mut pending_terms: Vec<PendingTerm> = Vec::with_capacity(mir_rpo.len());
 
     for &mbb in &mir_rpo {
         let cbb = mir_to_cfg[mbb.index()].unwrap();
         // Always inherit SSA environment strictly from the immediate dominator (`mir_idom`),
         // guaranteeing every inherited value dominates `cbb`!
         let mut env = if mbb.index() == 0 {
-            initial_ssa_env.clone()
+            std::mem::take(&mut initial_ssa_env)
         } else if let Some(idom_mbb) = mir_idom[mbb.index()]
             && let Some(idom_cbb) = mir_to_cfg[idom_mbb.index()]
             && let Some(dom_env) = &exit_envs[idom_cbb.index()]
@@ -365,7 +363,10 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             vec![None; body.locals.len()]
         };
         // Override with this block's own BlockParams (for join blocks / loop headers).
-        for (&local, &pval) in &block_param_values[cbb.index()] {
+        for (&local, &pval) in block_param_locals[cbb.index()]
+            .iter()
+            .zip(&func.blocks[cbb.index()].params)
+        {
             env[local.index()] = Some(pval);
         }
 
@@ -403,9 +404,9 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     // 5. Wire all terminators and block-argument edges using final exit environments.
     for pt in pending_terms {
         let mterm = &body.block(pt.mir_block).terminator;
-        let mut env = exit_envs[pt.src_cfg.index()]
-            .clone()
-            .unwrap_or_else(|| vec![None; body.locals.len()]);
+        // All dominator lookups are complete. Each pending terminator
+        // now has exclusive ownership of its source block's environment.
+        let mut env = exit_envs[pt.src_cfg.index()].take().expect("lowered source block");
 
         let make_target = |func: &mut Function,
                            env: &mut [Option<ValueId>],
@@ -603,7 +604,11 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         _ => val as u64,
                     }
                 };
-                if targets.cases.len() == 2 && otherwise_is_unreachable {
+                if matches!(disc_int, Some((128, _))) {
+                    wide_switch(&mut func, pt.src_cfg, disc_val, usize_ty, targets, |f, dst| {
+                        make_target(f, &mut env, pt.src_cfg, dst)
+                    })
+                } else if targets.cases.len() == 2 && otherwise_is_unreachable {
                     let (k0, d0) = targets.cases[0];
                     let (k1, d1) = targets.cases[1];
                     if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
@@ -822,8 +827,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             }
         }
     }
-    func.analyze_cfg_and_escapes();
-    func.recompute_uses();
+    func.analyze_cfg_and_uses();
 
     // L20: Reject unsupported scalar float widths (`f16`/`f128`) on live emitted IR values,
     // params, return type, and slots (without rejecting unused MIR temporaries folded away
@@ -855,6 +859,51 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         }
     }
     Ok(func)
+}
+
+/// CFG switch keys are words. Test the high word first, then only the
+/// low keys belonging to that group. Each edge owns its argument range.
+fn wide_switch(
+    f: &mut Function,
+    src: BlockId,
+    disc: ValueId,
+    word: TyId,
+    targets: &kfrc_body::SwitchTargets,
+    mut edge: impl FnMut(&mut Function, BodyBlockId) -> JumpTarget,
+) -> Terminator {
+    if targets.cases.is_empty() {
+        return Terminator::Goto(edge(f, targets.otherwise));
+    }
+    let [lo, hi] = [0, 1].map(|lane| {
+        f.append_inst(
+            src,
+            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, lane, disc.0, 0),
+            word,
+            ValueFact::Unknown,
+        )
+    });
+    let mut groups = std::collections::BTreeMap::new();
+    for &(key, dst) in &targets.cases {
+        groups.entry((key >> 64) as u64).or_insert_with(Vec::new)
+            .push((key as u64, edge(f, dst)));
+    }
+    let mut cases = Vec::with_capacity(groups.len());
+    for (high, lows) in groups {
+        let block = f.new_block();
+        f.blocks[block.index()].cold_path_hint = f.blocks[src.index()].cold_path_hint;
+        let otherwise = edge(f, targets.otherwise);
+        f.set_term(block, Terminator::Switch {
+            discriminant: lo,
+            cases: lows,
+            otherwise,
+        });
+        cases.push((high, JumpTarget { block, args: RangeU32::EMPTY }));
+    }
+    Terminator::Switch {
+        discriminant: hi,
+        cases,
+        otherwise: edge(f, targets.otherwise),
+    }
 }
 
 fn assign_param_alias(

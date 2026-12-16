@@ -13,6 +13,7 @@
 //! Strict alias/memory-window safety and a profitability cost model ensure SLP only fires
 //! when vectorization is 100% sound and strictly reduces instruction count.
 
+pub(crate) mod lookup;
 pub(crate) mod recurrence;
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
@@ -32,18 +33,7 @@ pub struct SlpStats {
 const MAX_BLOCK_INSTS: usize = 512;
 const MAX_TREE_DEPTH: u32 = 8;
 
-fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
-    {
-        return Some(*c as u64);
-    }
-    None
-}
+use crate::util::const_scalar_of as scalar_const_u64;
 
 /// Decompose a pointer value + static byte offset into `(root_base, byte_offset)`.
 #[inline]
@@ -92,7 +82,7 @@ fn mem_range_may_alias(
     if !matches!(rb.op, Opcode::Load | Opcode::Store) {
         return true;
     }
-    if !may_alias(alias_a, rb.alias, escape) {
+    if !may_alias(alias_a, func.memory_access_alias(rb), escape) {
         return false;
     }
     let size_b = if rb.op == Opcode::Load {
@@ -235,7 +225,7 @@ fn build_tree(
             decompose_addr(func, ValueId(r0.a), r0.aux)
         };
         let mut ok = true;
-        let mut combined_alias = func.inst(lanes[0]).alias;
+        let combined_alias = func.memory_access_alias(func.inst(lanes[0]));
         for (k, &v) in lanes.iter().enumerate() {
             let r = func.inst(v);
             let sz = func.types.size_align(func.ty(v)).map_or(0, |sa| sa.size);
@@ -248,8 +238,11 @@ fn build_tree(
                 ok = false;
                 break;
             }
-            if r.alias != combined_alias {
-                combined_alias = AliasDomain::SHARED_UNKNOWN;
+            // SharedUnknown is disjoint from an unescaped local; it
+            // cannot summarize lanes with different proven domains.
+            if func.memory_access_alias(r) != combined_alias {
+                ok = false;
+                break;
             }
         }
         if ok {
@@ -438,6 +431,32 @@ fn emit_tree(
     }
 }
 
+fn simd(
+    f: &mut Function,
+    b: BlockId,
+    ty: kfrc_body::TyId,
+    op: Simd128Op,
+    a: ValueId,
+    rhs: Option<ValueId>,
+) -> ValueId {
+    f.append_inst(
+        b,
+        InstRec::new(
+            if rhs.is_some() {
+                Opcode::VecBinOp
+            } else {
+                Opcode::VecUnary
+            },
+            AliasDomain::NONE,
+            encode_simd128(op),
+            a.0,
+            rhs.map_or(0, |v| v.0),
+        ),
+        ty,
+        ValueFact::Unknown,
+    )
+}
+
 fn intern_vec16(func: &mut Function) -> kfrc_body::TyId {
     let u8_ty = func.types.intern(
         TypeShape::Int {
@@ -507,7 +526,7 @@ fn vectorize_block(
                 val,
                 addr: ValueId(rec.a),
                 raw_aux: rec.aux,
-                alias: rec.alias,
+                alias: func.memory_access_alias(rec),
             });
         }
         if stores.len() < 2 {
@@ -557,11 +576,10 @@ fn vectorize_block(
                 let min_pos = win.iter().map(|s| s.pos).min().unwrap();
                 let max_pos = win.iter().map(|s| s.pos).max().unwrap();
                 let win_insts: Vec<ValueId> = win.iter().map(|s| s.inst).collect();
-                let mut combined_alias = win[0].alias;
-                for s in &win[1..] {
-                    if s.alias != combined_alias {
-                        combined_alias = AliasDomain::SHARED_UNKNOWN;
-                    }
+                let combined_alias = win[0].alias;
+                if win[1..].iter().any(|s| s.alias != combined_alias) {
+                    start += 1;
+                    continue;
                 }
                 let escape = func.blocks[bb.index()].escape_out;
                 // Check store-window safety: no other memory access/barrier between `min_pos` and `max_pos`
@@ -623,16 +641,10 @@ fn vectorize_block(
         let vec16_ty = intern_vec16(func);
         let mut emitted = Vec::new();
         let vec_val = emit_tree(func, &tree, elem_bytes, vec16_ty, &mut emitted);
-        let mut combined_alias = win[0].alias;
-        for s in &win[1..] {
-            if s.alias != combined_alias {
-                combined_alias = AliasDomain::SHARED_UNKNOWN;
-            }
-        }
         let vec_store = func.alloc_inst(
             InstRec::new(
                 Opcode::Store,
-                combined_alias,
+                win[0].alias,
                 win[0].raw_aux,
                 win[0].addr.0,
                 vec_val.0,
@@ -803,6 +815,22 @@ mod tests {
 
         f.recompute_uses();
         verify_function(&f).unwrap();
+
+        // A store through a substituted pointer must not move ahead
+        // of lane zero when combining the four loads.
+        for raw in [AliasDomain::SHARED_UNKNOWN, AliasDomain::NONE] {
+            let mut hazard = f.clone();
+            let pos = hazard.blocks[0].insts.iter().position(|&v| hazard.inst(v).op == Opcode::Load).unwrap();
+            let late = emit_const(&mut hazard, bb0, 333, u32_ty);
+            hazard.blocks[0].insts.pop();
+            let store = hazard.alloc_inst(InstRec::new(Opcode::Store, raw, 0, pa.0, late.0), u32_ty, ValueFact::Unknown);
+            hazard.blocks[0].insts.splice(pos + 1..pos + 1, [late, store]);
+            hazard.analyze_cfg_and_uses();
+            let before = eval_function(&hazard, &[], &HashMap::default()).unwrap().value;
+            run_slp(&mut hazard);
+            verify_function(&hazard).unwrap();
+            assert_eq!(eval_function(&hazard, &[], &HashMap::default()).unwrap().value, before);
+        }
 
         let orig = f.clone();
         let st = run_slp(&mut f);

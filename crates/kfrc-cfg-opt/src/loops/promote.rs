@@ -27,8 +27,7 @@ pub(super) fn run_loop_scalar_promote(
     // Recompute DomTree/predecessors/def_block after each promoted loop so inserted writeback
     // blocks never leave stale dominator or predecessor info for outer/subsequent loops!
     for _pass in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut def_block = vec![BlockId::NONE; func.num_insts()];
         for &p in &func.param_values {
             def_block[p.index()] = BlockId(0);

@@ -7,7 +7,7 @@
 //!   with a `crate_id`-qualified globally unique name, atomically rewriting ALL code & data
 //!   relocations across all shards, then verified by `verify_program_graph(..., PreEmit)`.
 
-use kfrc_body::fx_hash::{HashMap, HashSet};
+use kfrc_body::fx_hash::HashMap;
 
 use super::graph::{FuncStage, GlobalSymId, ProgramGraph, SymbolKind, SymbolLinkage};
 use super::verify::{ProgramVerifyError, ProgramVerifyPhase, verify_program_graph};
@@ -32,22 +32,28 @@ pub fn promote_cross_shard_locals(
         return Ok(0);
     }
 
-    let mut owner_shard: HashMap<GlobalSymId, usize> = HashMap::default();
-    for (si, shard) in shards.iter().enumerate() {
-        for &id in &shard.symbols {
-            owner_shard.insert(id, si);
-        }
+    // The graph has dense IDs. Track only whether the user set spans
+    // multiple shards; a set of all users per symbol is unnecessary.
+    #[derive(Default)]
+    struct Placement {
+        owner: Option<usize>,
+        first_user: Option<usize>,
+        shared: bool,
+        depends_on_local: bool,
     }
-
-    // Collect which shards reference each `Local` symbol.
-    let mut ref_shards: HashMap<GlobalSymId, HashSet<usize>> = HashMap::default();
+    let mut placements: Vec<_> = (0..graph.nodes.len())
+        .map(|_| Placement::default())
+        .collect();
     for (si, shard) in shards.iter().enumerate() {
         for &id in &shard.symbols {
+            placements[id.index()].owner = Some(si);
             for edge in graph.outgoing_refs(id) {
                 if let Some(tid) = graph.lookup(&edge.target)
                     && graph.node(tid).linkage() == SymbolLinkage::Local
                 {
-                    ref_shards.entry(tid).or_default().insert(si);
+                    placements[id.index()].depends_on_local = true;
+                    let target = &mut placements[tid.index()];
+                    target.shared |= *target.first_user.get_or_insert(si) != si;
                 }
             }
         }
@@ -56,36 +62,36 @@ pub fn promote_cross_shard_locals(
     let mut promoted_renames: HashMap<String, String> = HashMap::default();
     let mut promoted_count = 0usize;
 
-    // Deterministic order by GlobalSymId!
-    let mut cross_locals: Vec<GlobalSymId> = ref_shards
-        .iter()
-        .filter_map(|(&tid, users)| {
-            let def_shard = owner_shard.get(&tid).copied()?;
-            users.iter().any(|&u| u != def_shard).then_some(tid)
-        })
-        .collect();
-    cross_locals.sort_unstable();
-
-    for tid in cross_locals {
-        let def_shard = owner_shard[&tid];
-        let users = &ref_shards[&tid];
-        // If only ONE shard references this local symbol (and it's not a root), co-locate it!
-        if users.len() == 1 && !graph.roots.contains(&tid) {
-            let target_shard = *users.iter().next().unwrap();
-            if target_shard != def_shard {
-                shards[def_shard].symbols.retain(|&s| s != tid);
-                shards[target_shard].symbols.push(tid);
-                owner_shard.insert(tid, target_shard);
-                continue;
-            }
+    let mut moves = Vec::new();
+    let prefix = format!("__kfrc_xsh_{crate_id:016x}_");
+    for (index, placement) in placements.iter_mut().enumerate() {
+        let (Some(owner), Some(user)) = (placement.owner, placement.first_user) else {
+            continue;
+        };
+        if !placement.shared && owner == user {
+            continue;
         }
-        // Otherwise promote to `Global { hidden: true }` with `crate_id`-qualified unique name!
+        let tid = GlobalSymId(index as u32);
+        // Only move leaves. Moving a source could invalidate the recorded
+        // user shard for one of its own local dependencies.
+        if !placement.shared && !placement.depends_on_local && !graph.roots.contains(&tid) {
+            placement.owner = Some(user);
+            moves.push((user, tid));
+            continue;
+        }
         let old_name = graph.node(tid).name.clone();
-        let new_name = if old_name.contains(&format!("{crate_id:016x}")) {
+        let new_name = if old_name.starts_with(&prefix) {
             old_name.clone()
         } else {
-            format!("__kfrc_xsh_{crate_id:016x}_{old_name}")
+            format!("{prefix}{old_name}")
         };
+        if graph.lookup(&new_name).is_some_and(|other| other != tid) {
+            return Err(ProgramVerifyError {
+                phase: ProgramVerifyPhase::PreEmit,
+                symbol: Some(old_name),
+                message: format!("cross-shard symbol already exists: {new_name}"),
+            });
+        }
         graph.by_name.remove(&old_name);
         graph.by_name.insert(new_name.clone(), tid);
         {
@@ -109,6 +115,18 @@ pub fn promote_cross_shard_locals(
             promoted_renames.insert(old_name, new_name);
         }
         promoted_count += 1;
+    }
+
+    // Compact each shard once, not once per relocated symbol.
+    if !moves.is_empty() {
+        for (i, shard) in shards.iter_mut().enumerate() {
+            shard
+                .symbols
+                .retain(|s| placements[s.index()].owner == Some(i));
+        }
+        for (user, id) in moves {
+            shards[user].symbols.push(id);
+        }
     }
 
     // Rewrite ALL code and data relocations across ALL shards for any renamed promoted symbol!

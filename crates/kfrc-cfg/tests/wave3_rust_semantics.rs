@@ -530,6 +530,7 @@ fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
         CalleeHints {
             noreturn: true,
             cold: true,
+            ..Default::default()
         },
     );
 

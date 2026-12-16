@@ -11,7 +11,6 @@
 //! - Pillar 4 (`ShapeErasureTable`): pre-conversion `ShapeAliasExport` interception.
 //! - Pillar 6 (`-Z kfrc-no-unwind-mir` / `-C panic=abort`): `is_nounwind` legality gate.
 
-use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::ir::{CallingConv, CompileTier, Function};
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, TyCtxt, TypingEnv};
@@ -51,7 +50,6 @@ pub(crate) struct DodFunctionHints {
 
     // Pillar 3: Borrowck golden facts (byte-identical to `kfrc-cfg-ir`)
     pub deref_arg_bytes: Vec<u32>,
-    pub local_alias_domains: Vec<u8>,
     pub param_non_null_mask: u64,
     pub param_non_zero_mask: u64,
     pub owned_move_param_mask: u64,
@@ -60,8 +58,6 @@ pub(crate) struct DodFunctionHints {
 
     // Pillar 1: Cold-only tier seed
     pub is_lazy_cold_only: bool,
-    // Pillar 5: Structured slice/loop hints (`SemanticOpsStore`)
-    pub semantic_loops: Vec<kfrc_body::SemanticLoopHint>,
 }
 
 /// Pillar 6: Return true when the crate is guaranteed unwind-free (`-C panic=abort`
@@ -136,18 +132,10 @@ fn populate_mir_borrow_facts<'tcx>(
     let Ok(def_args) = crate::abi::definition_args(tcx, instance, mir) else {
         return;
     };
-    let fill_local_domains = hints.local_alias_domains.is_empty();
-    if fill_local_domains {
-        hints
-            .local_alias_domains
-            .resize(1 + def_args.parts.len(), AliasDomain::NONE.0);
-    }
     if hints.deref_arg_bytes.len() < def_args.parts.len() {
         hints.deref_arg_bytes.resize(def_args.parts.len(), 0);
     }
 
-    let mut next_unique = 0u32;
-    let mut next_frozen = 0u32;
     for (arg_i, part) in def_args.parts.iter().take(64).enumerate() {
         let ty = part.ty;
         let bit = 1u64 << arg_i;
@@ -156,12 +144,6 @@ fn populate_mir_borrow_facts<'tcx>(
                 hints.param_non_null_mask |= bit;
                 if inner.is_freeze(tcx, typing_env) {
                     hints.frozen_ref_param_mask |= bit;
-                    if fill_local_domains {
-                        hints.local_alias_domains[arg_i + 1] = AliasDomain::frozen(next_frozen).0;
-                        next_frozen = next_frozen.saturating_add(1);
-                    }
-                } else if fill_local_domains {
-                    hints.local_alias_domains[arg_i + 1] = AliasDomain::SHARED_UNKNOWN.0;
                 }
                 if inner.is_sized(tcx, typing_env)
                     && let Ok(layout) = tcx.layout_of(typing_env.as_query_input(inner))
@@ -174,14 +156,6 @@ fn populate_mir_borrow_facts<'tcx>(
             }
             ty::Ref(_, inner, mir::Mutability::Mut) => {
                 hints.param_non_null_mask |= bit;
-                if fill_local_domains {
-                    if inner.is_unpin(tcx, typing_env) {
-                        hints.local_alias_domains[arg_i + 1] = AliasDomain::unique(next_unique).0;
-                        next_unique = next_unique.saturating_add(1);
-                    } else {
-                        hints.local_alias_domains[arg_i + 1] = AliasDomain::SHARED_UNKNOWN.0;
-                    }
-                }
                 if inner.is_sized(tcx, typing_env)
                     && let Ok(layout) = tcx.layout_of(typing_env.as_query_input(inner))
                 {
@@ -189,11 +163,6 @@ fn populate_mir_borrow_facts<'tcx>(
                     if bytes > hints.deref_arg_bytes[arg_i] {
                         hints.deref_arg_bytes[arg_i] = bytes;
                     }
-                }
-            }
-            ty::RawPtr(_, _) => {
-                if fill_local_domains {
-                    hints.local_alias_domains[arg_i + 1] = AliasDomain::SHARED_UNKNOWN.0;
                 }
             }
             _ => {
@@ -217,13 +186,6 @@ fn populate_mir_borrow_facts<'tcx>(
                     };
                     if is_global_alloc && inner.is_unpin(tcx, typing_env) {
                         hints.owned_move_param_mask |= bit;
-                        if fill_local_domains {
-                            hints.local_alias_domains[arg_i + 1] =
-                                AliasDomain::unique(next_unique).0;
-                            next_unique = next_unique.saturating_add(1);
-                        }
-                    } else if fill_local_domains {
-                        hints.local_alias_domains[arg_i + 1] = AliasDomain::SHARED_UNKNOWN.0;
                     }
                 }
             }
@@ -257,7 +219,6 @@ pub(crate) fn extract_dod_hints<'tcx>(
     if let Some(local_def_id) = def_id.as_local() {
         if let Some(facts) = tcx.kfrc_dod.borrowck_facts.get(local_def_id) {
             hints.deref_arg_bytes = facts.deref_arg_bytes;
-            hints.local_alias_domains = facts.local_alias_facts.iter().map(|t| t.0).collect();
             hints.owned_move_param_mask = facts.owned_move_params;
             hints.has_loops_hint = facts.func_flags.has(FuncFlags::HAS_LOOPS);
             for (i, vf) in facts.local_value_facts.iter().skip(1).take(64).enumerate() {
@@ -355,17 +316,10 @@ pub(crate) fn apply_dod_hints(func: &mut Function, hints: &DodFunctionHints) {
             }
         }
     }
-    // Pillar 3: Zero-copy BorrowckSemanticFacts (`owned_move_params`, `frozen_ref_params`,
-    // bit-identical 1-byte `AliasDomain(u8)` table) -> feeds Phase 1 PEA & Loop Perceus.
+    // Local indices do not survive MIR -> SSA. Propagate parameter masks only.
     let shift_mask = |m: u64| if sret_off == 0 { m } else { m << 1 };
     func.owned_move_params |= shift_mask(hints.owned_move_param_mask);
     func.frozen_ref_params |= shift_mask(hints.frozen_ref_param_mask);
-    if !hints.local_alias_domains.is_empty() {
-        func.local_alias_domains = hints.local_alias_domains.clone();
-    }
-    if !hints.semantic_loops.is_empty() {
-        func.semantic_loops = hints.semantic_loops.clone();
-    }
     func.propagate_param_alias_domains();
     let non_null_mask = shift_mask(hints.param_non_null_mask);
     let non_zero_mask = shift_mask(hints.param_non_zero_mask);

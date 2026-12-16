@@ -5,6 +5,10 @@ mod cold_args;
 pub use cold_args::outline as outline_cold_call_args;
 mod fastpath;
 mod ipcp;
+mod promote;
+pub use promote::run as promote_private_arguments;
+mod repeat_call;
+pub use repeat_call::fold as reuse_returned_calls;
 #[cfg(test)]
 mod tests;
 
@@ -13,9 +17,9 @@ pub use self::fastpath::{run_module_fastpath, run_module_fastpath_lir, try_split
 pub use self::ipcp::{IpLattice, run_module_ipcp, run_module_ipsccp};
 
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet};
-use kfrc_body::CastKind;
+use kfrc_body::{CastKind, TypeOracle};
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueFact, ValueId,
+    ConstData, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueId,
     decode_cast,
 };
 
@@ -43,20 +47,9 @@ pub struct FastpathStats {
     pub functions_split: u32,
 }
 
-pub(super) fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
-    {
-        return Some(*c as u64);
-    }
-    None
-}
+pub(super) use crate::util::const_scalar_of as scalar_const_u64;
 
-pub(super) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
+pub(crate) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..8 {
         let rec = func.inst(v);
         match rec.op {
@@ -65,7 +58,11 @@ pub(super) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
                 if matches!(
                     decode_cast(rec.aux),
                     CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
+                ) && func.types.size_align(func.ty(v)).is_some_and(|dst| {
+                    func.types
+                        .size_align(func.ty(ValueId(rec.a)))
+                        .is_some_and(|src| src.size == dst.size)
+                }) =>
             {
                 v = ValueId(rec.a);
             }
@@ -75,22 +72,21 @@ pub(super) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
     v
 }
 
-pub(super) fn symbol_addr_of(func: &Function, v: ValueId) -> Option<(String, i64)> {
+pub(crate) fn symbol_addr_of(func: &Function, v: ValueId) -> Option<(String, i64)> {
     let v = peel_copy_cast(func, v);
     let rec = func.inst(v);
-    match rec.op {
-        Opcode::SymbolAddr => Some((func.symbols.get(rec.aux as usize)?.clone(), 0)),
-        Opcode::Const => {
-            if let Some(ConstData::SymbolAddress { symbol, addend }) =
-                func.consts.get(rec.aux as usize)
-            {
-                Some((func.symbols.get(symbol.index())?.clone(), *addend))
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let (sid, off) = match rec.op {
+        Opcode::SymbolAddr => (kfrc_cfg_ir::ir::SymbolId(rec.aux), 0),
+        Opcode::Const => match func.consts.get(rec.aux as usize)? {
+            ConstData::SymbolAddress { symbol, addend } => (*symbol, *addend),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if func.is_weak_extern_symbol(sid) {
+        return None;
     }
+    Some((func.symbols.get(sid.index())?.clone(), off))
 }
 
 pub(super) fn for_each_inst_operand(func: &Function, v: ValueId, f: impl FnMut(ValueId)) {

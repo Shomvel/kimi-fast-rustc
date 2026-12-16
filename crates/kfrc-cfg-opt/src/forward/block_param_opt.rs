@@ -6,6 +6,14 @@ use super::*;
 /// projects incoming `MakeVariant(tag, payload)` edges directly to `Const(tag)`, making the dead
 /// payload computation (`Err(base + (val < c))`) vanish completely in DCE!
 pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: &mut ForwardStats) {
+    // Most functions have no discriminant of a join argument. Check
+    // the compact instruction column before allocating per-value lists.
+    if !func.insts().iter().any(|r| {
+        r.op == Opcode::Discriminant && !r.is_dead()
+            && func.inst(ValueId(r.a)).op == Opcode::BlockParam
+    }) {
+        return;
+    }
     let rpo = func.compute_rpo();
     let n_insts = func.num_insts();
     if n_insts == 0 {
@@ -212,91 +220,69 @@ pub(super) fn eval_const_int_cmp(op: BinaryOp, signed: bool, bits: u8, lhs: u64,
 /// on every incoming edge and pass the resulting `bool` (`0`/`1`) directly!
 /// Immediately collapses dead diamonds (`Less` and `Equal` both mapping to `false`)!
 pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut ForwardStats) {
-    let rpo = func.compute_rpo();
-    let n_insts = func.num_insts();
-    if n_insts == 0 {
-        return;
-    }
-
-    let mut is_bp = vec![false; n_insts];
-    let mut bp_block = vec![BlockId(0); n_insts];
-    for &bb in &rpo {
-        if bb == BlockId(0) {
+    // Find local comparisons first. Only in the uncommon case where a
+    // candidate exists do we need full use counts (including edge args).
+    let mut candidates = Vec::new();
+    for (bi, block) in func.blocks.iter().enumerate().skip(1) {
+        if block.params.is_empty() {
             continue;
         }
-        for &bp in &func.blocks[bb.index()].params {
-            if func.scalar_int_info(func.ty(bp)).is_some() {
-                is_bp[bp.index()] = true;
-                bp_block[bp.index()] = bb;
-            }
-        }
-    }
-    if !is_bp.iter().any(|&x| x) {
-        return;
-    }
-
-    let mut bad_use = vec![false; n_insts];
-    let mut sole_use: Vec<Option<ValueId>> = vec![None; n_insts];
-
-    for &bb in &rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            if func.inst(v).is_dead() {
+        for &v in &block.insts {
+            let r = func.inst(v);
+            if r.op != Opcode::BinOp || r.is_dead()
+                || !matches!(decode_binop(r.aux),
+                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
+                    | BinaryOp::Gt | BinaryOp::Ge)
+            {
                 continue;
             }
-            func.for_each_operand(v, |op| {
-                if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
-                    if sole_use[op.index()].is_none() && bb == bp_block[op.index()] {
-                        sole_use[op.index()] = Some(v);
-                    } else {
-                        bad_use[op.index()] = true;
-                    }
-                }
-            });
-        }
-        let mut mark_bad = |op: ValueId| {
-            if op.is_valid() && op.index() < n_insts && is_bp[op.index()] {
-                bad_use[op.index()] = true;
-            }
-        };
-        match &func.blocks[bb.index()].term {
-            Terminator::Goto(t) => {
-                for &a in func.edge_arg_slice(t.args) {
-                    mark_bad(a);
+            for (arg, k) in [(r.a, r.b), (r.b, r.a)] {
+                let bp = ValueId(arg);
+                if func.inst(bp).op == Opcode::BlockParam && arg != k
+                    && const_scalar_of(func, ValueId(k)).is_some()
+                    && let Some(pi) = block.params.iter().position(|&p| p == bp)
+                {
+                    candidates.push((bi, pi, v));
                 }
             }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                mark_bad(*cond);
-                for &a in func.edge_arg_slice(then_target.args) {
-                    mark_bad(a);
-                }
-                for &a in func.edge_arg_slice(else_target.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                mark_bad(*discriminant);
-                for &(_, t) in cases {
-                    for &a in func.edge_arg_slice(t.args) {
-                        mark_bad(a);
-                    }
-                }
-                for &a in func.edge_arg_slice(otherwise.args) {
-                    mark_bad(a);
-                }
-            }
-            Terminator::Return(Some(rv)) => mark_bad(*rv),
-            _ => {}
         }
     }
+    if candidates.is_empty() {
+        return;
+    }
+    let rpo = func.compute_rpo();
+    func.recompute_uses_in(&rpo);
+    let mut sole_use = vec![None; func.num_insts()];
+    let mut niche_tests = Vec::new();
+    let mut any = false;
+    for (bi, pi, cmp) in candidates {
+        let bp = func.blocks[bi].params[pi];
+        if func.inst(bp).uses != 1 {
+            continue;
+        }
+        if func.scalar_int_info(func.ty(bp)).is_some() {
+            sole_use[bp.index()] = Some(cmp);
+            any = true;
+        } else if func.blocks[bi].params.len() == 1
+            && let Some(test) = niche_join::recognize(func, bp, cmp)
+        {
+            niche_tests.push((bi, test));
+        }
+    }
+    if any {
+        fold_integer_edges(func, stats, &rpo, &sole_use);
+    }
+    if !niche_tests.is_empty() && !PassEnv::get().is_disabled("niche_join") {
+        niche_join::fold(func, stats, &rpo, &niche_tests);
+    }
+}
 
+fn fold_integer_edges(
+    func: &mut Function,
+    stats: &mut ForwardStats,
+    rpo: &[BlockId],
+    sole_use: &[Option<ValueId>],
+) {
     // Check which candidate `(bb, pi)` params receive a scalar constant on EVERY incoming edge.
     let mut all_const_edges: Vec<Vec<bool>> = func
         .blocks
@@ -304,7 +290,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
         .map(|b| vec![true; b.params.len()])
         .collect();
     let mut edge_count = vec![0u32; func.blocks.len()];
-    for &bb in &rpo {
+    for &bb in rpo {
         func.blocks[bb.index()].term.for_each_target(|t| {
             edge_count[t.block.index()] += 1;
             let args = func.edge_arg_slice(t.args);
@@ -331,7 +317,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
     let mut fold_plan: Vec<Option<Vec<Option<CmpFoldPlan>>>> = vec![None; func.blocks.len()];
     let mut any_fold = false;
 
-    for &bb in &rpo {
+    for &bb in rpo {
         if bb == BlockId(0) || edge_count[bb.index()] == 0 {
             continue;
         }
@@ -342,10 +328,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
         let mut plan = vec![None; params.len()];
         let mut blk_changed = false;
         for (pi, &bp) in params.iter().enumerate() {
-            if !is_bp[bp.index()]
-                || bad_use[bp.index()]
-                || !all_const_edges[bb.index()][pi]
-            {
+            if !all_const_edges[bb.index()][pi] {
                 continue;
             }
             let Some(cmp_v) = sole_use[bp.index()] else {
@@ -410,7 +393,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
         return;
     }
 
-    for &bb in &rpo {
+    for &bb in rpo {
         let mut term = std::mem::replace(
             &mut func.blocks[bb.index()].term,
             Terminator::Unreachable,
@@ -468,19 +451,19 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
 
 /// Remove unused `BlockParam`s and fold `BlockParam`s whose incoming edges all pass the same value.
 pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
+    // Rewriting parameters never changes edge destinations. Reuse the
+    // traversal, and keep slices into the edge pool instead of copying args.
+    let rpo = func.compute_rpo();
     for _ in 0..3 {
-        func.recompute_uses();
-        let rpo = func.compute_rpo();
-        let mut in_rpo = vec![false; func.blocks.len()];
-        for &bb in &rpo {
-            in_rpo[bb.index()] = true;
+        func.recompute_uses_in(&rpo);
+        if !rpo.iter().any(|b| !func.blocks[b.index()].params.is_empty()) {
+            break;
         }
-        // Collect incoming arguments per block from reachable predecessors.
-        let mut incoming: Vec<Vec<Vec<ValueId>>> = vec![Vec::new(); func.blocks.len()];
+        let mut incoming: Vec<Vec<RangeU32>> = vec![Vec::new(); func.blocks.len()];
         for &bb in &rpo {
             func.blocks[bb.index()].term.for_each_target(|t| {
-                if t.block.index() < func.blocks.len() {
-                    incoming[t.block.index()].push(func.edge_arg_slice(t.args).to_vec());
+                if !func.blocks[t.block.index()].params.is_empty() {
+                    incoming[t.block.index()].push(t.args);
                 }
             });
         }
@@ -509,8 +492,8 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
                 if !edges.is_empty() {
                     let mut unique: Option<ValueId> = None;
                     let mut same = true;
-                    for edge in edges {
-                        let Some(&arg) = edge.get(pi) else {
+                    for &edge in edges {
+                        let Some(&arg) = func.edge_arg_slice(edge).get(pi) else {
                             same = false;
                             break;
                         };
@@ -563,46 +546,25 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
         if !changed {
             break;
         }
-        // Rewrite edge arguments on all reachable blocks to match the narrowed `params`.
-        for &bb in &rpo {
-            let mut term = std::mem::replace(
-                &mut func.blocks[bb.index()].term,
-                Terminator::Unreachable,
-            );
-            let mut rewrite_target = |t: &mut JumpTarget| {
-                if let Some(ref mask) = keep_masks[t.block.index()] {
-                    let old_args = func.edge_arg_slice(t.args);
-                    let filtered: Vec<ValueId> = old_args
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &a)| mask.get(i).copied().unwrap_or(false).then_some(a))
-                        .collect();
-                    t.args = func.push_edge_args(&filtered);
-                }
-            };
-            match &mut term {
-                Terminator::Goto(t) => rewrite_target(t),
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } => {
-                    rewrite_target(then_target);
-                    rewrite_target(else_target);
-                }
-                Terminator::Switch {
-                    cases, otherwise, ..
-                } => {
-                    for (_, t) in cases {
-                        rewrite_target(t);
-                    }
-                    rewrite_target(otherwise);
-                }
-                Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-            }
-            func.blocks[bb.index()].term = term;
-        }
+        filter_edge_args(func, &rpo, &keep_masks);
     }
 }
 
-
+pub(crate) fn filter_edge_args(func: &mut Function, rpo: &[BlockId], keep_masks: &[Option<Vec<bool>>]) {
+    func.bump_cfg_epoch();
+    // Only append filtered args: an existing range may be shared.
+    for &bb in rpo {
+        let args = &mut func.edge_args;
+        func.blocks[bb.index()].term.for_each_target_mut(|t| {
+            if let Some(mask) = &keep_masks[t.block.index()] {
+                let start = args.len();
+                for (i, index) in t.args.as_usize_range().enumerate() {
+                    if mask.get(i).copied().unwrap_or(false) {
+                        args.push(args[index]);
+                    }
+                }
+                t.args = RangeU32::new(start as u32, (args.len() - start) as u32);
+            }
+        });
+    }
+}

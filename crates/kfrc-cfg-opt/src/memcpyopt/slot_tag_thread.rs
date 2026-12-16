@@ -18,20 +18,7 @@
 use super::*;
 use kfrc_cfg_ir::ir::DomTree;
 
-fn scalar_const_of(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    if v.is_valid() && v.index() < func.num_insts() {
-        let r = func.inst(v);
-        if r.op == Opcode::Const
-            && let ConstData::Scalar(c) = func.consts[r.aux as usize]
-        {
-            return Some(c as u64);
-        }
-    }
-    None
-}
+use crate::util::const_scalar_of as scalar_const_of;
 
 #[inline]
 fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
@@ -54,6 +41,7 @@ fn width_mask(bytes: u64) -> u64 {
 /// Check if instruction `v` may clobber `(slot, [off, off + len))`.
 fn inst_may_clobber_slot_range(
     func: &Function,
+    val_slot: &[Option<(SlotId, u64)>],
     v: ValueId,
     slot: SlotId,
     off: u64,
@@ -66,7 +54,7 @@ fn inst_may_clobber_slot_range(
     }
     match r.op {
         Opcode::Store => {
-            if let Some((ds, base_off)) = trace_slot_offset(func, ValueId(r.a)) {
+            if let Some((ds, base_off)) = val_slot[r.a as usize] {
                 if ds != slot {
                     return false;
                 }
@@ -81,12 +69,12 @@ fn inst_may_clobber_slot_range(
                 }
                 return true;
             }
-            slot_escaped.get(slot.index()).copied().unwrap_or(true)
+            true // An unresolved write cannot prove the earlier tag is still live.
         }
         Opcode::CopyBytes => {
             let args = func.extra_slice(r.a, r.b);
             if args.len() >= 3
-                && let Some((ds, doff)) = trace_slot_offset(func, ValueId(args[0]))
+                && let Some((ds, doff)) = val_slot[args[0] as usize]
             {
                 if ds != slot {
                     return false;
@@ -96,7 +84,7 @@ fn inst_may_clobber_slot_range(
                 }
                 return true;
             }
-            slot_escaped.get(slot.index()).copied().unwrap_or(true)
+            true // An unresolved write cannot prove the earlier tag is still live.
         }
         Opcode::StorageLive | Opcode::StorageDead => r.aux == slot.0,
         Opcode::Call
@@ -118,6 +106,7 @@ fn inst_may_clobber_slot_range(
 /// Match `cond` as `BinOp(Eq|Ne, Load(slot + off, width), Const(k))` (either operand order).
 fn match_slot_tag_cmp(
     func: &Function,
+    val_slot: &[Option<(SlotId, u64)>],
     cond: ValueId,
 ) -> Option<(BinaryOp, ValueId, SlotId, u64, u64, u64)> {
     let cr = func.inst(cond);
@@ -149,7 +138,7 @@ fn match_slot_tag_cmp(
         64 => 8u64,
         _ => return None,
     };
-    let (slot, base_off) = trace_slot_offset(func, ValueId(lr.a))?;
+    let (slot, base_off) = val_slot[lr.a as usize]?;
     let tag_off = base_off.checked_add(u64::from(lr.aux))?;
     Some((op, load_v, slot, tag_off, width, k))
 }
@@ -165,15 +154,14 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
 
     let mut total_threaded = false;
     for _round in 0..4 {
-        let dom = DomTree::build(func);
-        let preds = func.predecessors();
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut in_rpo = vec![false; func.blocks.len()];
         for &bb in &dom.rpo {
             in_rpo[bb.index()] = true;
         }
 
         // Compute per-slot escape bitset (exact for >64 slots).
-        let mut val_slot: Vec<Option<SlotId>> = vec![None; func.num_insts()];
+        let val_slot = slot_offsets(func, &dom.rpo);
         let mut slot_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
         let mut def_block: Vec<Option<BlockId>> = vec![None; func.num_insts()];
         for &p in &func.param_values {
@@ -191,30 +179,12 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                 if v.index() < def_block.len() {
                     def_block[v.index()] = Some(bb);
                 }
-                let r = func.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
-                match r.op {
-                    Opcode::SlotAddr => val_slot[v.index()] = Some(SlotId(r.aux)),
-                    Opcode::Copy | Opcode::FieldAddr => {
-                        if (r.a as usize) < val_slot.len() {
-                            val_slot[v.index()] = val_slot[r.a as usize];
-                        }
-                    }
-                    Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => {
-                        if (r.a as usize) < val_slot.len() {
-                            val_slot[v.index()] = val_slot[r.a as usize];
-                        }
-                    }
-                    _ => {}
-                }
             }
         }
-        let mark_esc = |v: ValueId, val_slot: &[Option<SlotId>], esc: &mut [bool]| {
+        let mark_esc = |v: ValueId, val_slot: &[Option<(SlotId, u64)>], esc: &mut [bool]| {
             if v.is_valid()
                 && v.index() < val_slot.len()
-                && let Some(sid) = val_slot[v.index()]
+                && let Some((sid, _)) = val_slot[v.index()]
                 && sid.index() < esc.len()
             {
                 esc[sid.index()] = true;
@@ -324,7 +294,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
             if rpreds.len() < 2 {
                 continue;
             }
-            let Some((cmp_op, tag_load, slot, tag_off, width, k)) = match_slot_tag_cmp(func, cond)
+            let Some((cmp_op, tag_load, slot, tag_off, width, k)) = match_slot_tag_cmp(func, &val_slot, cond)
             else {
                 continue;
             };
@@ -385,7 +355,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt
                         ) && !r.is_pinned() => {}
                     Opcode::Load if !r.is_pinned() => {
-                        if trace_slot_offset(func, ValueId(r.a)).map(|(s, _)| s) != Some(slot) {
+                        if val_slot[r.a as usize].map(|(s, _)| s) != Some(slot) {
                             continue 'join_loop;
                         }
                     }
@@ -402,7 +372,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         }
                         if !seen_tag_load
                             && inst_may_clobber_slot_range(
-                                func,
+                                func, &val_slot,
                                 v,
                                 slot,
                                 tag_off,
@@ -484,7 +454,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         continue;
                     }
                     if pr.op == Opcode::Store
-                        && let Some((ds, base_off)) = trace_slot_offset(func, ValueId(pr.a))
+                        && let Some((ds, base_off)) = val_slot[pr.a as usize]
                         && ds == slot
                     {
                         let sw = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(
@@ -507,8 +477,11 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         }
                     } else if pr.op == Opcode::CopyBytes {
                         let args = func.extra_slice(pr.a, pr.b);
+                        if args.len() < 3 || val_slot[args[0] as usize].is_none() {
+                            break;
+                        }
                         if args.len() >= 3
-                            && let Some((ds, doff)) = trace_slot_offset(func, ValueId(args[0]))
+                            && let Some((ds, doff)) = val_slot[args[0] as usize]
                             && ds == slot
                         {
                             if let Some(dlen) = const_copy_bytes(func, pr)
@@ -516,7 +489,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                                 && let Some(delta) = tag_off.checked_sub(doff)
                                 && delta.checked_add(width).is_some_and(|e| e <= dlen)
                                 && let Some((src_slot, src_base)) =
-                                    trace_slot_offset(func, ValueId(args[1]))
+                                    val_slot[args[1] as usize]
                                 && src_slot != slot
                                 && let Some(src_off) = src_base.checked_add(delta)
                             {
@@ -525,7 +498,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             break;
                         }
                     } else if inst_may_clobber_slot_range(
-                        func,
+                        func, &val_slot,
                         pv,
                         slot,
                         tag_off,
@@ -555,7 +528,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         } = func.blocks[guard_bb.index()].term
                             && (gthen.block == pred) != (gelse.block == pred)
                             && let Some((gop, gload, gslot, goff, gw, gk)) =
-                                match_slot_tag_cmp(func, gcond)
+                                match_slot_tag_cmp(func, &val_slot, gcond)
                             && gslot == src_slot
                             && goff == src_off
                             && gw == width
@@ -567,7 +540,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             let clobbered_in_guard = gload_pos.is_none_or(|gp| {
                                 ginsts[gp + 1..].iter().any(|&gv| {
                                     inst_may_clobber_slot_range(
-                                        func,
+                                        func, &val_slot,
                                         gv,
                                         src_slot,
                                         src_off,
@@ -578,7 +551,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             });
                             let clobbered_in_pred = pb.insts[..copy_pos].iter().any(|&pv| {
                                 inst_may_clobber_slot_range(
-                                    func,
+                                    func, &val_slot,
                                     pv,
                                     src_slot,
                                     src_off,
@@ -680,3 +653,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
 
     total_threaded
 }
+
+#[cfg(test)]
+#[path = "tag_tests.rs"]
+mod tests;

@@ -1,11 +1,19 @@
-//! Thread a final scalar store past a join that only reloads a local slot to
-//! dispatch on its tag. Other predecessors still execute the original join.
+//! Thread a known tag past a join that only dispatches on that tag. Both
+//! local reloads and scalarized constructor arguments occur after lowering.
+//! Other predecessors still execute the original join.
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{BlockId, Function, JumpTarget, Opcode, Terminator, ValueId, decode_binop};
+use kfrc_cfg_ir::ir::{
+    BlockId, ConstData, Function, JumpTarget, Opcode, Terminator, ValueId, decode_binop,
+};
+
+enum Source {
+    Reload(ValueId),
+    Argument(usize),
+}
 
 struct Guard {
-    load: ValueId,
+    tag: Source,
     literal: ValueId,
     equal: JumpTarget,
     other: JumpTarget,
@@ -13,7 +21,7 @@ struct Guard {
 
 fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
     let b = &f.blocks[bb.index()];
-    if !b.params.is_empty() || b.is_feature_guard || b.insts.len() > 32 {
+    if b.is_feature_guard || b.insts.len() > 32 {
         return None;
     }
     let Terminator::Branch {
@@ -47,10 +55,33 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
     };
     let ty = f.ty(literal);
     if f.inst(literal).op != Opcode::Const
-        || f.ty(load) != ty
         || !matches!(f.types.shape(ty), TypeShape::Int { .. })
         || !matches!(f.scalar_int_info(ty)?.0, 8 | 16 | 32 | 64)
     {
+        return None;
+    }
+    if !b.params.is_empty() {
+        let lane = b.params.iter().position(|&v| v == load)?;
+        // Lowered tags are often a word compared with an unsigned pointer-sized
+        // discriminant. Only the bit pattern matters for equality.
+        if !matches!(f.types.shape(f.ty(load)), TypeShape::Int { .. })
+            || f.scalar_int_info(f.ty(load)) != f.scalar_int_info(ty)
+            || b.params.len() < 2
+            || b.insts.iter().any(|&v| {
+                let r = f.inst(v);
+                !r.is_dead() && (r.is_pinned() || (v != cond && r.op != Opcode::Const))
+            })
+        {
+            return None;
+        }
+        return Some(Guard {
+            tag: Source::Argument(lane),
+            literal,
+            equal,
+            other,
+        });
+    }
+    if f.ty(load) != ty {
         return None;
     }
     // CFG coalescing represents the former join parameter as a Copy.
@@ -93,21 +124,50 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
         }
     }
     Some(Guard {
-        load,
+        tag: Source::Reload(load),
         literal,
         equal,
         other,
     })
 }
 
+// A successful return often branches on a single byte of its payload.
+// Let the success block take that lane explicitly instead of depending
+// on a definition in the tag join that this path will skip.
+fn branch_lane(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -> Option<usize> {
+    let dst = g.equal.block;
+    let ok = &f.blocks[dst.index()];
+    if !matches!(g.tag, Source::Argument(_))
+        || dst == BlockId(0) || dst == bb || preds[dst.index()] != [bb]
+        || g.equal.args.len != 0 || !ok.params.is_empty()
+        || ok.is_feature_guard || ok.required_features != f.blocks[bb.index()].required_features
+    {
+        return None;
+    }
+    let Terminator::Branch { cond, .. } = ok.term else { return None };
+    if !matches!(f.types.shape(f.ty(cond)), TypeShape::Int { .. } | TypeShape::Bool)
+        || !matches!(f.scalar_int_info(f.ty(cond))?.0, 1 | 8 | 16 | 32 | 64)
+    {
+        return None;
+    }
+    f.blocks[bb.index()].params.iter().position(|&v| v == cond)
+}
+
 // Every definition we skip must remain available at every surviving use.
-// Count uses inside the join and on its untaken arm only; bail on saturation.
-fn uses_confined(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -> bool {
+// Count uses in the join, on the untaken arm and the forwarded test only.
+fn uses_confined(
+    f: &Function,
+    bb: BlockId,
+    g: &Guard,
+    preds: &[Vec<BlockId>],
+    lane: Option<usize>,
+) -> bool {
     let b = &f.blocks[bb.index()];
     let mut counts: HashMap<_, u32> = b
         .insts
         .iter()
         .copied()
+        .chain(b.params.iter().copied())
         .filter(|&v| !f.inst(v).is_dead())
         .map(|v| (v, 0))
         .collect();
@@ -120,6 +180,9 @@ fn uses_confined(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -
         return false;
     };
     count(cond);
+    if let Some(i) = lane {
+        count(b.params[i]);
+    }
     // Deliberately exclude equal.args: values on the new edge must already
     // dominate the join, not be defined by any instruction we skip.
     for &v in f.edge_arg_slice(g.other.args) {
@@ -146,7 +209,7 @@ fn uses_confined(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -
 }
 
 pub(super) fn thread(f: &mut Function) -> bool {
-    if f.slots.is_empty() {
+    if f.slots.is_empty() && !f.blocks.iter().any(|b| b.params.len() >= 2) {
         return false;
     }
     let mut sites: Vec<_> = f
@@ -163,16 +226,20 @@ pub(super) fn thread(f: &mut Function) -> bool {
     }
     // Only reachable instructions contribute to recompute_uses().
     let mut live = vec![false; f.blocks.len()];
-    for bb in f.compute_rpo() {
+    let rpo = f.compute_rpo();
+    for &bb in &rpo {
         live[bb.index()] = true;
     }
     sites.retain(|(bb, _)| live[bb.index()]);
     let preds = f.predecessors();
-    f.recompute_uses();
+    f.recompute_uses_in(&rpo);
     let mut edits = Vec::new();
+    let mut rechecks = Vec::new();
+    let mut carried = Vec::new();
     for (bb, g) in sites {
-        let tag = f.inst(g.load);
-        if !uses_confined(f, bb, &g, &preds) {
+        let lane = branch_lane(f, bb, &g, &preds);
+        let before = edits.len();
+        if !uses_confined(f, bb, &g, &preds, lane) {
             continue;
         }
         for &p in &preds[bb.index()] {
@@ -180,45 +247,118 @@ pub(super) fn thread(f: &mut Function) -> bool {
             if !live[p.index()]
                 || b.required_features != f.blocks[g.equal.block.index()].required_features
                 || b.required_features != f.blocks[bb.index()].required_features
-                || !matches!(b.term, Terminator::Goto(t) if t.block == bb && t.args.len == 0)
+                || b.is_feature_guard
+                || p == bb
             {
                 continue;
             }
-            let Some(store) = b
-                .insts
-                .iter()
-                .rev()
-                .map(|&v| f.inst(v))
-                .find(|r| !r.is_dead())
-            else {
-                continue;
+            let target = match b.term {
+                Terminator::Goto(t) if t.block == bb => t,
+                Terminator::Branch {
+                    then_target: a,
+                    else_target: z,
+                    ..
+                } if a.block != z.block && matches!(g.tag, Source::Argument(_)) => {
+                    if a.block == bb { a } else { z }
+                }
+                _ => continue,
             };
-            // The final store and first reload address the identical bytes;
-            // no call, alias write or lifetime transition intervenes.
-            if store.op == Opcode::Store
-                && store.a == tag.a
-                && store.aux == tag.aux
-                && store.alias == tag.alias
-                && ValueId(store.b) == g.literal
-            {
-                edits.push((p, g.equal));
+            let proven = match g.tag {
+                Source::Reload(load) => {
+                    let tag = f.inst(load);
+                    // The final store and first reload address the identical bytes;
+                    // no call, alias write or lifetime transition intervenes.
+                    target.args.len == 0
+                        && b.insts
+                            .iter()
+                            .rev()
+                            .map(|&v| f.inst(v))
+                            .find(|r| !r.is_dead())
+                            .is_some_and(|store| {
+                                store.op == Opcode::Store
+                                    && store.a == tag.a
+                                    && store.aux == tag.aux
+                                    && store.alias == tag.alias
+                                    && ValueId(store.b) == g.literal
+                            })
+                }
+                Source::Argument(lane) => {
+                    let args = f.edge_arg_slice(target.args);
+                    if args.len() != f.blocks[bb.index()].params.len() {
+                        continue;
+                    }
+                    let arg = args[lane];
+                    let r = f.inst(arg);
+                    r.op == Opcode::Const
+                        && f.ty(arg) == f.ty(f.blocks[bb.index()].params[lane])
+                        && matches!((&f.consts[r.aux as usize], &f.consts[f.inst(g.literal).aux as usize]),
+                            (ConstData::Scalar(a), ConstData::Scalar(k)) if a == k)
+                }
+            };
+            if proven {
+                let payload = lane.map(|i| f.edge_arg_slice(target.args)[i]);
+                if let (Some(i), Some(v)) = (lane, payload)
+                    && f.ty(v) != f.ty(f.blocks[bb.index()].params[i])
+                {
+                    continue;
+                }
+                edits.push((p, target, g.equal, payload));
+                if matches!(g.tag, Source::Argument(_))
+                    && matches!(b.term, Terminator::Branch { .. })
+                {
+                    rechecks.push((p, bb));
+                }
             }
+        }
+        if before != edits.len() && let Some(i) = lane {
+            carried.push((bb, g.equal, f.blocks[bb.index()].params[i]));
         }
     }
     let changed = !edits.is_empty();
-    for (p, mut dest) in edits {
+    for (bb, target, source) in carried {
+        let param = f.add_block_param(target.block, f.ty(source));
+        let args = f.push_edge_args(&[source]);
+        f.blocks[bb.index()].term.for_each_target_mut(|t| {
+            if *t == target {
+                t.args = args;
+            }
+        });
+        let Terminator::Branch { cond, .. } = &mut f.blocks[target.block.index()].term else {
+            unreachable!()
+        };
+        *cond = param;
+    }
+    for (p, old, mut dest, payload) in edits {
         // Later passes may rewrite one edge in place; give it its own operands.
-        if dest.args.len != 0 {
+        if let Some(v) = payload {
+            dest.args = f.push_edge_args(&[v]);
+        } else if dest.args.len != 0 {
             let args = f.edge_arg_slice(dest.args).to_vec();
             dest.args = f.push_edge_args(&args);
         }
-        f.set_term(p, Terminator::Goto(dest));
+        f.blocks[p.index()].term.for_each_target_mut(|t| {
+            if *t == old {
+                *t = dest;
+            }
+        });
     }
     if changed {
+        f.bump_cfg_epoch();
+        if !rechecks.is_empty() {
+            let preds = f.predecessors();
+            for (p, join) in rechecks {
+                if let Some((cond, other)) = recheck::redundant(f, &preds, p, join) {
+                    f.set_term(join, Terminator::Goto(other));
+                    f.mark_dead(cond);
+                }
+            }
+        }
         f.recompute_uses();
     }
     changed
 }
+
+mod recheck;
 
 #[cfg(test)]
 mod tests;

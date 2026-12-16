@@ -22,12 +22,14 @@ pub(super) fn run_combine_pass(
     insts: &mut Vec<MInst>,
     r10_is_scratch: bool,
     frame_reg: Option<PReg>,
+    flags_after: &[crate::mir::FlagDemand],
 ) {
     let is_scratch = |r: Reg| -> bool {
         r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
     };
     let mut out = Vec::with_capacity(insts.len());
-    for inst in insts.drain(..) {
+    for (i, inst) in insts.drain(..).enumerate() {
+        let flags_dead = flags_after[i] == crate::mir::FlagDemand::Dead;
         if let Some(dst) = pure_dst(&inst)
             && dst != Reg::Phys(PReg::Rsp)
             && out.last().and_then(pure_dst) == Some(dst)
@@ -48,6 +50,26 @@ pub(super) fn run_combine_pass(
                     src: prev_s,
                 }) = out.last()
                     && ((prev_d == src && prev_s == dst) || (prev_d == dst && prev_s == src))
+                {
+                    continue;
+                }
+                // The two halves of a variable u128 shift use the same CL.
+                // SHRD preserves the count unless it defines RCX or its source.
+                if dst == Reg::Phys(PReg::Rcx)
+                    && src != Reg::Phys(PReg::R11)
+                    && let [
+                        ..,
+                        MInst::Mov { dst: d, src: s },
+                        MInst::ShrdCl {
+                            dst: result, cnt, ..
+                        },
+                    ] = out.as_slice()
+                    && *d == dst
+                    && *s == src
+                    && *cnt == dst
+                    && *result != dst
+                    && *result != src
+                    && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_keep_shift_count")
                 {
                     continue;
                 }
@@ -89,6 +111,7 @@ pub(super) fn run_combine_pass(
                 is_32,
             } => {
                 if dst == lhs
+                    && (flags_dead || op == AluOp::Imul)
                     && (matches!(
                         op,
                         crate::isel::AluOp::Add
@@ -227,6 +250,51 @@ pub(super) fn run_combine_pass(
                     is_32,
                 });
             }
+            // Both halves overwrite their input registers. Compute the first
+            // factor in RAX and use the original source of the other factor
+            // as MUL's explicit operand, even when the XOR reads old RAX.
+            MInst::MulWide {
+                dst_lo,
+                dst_hi,
+                lhs,
+                rhs,
+                signed,
+            } if dst_lo == Reg::Phys(PReg::Rax)
+                && dst_hi == Reg::Phys(PReg::Rdx)
+                && lhs == dst_lo
+                && rhs == dst_hi =>
+            {
+                let mut factor = rhs;
+                if let [
+                    ..,
+                    MInst::AluRR {
+                        op: AluOp::Xor,
+                        dst,
+                        lhs: a,
+                        rhs: b,
+                        is_32: false,
+                    },
+                    MInst::Mov { dst: copy, src },
+                ] = out.as_mut_slice()
+                    && *dst == dst_hi
+                    && *copy == dst_lo
+                    && *src != dst_lo
+                    && *src != dst_hi
+                    && (*a == dst_lo || *b == dst_lo || (*a != dst_hi && *b != dst_hi))
+                    && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_wide_mul_copy")
+                {
+                    *dst = dst_lo;
+                    factor = *src;
+                    out.pop();
+                }
+                out.push(MInst::MulWide {
+                    dst_lo,
+                    dst_hi,
+                    lhs,
+                    rhs: factor,
+                    signed,
+                });
+            }
             // Fuse `Mov d, s; AluRR(Add, d, d, r)` -> 3-operand `lea d, [s + r]`!
             MInst::AluRR {
                 op,
@@ -236,6 +304,7 @@ pub(super) fn run_combine_pass(
                 is_32,
             } => {
                 if op == crate::isel::AluOp::Add
+                    && flags_dead
                     && dst == lhs
                     && rhs != dst
                     && let Some(&MInst::Mov { dst: md, src: ms }) = out.last()
@@ -264,6 +333,7 @@ pub(super) fn run_combine_pass(
                 // Eliminate dead 32->64 sign-extension (`shl $32, r; sar $32, r`) right before
                 // `mov r32, r32` (which only reads low 32 bits and zero-extends, e.g. `vpmovmskb`).
                 if dst == src
+                    && flags_dead
                     && out.len() >= 2
                     && matches!(
                         out[out.len() - 1],

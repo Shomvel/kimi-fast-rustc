@@ -190,16 +190,7 @@ impl<'a> CopyCtx<'a> {
     /// Look up a scalar constant value for an already-mapped output `ValueId`.
     #[inline]
     pub fn out_scalar_const_u64(&self, out_v: ValueId) -> Option<u64> {
-        if let ValueFact::Const(c) = self.output.fact(out_v) {
-            return Some(c);
-        }
-        let rec = self.output.inst(out_v);
-        if rec.op == Opcode::Const
-            && let Some(ConstData::Scalar(c)) = self.output.consts.get(rec.aux as usize)
-        {
-            return Some(*c as u64);
-        }
-        None
+        crate::util::const_scalar_of(&self.output, out_v)
     }
 
     #[inline]
@@ -324,8 +315,6 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     output.heap_allocs = std::mem::take(&mut input.heap_allocs);
     output.owned_move_params = input.owned_move_params;
     output.frozen_ref_params = input.frozen_ref_params;
-    output.local_alias_domains = std::mem::take(&mut input.local_alias_domains);
-    output.semantic_loops = std::mem::take(&mut input.semantic_loops);
     output.container_elem_info = input.container_elem_info;
     output.intrinsics = std::mem::take(&mut input.intrinsics);
     output.data_objects = std::mem::take(&mut input.data_objects);
@@ -448,8 +437,7 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
     reducer.finish(&mut ctx);
     let mut out = ctx.output;
     if ctx.changed {
-        out.analyze_cfg_and_escapes();
-        out.recompute_uses();
+        out.analyze_cfg_and_uses();
     } else {
         out.has_loops = input_ref.has_loops;
         out.single_natural_loop = input_ref.single_natural_loop;

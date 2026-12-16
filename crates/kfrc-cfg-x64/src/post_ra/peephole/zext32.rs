@@ -2,8 +2,9 @@
 //! `testq`/`cmpq` -> `testl`/`cmpl`, `cmovq` -> `cmovl`) and redundant `test` elision.
 
 use super::super::*;
+use crate::mir::FlagDemand;
 
-pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
+pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]) {
     // Pass 2: Provable zero-extended 32-bit register narrowing (`movq` -> 2B `movl`,
     // `testq`/`cmpq` -> 2B `testl`/`cmpl`, `cmovq` -> 3B `cmovl`) + redundant `test reg, reg`
     // elision right after flag-setting `sub`/`and`/`or`/`xor`/`add`/`dec`/`inc`!
@@ -35,34 +36,13 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
     };
     let caller_saved_mask: u16 = PReg::CALLER_SAVED_MASK;
 
+    assert_eq!(insts.len(), flags_after.len());
     let mut narrowed = Vec::with_capacity(insts.len());
-    let mut iter = insts.drain(..).peekable();
-    while let Some(mut cur) = iter.next() {
-        let next_cc = iter.peek().and_then(|ni| match *ni {
-            MInst::Jcc { cc, .. } | MInst::SetCc { cc, .. } | MInst::CMov { cc, .. } => Some(cc),
-            _ => None,
-        });
-        let next_is_eq_or_unsigned = next_cc.is_some_and(|cc| {
-            matches!(
-                cc,
-                crate::isel::CondCode::E
-                    | crate::isel::CondCode::Ne
-                    | crate::isel::CondCode::B
-                    | crate::isel::CondCode::Be
-                    | crate::isel::CondCode::A
-                    | crate::isel::CondCode::Ae
-            )
-        });
-        let next_is_eq_only = next_cc.is_some_and(|cc| {
-            matches!(
-                cc,
-                crate::isel::CondCode::E | crate::isel::CondCode::Ne
-            )
-        });
-        // Elide redundant `CmpRI { lhs, imm: 0, is_32 }` right after a flag-setting ALU op on `lhs`
-        // when the immediately following instruction ONLY tests ZF (`E`/`Ne`)!
+    for (mut cur, &flags) in insts.drain(..).zip(flags_after) {
+        // Arithmetic and comparison against zero agree on ZF only. Every
+        // consumer up to the next definition must accept that substitution.
         if let MInst::CmpRI { lhs, imm: 0, is_32 } = cur
-            && next_is_eq_only
+            && flags <= FlagDemand::Zero
             && let Some(prev) = narrowed.last()
         {
             let flags_already_set = match *prev {
@@ -109,23 +89,9 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
             }
         }
 
-        let next_reads_flags = iter.peek().is_none_or(|ni| {
-            matches!(
-                ni,
-                MInst::Jcc { .. }
-                    | MInst::SetCc { .. }
-                    | MInst::CMov { .. }
-                    | MInst::AdcRR { .. }
-                    | MInst::AdcRI { .. }
-                    | MInst::InlineAsm { .. }
-                    | MInst::InlineAsmRendered(_)
-            )
-        });
-        // Wave 6C (`wave6_algebra`): Elide redundant `and $0xff, %r` / `and $0xffff, %r` when
-        // `%r` is already provably zero-extended from 8 or 16 bits (`movzbl`, `movzwl`, `setcc`,
-        // `pmovmskb`, small imm, or prior mask) and the following instruction does not read flags!
+        // The value may already be narrow while the mask still sets live flags.
         if allow_narrow_and
-            && !next_reads_flags
+            && flags == FlagDemand::Dead
             && let MInst::AluRI {
                 op: crate::isel::AluOp::And,
                 dst,
@@ -239,6 +205,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                 is_32,
             } => {
                 if !*is_32
+                    && flags <= FlagDemand::Unsigned
                     && matches!(
                         op,
                         crate::isel::AluOp::And
@@ -264,6 +231,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                 is_32,
             } => {
                 if !*is_32
+                    && flags <= FlagDemand::Unsigned
                     && *imm >= 0
                     && matches!(
                         op,
@@ -297,12 +265,12 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                 set_z(&mut zext32, *dst, *is_32);
             }
             MInst::CmpRR { lhs, rhs, is_32 } => {
-                if !*is_32 && next_is_eq_or_unsigned && is_z(zext32, *lhs) && is_z(zext32, *rhs) {
+                if !*is_32 && flags <= FlagDemand::Unsigned && is_z(zext32, *lhs) && is_z(zext32, *rhs) {
                     *is_32 = true;
                 }
             }
             MInst::CmpRI { lhs, imm, is_32 } => {
-                if !*is_32 && *imm >= 0 && next_is_eq_or_unsigned && is_z(zext32, *lhs) {
+                if !*is_32 && *imm >= 0 && flags <= FlagDemand::Unsigned && is_z(zext32, *lhs) {
                     *is_32 = true;
                 }
             }
@@ -379,7 +347,9 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
                     set_z(&mut zext32, *c, true);
                 }
             }
-            MInst::AdcRR { dst, .. } | MInst::AdcRI { dst, .. } => {
+            MInst::AddCarryImm { dst, .. }
+            | MInst::AdcRR { dst, .. }
+            | MInst::AdcRI { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
             }
             MInst::InlineAsm {
@@ -433,6 +403,5 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>) {
         }
         narrowed.push(cur);
     }
-    drop(iter);
     *insts = narrowed;
 }

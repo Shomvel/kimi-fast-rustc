@@ -18,20 +18,14 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
 
     // Use the conservative function-wide escape state for non-slot `Unique`/`Shared` domains,
     // PLUS an exact unlimited per-slot `slot_escaped: Vec<bool>` for ALL local `StackSlot`s.
-    func.analyze_cfg_and_escapes();
+    let (dom, preds) = func.analyze_cfg_with_dominators();
     let mut global_esc = kfrc_cfg_ir::alias::EscapeState::EMPTY;
     for b in &func.blocks {
         global_esc = global_esc.merge(b.escape_in).merge(b.escape_out);
     }
 
     let n_slots = func.slots.len();
-    let dom = kfrc_cfg_ir::ir::DomTree::build(func);
     let rpo = &dom.rpo;
-    let preds = func.predecessors();
-    let mut in_rpo = vec![false; func.blocks.len()];
-    for &bb in rpo {
-        in_rpo[bb.index()] = true;
-    }
 
     // Track defining block of every ValueId so cross-block forwarding strictly preserves dominance.
     let mut def_block: Vec<Option<BlockId>> = vec![None; func.num_insts()];
@@ -53,36 +47,16 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         }
     }
 
-    let mut val_slot: Vec<Option<SlotId>> = vec![None; func.num_insts()];
+    // Use the same RPO projections for escapes, invalidation and DSE. A
+    // bounded backwards walk can miss the ninth copy of a private pointer.
+    let mut val_slot = slot_offsets(func, rpo);
     let enable_ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
     let mut slot_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
     let mut slot_mut_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
-    for &bb in rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => val_slot[v.index()] = Some(SlotId(rec.aux)),
-                Opcode::Copy | Opcode::FieldAddr => {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
-                    if (rec.a as usize) < val_slot.len() {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mark_esc = |v: ValueId, val_slot: &[Option<SlotId>], esc: &mut [bool]| {
+    let mark_esc = |v: ValueId, val_slot: &[Option<(SlotId, u64)>], esc: &mut [bool]| {
         if v.is_valid()
             && v.index() < val_slot.len()
-            && let Some(sid) = val_slot[v.index()]
+            && let Some((sid, _)) = val_slot[v.index()]
             && sid.index() < esc.len()
         {
             esc[sid.index()] = true;
@@ -147,20 +121,6 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         }
     }
 
-    let eff_dom = |f: &Function, rec_alias: AliasDomain, ptr_v: ValueId| -> (AliasDomain, AliasDomain) {
-        let d1 = if rec_alias.is_none() {
-            AliasDomain::SHARED_UNKNOWN
-        } else {
-            rec_alias
-        };
-        let d2 = if ptr_v.is_valid() && ptr_v.index() < f.num_insts() {
-            f.ptr_access_alias(ptr_v)
-        } else {
-            AliasDomain::SHARED_UNKNOWN
-        };
-        (d1, d2)
-    };
-
     let ranges_overlap = |a_off: u64, a_len: u64, b_off: u64, b_len: u64| -> bool {
         let a_end = a_off.saturating_add(a_len);
         let b_end = b_off.saturating_add(b_len);
@@ -193,27 +153,27 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                 return true;
             }
         }
-        if !slot_escaped[sid.index()] {
-            // Unescaped local slot: only a direct write to `sid` itself can clobber it!
+        let dom = f.slots[sid.index()].alias;
+        if !slot_escaped[sid.index()] && w1 != dom && w2 != dom {
             return false;
         }
-        let dom = f.slots[sid.index()].alias;
         write_may_clobber_read(w1, dom, global_esc) || write_may_clobber_read(w2, dom, global_esc)
     };
 
-    let is_pure_alloc_call = |f: &Function, rec: InstRec| -> bool {
-        if !enable_dom_fwd || rec.op != Opcode::Call {
-            return false;
-        }
-        let Some(callee) = f.callees.get(rec.aux as usize) else {
-            return false;
+    let clobbers_copy = |f: &Function, mid_slot, mid_off, ac: &ActiveCopy,
+                         dst_v, dst_slot: Option<(SlotId, u64)>, bytes, w1| {
+        let w2 = f.ptr_access_alias(dst_v);
+        let writes = |sid, off| {
+            write_clobbers_slot(
+                sid, Some((off, ac.total_bytes)), dst_slot, bytes, w1, w2, f, &slot_escaped,
+            )
         };
-        let sym = callee.symbol.as_str();
-        sym == "__rust_alloc"
-            || sym == "__rust_alloc_zeroed"
-            || sym == "malloc"
-            || sym == "calloc"
-            || sym.contains("exchange_malloc")
+        dst_v == ac.src_ptr || writes(mid_slot, mid_off) || match (ac.src_slot, dst_slot) {
+            (Some((sid, off)), _) => writes(sid, off),
+            (None, Some((sid, _))) => touches_slot(f, sid, None, ac.src_dom, global_esc),
+            (None, None) => write_may_clobber_read(w1, ac.src_dom, global_esc)
+                || write_may_clobber_read(w2, ac.src_dom, global_esc),
+        }
     };
 
     // C5: Track all source slots whose lifetimes are extended by forwarding so we erase any
@@ -230,8 +190,10 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
     let mut active_out: Vec<Option<HashMap<(SlotId, u64), ActiveCopy>>> =
         vec![None; func.blocks.len()];
 
-    // Lookup any active copy into `sid` covering `[op_off, op_off + req_bytes)`, following
-    // chained local-slot copies up to depth 4 (e.g. `s_out -> s_cf -> s0`).
+    // Prefer the first private snapshot over another read from an unknown
+    // external pointer. Multiple consumers can share that snapshot, including
+    // an eventual copy to a potentially overlapping external destination.
+    // Direct loads can still read the original source.
     let lookup_subslice = |active: &HashMap<(SlotId, u64), ActiveCopy>,
                            sid: SlotId,
                            op_off: u64,
@@ -271,6 +233,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                 let Some((next_ac, next_delta)) = lookup_one(next_sid, next_off, req_bytes) else {
                     break;
                 };
+                if next_ac.src_dom.is_shared_unknown() {
+                    break;
+                }
                 cur_ac = next_ac;
                 cur_delta = next_delta;
             }
@@ -278,18 +243,19 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         Some((cur_ac, cur_delta))
     };
 
-    let rpo_owned: Vec<BlockId> = rpo.clone();
-    for bb in rpo_owned {
+    let mut new_insts = Vec::new();
+    for &bb in rpo {
         let bi = bb.index();
-        let insts = func.blocks[bi].insts.clone();
-        let mut new_insts: Vec<ValueId> = Vec::with_capacity(insts.len());
+        let len = func.blocks[bi].insts.len();
+        new_insts.clear();
+        new_insts.reserve(len);
         // Map `(mid_slot, mid_off)` -> active copy source.
         let mut active: HashMap<(SlotId, u64), ActiveCopy> = HashMap::default();
         if enable_dom_fwd && bb != BlockId(0) {
             let rpreds: Vec<BlockId> = preds[bi]
                 .iter()
                 .copied()
-                .filter(|p| in_rpo[p.index()])
+                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
                 .collect();
             if !rpreds.is_empty() && rpreds.iter().all(|p| active_out[p.index()].is_some()) {
                 let first = active_out[rpreds[0].index()].as_ref().unwrap();
@@ -318,7 +284,8 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         // instead of letting downstream `StorageDead`-based DSE kill live stores!
         let mut storage_dead_markers: HashMap<SlotId, Vec<ValueId>> = HashMap::default();
 
-        for v in insts {
+        for pos in 0..len {
+            let v = func.blocks[bi].insts[pos];
             let rec = func.inst(v);
             if rec.is_dead() {
                 new_insts.push(v);
@@ -330,8 +297,8 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                     // sub-range of an active `CopyBytes(mid_slot, src, N)` directly to `src + delta`!
                     let src_v = ValueId(rec.a);
                     let req_bytes = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v)));
-                    if req_bytes > 0
-                        && let Some((ss_sid, base_off)) = trace_slot_offset(func, src_v)
+                    if !rec.is_pinned() && req_bytes > 0
+                        && let Some((ss_sid, base_off)) = val_slot[src_v.index()]
                         && let Some(load_off) = base_off.checked_add(u64::from(rec.aux))
                         && let Some((ac, delta)) =
                             lookup_subslice(&active, ss_sid, load_off, req_bytes)
@@ -353,7 +320,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         stats.copies_forwarded += 1;
                     }
                     let eff_ptr = ValueId(func.inst(v).a);
-                    if let Some((sid, _)) = trace_slot_offset(func, eff_ptr) {
+                    if let Some((sid, _)) = val_slot[eff_ptr.index()] {
                         last_full_write.remove(&sid);
                     }
                 }
@@ -363,15 +330,20 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         let dst_v = ValueId(args[0]);
                         let src_v = ValueId(args[1]);
                         let bytes_opt = const_copy_bytes(func, rec);
-                        let src_slot = trace_slot_offset(func, src_v);
-                        let dst_slot = trace_slot_offset(func, dst_v);
+                        let src_slot = val_slot[src_v.index()];
+                        let dst_slot = val_slot[dst_v.index()];
 
                         // Can we forward `src_v` (exact or sub-slice!) through an active copy?
                         let mut effective_src = src_v;
                         if let (Some(total), Some((ss_sid, ss_off))) = (bytes_opt, src_slot)
                             && let Some((ac, delta)) = lookup_subslice(&active, ss_sid, ss_off, total)
                             && dst_v != ac.src_ptr
-                            && dst_slot.is_none_or(|ds| ac.src_slot.map(|s| s.0) != Some(ds.0))
+                            && !(ac.src_dom.is_shared_unknown() && dst_slot.is_some())
+                            && disjoint_copy_endpoints(
+                                (dst_slot, func.memory_access_alias(rec)),
+                                (ac.src_slot, ac.src_dom),
+                                global_esc,
+                            )
                         {
                             let new_src = if delta == 0 {
                                 ac.src_ptr
@@ -392,6 +364,10 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                                     def_block.resize(fa_id.index() + 1, None);
                                 }
                                 def_block[fa_id.index()] = Some(bb);
+                                val_slot.resize(fa_id.index() + 1, None);
+                                val_slot[fa_id.index()] = ac.src_slot.and_then(|(sid, base)| {
+                                    base.checked_add(delta).map(|off| (sid, off))
+                                });
                                 new_insts.push(fa_id);
                                 fa_id
                             };
@@ -412,7 +388,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         }
 
                         // Mark effective source slot as read (cancels overwrite DSE on it).
-                        let eff_src_slot_off = trace_slot_offset(func, effective_src);
+                        let eff_src_slot_off = val_slot[effective_src.index()];
                         let eff_src_slot = eff_src_slot_off.map(|(s, _)| s);
                         if let Some(ss) = eff_src_slot {
                             last_full_write.remove(&ss);
@@ -434,41 +410,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         }
 
                         // Invalidate active entries whose `mid` or `src` may be clobbered by `dst_v`.
-                        let (w1, w2) = eff_dom(func, rec.alias, dst_v);
-                        let dst_is_unescaped_local = dst_slot
-                            .is_some_and(|(ds, _)| ds.index() < n_slots && !slot_escaped[ds.index()]);
-                        active.retain(|&(mid_slot, mid_off), ac| {
-                            if dst_v == ac.src_ptr
-                                || write_clobbers_slot(
-                                    mid_slot,
-                                    Some((mid_off, ac.total_bytes)),
-                                    dst_slot,
-                                    bytes_opt,
-                                    w1,
-                                    w2,
-                                    func,
-                                    &slot_escaped,
-                                )
-                            {
-                                return false;
-                            }
-                            if let Some((src_sid, src_off)) = ac.src_slot {
-                                !write_clobbers_slot(
-                                    src_sid,
-                                    Some((src_off, ac.total_bytes)),
-                                    dst_slot,
-                                    bytes_opt,
-                                    w1,
-                                    w2,
-                                    func,
-                                    &slot_escaped,
-                                )
-                            } else if dst_is_unescaped_local {
-                                true
-                            } else {
-                                !write_may_clobber_read(w1, ac.src_dom, global_esc)
-                                    && !write_may_clobber_read(w2, ac.src_dom, global_esc)
-                            }
+                        let w1 = func.memory_access_alias(rec);
+                        active.retain(|&(slot, off), ac| {
+                            !clobbers_copy(func, slot, off, ac, dst_v, dst_slot, bytes_opt, w1)
                         });
 
                         // Record this copy if `dst` is an unescaped local slot with known byte size.
@@ -498,51 +442,19 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                 }
                 Opcode::Store => {
                     let dst_v = ValueId(rec.a);
-                    let (w1, w2) = eff_dom(func, rec.alias, dst_v);
+                    let w1 = func.memory_access_alias(rec);
                     let store_bytes = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(
                         func,
                         func.ty(ValueId(rec.b)),
                     ));
-                    let dst_slot = trace_slot_offset(func, dst_v)
+                    let dst_slot = val_slot[dst_v.index()]
                         .and_then(|(s, bo)| bo.checked_add(u64::from(rec.aux)).map(|o| (s, o)));
                     let dst_bytes_opt = (store_bytes > 0).then_some(store_bytes);
-                    let dst_is_unescaped_local = dst_slot
-                        .is_some_and(|(ds, _)| ds.index() < n_slots && !slot_escaped[ds.index()]);
                     if let Some((ds, _)) = dst_slot {
                         last_full_write.remove(&ds);
                     }
-                    active.retain(|&(mid_slot, mid_off), ac| {
-                        if dst_v == ac.src_ptr
-                            || write_clobbers_slot(
-                                mid_slot,
-                                Some((mid_off, ac.total_bytes)),
-                                dst_slot,
-                                dst_bytes_opt,
-                                w1,
-                                w2,
-                                func,
-                                &slot_escaped,
-                            )
-                        {
-                            return false;
-                        }
-                        if let Some((src_sid, src_off)) = ac.src_slot {
-                            !write_clobbers_slot(
-                                src_sid,
-                                Some((src_off, ac.total_bytes)),
-                                dst_slot,
-                                dst_bytes_opt,
-                                w1,
-                                w2,
-                                func,
-                                &slot_escaped,
-                            )
-                        } else if dst_is_unescaped_local {
-                            true
-                        } else {
-                            !write_may_clobber_read(w1, ac.src_dom, global_esc)
-                                && !write_may_clobber_read(w2, ac.src_dom, global_esc)
-                        }
+                    active.retain(|&(slot, off), ac| {
+                        !clobbers_copy(func, slot, off, ac, dst_v, dst_slot, dst_bytes_opt, w1)
                     });
                 }
                 Opcode::Call
@@ -556,13 +468,15 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                     if matches!(rec.op, Opcode::HeapFree | Opcode::Opaque) {
                         active.clear();
                         last_full_write.clear();
-                    } else if matches!(rec.op, Opcode::HeapAlloc) || is_pure_alloc_call(func, rec) {
-                        // Pure allocator calls (`HeapAlloc` / `exchange_malloc` / `__rust_alloc`)
+                    } else if matches!(rec.op, Opcode::HeapAlloc)
+                        || (enable_dom_fwd && crate::is_allocation(func, v))
+                    {
+                        // Recognized allocation operations
                         // allocate fresh heap memory and never mutate local stack slots (unless
                         // a slot address was explicitly passed as a call operand).
                         let mut arg_slots: Vec<SlotId> = Vec::new();
                         func.for_each_operand(v, |op| {
-                            if let Some((sid, _)) = trace_slot_offset(func, op) {
+                            if let Some(&Some((sid, _))) = val_slot.get(op.index()) {
                                 arg_slots.push(sid);
                             }
                         });
@@ -625,6 +539,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                 }
                 Opcode::StorageDead => {
                     let sid = SlotId(rec.aux);
+                    // Only an exact source slot can have its lifetime extended.
+                    active.retain(|_, ac| ac.src_slot.is_some()
+                        || !touches_slot(func, sid, None, ac.src_dom, global_esc));
                     storage_dead_markers.entry(sid).or_default().push(v);
                 }
                 Opcode::StorageLive => {
@@ -632,9 +549,10 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                     storage_dead_markers.remove(&sid);
                     last_full_write.remove(&sid);
                     active.retain(|&(mid_slot, _), ac| {
-                        mid_slot != sid && ac.src_slot.map(|s| s.0) != Some(sid)
+                        mid_slot != sid && !touches_slot(func, sid, ac.src_slot, ac.src_dom, global_esc)
                     });
                 }
+                Opcode::BoundsCheck => active.clear(),
                 Opcode::BinOp
                     if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() || rec.is_pinned() =>
                 {
@@ -646,7 +564,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
             new_insts.push(v);
         }
         new_insts.retain(|&v| !func.inst(v).is_dead());
-        func.blocks[bi].insts = new_insts;
+        std::mem::swap(&mut func.blocks[bi].insts, &mut new_insts);
         if enable_dom_fwd {
             active_out[bi] = Some(active);
         }
@@ -661,13 +579,17 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
 /// `SimdWide(dead_slot, ...)` when `dead_slot` is an unescaped local `StackSlot` that is
 /// NEVER read, passed to a call, returned, edge-passed, or dynamically indexed anywhere
 /// in the function. Runs to a fixpoint (up to 6 rounds) so entire dead copy chains collapse!
-pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOptStats) {
-    stats.dead_slot_writes_removed += run_dead_slot_dse(func);
+pub(super) fn run_dead_slot_write_dse(
+    func: &mut Function,
+    stats: &mut MemcpyOptStats,
+    rpo: &[BlockId],
+) {
+    stats.dead_slot_writes_removed += run_dead_slot_dse_in(func, rpo);
     if !kfrc_cfg_ir::PassEnv::get().is_disabled("storage_dead_dse") {
-        let sd = run_storage_dead_cross_block_dse(func);
+        let sd = run_storage_dead_cross_block_dse(func, rpo);
         if sd > 0 {
             stats.dead_slot_writes_removed += sd;
-            stats.dead_slot_writes_removed += run_dead_slot_dse(func);
+            stats.dead_slot_writes_removed += run_dead_slot_dse_in(func, rpo);
         }
     }
 }
@@ -677,13 +599,20 @@ pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOpt
 /// copied from, or escaped (including through `FieldAddr`/`IndexAddr`/`Cast(PtrToPtr)`
 /// and `AliasDomain::Local`), and retires unread non-`is_indirect_ret` slots.
 pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
+    if func.slots.is_empty() {
+        return 0;
+    }
+    let rpo = func.compute_rpo();
+    run_dead_slot_dse_in(func, &rpo)
+}
+
+pub(crate) fn run_dead_slot_dse_in(func: &mut Function, rpo: &[BlockId]) -> u32 {
     let n_slots = func.slots.len();
     if n_slots == 0 {
         return 0;
     }
-    let rpo = func.compute_rpo();
     let mut val_slot: Vec<Option<SlotId>> = vec![None; func.num_insts()];
-    for &bb in &rpo {
+    for &bb in rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -827,16 +756,15 @@ pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
 /// this eliminates `Store` and `CopyBytes` to a reused/partially-live local slot whenever every
 /// outgoing CFG path hits `StorageDead(slot)`, `StorageLive(slot)`, or function exit before any
 /// read of `slot`.
-fn run_storage_dead_cross_block_dse(func: &mut Function) -> u32 {
+fn run_storage_dead_cross_block_dse(func: &mut Function, rpo: &[BlockId]) -> u32 {
     let n_slots = func.slots.len().min(64);
     let n_blocks = func.blocks.len();
     if n_slots == 0 || n_blocks == 0 || n_blocks > 512 {
         return 0;
     }
 
-    let rpo = func.compute_rpo();
     let mut val_slot: Vec<Option<u8>> = vec![None; func.num_insts()];
-    for &bb in &rpo {
+    for &bb in rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
             if rec.is_dead() {
@@ -1011,11 +939,10 @@ fn run_storage_dead_cross_block_dse(func: &mut Function) -> u32 {
 
     // 4. Backward sweep per block: eliminate writes to slots that are strictly dead after the write!
     let mut removed = 0u32;
-    for &bb in &rpo {
+    for &bb in rpo {
         let bi = bb.index();
         let mut live = live_out[bi];
-        let insts = func.blocks[bi].insts.clone();
-        for v in insts.into_iter().rev() {
+        for &v in func.blocks[bi].insts.iter().rev() {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;

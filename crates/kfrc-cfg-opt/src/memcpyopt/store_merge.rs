@@ -1,17 +1,11 @@
 use super::*;
 
-/// Pass 0: Coalesce runs of 8/16/32 contiguous 1-byte stores of the same scalar value
-/// into 64-bit broadcast-multiply stores (`(v & 0xff) * 0x0101_0101_0101_0101`).
-/// Directly eliminates `_mm_set1_epi8` / `_mm256_set1_epi8` byte-store STLF storms
-/// exposed after `_mm_set_epi8` inlining!
-pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOptStats) {
-    struct ByteStore {
-        inst_pos: usize,
-        inst_v: ValueId,
-        off: u64,
-        alias: AliasDomain,
-    }
+mod splat;
+use splat::{ByteSplatSrc, splat_runs, word_splat};
 
+/// Coalesce groups of eight identical byte stores, retaining one shared
+/// broadcast for all the complete groups in a run.
+pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOptStats) {
     let mut u64_ty_cache = None;
     let get_u64_ty = |f: &mut Function, cache: &mut Option<kfrc_body::TyId>| {
         *cache.get_or_insert_with(|| {
@@ -26,144 +20,27 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
     };
 
     for bi in 0..func.blocks.len() {
-        let store_count = func.blocks[bi]
-            .insts
-            .iter()
-            .filter(|&&v| {
-                let rec = func.inst(v);
-                !rec.is_dead() && rec.op == Opcode::Store
-            })
-            .count();
-        if store_count < 8 {
-            continue;
-        }
-
-        let old_insts = func.blocks[bi].insts.clone();
-        // Track pending runs of 1-byte stores `(base_ptr, val) -> Vec<ByteStore>` with NO
-        // intervening memory/side-effecting instructions or stores to any other base/value.
-        let mut active_base: Option<(ValueId, ValueId)> = None;
-        let mut run: Vec<ByteStore> = Vec::new();
-        // Planned replacements: `(insert_at_pos, base_ptr, val, alias, offsets: Vec<u32>, dead_stores: Vec<ValueId>)`.
-        let mut plans: Vec<(usize, ValueId, ValueId, AliasDomain, Vec<u32>, Vec<ValueId>)> =
-            Vec::new();
-
-        let flush_run = |active_base: &mut Option<(ValueId, ValueId)>,
-                         run: &mut Vec<ByteStore>,
-                         plans: &mut Vec<(
-            usize,
-            ValueId,
-            ValueId,
-            AliasDomain,
-            Vec<u32>,
-            Vec<ValueId>,
-        )>| {
-            if let Some((base_ptr, val)) = *active_base
-                && run.len() >= 8
-            {
-                // Deduplicate offsets (keep latest store if overwritten at same byte offset).
-                let mut by_off: HashMap<u64, (usize, ValueId, AliasDomain)> = HashMap::default();
-                for bs in run.iter() {
-                    by_off.insert(bs.off, (bs.inst_pos, bs.inst_v, bs.alias));
-                }
-                let mut offs: Vec<u64> = by_off.keys().copied().collect();
-                offs.sort_unstable();
-                let mut chunks: Vec<u32> = Vec::new();
-                let mut dead_stores: Vec<ValueId> = Vec::new();
-                let mut last_pos = 0usize;
-                let mut alias = AliasDomain::SHARED_UNKNOWN;
-                let mut idx = 0usize;
-                while idx + 8 <= offs.len() {
-                    let start = offs[idx];
-                    if offs[idx + 7] == start + 7 && start <= u64::from(u32::MAX) {
-                        chunks.push(start as u32);
-                        for k in 0..8 {
-                            let (p, sv, a) = by_off[&(start + k as u64)];
-                            last_pos = last_pos.max(p);
-                            alias = a;
-                            dead_stores.push(sv);
-                        }
-                        idx += 8;
-                    } else {
-                        idx += 1;
-                    }
-                }
-                if !chunks.is_empty() {
-                    // Also kill any superseded earlier stores to the exact same coalesced offsets.
-                    let covered: HashSet<u64> = chunks
-                        .iter()
-                        .flat_map(|&s| (u64::from(s))..(u64::from(s) + 8))
-                        .collect();
-                    dead_stores.clear();
-                    for bs in run.iter() {
-                        if covered.contains(&bs.off) {
-                            dead_stores.push(bs.inst_v);
-                        }
-                    }
-                    plans.push((last_pos, base_ptr, val, alias, chunks, dead_stores));
-                }
+        let insts = &func.blocks[bi].insts;
+        let mut plans = Vec::new();
+        let byte = |f: &Function, v| f.scalar_int_info(f.ty(v)).map(|_| v);
+        splat_runs(func, insts, 1, byte, |base, val, alias, run| {
+            let mut offsets = Vec::new();
+            let mut dead = Vec::new();
+            let mut last = 0;
+            for chunk in run.chunks(8, 8) {
+                offsets.push(chunk.offset);
+                last = last.max(chunk.last);
+                dead.extend(chunk.stores);
             }
-            *active_base = None;
-            run.clear();
-        };
-
-        for (pos, &v) in old_insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
+            if !offsets.is_empty() {
+                plans.push((last, base, val, alias, offsets, dead));
             }
-            match rec.op {
-                Opcode::Store => {
-                    let val = ValueId(rec.b);
-                    let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(val));
-                    let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
-                    if bytes == 1
-                        && let Some(full_off) = base_off.checked_add(u64::from(rec.aux))
-                    {
-                        if active_base == Some((base_ptr, val)) {
-                            run.push(ByteStore {
-                                inst_pos: pos,
-                                inst_v: v,
-                                off: full_off,
-                                alias: rec.alias,
-                            });
-                        } else {
-                            flush_run(&mut active_base, &mut run, &mut plans);
-                            active_base = Some((base_ptr, val));
-                            run.push(ByteStore {
-                                inst_pos: pos,
-                                inst_v: v,
-                                off: full_off,
-                                alias: rec.alias,
-                            });
-                        }
-                    } else {
-                        flush_run(&mut active_base, &mut run, &mut plans);
-                    }
-                }
-                Opcode::Const
-                | Opcode::SlotAddr
-                | Opcode::FieldAddr
-                | Opcode::Copy
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::SymbolAddr
-                | Opcode::VecUnary
-                | Opcode::VecBinOp
-                | Opcode::VecOp3
-                | Opcode::Assume => {}
-                Opcode::BinOp
-                    if !kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
-                _ => {
-                    flush_run(&mut active_base, &mut run, &mut plans);
-                }
-            }
-        }
-        flush_run(&mut active_base, &mut run, &mut plans);
-
+        });
         if plans.is_empty() {
             continue;
         }
 
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let u64_ty = get_u64_ty(func, &mut u64_ty_cache);
         let u8_ty = func.types.intern(
             TypeShape::Int {
@@ -183,20 +60,14 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                 stats.dead_slot_writes_removed += 1;
             }
             let entry = insert_at.entry(last_pos).or_default();
-            // Emit a native Bank-1 `VecUnary(Splat8)` + single vector `Store` when coalescing
-            // 16B (SSE2) or 32B (AVX2) contiguous byte splats (e.g. `_mm_set1_epi8` /
-            // `_mm256_set1_epi8`). This eliminates 20-cycle Zen 4 STLF stalls from 4x 8-byte
-            // stores followed by a 32-byte `vmovdqu` load AND enables direct `forward` load
-            // forwarding + LICM hoisting!
+            // Avoid a sequence of narrow stores before a vector reload.
             let is_contig_32 = has_avx2
                 && chunks.len() == 4
                 && chunks[1] == chunks[0].saturating_add(8)
                 && chunks[2] == chunks[0].saturating_add(16)
                 && chunks[3] == chunks[0].saturating_add(24);
             let is_contig_16 = chunks.len() == 2 && chunks[1] == chunks[0].saturating_add(8);
-            if (is_contig_32 || is_contig_16)
-                && func.scalar_int_info(func.ty(val)).is_some()
-            {
+            if is_contig_32 || is_contig_16 {
                 let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
                 let vec_val = if kfrc_cfg_ir::pointer::scalar_const_u64(func, val) == Some(0) {
                     let zcid = func.add_const(ConstData::VecZero);
@@ -276,7 +147,7 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
             for off in chunks {
                 let st = func.alloc_inst(
                     InstRec::new(Opcode::Store, alias, off, base_ptr.0, word.0),
-                    u64_ty,
+                    unit_ty,
                     ValueFact::Unknown,
                 );
                 entry.push(st);
@@ -480,9 +351,10 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                         if let Some(cval) = const_val {
                             let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
                             if let Some(total_off) = base_off.checked_add(u64::from(rec.aux)) {
-                                if active != Some((base_ptr, rec.alias)) {
+                                let alias = func.memory_access_alias(rec);
+                                if active != Some((base_ptr, alias)) {
                                     flush_const(&mut active, &mut run, &mut plans);
-                                    active = Some((base_ptr, rec.alias));
+                                    active = Some((base_ptr, alias));
                                 }
                                 run.push(ConstStore {
                                     pos,
@@ -676,7 +548,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                         {
                             AliasDomain::READONLY_CONST
                         } else {
-                            rec.alias
+                            func.memory_access_alias(rec)
                         };
                         if let Some((_, _, _, dst_alias, _)) = active_key
                             && write_may_clobber_read(dst_alias, eff_alias, block_escape)
@@ -704,11 +576,12 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                     }
                     Opcode::Store => {
                         let val_id = ValueId(rec.b);
+                        let dst_alias = func.memory_access_alias(rec);
                         let st_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(val_id));
                         if let Some((src_base, src_off, src_ptr_v, src_aux, ld_bytes, src_alias)) =
                             pending_loads.remove(&val_id)
                             && u32::from(ld_bytes) == st_bytes
-                            && !write_may_clobber_read(rec.alias, src_alias, block_escape)
+                            && !write_may_clobber_read(dst_alias, src_alias, block_escape)
                             && let Some((dst_base, base_off)) =
                                 trace_indexed_offset(func, ValueId(rec.a))
                             && src_base.root_val() != dst_base.root_val()
@@ -718,7 +591,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                                 src_base,
                                 dst_base,
                                 src_alias,
-                                rec.alias,
+                                dst_alias,
                                 dst_off.wrapping_sub(src_off),
                             );
                             if active_key != Some(key) {
@@ -739,7 +612,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                             });
                             // Invalidate any pending load that this store could clobber.
                             pending_loads.retain(|_, &mut (_, _, _, _, _, sa)| {
-                                !write_may_clobber_read(rec.alias, sa, block_escape)
+                                !write_may_clobber_read(dst_alias, sa, block_escape)
                             });
                             continue;
                         }
@@ -808,6 +681,11 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
 
     merged_total += run_u64_splat_to_vec_promote(func);
     merged_total += run_simd_lane0_and_const_vec_promote(func);
+    if func.target_features.has_avx2()
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_const_broadcast")
+    {
+        merged_total += broadcast_repeated_halves(func);
+    }
 
     if merged_total > 0 {
         func.recompute_uses();
@@ -815,117 +693,110 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
     merged_total
 }
 
-/// P4 (Zen 4 STLF elimination): Promote contiguous runs of 4x 8-byte (AVX2 32B) or
-/// 2x 8-byte (SSE2 16B) identical byte-splat `Store(u64)`s — such as those left behind when
-/// `#[target_feature(enable = "avx")]` `_mm256_set1_epi8` is pre-coalesced to 4x `movq` and
-/// later inlined into an AVX2 caller (`SlimAVX2<4>::find`, `httparse`) — into a single Bank-1
-/// `Const(VecZero)` or `VecUnary(Splat8, byte)` + single vector `Store(Vec256/Vec128)`.
-fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
-    const BYTE_SPLAT_MULT: u64 = 0x0101_0101_0101_0101;
+/// After constant store merging, a local 256-bit literal can be two identical
+/// 128-bit constants stored to a temporary and immediately read back as a YMM.
+/// Broadcast the first constant directly, without widening any memory access.
+fn broadcast_repeated_halves(f: &mut Function) -> u32 {
+    use kfrc_body::Simd128Op;
+    use kfrc_cfg_ir::ir::encode_simd_op;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ByteSplatSrc {
-        Zero,
-        ConstByte(u8),
-        DynamicByte(ValueId),
+    if !f.slots.iter().any(|s| s.size == 32 && s.align >= 32 && !s.is_indirect_ret) {
+        return 0;
     }
-
-    let extract_splat_src = |f: &Function, mut v: ValueId| -> Option<ByteSplatSrc> {
-        for _ in 0..4 {
-            if !v.is_valid() || v.index() >= f.num_insts() {
-                return None;
-            }
-            if let Some(c) = kfrc_cfg_ir::pointer::scalar_const_u64(f, v) {
-                if c == 0 {
-                    return Some(ByteSplatSrc::Zero);
-                }
-                let b = (c & 0xff) as u8;
-                if c == u64::from(b).wrapping_mul(BYTE_SPLAT_MULT) {
-                    return Some(ByteSplatSrc::ConstByte(b));
-                }
-                return None;
-            }
-            let rec = f.inst(v);
-            if rec.is_dead() {
-                return None;
-            }
-            match rec.op {
-                Opcode::Copy => v = ValueId(rec.a),
-                Opcode::BinOp
-                    if matches!(
-                        decode_binop(rec.aux),
-                        BinaryOp::Mul | BinaryOp::MulUnchecked
-                    ) =>
-                {
-                    let a = ValueId(rec.a);
-                    let b = ValueId(rec.b);
-                    let mut x = if kfrc_cfg_ir::pointer::scalar_const_u64(f, b)
-                        == Some(BYTE_SPLAT_MULT)
-                    {
-                        a
-                    } else if kfrc_cfg_ir::pointer::scalar_const_u64(f, a)
-                        == Some(BYTE_SPLAT_MULT)
-                    {
-                        b
-                    } else {
-                        return None;
-                    };
-                    // Peel optional `Copy`, `BitAnd(_, 0xff)`, and `Cast(IntToInt)` to get the byte value.
-                    for _ in 0..4 {
-                        if !x.is_valid() || x.index() >= f.num_insts() {
-                            break;
-                        }
-                        let xr = f.inst(x);
-                        if xr.is_dead() {
-                            break;
-                        }
-                        match xr.op {
-                            Opcode::Copy => x = ValueId(xr.a),
-                            Opcode::BinOp if decode_binop(xr.aux) == BinaryOp::BitAnd => {
-                                let xa = ValueId(xr.a);
-                                let xb = ValueId(xr.b);
-                                if kfrc_cfg_ir::pointer::scalar_const_u64(f, xb) == Some(0xff) {
-                                    x = xa;
-                                } else if kfrc_cfg_ir::pointer::scalar_const_u64(f, xa)
-                                    == Some(0xff)
-                                {
-                                    x = xb;
-                                } else {
-                                    break;
-                                }
-                            }
-                            Opcode::Cast
-                                if decode_cast(xr.aux) == CastKind::IntToInt
-                                    && f.scalar_int_info(f.ty(ValueId(xr.a))).is_some() =>
-                            {
-                                x = ValueId(xr.a);
-                            }
-                            _ => break,
-                        }
-                    }
-                    if f.scalar_int_info(f.ty(x)).is_some() {
-                        return Some(ByteSplatSrc::DynamicByte(x));
-                    }
-                    return None;
-                }
-                _ => return None,
+    let half_bits = |v: ValueId| {
+        let r = f.inst(v);
+        if r.op == Opcode::Const && f.vec_width_bits(f.ty(v)) == Some(128) {
+            match f.consts[r.aux as usize] {
+                ConstData::Scalar(bits) => return Some(bits),
+                ConstData::VecZero => return Some(0),
+                _ => {}
             }
         }
         None
     };
+    let mut candidates = Vec::new();
+    for bb in f.compute_rpo() {
+        let mut stores = [ValueId::NONE; 2];
+        for &v in &f.blocks[bb.index()].insts {
+            let r = f.inst(v);
+            if r.is_dead() || r.op == Opcode::Const {
+                continue;
+            }
+            if r.op == Opcode::Store {
+                stores = [stores[1], v];
+                continue;
+            }
+            let [lo, hi] = std::mem::replace(&mut stores, [ValueId::NONE; 2]);
+            if r.op != Opcode::Load || r.is_pinned() || !lo.is_valid() || r.aux != 0 {
+                continue;
+            }
+            let (a, b) = (f.inst(lo), f.inst(hi));
+            let addr = ValueId(r.a);
+            let base = f.inst(addr);
+            if base.op != Opcode::SlotAddr || a.a != r.a || b.a != r.a
+                || (a.aux, b.aux) != (0, 16) || !r.alias.is_local()
+                || a.alias != r.alias || b.alias != r.alias
+                || f.vec_width_bits(f.ty(v)) != Some(256)
+            {
+                continue;
+            }
+            let sid = SlotId(base.aux);
+            let slot = &f.slots[sid.index()];
+            if slot.size != 32 || slot.align < 32 || slot.ty != f.ty(v)
+                || slot.is_indirect_ret || f.is_slot_retired(sid)
+            {
+                continue;
+            }
+            let half = ValueId(a.b);
+            if let Some(bits) = half_bits(half)
+                && half_bits(ValueId(b.b)) == Some(bits)
+            {
+                candidates.push((sid, addr, lo, hi, v, half));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
 
+    // Count slot definitions by identity, not alias tags (local(*) can be
+    // shared). Reject a second address or any lifetime marker. Fresh uses
+    // include terminators, edge arguments and all derived pointers.
+    let mut refs = vec![0u32; f.slots.len()];
+    for r in f.insts() {
+        if !r.is_dead() && matches!(r.op, Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead) {
+            refs[r.aux as usize] += 1;
+        }
+    }
+    f.recompute_uses();
+    let mut changed = 0;
+    for (sid, addr, lo, hi, load, half) in candidates {
+        if refs[sid.index()] != 1 || f.inst(addr).uses != 3
+            || f.inst(lo).uses != 0 || f.inst(hi).uses != 0
+        {
+            continue;
+        }
+        *f.inst_mut(load) = InstRec::new(
+            Opcode::VecUnary, AliasDomain::NONE, encode_simd_op(Simd128Op::Broadcast128), half.0, 0,
+        );
+        f.set_fact(load, ValueFact::Unknown);
+        f.mark_dead(lo);
+        f.mark_dead(hi);
+        f.mark_dead(addr);
+        f.retire_slot(sid);
+        changed += 1;
+    }
+    changed
+}
+
+/// Combine adjacent, proven repeated-byte words into one vector store.
+fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
     let has_avx2 = func.target_features.has_avx2();
-    let has_simd = has_avx2 || func.compute_flags().has(FuncFlags::HAS_SIMD);
+    let has_simd = has_avx2 || func.has_opcode_flag(FuncFlags::HAS_SIMD);
     if !has_simd {
         return 0;
     }
 
-    struct WordStore {
-        pos: usize,
-        inst_v: ValueId,
-        off: u64,
-        alias: AliasDomain,
-    }
     struct VecPromotePlan {
         last_pos: usize,
         base_ptr: ValueId,
@@ -941,161 +812,28 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
     let mut unit_ty_cache = None;
 
     for bi in 0..func.blocks.len() {
-        let store_count = func.blocks[bi]
-            .insts
-            .iter()
-            .filter(|&&v| {
-                let rec = func.inst(v);
-                !rec.is_dead() && rec.op == Opcode::Store
-            })
-            .count();
-        if store_count < 2 {
-            continue;
-        }
-
-        let old_insts = func.blocks[bi].insts.clone();
-        let mut active: Option<(ValueId, ByteSplatSrc)> = None;
-        let mut run: Vec<WordStore> = Vec::new();
-        let mut plans: Vec<VecPromotePlan> = Vec::new();
-
-        let flush_run = |active: &mut Option<(ValueId, ByteSplatSrc)>,
-                         run: &mut Vec<WordStore>,
-                         plans: &mut Vec<VecPromotePlan>| {
-            if let Some((base_ptr, src)) = *active
-                && run.len() >= 2
-            {
-                let mut by_off: HashMap<u64, (usize, ValueId, AliasDomain)> = HashMap::default();
-                for ws in run.iter() {
-                    by_off.insert(ws.off, (ws.pos, ws.inst_v, ws.alias));
-                }
-                let mut offs: Vec<u64> = by_off.keys().copied().collect();
-                offs.sort_unstable();
-                let mut idx = 0usize;
-                while idx < offs.len() {
-                    // Prefer 32B (4x 8B) in AVX2 functions.
-                    if has_avx2
-                        && idx + 4 <= offs.len()
-                        && offs[idx + 1] == offs[idx] + 8
-                        && offs[idx + 2] == offs[idx] + 16
-                        && offs[idx + 3] == offs[idx] + 24
-                        && let Ok(start_off) = u32::try_from(offs[idx])
-                    {
-                        let mut last_pos = 0usize;
-                        let mut alias = AliasDomain::SHARED_UNKNOWN;
-                        let mut covered = [0u64; 4];
-                        for k in 0..4 {
-                            let o = offs[idx + k];
-                            covered[k] = o;
-                            let (p, _, a) = by_off[&o];
-                            last_pos = last_pos.max(p);
-                            alias = a;
-                        }
-                        let dead: Vec<ValueId> = run
-                            .iter()
-                            .filter(|ws| covered.contains(&ws.off))
-                            .map(|ws| ws.inst_v)
-                            .collect();
-                        plans.push(VecPromotePlan {
-                            last_pos,
-                            base_ptr,
-                            src,
-                            alias,
-                            start_off,
-                            vec_bytes: 32,
-                            dead,
-                        });
-                        idx += 4;
-                    } else if idx + 2 <= offs.len()
-                        && offs[idx + 1] == offs[idx] + 8
-                        && matches!(src, ByteSplatSrc::DynamicByte(_) | ByteSplatSrc::ConstByte(_))
-                        && let Ok(start_off) = u32::try_from(offs[idx])
-                    {
-                        let o0 = offs[idx];
-                        let o1 = offs[idx + 1];
-                        let (p0, _, a0) = by_off[&o0];
-                        let (p1, _, a1) = by_off[&o1];
-                        let dead: Vec<ValueId> = run
-                            .iter()
-                            .filter(|ws| ws.off == o0 || ws.off == o1)
-                            .map(|ws| ws.inst_v)
-                            .collect();
-                        plans.push(VecPromotePlan {
-                            last_pos: p0.max(p1),
-                            base_ptr,
-                            src,
-                            alias: if p1 >= p0 { a1 } else { a0 },
-                            start_off,
-                            vec_bytes: 16,
-                            dead,
-                        });
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                    }
-                }
+        let insts = &func.blocks[bi].insts;
+        let mut plans = Vec::new();
+        splat_runs(func, insts, 8, word_splat, |base_ptr, src, alias, run| {
+            let min = if src == ByteSplatSrc::Zero { 4 } else { 2 };
+            let max = if has_avx2 { 4 } else { 2 };
+            for chunk in run.chunks(min, max) {
+                plans.push(VecPromotePlan {
+                    last_pos: chunk.last,
+                    base_ptr,
+                    src,
+                    alias,
+                    start_off: chunk.offset,
+                    vec_bytes: chunk.lanes * 8,
+                    dead: chunk.stores,
+                });
             }
-            *active = None;
-            run.clear();
-        };
-
-        for (pos, &v) in old_insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::Store => {
-                    let val = ValueId(rec.b);
-                    let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(val));
-                    let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
-                    if bytes == 8
-                        && let Some(full_off) = base_off.checked_add(u64::from(rec.aux))
-                        && let Some(src) = extract_splat_src(func, val)
-                    {
-                        if active == Some((base_ptr, src)) {
-                            run.push(WordStore {
-                                pos,
-                                inst_v: v,
-                                off: full_off,
-                                alias: rec.alias,
-                            });
-                        } else {
-                            flush_run(&mut active, &mut run, &mut plans);
-                            active = Some((base_ptr, src));
-                            run.push(WordStore {
-                                pos,
-                                inst_v: v,
-                                off: full_off,
-                                alias: rec.alias,
-                            });
-                        }
-                    } else {
-                        flush_run(&mut active, &mut run, &mut plans);
-                    }
-                }
-                Opcode::Const
-                | Opcode::SlotAddr
-                | Opcode::FieldAddr
-                | Opcode::Copy
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::SymbolAddr
-                | Opcode::VecUnary
-                | Opcode::VecBinOp
-                | Opcode::VecOp3
-                | Opcode::Assume => {}
-                Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
-                _ => {
-                    flush_run(&mut active, &mut run, &mut plans);
-                }
-            }
-        }
-        flush_run(&mut active, &mut run, &mut plans);
-
+        });
         if plans.is_empty() {
             continue;
         }
 
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let u8_ty = *u8_ty_cache.get_or_insert_with(|| {
             func.types.intern(
                 TypeShape::Int {
@@ -1204,7 +942,7 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
 ///    (e.g. `half` `transmute!([i, 0..0])` / `transmute!([f, 0.0..0.0])`)
 ///    -> `VecUnary(ScalarToVecZero, val_0): Vec128` + `Store(Vec128)`.
 fn run_simd_lane0_and_const_vec_promote(func: &mut Function) -> u32 {
-    let has_simd = func.target_features.has_avx2() || func.compute_flags().has(FuncFlags::HAS_SIMD);
+    let has_simd = func.target_features.has_avx2() || func.has_opcode_flag(FuncFlags::HAS_SIMD);
     if !has_simd {
         return 0;
     }
@@ -1377,9 +1115,10 @@ fn run_simd_lane0_and_const_vec_promote(func: &mut Function) -> u32 {
                     if is_scalar {
                         let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
                         if let Some(total_off) = base_off.checked_add(u64::from(rec.aux)) {
-                            if active != Some((base_ptr, rec.alias)) {
+                            let alias = func.memory_access_alias(rec);
+                            if active != Some((base_ptr, alias)) {
                                 flush_run(&mut active, &mut run, &mut plans);
-                                active = Some((base_ptr, rec.alias));
+                                active = Some((base_ptr, alias));
                             }
                             run.push(ScalarStore {
                                 pos,

@@ -462,6 +462,12 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         regs[phys(*c) as usize] = u64::from(cf);
                     }
                 }
+                MInst::AddCarryImm { dst, lhs, imm } => {
+                    let (sum, cf) = regs[phys(*lhs) as usize].overflowing_add(*imm as i64 as u64);
+                    last_cf = cf;
+                    last_cmp = (0, u64::from(cf));
+                    regs[phys(*dst) as usize] = sum;
+                }
                 MInst::AdcRR { dst, lhs, rhs } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
@@ -864,6 +870,12 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         kfrc_body::Simd128Op::Sub16 => set_xmm_u128(&mut xmms, dx, lane_op(2, u64::wrapping_sub)),
                         kfrc_body::Simd128Op::Sub32 => set_xmm_u128(&mut xmms, dx, lane_op(4, u64::wrapping_sub)),
                         kfrc_body::Simd128Op::Sub64 => set_xmm_u128(&mut xmms, dx, lane_op(8, u64::wrapping_sub)),
+                        kfrc_body::Simd128Op::MulLo16 => set_xmm_u128(&mut xmms, dx, lane_op(2, u64::wrapping_mul)),
+                        kfrc_body::Simd128Op::MulHiU16 => set_xmm_u128(&mut xmms, dx, lane_op(2, |x, y| (x * y) >> 16)),
+                        kfrc_body::Simd128Op::SatSubU8 => set_xmm_u128(&mut xmms, dx, lane_op(1, u64::saturating_sub)),
+                        kfrc_body::Simd128Op::SatSubU16 => set_xmm_u128(&mut xmms, dx, lane_op(2, u64::saturating_sub)),
+                        kfrc_body::Simd128Op::SatSubS8 => set_xmm_u128(&mut xmms, dx, lane_op(1, |x, y| (x as i8).saturating_sub(y as i8) as u64)),
+                        kfrc_body::Simd128Op::SatSubS16 => set_xmm_u128(&mut xmms, dx, lane_op(2, |x, y| (x as i16).saturating_sub(y as i16) as u64)),
                         kfrc_body::Simd128Op::CmpEq8 => {
                             set_xmm_u128(&mut xmms, dx, lane_op(1, |x, y| if x == y { 0xff } else { 0 }));
                         }
@@ -1089,6 +1101,12 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             kfrc_body::Simd128Op::Sub16 => lane_op(2, u64::wrapping_sub, &mut out),
                             kfrc_body::Simd128Op::Sub32 => lane_op(4, u64::wrapping_sub, &mut out),
                             kfrc_body::Simd128Op::Sub64 => lane_op(8, u64::wrapping_sub, &mut out),
+                            kfrc_body::Simd128Op::MulLo16 => lane_op(2, u64::wrapping_mul, &mut out),
+                            kfrc_body::Simd128Op::MulHiU16 => lane_op(2, |x, y| (x * y) >> 16, &mut out),
+                            kfrc_body::Simd128Op::SatSubU8 => lane_op(1, u64::saturating_sub, &mut out),
+                            kfrc_body::Simd128Op::SatSubU16 => lane_op(2, u64::saturating_sub, &mut out),
+                            kfrc_body::Simd128Op::SatSubS8 => lane_op(1, |x, y| (x as i8).saturating_sub(y as i8) as u64, &mut out),
+                            kfrc_body::Simd128Op::SatSubS16 => lane_op(2, |x, y| (x as i16).saturating_sub(y as i16) as u64, &mut out),
                             kfrc_body::Simd128Op::CmpEq8 => lane_op(1, |x, y| if x == y { 0xff } else { 0 }, &mut out),
                             kfrc_body::Simd128Op::CmpEq16 => lane_op(2, |x, y| if x == y { 0xffff } else { 0 }, &mut out),
                             kfrc_body::Simd128Op::CmpEq32 => lane_op(4, |x, y| if x == y { 0xffff_ffff } else { 0 }, &mut out),
@@ -1126,6 +1144,12 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                                     for i in 0..16 {
                                         out[lane + i] = concat.get(shift + i).copied().unwrap_or(0);
                                     }
+                                }
+                            }
+                            kfrc_body::Simd128Op::PermD if len == 32 => {
+                                for off in (0..len).step_by(4) {
+                                    let src = usize::from(ab[off] & 7) * 4;
+                                    out[off..off + 4].copy_from_slice(&bb[src..src + 4]);
                                 }
                             }
                             kfrc_body::Simd128Op::Perm2x128(imm) => {
@@ -1285,8 +1309,9 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         xmms[dx] = out;
                     }
                 }
-                MInst::Bt { lhs, rhs } => {
-                    let bit = (regs[phys(*lhs) as usize] >> (regs[phys(*rhs) as usize] & 63)) & 1;
+                MInst::Bt { lhs, rhs, is_32 } => {
+                    let mask = if *is_32 { 31 } else { 63 };
+                    let bit = (regs[phys(*lhs) as usize] >> (regs[phys(*rhs) as usize] & mask)) & 1;
                     // Only CF is consumed by Bt's users (B / Ae).
                     last_cmp = (0, bit);
                 }

@@ -67,6 +67,46 @@ fn classify_sysv_gpr_arg(func: &Function, ty: kfrc_body::TyId) -> Option<(PassMo
     }
 }
 
+// Outlining a pair of straight-line, diverging calls needs a selector,
+// a second entry, argument moves and an extra call or jump. When only
+// one arm needs locals, the encoder can set up its frame on that arm.
+fn compact_exits(f: &Function, targets: &[BlockId]) -> bool {
+    if targets.len() != 2 || f.has_loops || f.blocks.len() > 48 || f.slots.is_empty() {
+        return false;
+    }
+    let mut frames = 0;
+    for &t in targets {
+        let b = &f.blocks[t.index()];
+        if !matches!(b.term, Terminator::Unreachable) || !b.infrequent() {
+            return false;
+        }
+        let mut frame = false;
+        let mut call = false;
+        let mut n = 0;
+        for &v in &b.insts {
+            let r = f.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            n += 1;
+            if call || n > 20 {
+                return false;
+            }
+            match r.op {
+                Opcode::SlotAddr => frame = true,
+                Opcode::Call if is_real_call_inst(f, r) => call = true,
+                _ if needs_frame_inst(f, v, r) => return false,
+                _ => {}
+            }
+        }
+        if !call {
+            return false;
+        }
+        frames += usize::from(frame);
+    }
+    frames == 1
+}
+
 /// Attempt to split a single L-IR function into a frameless leaf fastpath (mutated in place)
 /// and an internal hidden `<sym>.slow` helper (returned as `Some(slow_fn)`).
 ///
@@ -163,6 +203,10 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     }
     // Multi-target split requires parameterless targets (clean selector dispatch).
     if targets.len() > 1 && targets.iter().any(|&t| !func.blocks[t.index()].params.is_empty()) {
+        return None;
+    }
+
+    if compact_exits(func, &targets) && !kfrc_cfg_ir::PassEnv::get().is_disabled("compact_exits") {
         return None;
     }
 
@@ -439,9 +483,9 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     slow.inline_asms = func.inline_asms.clone();
     slow.heap_allocs = func.heap_allocs.clone();
     slow.owned_move_params = func.owned_move_params;
+    slow.weak_extern_symbols
+        .clone_from(&func.weak_extern_symbols);
     slow.frozen_ref_params = func.frozen_ref_params;
-    slow.local_alias_domains = func.local_alias_domains.clone();
-    slow.semantic_loops = func.semantic_loops.clone();
     let u8_ty = slow.types.intern(
         TypeShape::Int {
             width: kfrc_body::IntegerWidth::W8,
@@ -776,8 +820,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         func.blocks[old_b.index()].term = Terminator::Unreachable;
     }
 
-    func.analyze_cfg_and_escapes();
-    func.recompute_uses();
+    func.analyze_cfg_and_uses();
     if kfrc_cfg_ir::verify::verify_function(func).is_err() {
         *func = backup_fast;
         return None;

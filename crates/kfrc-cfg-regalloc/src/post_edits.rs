@@ -342,8 +342,10 @@ pub(crate) fn mirrors_at_block_starts(
 /// A predecessor takes the reload when it costs no branch there: it has
 /// code of its own, it falls into the block, or it enters a loop whose
 /// back edge has the register (an empty edge block would otherwise stop
-/// being a conditional branch straight to the block). Returns whether
-/// `edits` changed.
+/// being a conditional branch straight to the block). At a short forward
+/// join after a call, also let the fallthrough pass the value in a
+/// different register. Only the slow paths may need an extra jump.
+/// Returns whether `edits` changed.
 pub(crate) fn hoist_partial_reloads(
     f: &RaFunc,
     env: &RegEnv,
@@ -361,12 +363,27 @@ pub(crate) fn hoist_partial_reloads(
         if h == 0 || ps.len() < 2 || ranges[h].0 == ranges[h].1 || ps.iter().any(|&p| outs[p as usize].is_none()) {
             continue;
         }
+        // A fast path bypasses a call (sometimes with one more guard
+        // before it). Bound duplication to these small forward joins.
+        let bypass = !env.has_pair_ldst
+            && ps.len() <= 3
+            && ps.contains(&((h - 1) as u32))
+            && ps.iter().all(|&p| (p as usize) < h)
+            && ps.iter().any(|&p| {
+                let b = &f.blocks[p as usize];
+                p as usize + 1 != h
+                    && f.insts[b.inst_start as usize..b.inst_end as usize]
+                        .iter()
+                        .any(|i| i.clobber != NO_CLOBBER)
+            });
         // The moves of the block, in order, up to its first call: a reload
         // qualifies while nothing before it read or wrote its register or
         // wrote its slot (it could as well be at the start of the block).
         let mut regs = PRegSet::EMPTY;
         let mut slots: Vec<(u32, u32)> = Vec::new();
         let all = &edits[ranges[h].0 as usize..ranges[h].1 as usize];
+        let mut copies = 0;
+        let mut copy_range = 0..0;
         let mut i = blk.inst_start;
         'block: for (k, e) in all.iter().enumerate() {
             while i < e.gap.min(blk.inst_end) {
@@ -395,17 +412,36 @@ pub(crate) fn hoist_partial_reloads(
                 if !regs.contains(q) && !written && !mirrored && !paired {
                     let has = |p: u32| outs[p as usize].as_ref().is_some_and(|o| o.contains(&fact));
                     let around = ps.iter().any(|&p| p as usize >= h && has(p));
+                    // Insert *reloads*, not copies from the current mirror:
+                    // another insertion may overwrite it. Recompute the
+                    // facts and let forward_edit pick the surviving source.
+                    let exact = ps.iter().any(|&p| has(p));
+                    let copy = !exact && bypass && e.class == RegClass::Int
+                        && outs[h - 1].as_ref().is_some_and(|o| o.iter().any(|m| m.1 == s && m.2 == e.class));
                     let takes = |p: u32| {
                         let pb = &f.blocks[p as usize];
+                        let end = ranges[p as usize].1 as usize;
+                        if pb.succ_len != 1 || pb.inst_start == pb.inst_end
+                            || after_invoking_call(f, p as usize).is_some()
+                            || (end > 0 && edits[end - 1].gap >= pb.inst_end)
+                        {
+                            return false;
+                        }
                         let term = pb.inst_end - 1;
                         let ops = f.insts[term as usize].op_start as usize;
                         // (The reload goes before the predecessor's jump,
                         // which neither reads nor clobbers the register.)
                         let free = f.insts[term as usize].clobber == NO_CLOBBER && (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
                         let own_code = pb.inst_end - pb.inst_start > 1 || ranges[p as usize].0 != ranges[p as usize].1;
-                        pb.succ_len == 1 && free && (own_code || p as usize + 1 == h || ((p as usize) < h && around))
+                        free && (own_code || p as usize + 1 == h || ((p as usize) < h && around) || copy)
                     };
-                    if ps.iter().any(|&p| has(p)) && ps.iter().all(|&p| has(p) || takes(p)) {
+                    if (copy || exact) && ps.iter().all(|&p| has(p) || takes(p)) {
+                        if copy {
+                            // No predecessor has q: each will get one edit.
+                            // One copy alone seldom pays for an extra branch.
+                            copies += 1;
+                            copy_range = inserts.len()..inserts.len() + ps.len();
+                        }
                         for &p in ps.iter().filter(|&&p| !has(p)) {
                             let gap = f.blocks[p as usize].inst_end - 1;
                             inserts.push((ranges[p as usize].1, Edit { gap, from: e.from, to: e.to, class: e.class }));
@@ -422,6 +458,9 @@ pub(crate) fn hoist_partial_reloads(
             if let Loc::Stack(t) = e.to {
                 slots.push((t, e.class.slot_units()));
             }
+        }
+        if copies == 1 {
+            inserts.drain(copy_range);
         }
     }
     if inserts.is_empty() {
@@ -514,6 +553,15 @@ pub(crate) fn forward_reloads_with_preds(
     if !reloads && rematted.is_empty() {
         return;
     }
+    // A definition that the emitter omits cannot seed a register
+    // mirror. A later Remat edit still seeds one at the actual reload.
+    // This also holds when hoisting causes a second dataflow walk.
+    if !rematted.is_empty() {
+        for &(v, _) in &out.dead_remat_defs {
+            rematted[v as usize] = false;
+        }
+        remat_vregs.retain(|&v| rematted[v as usize]);
+    }
     let mut remat_defs: Vec<u32> = Vec::new();
     if !remat_vregs.is_empty() {
         if let Some(dp) = def_pos {
@@ -547,19 +595,11 @@ pub(crate) fn forward_reloads_with_preds(
     let mut ranges = block_edits(f, &out.edits);
     let mut outs: Vec<Option<Holds>> = Vec::new();
     let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
-    let mut hoisted_any = false;
     if hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, &ins)
     {
-        hoisted_any = true;
         ranges = block_edits(f, &out.edits);
         ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
     }
-    let track_dead_remat = !out.dead_remat_defs.is_empty() && !rematted.is_empty();
-    let mut forwarded_remat: Vec<bool> = if track_dead_remat {
-        if hoisted_any { rematted.clone() } else { vec![false; f.vreg_class.len()] }
-    } else {
-        Vec::new()
-    };
     let edits = std::mem::take(&mut out.edits);
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
     let mut holds = Holds::new();
@@ -586,15 +626,7 @@ pub(crate) fn forward_reloads_with_preds(
                     }
                 }
                 while ei < ee && edits[ei].gap <= i {
-                    let orig = edits[ei];
-                    let res = forward_edit(&mut holds, orig);
-                    if track_dead_remat
-                        && let Loc::Remat(v) = orig.from
-                        && res != Some(orig)
-                    {
-                        forwarded_remat[v as usize] = true;
-                    }
-                    kept.extend(res);
+                    kept.extend(forward_edit(&mut holds, edits[ei]));
                     ei += 1;
                 }
                 while ri < remat_defs.len() && remat_defs[ri] < i {
@@ -608,22 +640,10 @@ pub(crate) fn forward_reloads_with_preds(
                 i += 1;
             }
             while ei < ee {
-                let orig = edits[ei];
-                let res = forward_edit(&mut holds, orig);
-                if track_dead_remat
-                    && let Loc::Remat(v) = orig.from
-                    && res != Some(orig)
-                {
-                    forwarded_remat[v as usize] = true;
-                }
-                kept.extend(res);
+                kept.extend(forward_edit(&mut holds, edits[ei]));
                 ei += 1;
             }
         }
-
-    }
-    if track_dead_remat {
-        out.dead_remat_defs.retain(|&(v, _)| !forwarded_remat[v as usize]);
     }
     out.edits = kept;
 }

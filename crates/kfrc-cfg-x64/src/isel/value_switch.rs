@@ -10,14 +10,11 @@ enum Destination {
 
 impl IselCtx<'_> {
     fn scalar_literal(&self, v: ValueId) -> Option<u64> {
-        let r = self.func.inst(v);
-        if r.op != Opcode::Const || self.func.scalar_int_info(self.func.ty(v))?.0 > 64 {
+        let bits = self.func.scalar_literal(v)?;
+        if self.func.scalar_int_info(self.func.ty(v))?.0 > 64 {
             return None;
         }
-        match self.func.consts[r.aux as usize] {
-            ConstData::Scalar(c) => Some(c as u64),
-            _ => None,
-        }
+        bits.try_into().ok()
     }
 
     fn constant_edge(&self, t: JumpTarget) -> Option<(Destination, Vec<u64>)> {
@@ -151,6 +148,7 @@ impl IselCtx<'_> {
                 out.push(MInst::Bt {
                     lhs: mask,
                     rhs: bounded,
+                    is_32: false,
                 });
                 out.push(MInst::SetCc {
                     dst,

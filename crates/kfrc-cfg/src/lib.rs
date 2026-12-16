@@ -211,7 +211,7 @@ pub fn optimize_and_lower_prepared_function(
 /// Optimize and lower a prepared S-IR `Function` with optional Pillar 7 [`ClosedChaTable`].
 #[allow(clippy::too_many_arguments)]
 pub fn optimize_and_lower_prepared_function_with_cha(
-    mut func: Function,
+    func: Function,
     callees: &dyn CalleeProvider,
     _summaries: &HashMap<String, FunctionSummary>,
     is_internal: bool,
@@ -220,7 +220,39 @@ pub fn optimize_and_lower_prepared_function_with_cha(
     cfg: OptConfig,
     cha: Option<&ClosedChaTable>,
 ) -> Result<(LirFunction, u32), CompileError> {
-    let verify = should_verify();
+    let stage = if pre_optimized {
+        Preparation::Ready
+    } else {
+        Preparation::Initial
+    };
+    let (lir, inlined, _) = lower_prepared(
+        func,
+        callees,
+        is_internal,
+        is_address_taken,
+        stage,
+        cfg,
+        cha,
+    )?;
+    Ok((lir, inlined))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Preparation {
+    Initial,
+    Ready,
+    ChangedByIpa,
+}
+
+fn lower_prepared(
+    mut func: Function,
+    callees: &dyn CalleeProvider,
+    is_internal: bool,
+    is_address_taken: bool,
+    stage: Preparation,
+    cfg: OptConfig,
+    cha: Option<&ClosedChaTable>,
+) -> Result<(LirFunction, u32, bool), CompileError> {
     func.calling_conv = select_calling_conv_direct(&func, is_internal, is_address_taken);
 
     let has_inlineable_call = cfg.inline
@@ -232,6 +264,7 @@ pub fn optimize_and_lower_prepared_function_with_cha(
     let needs_deferred_passes = cfg.run_loops
         && (fn_flags.has_any(
             crate::ir::FuncFlags::HAS_LOOPS
+                | crate::ir::FuncFlags::HAS_BOUNDS_CHECK
                 | crate::ir::FuncFlags::HAS_HEAP_OPS
                 | crate::ir::FuncFlags::HAS_I128
                 | crate::ir::FuncFlags::HAS_SWITCH
@@ -239,19 +272,25 @@ pub fn optimize_and_lower_prepared_function_with_cha(
         ) || (fn_flags.has(crate::ir::FuncFlags::HAS_MEMOPS)
             && func.blocks.iter().any(|b| b.insts.len() >= 12)));
 
-    let (opt_func, calls_inlined) =
-        if pre_optimized && !has_inlineable_call && !needs_deferred_passes {
-            (func, 0u32)
-        } else {
-            let (f, stats) = crate::opt::optimize_function_with_cha(func, callees, cfg, cha);
-            if verify {
-                verify_function(&f)?;
-            }
-            (f, stats.forward.calls_inlined)
-        };
+    let full = stage == Preparation::Initial || has_inlineable_call || needs_deferred_passes;
+    let revisit = !full
+        && stage == Preparation::ChangedByIpa
+        && cfg.optimize
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("forward");
+    let (opt_func, calls_inlined) = if full {
+        let (f, stats) = crate::opt::optimize_function_with_cha(func, callees, cfg, cha);
+        (f, stats.forward.calls_inlined)
+    } else if revisit {
+        (crate::opt::simplify_after_ipa(func, callees), 0)
+    } else {
+        (func, 0)
+    };
+    if (full || revisit) && should_verify() {
+        verify_function(&opt_func)?;
+    }
 
     let lir = lower_sir_to_lir_with_config(SirFunction::new(opt_func), cfg.optimize)?;
-    Ok((lir, calls_inlined))
+    Ok((lir, calls_inlined, revisit))
 }
 
 /// Lower a verified, sealed L2 [`LirFunction`] directly to encoded x86-64 bytes.

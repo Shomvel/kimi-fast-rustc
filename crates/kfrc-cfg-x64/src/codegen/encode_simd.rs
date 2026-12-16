@@ -80,6 +80,12 @@ pub(super) fn emit_simd128_xmm(
         Simd128Op::Sub16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xF9], 0xF9, false),
         Simd128Op::Sub32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFA], 0xFA, false),
         Simd128Op::Sub64 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xFB], 0xFB, false),
+        Simd128Op::MulLo16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xD5], 0xD5, true),
+        Simd128Op::MulHiU16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xE4], 0xE4, true),
+        Simd128Op::SatSubU8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xD8], 0xD8, false),
+        Simd128Op::SatSubU16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xD9], 0xD9, false),
+        Simd128Op::SatSubS8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xE8], 0xE8, false),
+        Simd128Op::SatSubS16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0xE9], 0xE9, false),
         Simd128Op::CmpEq8 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x74], 0x74, true),
         Simd128Op::CmpEq16 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x75], 0x75, true),
         Simd128Op::CmpEq32 => emit_bin(bytes, 1, 1, 0x66, &[0x0F, 0x76], 0x76, true),
@@ -398,7 +404,8 @@ pub(super) fn emit_simd128_xmm(
         Simd128Op::ScalarToVecZero | Simd128Op::ExtractLane0 => {
             unreachable!("{op:?} is lowered during isel")
         }
-        Simd128Op::Perm2x128(_)
+        Simd128Op::PermD
+        | Simd128Op::Perm2x128(_)
         | Simd128Op::Insert128(_)
         | Simd128Op::Extract128(_)
         | Simd128Op::ZeroExt128To256
@@ -408,7 +415,17 @@ pub(super) fn emit_simd128_xmm(
     }
 }
 
-/// Emit 3-byte VEX prefix + opcode + ModRM for reg-reg AVX/AVX2 instructions (`xmm`/`ymm`).
+// VEX2 implies 0F, W=0 and no X/B extension. The register encoded
+// in ModRM.reg can still use its high bit; so can the vvvv operand.
+fn emit_vex_prefix(bytes: &mut Vec<u8>, map: u8, rxb: u8, wvlp: u8) {
+    if map == 1 && rxb & 0x60 == 0x60 && wvlp & 0x80 == 0 {
+        bytes.extend_from_slice(&[0xC5, (rxb & 0x80) | wvlp]);
+    } else {
+        bytes.extend_from_slice(&[0xC4, rxb | (map & 0x1F), wvlp]);
+    }
+}
+
+/// Emit VEX prefix + opcode + ModRM for reg-reg AVX/AVX2 instructions (`xmm`/`ymm`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_vex_rr(
     bytes: &mut Vec<u8>,
@@ -425,14 +442,17 @@ pub(super) fn emit_vex_rr(
     let x = 1u8;
     let b = u8::from(rm < 8);
     let vvvv = (!src1) & 0x0F;
-    bytes.push(0xC4);
-    bytes.push((r << 7) | (x << 6) | (b << 5) | (mmmmm & 0x1F));
-    bytes.push(((w & 1) << 7) | (vvvv << 3) | ((l & 1) << 2) | (pp & 0x03));
+    emit_vex_prefix(
+        bytes,
+        mmmmm,
+        (r << 7) | (x << 6) | (b << 5),
+        ((w & 1) << 7) | (vvvv << 3) | ((l & 1) << 2) | (pp & 0x03),
+    );
     bytes.push(opcode);
     bytes.push(modrm(3, reg, rm));
 }
 
-/// Emit 3-byte VEX prefix + opcode + ModRM/SIB/disp for memory AVX/AVX2 instructions.
+/// Emit VEX prefix + opcode + ModRM/SIB/disp for memory AVX/AVX2 instructions.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_vex_mem(
     bytes: &mut Vec<u8>,
@@ -451,9 +471,12 @@ pub(super) fn emit_vex_mem(
     let x = u8::from(idx.is_none_or(|(i, _)| i < 8));
     let b = u8::from(base < 8);
     let vvvv = (!src1) & 0x0F;
-    bytes.push(0xC4);
-    bytes.push((r << 7) | (x << 6) | (b << 5) | (mmmmm & 0x1F));
-    bytes.push(((w & 1) << 7) | (vvvv << 3) | ((l & 1) << 2) | (pp & 0x03));
+    emit_vex_prefix(
+        bytes,
+        mmmmm,
+        (r << 7) | (x << 6) | (b << 5),
+        ((w & 1) << 7) | (vvvv << 3) | ((l & 1) << 2) | (pp & 0x03),
+    );
     bytes.push(opcode);
     emit_modrm_mem(bytes, reg, base, idx, mem.disp, false);
 }
@@ -479,8 +502,8 @@ pub(super) fn emit_evex512_rr(
     bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode, modrm(3, reg, rm)]);
 }
 
-/// Emit 4-byte EVEX prefix + opcode + ModRM/SIB/disp32 for 512-bit memory AVX-512 instructions.
-/// Always forces `disp32` (never `disp8`) so EVEX disp8*N scaling never corrupts byte offsets!
+/// Full-width m512 operands with EVEX.b=0 have a 64-byte tuple.
+/// Broadcasts and scalar operands would require their own tuple scale.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_evex512_mem(
     bytes: &mut Vec<u8>,
@@ -501,7 +524,11 @@ pub(super) fn emit_evex512_mem(
     let p1 = ((w & 1) << 7) | (((!src1) & 0x0F) << 3) | (1 << 2) | (pp & 0x03);
     let p2 = 0x48u8;
     bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode]);
-    emit_modrm_mem(bytes, reg, base, idx, mem.disp, true);
+    if mem.disp % 64 == 0 && i8::try_from(mem.disp / 64).is_ok() {
+        emit_modrm_mem(bytes, reg, base, idx, mem.disp / 64, false);
+    } else {
+        emit_modrm_mem(bytes, reg, base, idx, mem.disp, true);
+    }
 }
 
 
@@ -517,6 +544,13 @@ pub(super) fn emit_simd_wide_xmm(
     bitmask_dst: Option<PReg>,
     tmp: Option<u8>,
 ) {
+    // Extracting the low lane is a register view. A coalesced view
+    // needs no write at all; an explicit widening still clears the high bits.
+    if op == Simd128Op::Extract128(0) && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_lane_view")
+    {
+        emit_movdqa_rr(bytes, true, dst, lhs);
+        return;
+    }
     if is_512 {
         let mut emit_512 = |mmm: u8, pp: u8, w: u8, opcode: u8| {
             if let Some(mem) = rhs_mem {
@@ -589,6 +623,12 @@ pub(super) fn emit_simd_wide_xmm(
         Simd128Op::Sub16 => emit_256(1, 1, 0, 1, 0xF9),
         Simd128Op::Sub32 => emit_256(1, 1, 0, 1, 0xFA),
         Simd128Op::Sub64 => emit_256(1, 1, 0, 1, 0xFB),
+        Simd128Op::MulLo16 => emit_256(1, 1, 0, 1, 0xD5),
+        Simd128Op::MulHiU16 => emit_256(1, 1, 0, 1, 0xE4),
+        Simd128Op::SatSubU8 => emit_256(1, 1, 0, 1, 0xD8),
+        Simd128Op::SatSubU16 => emit_256(1, 1, 0, 1, 0xD9),
+        Simd128Op::SatSubS8 => emit_256(1, 1, 0, 1, 0xE8),
+        Simd128Op::SatSubS16 => emit_256(1, 1, 0, 1, 0xE9),
         Simd128Op::CmpEq8 => emit_256(1, 1, 0, 1, 0x74),
         Simd128Op::CmpEq16 => emit_256(1, 1, 0, 1, 0x75),
         Simd128Op::CmpEq32 => emit_256(1, 1, 0, 1, 0x76),
@@ -674,6 +714,7 @@ pub(super) fn emit_simd_wide_xmm(
             emit_256(3, 1, 0, 1, 0x0F);
             bytes.push(imm);
         }
+        Simd128Op::PermD => emit_256(2, 1, 0, 1, 0x36),
         Simd128Op::Perm2x128(imm) => {
             // VEX.256.66.0F3A.W0 46 /r ib: VPERM2I128 dst, lhs, rhs/m256, imm8
             emit_256(3, 1, 0, 1, 0x46);
@@ -753,3 +794,53 @@ pub(super) fn emit_simd_wide_xmm(
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::Reg;
+
+    #[test]
+    fn evex_full_vector_displacements_round_trip_in_bytes() {
+        for base in [PReg::Rcx, PReg::Rsp, PReg::Rbp, PReg::R13] {
+            for offset in [-8256, -8192, -128, -64, -1, 0, 1, 64, 127, 192, 8128, 8192] {
+                let mem = MemOp::base_disp(Reg::Phys(base), offset);
+                let mut bytes = Vec::new();
+                emit_evex512_mem(&mut bytes, 3, 1, 1, 0x25, 3, 5, mem);
+                let mode = bytes[5] >> 6;
+                let disp = &bytes[6 + usize::from(base == PReg::Rsp)..];
+                let decoded = match mode {
+                    0 => {
+                        assert!(!matches!(base, PReg::Rbp | PReg::R13) && disp.is_empty());
+                        0
+                    }
+                    1 => {
+                        assert_eq!(disp.len(), 1);
+                        64 * i32::from(disp[0] as i8)
+                    }
+                    2 => i32::from_le_bytes(disp.try_into().unwrap()),
+                    _ => panic!("register operand"),
+                };
+                assert_eq!(decoded, offset);
+                assert_eq!(mode == 2, offset % 64 != 0 || !(-8192..=8128).contains(&offset));
+            }
+        }
+    }
+
+    #[test]
+    fn vex2_keeps_extended_dest_and_source_but_never_drops_x_b_w_or_map() {
+        let mut bytes = Vec::new();
+        emit_vex_rr(&mut bytes, 1, 1, 0, 1, 0xef, 8, 9, 2);
+        assert_eq!(bytes, [0xc5, 0x35, 0xef, 0xc2]); // vpxor ymm8, ymm9, ymm2
+        for (map, w, rm) in [(1, 0, 10), (2, 0, 2), (1, 1, 2)] {
+            bytes.clear();
+            emit_vex_rr(&mut bytes, map, 1, w, 1, 0xef, 8, 9, rm);
+            assert_eq!(bytes[0], 0xc4);
+        }
+        let mut mem = MemOp::base_disp(Reg::Phys(PReg::Rax), 0);
+        mem.index = Some((Reg::Phys(PReg::R10), 4));
+        bytes.clear();
+        emit_vex_mem(&mut bytes, 1, 1, 0, 1, 0xef, 8, 9, mem);
+        assert_eq!(bytes, [0xc4, 0x21, 0x35, 0xef, 0x04, 0x90]);
+    }
+}

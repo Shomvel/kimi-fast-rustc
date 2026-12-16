@@ -17,10 +17,10 @@ use kfrc_body::{CodeRelocation, EncodedFunction};
 
 pub use crate::eval::eval_machine;
 use crate::mir::{MFunc, MInst};
-use super::encode_gpr::{emit_mov_rr, emit_nop_padding};
+use super::encode_gpr::{emit_mov_rr, emit_nop_padding, emit_push};
 pub(crate) use super::encode_gpr::phys;
 
-use self::flags::compute_block_flags_live;
+use self::flags::analyze_flow;
 use self::frame::FrameLayout;
 use self::inst::emit_minst;
 
@@ -43,8 +43,13 @@ pub(self) struct EncodeCtx<'a> {
 
 /// Encode a register-allocated `MFunc` directly into x86-64 bytes + ELF relocations.
 pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
+    let env = kfrc_cfg_ir::PassEnv::get();
+    encode_with_alignment(mfunc, env.fn_align, env.hot_simd_align)
+}
+
+pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> EncodedFunction {
     let frame = FrameLayout::analyze(mfunc);
-    let block_flags_live = compute_block_flags_live(mfunc, frame.sw_bb0_insts.as_deref());
+    let (block_flags_live, loop_headers) = analyze_flow(mfunc, frame.sw_bb0_insts.as_deref());
 
     let mut ctx = EncodeCtx {
         mfunc,
@@ -76,7 +81,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         ctx.rets_seen = 0;
 
         // --- Compact Prologue (0B leaf, 1B `push cs`/`push rax`, full RBP only when needed!) ---
-        if frame.prologue_at_bi.is_none() {
+        if frame.prologue_at_bi.is_none() && frame.exit_frames.is_none() {
             frame.emit_prologue_body(mfunc, &mut ctx.bytes);
         }
 
@@ -85,7 +90,13 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 emit_nop_padding(&mut ctx.bytes, usize::from(pads[bi]));
             }
             ctx.label_offsets.insert(block.label, ctx.bytes.len());
-            if frame.prologue_at_bi == Some(bi) {
+            if let Some(ref exits) = frame.exit_frames {
+                if exits.full == Some(bi) {
+                    frame.emit_prologue_body(mfunc, &mut ctx.bytes);
+                } else if block.is_diverging {
+                    emit_push(&mut ctx.bytes, crate::mir::PReg::Rax);
+                }
+            } else if frame.prologue_at_bi == Some(bi) {
                 frame.emit_prologue_body(mfunc, &mut ctx.bytes);
                 if let Some(ref sw) = frame.shrink_wrap {
                     for &(cs, arg) in &sw.sunk_entry_moves {
@@ -101,45 +112,32 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
                 &block.insts
             };
             let flags_live = &block_flags_live[bi];
-            let track_jcc = !block.is_cold && block.loop_depth > 0;
-            let mut prev_start = ctx.bytes.len();
-            let mut prev_fusible = false;
-            for (inst_idx, inst) in block_insts.iter().enumerate() {
+            let track_jcc = frame.alignment.pad_loops()
+                && !block.is_cold
+                && block.loop_depth > 0
+                && frame.alignment.preferred(0, scalar, vector) >= 32;
+            let mut fusion_start = None;
+            let mut inst_idx = 0;
+            while inst_idx < block_insts.len() {
+                if inst::emit_high_byte(
+                    &mut ctx.bytes,
+                    &block_insts[inst_idx..],
+                    &flags_live[inst_idx..],
+                ) {
+                    inst_idx += 2;
+                    fusion_start = None;
+                    continue;
+                }
+                let inst = &block_insts[inst_idx];
                 let start = ctx.bytes.len();
-                emit_minst(&mut ctx, bi, block.is_cold, inst, flags_live[inst_idx]);
+                let fusion = emit_minst(&mut ctx, bi, block.is_cold, block_insts, inst_idx, flags_live);
+                inst_idx += 1;
                 let end = ctx.bytes.len();
-                if track_jcc {
+                if track_jcc && end > start {
                     if let MInst::Jcc { target, .. } = inst {
-                        let pair_start = if prev_fusible { prev_start } else { start };
-                        if end > pair_start {
-                            ctx.jcc_spans.push((pair_start, end, *target));
-                        }
-                        prev_fusible = false;
-                    } else if end > start {
-                        prev_start = start;
-                        prev_fusible = matches!(
-                            inst,
-                            MInst::CmpRR { .. }
-                                | MInst::CmpRI { .. }
-                                | MInst::CmpRM { .. }
-                                | MInst::CmpMI { .. }
-                                | MInst::TestRI { .. }
-                                | MInst::TestRM { .. }
-                                | MInst::TestMI { .. }
-                                | MInst::AluRR {
-                                    op: crate::mir::AluOp::Add
-                                        | crate::mir::AluOp::Sub
-                                        | crate::mir::AluOp::And,
-                                    ..
-                                }
-                                | MInst::AluRI {
-                                    op: crate::mir::AluOp::Add
-                                        | crate::mir::AluOp::Sub
-                                        | crate::mir::AluOp::And,
-                                    ..
-                                }
-                        );
+                        ctx.jcc_spans.push((fusion_start.unwrap_or(start), end, *target));
                     }
+                    fusion_start = fusion;
                 }
             }
         }
@@ -178,12 +176,13 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
             // tight crossing `rel8` branches to relax to `rel32` instead of silently dropping
             // alignment to 0 bytes when unrelated upstream sizes shift.
             if padding.is_none()
-                && frame.max_loop_depth > 0
+                && frame.alignment.pad_loops()
                 && !kfrc_cfg_ir::PassEnv::get().is_disabled("align_loops")
             {
                 let respect_slack = align_rounds >= MAX_ALIGN_ROUNDS;
                 align_rounds = align_rounds.saturating_add(1);
-                if let Some(pads) = align::plan(&ctx, fn_align() as usize, respect_slack) {
+                let boundary = frame.alignment.preferred(ctx.bytes.len(), scalar, vector);
+                if let Some(pads) = align::plan(&ctx, loop_headers.as_deref(), boundary as usize, respect_slack) {
                     padding = Some(pads);
                     continue;
                 }
@@ -217,25 +216,7 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         }
     }
 
-    let has_simd128 = mfunc.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i,
-                MInst::Simd128Xmm { .. } | MInst::LoadXmm128 { .. } | MInst::LoadXmmInt { .. } | MInst::StoreXmm128 { .. }
-            )
-        })
-    });
-    let align = if mfunc.section_tier == kfrc_body::CodeSectionTier::Hot || frame.uses_wide_vec || has_simd128 {
-        kfrc_cfg_ir::PassEnv::get().hot_simd_align
-    } else if mfunc.blocks.first().is_some_and(|b| b.is_cold) {
-        1
-    } else if frame.max_loop_depth > 0 {
-        fn_align()
-    } else if ctx.bytes.len() <= 32 {
-        4
-    } else {
-        fn_align().min(16)
-    };
+    let align = frame.alignment.preferred(ctx.bytes.len(), scalar, vector);
     EncodedFunction {
         symbol: mfunc.symbol.clone(),
         bytes: ctx.bytes,
@@ -243,10 +224,4 @@ pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
         relocations: ctx.relocations,
         section_tier: mfunc.section_tier,
     }
-}
-
-/// Configurable universal function alignment (from `PassEnv::fn_align`, default `32`).
-#[inline]
-fn fn_align() -> u64 {
-    kfrc_cfg_ir::PassEnv::get().fn_align
 }

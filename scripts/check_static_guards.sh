@@ -144,6 +144,13 @@ if [ "$stage" -ge 5 ]; then
         echo "GUARD FAIL: missing kfrc-cfg::program modules" >&2
         fail=1
     fi
+    check_absent "no allocator substring effect inference" '(contains|ends_with)\("exchange_malloc"\)' crates/kfrc-cfg*/src/ crates/rustc_codegen_kfrc/src/
+    if ! grep -q 'emission::resolve_shards(' crates/rustc_codegen_kfrc/src/cfg_backend.rs \
+        || ! grep -q 'promote_cross_shard_locals(' crates/rustc_codegen_kfrc/src/emission.rs \
+        || ! grep -q 'emission::write_cgu_object(' crates/rustc_codegen_kfrc/src/inmem_lto.rs; then
+        echo "GUARD FAIL: object emission bypasses the shared shard/weak import plan" >&2
+        fail=1
+    fi
     # Verify core 6 compiler crates have zero non-path (third-party) dependencies.
     for core_toml in \
         crates/kfrc-body/Cargo.toml \

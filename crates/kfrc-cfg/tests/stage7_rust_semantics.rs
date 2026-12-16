@@ -1119,6 +1119,21 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
         build_function(&bb.finish()).expect("build_function must succeed")
     };
 
+    // A matching ABI and a suggestive suffix are not allocator metadata.
+    let other = build_alloc_fn("user_exchange_malloc", 64, false);
+    assert!(
+        other
+            .callees
+            .iter()
+            .any(|c| c.symbol == "user_exchange_malloc")
+    );
+    assert!(
+        !other
+            .insts()
+            .iter()
+            .any(|r| !r.is_dead() && r.op == Opcode::HeapAlloc)
+    );
+
     // Case 1: Small 64B `__rust_alloc` + `__rust_dealloc` -> recognized as HeapAlloc & promoted to StackSlot!
     let f_small = build_alloc_fn("__rust_alloc", 64, false);
     assert!(
@@ -1259,6 +1274,7 @@ fn returning_cold_calls_discount_work_without_changing_control_flow() {
             kfrc_body::CalleeHints {
                 noreturn: false,
                 cold: cold_target,
+                ..Default::default()
             },
         );
         body.finish_block(
@@ -1296,6 +1312,46 @@ fn returning_cold_calls_discount_work_without_changing_control_flow() {
     }
 }
 
+
+#[test]
+fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
+    use kfrc_body::{Constant, Rvalue, SwitchTargets};
+    use kfrc_cfg::eval::{EvalValue, eval_function};
+    let high = 1u128 << 100;
+    for signed in [false, true] {
+        for keys in [&[0][..], &[high | 7], &[0, 7, high | 7, u128::MAX, 1 << 127]] {
+            let mut types = RecordedTypes::new();
+            let wide = types.intern_shape(TypeShape::Int { width: IntegerWidth::W128, signed });
+            let byte = types.intern_shape(TypeShape::Int { width: IntegerWidth::W8, signed: false });
+            let mut body = BodyBuilder::new("wide_switch", FunctionAbi {
+                args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
+            }, types);
+            let [out, arg] = [byte, wide].map(|ty| body.add_local(LocalDecl {
+                ty, mutability: Mutability::Mut, name: None,
+            }));
+            body.set_arg_count(1);
+            let cases = keys.iter().enumerate().map(|(i, &k)| (k, BodyBlockId(i as u32 + 1))).collect();
+            body.finish_block(BodyTerm::SwitchInt {
+                discriminant: Operand::Copy(Place::local(arg)),
+                targets: SwitchTargets { cases, otherwise: BodyBlockId(keys.len() as u32 + 1) },
+            }, false);
+            for i in 0..=keys.len() {
+                let c = body.add_constant(Constant { ty: byte, kind: ConstantKind::Scalar(i as u128) });
+                body.push_statement(StatementKind::Assign(Place::local(out), Rvalue::Use(Operand::Constant(c))));
+                body.finish_block(BodyTerm::Return, false);
+            }
+            let before = build_function(&body.finish()).unwrap();
+            let (after, _) = optimize_function(before.clone(), &NoCallees, Default::default());
+            for f in [&before, &after] {
+                for x in [0, 7, high, high | 7, 1 << 64, 1 << 127, u128::MAX, u64::MAX as u128] {
+                    let expected = keys.iter().position(|&k| k == x).unwrap_or(keys.len());
+                    let got = eval_function(f, &[EvalValue::Scalar128(x)], &Default::default()).unwrap();
+                    assert_eq!(got.value, EvalValue::Scalar(expected as u64), "{x:x} {keys:?}");
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn branch_expectation_marks_only_the_low_probability_returning_edge() {

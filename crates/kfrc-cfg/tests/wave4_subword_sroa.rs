@@ -7,12 +7,12 @@
 use kfrc_body::{
     BinaryOp, FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign, TypeShape,
 };
+use kfrc_cfg_ir::SirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, StackSlotDecl, Terminator,
     ValueFact, encode_binop,
 };
-use kfrc_cfg_ir::SirFunction;
 use kfrc_cfg_opt::forward::NoCallees;
 use kfrc_cfg_opt::lowering::lower_sir_to_lir;
 use kfrc_cfg_opt::{OptConfig, optimize_function};
@@ -404,4 +404,108 @@ fn checked_binop_tuple_store_is_not_split_by_subword_sroa() {
     let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
     let lowered = lower_to_x86_64(&lir);
     assert_eq!(eval_machine(&lowered.mfunc, &[41]).unwrap().0 as i32, 42);
+}
+
+#[test]
+fn projected_checked_tuple_keeps_the_overflow_flag_in_a_register() {
+    use kfrc_body::{AggregateLayout, FieldLayout};
+    let mut types = RecordedTypes::new();
+    let word = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W32,
+            signed: false,
+        },
+        Some(SizeAlign { size: 4, align: 4 }),
+    );
+    let flag = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let pair = types.intern(
+        TypeShape::Tuple(vec![word, flag]),
+        Some(SizeAlign { size: 8, align: 4 }),
+    );
+    types.record_aggregate(
+        pair,
+        AggregateLayout {
+            fields: vec![
+                FieldLayout {
+                    ty: word,
+                    offset: 0,
+                },
+                FieldLayout {
+                    ty: flag,
+                    offset: 4,
+                },
+            ],
+            variants: vec![],
+        },
+    );
+    let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: pair });
+    let bool_ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: flag });
+    let unit = types.intern_shape(TypeShape::Unit);
+    let mut f = Function::new(
+        "checked_flag",
+        FunctionAbi {
+            args: vec![PassMode::Direct; 2],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        },
+        flag,
+        types,
+    );
+    let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
+    let bb = f.new_block();
+    let local = AliasDomain::local(0);
+    let slot = f.add_slot(StackSlotDecl {
+        ty: pair,
+        size: 8,
+        align: 4,
+        alias: local,
+        is_indirect_ret: false,
+    });
+    let mut add = |op, aux, a, b, ty| {
+        let alias = if op == Opcode::CheckedBinOp {
+            AliasDomain::NONE
+        } else {
+            local
+        };
+        f.append_inst(
+            bb,
+            InstRec::new(op, alias, aux, a, b),
+            ty,
+            ValueFact::Unknown,
+        )
+    };
+    let checked = add(
+        Opcode::CheckedBinOp,
+        encode_binop(BinaryOp::AddWithOverflow),
+        x.0,
+        y.0,
+        pair,
+    );
+    let addr = add(Opcode::SlotAddr, slot.0, 0, 0, ptr);
+    add(Opcode::Store, 0, addr.0, checked.0, unit);
+    let projected = add(Opcode::FieldAddr, 4, addr.0, 0, bool_ptr);
+    let load = add(Opcode::Load, 0, projected.0, 0, flag);
+    f.set_term(bb, Terminator::Return(Some(load)));
+
+    // A second address of the same slot can observe the physical representation.
+    let mut observed = f.clone();
+    let other = observed.append_inst(bb, f.inst(addr), ptr, ValueFact::NonNull);
+    observed.append_inst(
+        bb,
+        InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, other.0, 0),
+        ptr,
+        ValueFact::Unknown,
+    );
+    let observed = lower_sir_to_lir(SirFunction::new(observed)).unwrap();
+    assert!(lower_to_x86_64(&observed).mfunc.local_frame_bytes > 0);
+
+    let lir = lower_sir_to_lir(SirFunction::new(f)).unwrap();
+    let mf = lower_to_x86_64(&lir).mfunc;
+    assert_eq!(mf.local_frame_bytes, 0);
+    for x in [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+        for y in [0, 1, 2, u32::MAX] {
+            let actual = eval_machine(&mf, &[u64::from(x), u64::from(y)]).unwrap().0;
+            assert_eq!(actual, u64::from(x.overflowing_add(y).1));
+        }
+    }
 }

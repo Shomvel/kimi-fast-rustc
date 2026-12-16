@@ -402,10 +402,12 @@ impl<'tcx> Converter<'tcx> {
                             .ok()
                             .flatten()
                             .ok_or_else(|| format!("InlineAsm SymFn unresolved: {fn_ty}"))?;
+                            crate::constants::require_direct_linkage(self.tcx, inst.def_id())?;
                             let sym = self.tcx.symbol_name(inst).name.to_string();
                             conv_operands.push(AsmOperand::SymFn(sym));
                         }
                         mir::InlineAsmOperand::SymStatic { def_id } => {
+                            crate::constants::require_direct_linkage(self.tcx, *def_id)?;
                             let sym = self
                                 .tcx
                                 .symbol_name(Instance::mono(self.tcx, *def_id))

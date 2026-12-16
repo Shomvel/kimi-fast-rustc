@@ -297,6 +297,8 @@ pub enum MInst {
     /// 64-bit add capturing unsigned carry (`addq`, never `leaq`):
     /// `dst_lo = lhs + rhs`; if `carry` is `Some(c)`, `c = CF (0/1)`; always sets `CF`.
     AddCarry { dst_lo: Reg, carry: Option<Reg>, lhs: Reg, rhs: Reg },
+    /// Add a sign-extended immediate and set CF, even for +/-1 or an untied dst.
+    AddCarryImm { dst: Reg, lhs: Reg, imm: i32 },
     /// 64-bit add-with-carry register (`adcq rhs, dst`), consuming `CF` from preceding `AddCarry`.
     AdcRR { dst: Reg, lhs: Reg, rhs: Reg },
     /// 64-bit add-with-carry immediate (`adcq $imm, dst`), consuming `CF` from preceding `AddCarry`.
@@ -317,7 +319,8 @@ pub enum MInst {
     },
     /// Hardware byte-swap (`rol16` / `bswap32` / `bswap64`).
     Bswap { bits: u8, dst: Reg, src: Reg },
-    Bt { lhs: Reg, rhs: Reg }, // CF = lhs[rhs % 64]
+    /// Register BT: CF = lhs[rhs % (is_32 ? 32 : 64)]. Never a memory bit string.
+    Bt { lhs: Reg, rhs: Reg, is_32: bool },
     CmpRR { lhs: Reg, rhs: Reg, is_32: bool },
     CmpRI { lhs: Reg, imm: i32, is_32: bool },
     /// Bit-test immediate (`test reg, imm`), fusing `(x & imm) == 0 / != 0` without scratch regs!
@@ -582,7 +585,138 @@ pub enum MInst {
     Trap,
 }
 
+/// Required flags, ordered by which rewrites preserve them. A narrowed
+/// zero-extended comparison preserves ZF and CF, but not signed conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FlagDemand {
+    Dead,
+    Zero,
+    Unsigned,
+    All,
+}
+
+/// Only blocks whose entire instruction stream preserves flags need to
+/// propagate liveness from successors. A use before the first definition
+/// makes the input live regardless of the block's outgoing edges.
+pub(crate) fn flags_live_in<'a>(
+    n: usize,
+    insts: impl Fn(usize) -> &'a [MInst],
+    successor_live: impl Fn(usize, &[bool]) -> bool,
+) -> Vec<bool> {
+    let mut live = vec![false; n];
+    let mut transparent = Vec::new();
+    for i in (0..n).rev() {
+        let first = insts(i).iter().find_map(|inst| {
+            if inst.flags_live_before(false) {
+                Some(true)
+            } else if !inst.flags_live_before(true) {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        match first {
+            Some(value) => live[i] = value,
+            None => transparent.push(i),
+        }
+    }
+    loop {
+        let old = transparent.len();
+        transparent.retain(|&i| {
+            live[i] = successor_live(i, &live);
+            !live[i]
+        });
+        if transparent.len() == old || transparent.is_empty() {
+            return live;
+        }
+    }
+}
+
+impl CondCode {
+    pub(crate) const fn flags(self) -> FlagDemand {
+        match self {
+            Self::E | Self::Ne => FlagDemand::Zero,
+            Self::B | Self::Be | Self::A | Self::Ae => FlagDemand::Unsigned,
+            Self::L | Self::Le | Self::G | Self::Ge => FlagDemand::All,
+        }
+    }
+}
+
 impl MInst {
+    /// Backward EFLAGS transfer shared by peepholes and the encoder.
+    pub(crate) fn flags_before(&self, mut live_f: FlagDemand) -> FlagDemand {
+        // L32: Only clear `live_f` when the encoded instruction is GUARANTEED to overwrite
+        // ALL condition flags (CF, ZF, SF, OF, PF). In particular:
+        // - `AluRR`/`AluRI` emitted as `lea`, `inc`/`dec` (preserves CF!), `imul`, or shift-by-0 do NOT overwrite all flags.
+        // - `RotateImm`/`RotateCl`/`ShrdImm`/`BitOp`/`MulHi`/`MulWide`/`InlineAsm` may preserve some or all flags!
+        match *self {
+            MInst::CMov { cc, .. } | MInst::SetCc { cc, .. } | MInst::Jcc { cc, .. } => {
+                live_f = live_f.max(cc.flags());
+            }
+            MInst::InlineAsm { .. } | MInst::InlineAsmRendered(_) => live_f = FlagDemand::All,
+            MInst::AdcRR { .. } | MInst::AdcRI { .. } => live_f = FlagDemand::Unsigned,
+            MInst::CmpRR { .. }
+            | MInst::CmpRI { .. }
+            | MInst::TestRI { .. }
+            | MInst::CmpRM { .. } | MInst::TestRM { .. }
+            | MInst::CmpMI { .. } | MInst::TestMI { .. }
+            | MInst::AluRM { .. }
+            | MInst::AluMI { .. }
+            | MInst::AluMR { .. }
+            | MInst::AddCarry { .. }
+            | MInst::AddCarryImm { .. }
+            | MInst::AluOverflow { .. }
+            | MInst::UnaryNeg { .. }
+            | MInst::Ret { .. }
+            | MInst::CallDirect { .. }
+            | MInst::CallIndirect { .. } => {
+                live_f = FlagDemand::Dead;
+            }
+            MInst::AluRR {
+                op, dst, lhs, rhs, ..
+            } => {
+                let uses_lea = op == AluOp::Add
+                    && dst != lhs
+                    && dst != rhs
+                    && lhs != Reg::Phys(PReg::Rsp)
+                    && rhs != Reg::Phys(PReg::Rsp);
+                if !uses_lea
+                    && matches!(
+                        op,
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                    )
+                {
+                    live_f = FlagDemand::Dead;
+                }
+            }
+            MInst::AluRI {
+                op, dst, lhs, imm, ..
+            } => {
+                let uses_lea = (op == AluOp::Add && dst != lhs && imm != 0)
+                    || (op == AluOp::Sub && dst != lhs && imm != i32::MIN && imm != 0);
+                let uses_inc_dec =
+                    matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
+                if !uses_lea
+                    && !uses_inc_dec
+                    && matches!(
+                        op,
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
+                    )
+                {
+                    live_f = FlagDemand::Dead;
+                }
+            }
+            _ => {}
+        }
+        live_f
+    }
+
+    #[inline]
+    pub(crate) fn flags_live_before(&self, live: bool) -> bool {
+        let after = if live { FlagDemand::All } else { FlagDemand::Dead };
+        self.flags_before(after) != FlagDemand::Dead
+    }
+
     /// Visit every `MemOp` operand referenced by this instruction (single source of truth).
     pub fn for_each_mem_op(&self, mut f: impl FnMut(&MemOp)) {
         match self {
@@ -672,7 +806,7 @@ impl MInst {
             | Self::AddCarry { lhs, rhs, .. }
             | Self::AluOverflow { lhs, rhs, .. }
             | Self::AdcRR { lhs, rhs, .. }
-            | Self::CmpRR { lhs, rhs, .. } | Self::Bt { lhs, rhs } => {
+            | Self::CmpRR { lhs, rhs, .. } | Self::Bt { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -686,6 +820,7 @@ impl MInst {
                 f(*cnt);
             }
             Self::AluRI { lhs, .. }
+            | Self::AddCarryImm { lhs, .. }
             | Self::AdcRI { lhs, .. }
             | Self::CmpRI { lhs, .. }
             | Self::TestRI { lhs, .. } => f(*lhs),
@@ -814,6 +949,7 @@ impl MInst {
             | Self::ShrdImm { dst, .. }
             | Self::ShrdCl { dst, .. }
             | Self::AdcRR { dst, .. }
+            | Self::AddCarryImm { dst, .. }
             | Self::AdcRI { dst, .. }
             | Self::AluRI { dst, .. }
             | Self::CMov { dst, .. }
@@ -1120,6 +1256,22 @@ pub struct MBlock {
     /// and never returns to any hot block — so calls inside it never force hot values to spill!
     pub is_diverging: bool,
     pub insts: Vec<MInst>,
+}
+
+impl MBlock {
+    pub(crate) fn falls_through(&self) -> bool {
+        !self.is_diverging
+            && !matches!(
+                self.insts.last(),
+                Some(
+                    MInst::Jmp { .. }
+                        | MInst::Ret { .. }
+                        | MInst::Trap
+                        | MInst::TailCallDirect { .. }
+                        | MInst::JumpTable { .. }
+                )
+            )
+    }
 }
 
 /// Machine-level function ready for tiered register allocation and binary encoding.

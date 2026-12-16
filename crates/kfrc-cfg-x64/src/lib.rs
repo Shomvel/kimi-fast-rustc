@@ -9,6 +9,7 @@
 pub mod codegen;
 pub mod eval;
 pub mod fast_lower_cold;
+mod flow;
 pub mod isel;
 pub mod mir;
 pub mod post_ra;

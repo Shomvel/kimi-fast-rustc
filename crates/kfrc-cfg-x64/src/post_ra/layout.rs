@@ -4,19 +4,7 @@ use kfrc_body::fx_hash::HashMap;
 
 use crate::mir::{CondCode, MBlock, MInst};
 
-fn falls_through(b: &MBlock) -> bool {
-    !b.is_diverging
-        && !matches!(
-            b.insts.last(),
-            Some(
-                MInst::Jmp { .. }
-                    | MInst::Ret { .. }
-                    | MInst::Trap
-                    | MInst::TailCallDirect { .. }
-                    | MInst::JumpTable { .. }
-            )
-        )
-}
+mod score;
 
 // If no lanes matched, a vector scan often just advances to its next chunk.
 // Keep this common outer-loop edge adjacent rather than falling through into
@@ -87,7 +75,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
                 MInst::Jmp { target: otherwise },
             ] => options = [labels.get(otherwise).copied(), labels.get(taken).copied()],
             [.., MInst::Jmp { target }] => options[0] = labels.get(target).copied(),
-            _ if falls_through(&blocks[i]) => {
+            _ if blocks[i].falls_through() => {
                 options[0] = (i + 1 < n).then_some(i + 1);
                 if let Some(MInst::Jcc { target, .. }) = insts.last() {
                     options[1] = labels.get(target).copied();
@@ -174,7 +162,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
     // Preserve every implicit edge broken by placement. The ordinary final
     // branch fold can now invert Jcc/Jmp pairs against the new successor.
     for (at, &i) in order.iter().enumerate() {
-        if falls_through(&blocks[i]) && i + 1 < n && order.get(at + 1) != Some(&(i + 1)) {
+        if blocks[i].falls_through() && i + 1 < n && order.get(at + 1) != Some(&(i + 1)) {
             let target = blocks[i + 1].label;
             blocks[i].insts.push(MInst::Jmp { target });
         }
@@ -232,6 +220,34 @@ fn place_ext_tsp(
     detect_scan_latch: &impl Fn(usize, Option<usize>, Option<usize>) -> Option<usize>,
 ) -> Vec<usize> {
     let n = blocks.len();
+    // Critical edge splitting can place the middle of a loop before
+    // its header. A latch targets a dominator, not a smaller block ID.
+    let loops = blocks.iter().any(|b| b.loop_depth != 0).then(|| {
+        let succs = crate::flow::physical_successors(blocks, labels);
+        let preds = crate::flow::predecessors(&succs);
+        let tree = crate::flow::compute_idom(&preds, &succs);
+        let depths = tree.loop_depths(&preds);
+        (tree, depths, preds)
+    });
+    let depth = |i: usize| loops.as_ref().map_or(0, |(_, d, _)| d[i]);
+    let backedge = |src: usize, dst: usize| {
+        loops
+            .as_ref()
+            .is_some_and(|(tree, _, _)| tree.dominates(dst, src))
+    };
+    // When alternative conditional branches join at a step, rotating
+    // the step saves a jump on all paths. Keep a straight-line predecessor
+    // or an inner loop's exit connected instead of moving the jump there.
+    let shared_latch = |src: usize, dst: usize| {
+        let Some((_, depths, preds)) = &loops else { return false };
+        preds[src].len() > 1
+            && next(src) == [Some(dst), None]
+            && !blocks[src].insts.iter().any(|i| matches!(i, MInst::Jcc { .. }))
+            && preds[src].iter().all(|&p| {
+                depths[p] == depths[src]
+                    && matches!(next(p), [Some(a), Some(b)] if a != b && (a == src || b == src))
+            })
+    };
     let has_call_or_ret = |j: usize| {
         blocks[j].insts.iter().any(|inst| {
             matches!(
@@ -249,27 +265,31 @@ fn place_ext_tsp(
         let freq: i64 = if slow[i] {
             1
         } else {
-            100i64 << (3 * blocks[i].loop_depth.min(4))
+            100i64 << (3 * depth(i).min(4))
         };
         let [ft, other] = next(i);
         match (ft, other) {
             (Some(a), Some(b)) if a != b => {
                 let (wa, wb) = if let Some(zero) = detect_scan_latch(i, Some(a), Some(b)) {
-                    if zero == a { (90i64, 10i64) } else { (10i64, 90i64) }
+                    if zero == a {
+                        (90i64, 10i64)
+                    } else {
+                        (10i64, 90i64)
+                    }
                 } else {
                     let score_edge = |dst: usize, is_ft: bool| -> i64 {
                         if slow[dst] {
                             return 2;
                         }
-                        let di = blocks[i].loop_depth;
-                        let dj = blocks[dst].loop_depth;
+                        let di = depth(i);
+                        let dj = depth(dst);
                         if dj > di {
                             // Entering an inner loop: keep loop entry contiguous.
                             80
                         } else if dj < di {
                             // Loop exit: lower probability than staying in loop.
                             10
-                        } else if di > 0 && dst <= i {
+                        } else if backedge(i, dst) {
                             // Loop back-edge.
                             90
                         } else {
@@ -315,14 +335,12 @@ fn place_ext_tsp(
 
     // Build disjoint fallthrough chains greedily from hottest edges first.
     // Keep hot/warm and slow partitions strictly disjoint, pin entry `0` at head,
-    // and never merge along a backward loop latch edge (so preheaders fall into headers).
+    // and normally allow preheaders to fall into headers.
     let mut merge_edges: Vec<(usize, usize, i64)> = edges
         .iter()
         .copied()
         .filter(|&(a, b, _)| {
-            b != 0
-                && slow[a] == slow[b]
-                && !(b < a && blocks[b].loop_depth > 0 && blocks[a].loop_depth >= blocks[b].loop_depth)
+            b != 0 && slow[a] == slow[b] && (!backedge(a, b) || shared_latch(a, b))
         })
         .collect();
     merge_edges.sort_by_key(|&(a, b, w)| (std::cmp::Reverse(w), a, b));
@@ -357,36 +375,7 @@ fn place_ext_tsp(
 
     // Order remaining hot chains by affinity with the previously placed chain tail,
     // preserving RPO order on ties so loop nests remain cohesive.
-    let mut hot_order: Vec<usize> = Vec::with_capacity(n);
-    if !hot_chains.is_empty() {
-        let mut used = vec![false; hot_chains.len()];
-        used[0] = true;
-        hot_order.extend_from_slice(&hot_chains[0]);
-        for _ in 1..hot_chains.len() {
-            let tail = *hot_order.last().unwrap();
-            let mut best_ci = None;
-            let mut best_key = (i64::MIN, usize::MAX);
-            for (ci, c) in hot_chains.iter().enumerate() {
-                if used[ci] {
-                    continue;
-                }
-                let head = c[0];
-                let w = edges
-                    .iter()
-                    .filter(|&&(a, b, _)| a == tail && b == head)
-                    .map(|&(_, _, w)| w)
-                    .sum::<i64>();
-                // Maximize direct edge weight from `tail`, tie-break by smallest RPO head.
-                if best_ci.is_none() || (w > best_key.0) || (w == best_key.0 && head < best_key.1) {
-                    best_ci = Some(ci);
-                    best_key = (w, head);
-                }
-            }
-            let ci = best_ci.unwrap();
-            used[ci] = true;
-            hot_order.extend_from_slice(&hot_chains[ci]);
-        }
-    }
+    let hot_order = score::order_chains(&hot_chains, &edges, owner);
 
     let hot_len = hot_order.len();
     let mut order = hot_order;
@@ -400,49 +389,52 @@ fn place_ext_tsp(
             .iter()
             .map(|b| ((b.insts.len() as i64) + 1) * 4)
             .collect();
-        let score = |seq: &[usize]| -> i64 {
-            let mut offset = vec![0i64; n];
-            let mut cursor = 0i64;
-            for &j in seq {
-                offset[j] = cursor;
-                cursor += size[j];
-            }
-            edges
-                .iter()
-                .map(|&(a, b, w)| {
-                    let d = offset[b] - (offset[a] + size[a]);
-                    let bonus = if d == 0 {
-                        1024
-                    } else if d > 0 {
-                        (256 - 2 * d).max(0)
-                    } else {
-                        (128 + d).max(0)
-                    };
-                    w.saturating_mul(bonus)
-                })
-                .sum()
-        };
-
-        let mut best_score = score(&order);
-        let mut trials = 0usize;
-        for _ in 0..2 {
-            for i in 1..hot_len {
-                for j in (i + 1)..(i + 8).min(hot_len) {
-                    if trials >= 256 {
-                        break;
-                    }
-                    trials += 1;
-                    order[i..=j].reverse();
-                    let s = score(&order);
-                    if s > best_score {
-                        best_score = s;
-                    } else {
-                        order[i..=j].reverse();
-                    }
-                }
-            }
-        }
+        score::refine(&mut order, hot_len, &size, &edges);
     }
 
     order
+}
+
+/// Placement can expose a split loop edge only after redundant jumps
+/// to the next block have disappeared. Invert the condition to jump to
+/// the final destination, preserving labels referenced by other edges.
+pub(super) fn fold_split_latches(blocks: &mut Vec<MBlock>) {
+    let exits = !kfrc_cfg_ir::PassEnv::get().is_disabled("direct_split_exit");
+    let mut remove = HashMap::default();
+    for (i, w) in blocks.windows(3).enumerate() {
+        if w[0].loop_depth != 0
+            && !w[0].is_diverging
+            && matches!(w[0].insts.last(), Some(MInst::Jcc {target,..}) if *target == w[2].label)
+            && let [MInst::Jmp { target }] = w[1].insts[..]
+            && (target == w[0].label || (exits && target != w[2].label))
+        {
+            remove.insert(w[1].label, (i, target));
+        }
+    }
+    if remove.is_empty() {
+        return;
+    }
+    for b in blocks.iter() {
+        for inst in &b.insts {
+            match inst {
+                MInst::Jmp { target } | MInst::Jcc { target, .. } => {
+                    remove.remove(target);
+                }
+                MInst::JumpTable { targets, .. } => {
+                    for t in targets {
+                        remove.remove(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for &(i, dest) in remove.values() {
+        let b = &mut blocks[i];
+        if let Some(MInst::Jcc { cc, target }) = b.insts.last_mut() {
+            *cc = cc.invert();
+            *target = dest;
+        }
+    }
+    blocks.retain(|b| !remove.contains_key(&b.label));
 }

@@ -144,6 +144,25 @@ fn copies_exact_prefix_without_touching_neighbors() {
 }
 
 #[test]
+fn prefix_stores_keep_explicit_or_recovered_destination_provenance() {
+    let unique = AliasDomain::unique(1);
+    for (pointer, access) in [
+        (unique, AliasDomain::SHARED_UNKNOWN),
+        (AliasDomain::NONE, unique),
+    ] {
+        let (mut f, copy) = sample(7, Gap::None);
+        let dst = f.param_values[0];
+        f.inst_mut(dst).alias = pointer;
+        f.inst_mut(copy).alias = access;
+        forward_word_prefixes(&mut f);
+        let stores: Vec<_> = f.blocks[0].insts.iter().map(|&v| f.inst(v))
+            .filter(|r| r.op == Opcode::Store && r.a == dst.0)
+            .map(|r| (r.aux, r.alias)).collect();
+        assert_eq!(stores, [(0, unique), (4, unique), (6, unique)]);
+    }
+}
+
+#[test]
 fn previous_lifetime_cannot_supply_bytes() {
     let (mut f, copy) = sample(6, Gap::Lifetime);
     forward_word_prefixes(&mut f);

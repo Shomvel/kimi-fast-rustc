@@ -6,7 +6,7 @@
 //! uniform read-only query interface for `reduce`, `cfg_simplify`, `licm_bce`, `loops`, `scev`,
 //! and `memcpyopt`.
 
-use kfrc_body::{BinaryOp, CastKind, Mutability, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, Mutability, TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::{
     BlockId, DomTree, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId, decode_binop,
     decode_cast,
@@ -14,6 +14,9 @@ use kfrc_cfg_ir::ir::{
 
 use super::facts::{SemanticFacts, SemanticVal};
 use super::{const_u64_with_vals, value_facts};
+
+#[cfg(test)]
+mod tests;
 
 /// Mode governing speculative `Load` safety in [`SemanticQuery::is_speculatable_load`].
 #[derive(Clone, Copy, Debug)]
@@ -261,29 +264,50 @@ impl BlockRelations {
         cond: ValueId,
         is_assume: bool,
     ) {
-        if !cond.is_valid() || cond.index() >= func.num_insts() {
-            return;
-        }
-        let rec = func.inst(cond);
+        self.ingest_condition(func, vals, cond, true, is_assume);
+    }
+
+    pub fn ingest_false_cond(&mut self, func: &Function, cond: ValueId) {
+        self.ingest_false_cond_with_vals(func, &[], cond);
+    }
+
+    pub fn ingest_false_cond_with_vals(
+        &mut self,
+        func: &Function,
+        vals: &[SemanticVal],
+        cond: ValueId,
+    ) {
+        self.ingest_condition(func, vals, cond, false, false);
+    }
+
+    fn ingest_condition(
+        &mut self,
+        func: &Function,
+        vals: &[SemanticVal],
+        cond: ValueId,
+        taken: bool,
+        is_assume: bool,
+    ) {
+        let Some(rec) = func.insts().get(cond.index()) else { return };
         if rec.is_dead() || rec.op != Opcode::BinOp {
             return;
         }
-        let a = ValueId(rec.a);
-        let b = ValueId(rec.b);
-        if matches!(func.types.shape(func.ty(a)), TypeShape::Float { .. })
-            || matches!(func.types.shape(func.ty(b)), TypeShape::Float { .. })
-        {
+        let raw = decode_binop(rec.aux);
+        let Some(inverse) = invert_cmp_op(raw) else { return };
+        let op = if taken { raw } else { inverse };
+        let signed = rec.is_signed();
+        let (a, b) = (ValueId(rec.a), ValueId(rec.b));
+        let words = func.word_int_info(func.ty(a)).is_some()
+            && func.word_int_info(func.ty(b)).is_some();
+        if !words && !same_word_representation(func, a, b) {
             return;
         }
-        let op = decode_binop(rec.aux);
-        let signed = rec.is_signed();
-        if matches!(
-            op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        ) && self.known_cmps.len() < 32
-            && !self.known_cmps.contains(&(op, signed, a, b))
-        {
-            self.known_cmps.push((op, signed, a, b));
+        let cmp = (op, signed, a, b);
+        if self.known_cmps.len() < 32 && !self.known_cmps.contains(&cmp) {
+            self.known_cmps.push(cmp);
+        }
+        if !words {
+            return;
         }
         let ac = const_u64_with_vals(func, vals, a);
         let bc = const_u64_with_vals(func, vals, b);
@@ -347,103 +371,6 @@ impl BlockRelations {
                 }
             }
             BinaryOp::Le if !signed => {
-                if let Some(c) = ac {
-                    self.record_u_ge_const(b, c);
-                }
-                if let Some(c) = bc {
-                    self.refine(a, SemanticFacts::unsigned_range(0, c));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub fn ingest_false_cond(&mut self, func: &Function, cond: ValueId) {
-        self.ingest_false_cond_with_vals(func, &[], cond);
-    }
-
-    pub fn ingest_false_cond_with_vals(
-        &mut self,
-        func: &Function,
-        vals: &[SemanticVal],
-        cond: ValueId,
-    ) {
-        if !cond.is_valid() || cond.index() >= func.num_insts() {
-            return;
-        }
-        let rec = func.inst(cond);
-        if rec.is_dead() || rec.op != Opcode::BinOp {
-            return;
-        }
-        let a = ValueId(rec.a);
-        let b = ValueId(rec.b);
-        if matches!(func.types.shape(func.ty(a)), TypeShape::Float { .. })
-            || matches!(func.types.shape(func.ty(b)), TypeShape::Float { .. })
-        {
-            return;
-        }
-        let op = decode_binop(rec.aux);
-        let signed = rec.is_signed();
-        if let Some(neg_op) = invert_cmp_op(op)
-            && self.known_cmps.len() < 32
-            && !self.known_cmps.contains(&(neg_op, signed, a, b))
-        {
-            self.known_cmps.push((neg_op, signed, a, b));
-        }
-        let ac = const_u64_with_vals(func, vals, a);
-        let bc = const_u64_with_vals(func, vals, b);
-        match op {
-            BinaryOp::Ne => {
-                if let Some(c) = bc {
-                    self.record_eq_const(a, c);
-                } else if let Some(c) = ac {
-                    self.record_eq_const(b, c);
-                } else {
-                    self.record_eq_var(func, a, b);
-                }
-            }
-            BinaryOp::Eq => {
-                if let Some(c) = bc {
-                    self.record_not_eq_const(a, c);
-                } else if let Some(c) = ac {
-                    self.record_not_eq_const(b, c);
-                }
-            }
-            BinaryOp::Ge if !signed => {
-                self.record_lt_u(a, b);
-                if let Some(c) = ac
-                    && let Some(k) = c.checked_add(1)
-                {
-                    self.record_u_ge_const(b, k);
-                }
-                if let Some(c) = bc
-                    && c > 0
-                {
-                    self.refine(a, SemanticFacts::unsigned_range(0, c - 1));
-                }
-            }
-            BinaryOp::Le if !signed => {
-                self.record_lt_u(b, a);
-                if let Some(c) = bc
-                    && let Some(k) = c.checked_add(1)
-                {
-                    self.record_u_ge_const(a, k);
-                }
-                if let Some(c) = ac
-                    && c > 0
-                {
-                    self.refine(b, SemanticFacts::unsigned_range(0, c - 1));
-                }
-            }
-            BinaryOp::Lt if !signed => {
-                if let Some(c) = bc {
-                    self.record_u_ge_const(a, c);
-                }
-                if let Some(c) = ac {
-                    self.refine(b, SemanticFacts::unsigned_range(0, c));
-                }
-            }
-            BinaryOp::Gt if !signed => {
                 if let Some(c) = ac {
                     self.record_u_ge_const(b, c);
                 }
@@ -688,6 +615,23 @@ impl<'a> SemanticQuery<'a> {
             if cv != v && rel.is_not_eq_const(cv, k) {
                 return false;
             }
+            // A strict unsigned bound excludes both endpoints even if
+            // neither operand is constant: x < y implies x != MAX, y != 0.
+            if !rel.lt_u.is_empty()
+                && k & k.wrapping_add(1) == 0
+                && let TypeShape::Int { width, signed: false } = self.func.types.shape(self.func.ty(v))
+                && width.bits(64) <= 64
+            {
+                let bits = width.bits(64);
+                let max = u64::MAX >> (64 - bits);
+                let same_width = |other| matches!(self.func.types.shape(self.func.ty(other)),
+                    TypeShape::Int { width, signed: false } if width.bits(64) == bits);
+                if rel.lt_u.iter().any(|&(x, y)| {
+                    (k == max && x == v && same_width(y)) || (k == 0 && y == v && same_width(x))
+                }) {
+                    return false;
+                }
+            }
         }
         !self.val_facts(v, at_block).excludes_const(k)
     }
@@ -707,6 +651,9 @@ impl<'a> SemanticQuery<'a> {
     ) -> bool {
         if k == 0 {
             return true;
+        }
+        if self.func.word_int_info(self.func.ty(v)).is_none() {
+            return false;
         }
         if k == 1 && !self.may_equal_const(v, 0, at_block) {
             return true;
@@ -799,18 +746,16 @@ impl<'a> SemanticQuery<'a> {
     pub fn max_u_of(&self, v: ValueId, at_block: Option<BlockId>, depth: u8) -> Option<u64> {
         if !v.is_valid()
             || v.index() >= self.func.num_insts()
-            || matches!(self.func.types.shape(self.func.ty(v)), TypeShape::Float { .. })
         {
             return None;
         }
+        let (bits, signed) = self.func.word_int_info(self.func.ty(v))?;
         if let Some(c) = const_u64_with_vals(self.func, self.vals, v) {
             return Some(c);
         }
         let vf = self.val_facts(v, at_block);
         let mut best = (vf.umax < u64::MAX).then_some(vf.umax);
-        if let Some((bits, false)) = self.func.scalar_int_info(self.func.ty(v))
-            && bits < 64
-        {
+        if !signed && bits < 64 {
             let type_max = (1u64 << bits) - 1;
             best = Some(best.map_or(type_max, |b| b.min(type_max)));
         }
@@ -849,10 +794,10 @@ impl<'a> SemanticQuery<'a> {
             match rec.op {
                 Opcode::BinOp => {
                     let op = decode_binop(rec.aux);
-                    if op == BinaryOp::Shr
+                    if matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked)
                         && !rec.is_signed()
                         && let Some(sh) = const_u64_with_vals(self.func, self.vals, ValueId(rec.b))
-                        && sh < 64
+                        && let Some(sh) = crate::util::scalar_shift_count(self.func, ValueId(rec.a), sh)
                         && let Some(am) = self.max_u_of(ValueId(rec.a), at_block, depth - 1)
                     {
                         let shifted = am >> (sh as u32);
@@ -919,13 +864,22 @@ impl<'a> SemanticQuery<'a> {
             || !rhs.is_valid()
             || lhs.index() >= self.func.num_insts()
             || rhs.index() >= self.func.num_insts()
-            || matches!(self.func.types.shape(self.func.ty(lhs)), TypeShape::Float { .. })
-            || matches!(self.func.types.shape(self.func.ty(rhs)), TypeShape::Float { .. })
         {
             return None;
         }
-        let is_signed = signed;
         let rel = self.rel_at(at_block);
+        let (Some((bits, _)), Some(_)) = (
+            self.func.word_int_info(self.func.ty(lhs)),
+            self.func.word_int_info(self.func.ty(rhs)),
+        ) else {
+            if !same_word_representation(self.func, lhs, rhs) {
+                return None;
+            }
+            return rel?.known_cmps.iter().find_map(|&cmp| {
+                repeated_cmp(cmp, op, signed, lhs, rhs)
+            });
+        };
+        let is_signed = signed;
         let a_const = const_u64_with_vals(self.func, self.vals, lhs);
         let b_const = const_u64_with_vals(self.func, self.vals, rhs);
 
@@ -1063,15 +1017,10 @@ impl<'a> SemanticQuery<'a> {
                 if ks != is_signed {
                     continue;
                 }
-                if ka == lhs && kb == rhs {
-                    if let Some(res) = cmp_implies(kop, op) {
-                        return Some(res);
-                    }
-                } else if ka == rhs && kb == lhs {
-                    if let Some(res) = cmp_implies(swap_cmp_op(kop), op) {
-                        return Some(res);
-                    }
-                } else if !is_signed
+                if let Some(res) = repeated_cmp((kop, ks, ka, kb), op, is_signed, lhs, rhs) {
+                    return Some(res);
+                }
+                if !is_signed
                     && ka == lhs
                     && let (Some(c), Some(d)) =
                         (const_u64_with_vals(self.func, self.vals, kb), b_const)
@@ -1202,10 +1151,6 @@ impl<'a> SemanticQuery<'a> {
         }
 
         // 4. Unified 5D `SemanticFacts` & canonical-var scalar integer comparison folding.
-        let (bits, _ty_signed) = self
-            .func
-            .scalar_int_info(self.func.ty(lhs))
-            .filter(|&(b, _)| b > 0 && b <= 64)?;
         let cl = rel.map_or(lhs, |r| r.canonical_var(self.func, lhs));
         let cr = rel.map_or(rhs, |r| r.canonical_var(self.func, rhs));
         if cl == cr {
@@ -1362,6 +1307,11 @@ impl<'a> SemanticQuery<'a> {
     /// True if `idx <u len` is provable at `at_block` via 5D ranges, `DomRelationTable`
     /// (`lt_u`, `u_ge_const`, `eq_vars` canonicalization), or `AddUnchecked` constant offsets.
     pub fn provably_lt_u(&self, idx: ValueId, len: ValueId, at_block: BlockId) -> bool {
+        if self.func.word_int_info(self.func.ty(idx)).is_none()
+            || self.func.word_int_info(self.func.ty(len)).is_none()
+        {
+            return false;
+        }
         let fi = self.val_facts(idx, Some(at_block));
         let fl = self.val_facts(len, Some(at_block));
         if fi.umax < fl.umin {
@@ -1672,6 +1622,16 @@ impl<'a> SemanticQuery<'a> {
         load_v: ValueId,
         mode: SpecLoadMode<'_>,
     ) -> bool {
+        self.can_move_load(bb, load_v, mode, &[])
+    }
+
+    pub(crate) fn can_move_load(
+        &self,
+        bb: BlockId,
+        load_v: ValueId,
+        mode: SpecLoadMode<'_>,
+        marked_slots: &[bool],
+    ) -> bool {
         if !load_v.is_valid()
             || load_v.index() >= self.func.num_insts()
             || bb.index() >= self.func.blocks.len()
@@ -1729,6 +1689,9 @@ impl<'a> SemanticQuery<'a> {
                     if sid.index() >= self.func.slots.len()
                         || self.func.is_slot_retired(sid)
                         || live_slots_in_arm.contains(&sid)
+                        // A slot's size proves bounds, not that it is live at
+                        // the preheader. Require an available read instead.
+                        || marked_slots.get(sid.index()).copied().unwrap_or(false)
                     {
                         return false;
                     }
@@ -1878,7 +1841,11 @@ fn difference_zero_test(
     else {
         return None;
     };
-    if width.bits(64) > 64 || func.ty(x) != ty || func.ty(y) != ty {
+    // Stack promotion can expose a word-sized capacity (u64) alongside
+    // a usize length. Equality requires identical bits, not identical TyIds.
+    let compatible = |v| matches!(func.types.shape(func.ty(v)),
+        TypeShape::Int { width: w, signed: s } if s == ty_signed && w.bits(64) == width.bits(64));
+    if width.bits(64) > 64 || !compatible(x) || !compatible(y) {
         return None;
     }
     let unsigned = !signed && !ty_signed;
@@ -1890,6 +1857,46 @@ fn difference_zero_test(
         _ => return None,
     };
     Some((x, y, want_equal))
+}
+
+/// Reuse an edge decision on the same operands, without attaching
+/// arithmetic facts or substituting constants for the enclosing aggregate.
+fn same_word_representation(f: &Function, a: ValueId, b: ValueId) -> bool {
+    let representation = |v| {
+        let t = f.ty(v);
+        if let Some(info) = f.word_int_info(t) {
+            return Some(info);
+        }
+        let layout = f.types.aggregate(t)?;
+        let [field] = layout.fields.as_slice() else { return None };
+        if layout.variants.len() > 1
+            || layout.variants.first().is_some_and(|fields| fields != &layout.fields)
+            || f.types.is_union(t) || field.offset != 0
+            || f.types.size_align(t)?.size != f.types.size_align(field.ty)?.size
+        {
+            return None;
+        }
+        f.word_int_info(field.ty)
+    };
+    representation(a).is_some_and(|info| representation(b) == Some(info))
+}
+
+fn repeated_cmp(
+    (known, sign, a, b): (BinaryOp, bool, ValueId, ValueId),
+    op: BinaryOp,
+    signed: bool,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> Option<bool> {
+    if signed != sign {
+        None
+    } else if a == lhs && b == rhs {
+        cmp_implies(known, op)
+    } else if a == rhs && b == lhs {
+        cmp_implies(swap_cmp_op(known), op)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {

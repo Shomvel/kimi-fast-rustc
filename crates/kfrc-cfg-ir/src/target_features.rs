@@ -580,6 +580,7 @@ pub fn simd_legality(
             // Always legal on x86-64 SSE2 baseline (CmpEq64/MinS8/MaxS8/CmpGtU*/CmpLtU*
             // have SSE2 sequences in `encode.rs`).
             BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | Sub8 | Sub16 | Sub32
+            | MulLo16 | MulHiU16 | SatSubU8 | SatSubU16 | SatSubS8 | SatSubS16
             | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8 | CmpGtS16 | CmpGtS32
             | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpGtU16 | CmpGtU32 | CmpLtU8
             | CmpLtU16 | CmpLtU32 | MinU8 | MaxU8 | MinS8 | MaxS8 | Bitmask8 | Bitmask16
@@ -601,7 +602,7 @@ pub fn simd_legality(
             Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1
             | Sha256Msg2 => tf.has_sha(),
             // 256/512-bit only
-            Perm2x128(_) | Insert128(_) | Extract128(_) | ZeroExt128To256 | Broadcast128 => false,
+            PermD | Perm2x128(_) | Insert128(_) | Extract128(_) | ZeroExt128To256 | Broadcast128 => false,
         }
     };
 
@@ -615,9 +616,10 @@ pub fn simd_legality(
         }
         match op {
             BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | Sub8 | Sub16 | Sub32
+            | MulLo16 | MulHiU16 | SatSubU8 | SatSubU16 | SatSubS8 | SatSubS16
             | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8 | CmpGtS16 | CmpGtS32
             | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpLtU8 | MinU8 | MaxU8 | MinS8 | MaxS8
-            | Pshufb | Bitmask8 | Splat8 | Palignr(_) | Perm2x128(_) | ShrU16Imm(_)
+            | Pshufb | Bitmask8 | Splat8 | Palignr(_) | PermD | Perm2x128(_) | ShrU16Imm(_)
             | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | Pshufd(_)
             | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ExtractLane0 | Insert128(_)
             | Extract128(_) | ZeroExt128To256 | Broadcast128 => true,

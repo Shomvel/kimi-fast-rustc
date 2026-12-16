@@ -1,15 +1,14 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct BranchBitTest {
+pub(super) struct BitTest {
     pub(super) bits: ValueId,
     pub(super) index: ValueId,
     pub(super) cc: CondCode,
-    pub(super) is_128: bool,
 }
 
 pub(super) struct TermLowerCtx<'b> {
-    pub(super) bit_test: Option<BranchBitTest>,
+    pub(super) bit_test: Option<BitTest>,
     pub(super) fused_cmp_val: Option<ValueId>,
     pub(super) fused_cmp_loads: &'b HashMap<ValueId, (ValueId, bool)>,
     pub(super) mem_test: Option<(ValueId, ValueId, ValueId, CondCode)>,
@@ -19,6 +18,31 @@ pub(super) struct TermLowerCtx<'b> {
 }
 
 impl<'a> IselCtx<'a> {
+    /// Use the width of the shifted word, not that of the index or result.
+    /// A 128-bit test first selects the 64-bit half with bit 6 of the index.
+    pub(super) fn emit_bit_test(&mut self, bt: BitTest, out: &mut Vec<MInst>) {
+        let rhs = Reg::Virt(self.vreg_of(bt.index));
+        let ty = self.func.ty(bt.bits);
+        let low = Reg::Virt(self.vreg_of(bt.bits));
+        let lhs = if self.is_128_int(ty).is_some() {
+            let high = Reg::Virt(self.vreg_hi_or_zero(bt.bits, out));
+            let word = Reg::Virt(self.alloc_vreg());
+            out.push(MInst::TestRI { lhs: rhs, imm: 64, is_32: true });
+            out.push(MInst::CMov {
+                dst: word,
+                cc: CondCode::Ne,
+                src: high,
+                fallback: low,
+                is_32: false,
+            });
+            word
+        } else {
+            low
+        };
+        let is_32 = matches!(self.func.scalar_int_info(ty), Some((32, _)));
+        out.push(MInst::Bt { lhs, rhs, is_32 });
+    }
+
     pub(super) fn lower_block_terminator(
         &mut self,
         bb: BlockId,
@@ -50,31 +74,7 @@ impl<'a> IselCtx<'a> {
                 else_target,
             } => {
                 let cc = if let Some(bt) = bit_test {
-                    let rhs = Reg::Virt(self.vreg_of(bt.index));
-                    if bt.is_128 {
-                        let x_lo = self.vreg_of(bt.bits);
-                        let x_hi = self.vreg_hi_or_zero(bt.bits, &mut out);
-                        let word = self.alloc_vreg();
-                        out.push(MInst::TestRI {
-                            lhs: rhs,
-                            imm: 64,
-                            is_32: true,
-                        });
-                        out.push(MInst::CMov {
-                            dst: Reg::Virt(word),
-                            cc: CondCode::Ne,
-                            src: Reg::Virt(x_hi),
-                            fallback: Reg::Virt(x_lo),
-                            is_32: false,
-                        });
-                        out.push(MInst::Bt {
-                            lhs: Reg::Virt(word),
-                            rhs,
-                        });
-                    } else {
-                        let lhs = Reg::Virt(self.vreg_of(bt.bits));
-                        out.push(MInst::Bt { lhs, rhs });
-                    }
+                    self.emit_bit_test(bt, &mut out);
                     bt.cc
                 } else if let Some((_, load, mask, cc)) = mem_test {
                     let lr = self.func.inst(load);
@@ -110,8 +110,6 @@ impl<'a> IselCtx<'a> {
                     binop_to_cc(decode_binop(crec.aux), crec.is_signed()).unwrap()
                 } else {
                     let cv = self.vreg_of(*cond);
-                    let carry = self.val_to_vreg_hi[cond.index()].is_none()
-                        && checked_carry_is_live(&out, Reg::Virt(cv));
                     if let Some(hi) = self.val_to_vreg_hi[cond.index()] {
                         let tmp = self.alloc_vreg();
                         out.push(MInst::AluRR {
@@ -126,15 +124,18 @@ impl<'a> IselCtx<'a> {
                             imm: 0,
                             is_32: false,
                         });
-                    } else if !carry {
+                        CondCode::Ne
+                    } else if let Some(cc) = live_condition(&out, Reg::Virt(cv)) {
+                        cc
+                    } else {
                         let is_32 = self.is_32_cmp(self.func.ty(*cond), false);
                         out.push(MInst::CmpRI {
                             lhs: Reg::Virt(cv),
                             imm: 0,
                             is_32,
                         });
+                        CondCode::Ne
                     }
-                    if carry { CondCode::B } else { CondCode::Ne }
                 };
 
                 let then_has_args = !then_target.args.is_empty();
@@ -248,16 +249,42 @@ impl<'a> IselCtx<'a> {
                                     ret_copies.push((Reg::Phys(pr), Reg::Virt(tv)));
                                     ret_regs.push(pr);
                                 }
-                                super::wide_edges::WideCalleeWord::Val { val } => {
-                                    let vr = self.ensure_gpr_vreg(val, &mut out);
+                                super::wide_edges::WideCalleeWord::Val { val, high, shift } => {
+                                    let mut vr = if high {
+                                        self.ensure_gpr_hi_vreg(val, &mut out)
+                                    } else {
+                                        self.ensure_gpr_vreg(val, &mut out)
+                                    };
+                                    if shift != 0 {
+                                        let dst = self.alloc_vreg();
+                                        out.push(MInst::AluRI {
+                                            op: AluOp::Shl,
+                                            dst: Reg::Virt(dst),
+                                            lhs: Reg::Virt(vr),
+                                            imm: i32::from(shift),
+                                            is_32: false,
+                                        });
+                                        vr = dst;
+                                    }
                                     self.reg_hints.insert(vr, pr);
                                     ret_copies.push((Reg::Phys(pr), Reg::Virt(vr)));
                                     ret_regs.push(pr);
                                 }
                                 super::wide_edges::WideCalleeWord::CopyWord {
-                                    src_ptr,
-                                    src_off,
+                                    copy_inst, src_ptr, src_off,
                                 } => {
+                                    // If the call and return both forward this copy,
+                                    // its source slot was never populated. Use the
+                                    // producer's result lane, including a subrange's
+                                    // source offset, rather than reloading that slot.
+                                    if let Some(copy) = self.wide_edges.copies.get(&copy_inst) {
+                                        let lane = (src_off / 8) as usize;
+                                        debug_assert!(lane < copy.num_words);
+                                        let vr = self.wide_edges.calls[&copy.call][copy.start_word + lane];
+                                        ret_copies.push((Reg::Phys(pr), Reg::Virt(vr)));
+                                        ret_regs.push(pr);
+                                        continue;
+                                    }
                                     let tv = self.alloc_vreg();
                                     self.reg_hints.insert(tv, pr);
                                     let mem = self.select_mem_op(src_ptr, src_off);
@@ -500,20 +527,36 @@ impl<'a> IselCtx<'a> {
 
 }
 
-/// Only cross copies: they preserve flags, and may rename the boolean when the
-/// checked pair is unpacked. ISel dead-def elimination keeps any shared value.
-pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
+/// Follow renames of a materialized condition through flag-preserving
+/// operations. Live flags also force constant materialization to use MOV
+/// rather than XOR/OR. ISel dead-def elimination keeps any shared boolean.
+pub(super) fn live_condition(insts: &[MInst], mut value: Reg) -> Option<CondCode> {
     let mut iter = insts.iter().rev();
     while let Some(inst) = iter.next() {
         match *inst {
             MInst::Mov { dst, src } | MInst::Mov32 { dst, src } => {
                 if dst == value { value = src; }
             }
-            MInst::SetCc { dst, cc: CondCode::B } if dst == value => {
-                return matches!(iter.next(), Some(MInst::AddCarry { .. } | MInst::MulWide { signed: false, .. }));
+            MInst::MovImm { dst, .. }
+            | MInst::Movsx { dst, .. }
+            | MInst::Lea { dst, .. }
+            | MInst::Load { dst, .. }
+            | MInst::LoadSx { dst, .. } if dst != value => {}
+            MInst::Store { .. } | MInst::StoreImm { .. } => {}
+            MInst::SetCc { dst, cc } if dst == value => {
+                // Only use producers that survive dead-vreg elimination
+                // even if the boolean itself no longer needs a register.
+                return match iter.next()? {
+                    MInst::CmpRR { .. } | MInst::CmpRI { .. } | MInst::CmpRM { .. }
+                    | MInst::CmpMI { .. } | MInst::TestRI { .. } | MInst::TestRM { .. }
+                    | MInst::TestMI { .. } => Some(cc),
+                    MInst::AddCarry { .. } | MInst::AddCarryImm { .. }
+                    | MInst::MulWide { signed: false, .. } if cc == CondCode::B => Some(cc),
+                    _ => None,
+                };
             }
             _ => break,
         }
     }
-    false
+    None
 }

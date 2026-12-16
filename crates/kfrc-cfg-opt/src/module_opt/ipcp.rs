@@ -3,7 +3,7 @@
 //! Compact monotone lattice propagator (`IpLattice`) across non-root, non-address-taken
 //! internal functions (strictly honoring Fat / Thin / SingleCrate LTO scope):
 //! - Direct scalar/pointer parameters: `Const(u64)`, `Sym { sym, off }`, `SymSet(2..=3)`,
-//!   and `Range { min, max, non_null, align_log2 }`.
+//!   and `Range { min, max, non_null }`.
 //! - Fat-pointer (`&[T]` / `&dyn Trait`) `PassMode::Pair` / `ScalarPair` parameters:
 //!   tracks word 0 (`SlicePtr` / data ptr) and word 1 (`SliceLen` / vtable ptr) separately,
 //!   propagating constant slice lengths/strides directly to BCE/VPlan and closed-world
@@ -30,6 +30,8 @@ use super::{
 const MAX_SYMSET_LEN: usize = 3;
 const MAX_SLOT_UPDATES: u8 = 8;
 
+mod narrow;
+
 /// Compact 64-bit interprocedural value-domain lattice (`backend-core-upgrades.md` §1.3).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum IpLattice {
@@ -40,166 +42,96 @@ pub enum IpLattice {
     Sym { sym: String, off: i64 },
     /// Bounded set of 2..=3 distinct symbol addresses (Stock `rustc` small-vtable fallback).
     SymSet(Vec<(String, i64)>),
-    /// Proven unsigned range + non-null + power-of-two alignment fact.
+    /// Proven unsigned range and non-null fact.
     Range {
         min: u64,
         max: u64,
         non_null: bool,
-        align_log2: u8,
     },
     Bottom,
 }
 
-#[inline]
-fn align_log2_of_u64(v: u64) -> u8 {
-    if v == 0 {
-        6
-    } else {
-        (v.trailing_zeros() as u8).min(6)
-    }
-}
-
 impl IpLattice {
-    /// Monotone lattice join (`self = self ⊔ incoming`), returning `true` iff `self` changed.
-    pub fn join(&mut self, incoming: IpLattice) -> bool {
-        let next = match (std::mem::replace(self, Self::Top), incoming) {
+    const NON_NULL: Self = Self::Range {
+        min: 1,
+        max: u64::MAX,
+        non_null: true,
+    };
+
+    /// Monotone join. Only enqueue dependents when information was lost.
+    pub fn join(&mut self, incoming: Self) -> bool {
+        if matches!(incoming, Self::Top) || matches!(self, Self::Bottom) || *self == incoming {
+            return false;
+        }
+        let next = match (&mut *self, incoming) {
             (Self::Top, b) => b,
-            (a, Self::Top) => a,
-            (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
-            (Self::Const(a), Self::Const(b)) => {
-                if a == b {
-                    Self::Const(a)
-                } else {
-                    Self::Range {
-                        min: a.min(b),
-                        max: a.max(b),
-                        non_null: a != 0 && b != 0,
-                        align_log2: align_log2_of_u64(a).min(align_log2_of_u64(b)),
-                    }
-                }
-            }
-            (
-                Self::Const(c),
-                Self::Range {
-                    min,
-                    max,
-                    non_null,
-                    align_log2,
-                },
-            )
-            | (
-                Self::Range {
-                    min,
-                    max,
-                    non_null,
-                    align_log2,
-                },
-                Self::Const(c),
-            ) => Self::Range {
-                min: min.min(c),
-                max: max.max(c),
-                non_null: non_null && c != 0,
-                align_log2: align_log2.min(align_log2_of_u64(c)),
+            (Self::Const(a), Self::Const(b)) => Self::Range {
+                min: (*a).min(b),
+                max: (*a).max(b),
+                non_null: *a != 0 && b != 0,
+            },
+            (Self::Const(c), Self::Range { min, max, non_null }) => Self::Range {
+                min: min.min(*c),
+                max: max.max(*c),
+                non_null: non_null && *c != 0,
+            },
+            (Self::Range { min, max, non_null }, Self::Const(c)) => Self::Range {
+                min: (*min).min(c),
+                max: (*max).max(c),
+                non_null: *non_null && c != 0,
             },
             (
+                Self::Range { min, max, non_null },
                 Self::Range {
-                    min: a_min,
-                    max: a_max,
-                    non_null: a_nn,
-                    align_log2: a_al,
-                },
-                Self::Range {
-                    min: b_min,
-                    max: b_max,
-                    non_null: b_nn,
-                    align_log2: b_al,
+                    min: lo,
+                    max: hi,
+                    non_null: nn,
                 },
             ) => Self::Range {
-                min: a_min.min(b_min),
-                max: a_max.max(b_max),
-                non_null: a_nn && b_nn,
-                align_log2: a_al.min(b_al),
+                min: (*min).min(lo),
+                max: (*max).max(hi),
+                non_null: *non_null && nn,
             },
-            (
-                Self::Sym {
-                    sym: s1,
-                    off: o1,
-                },
-                Self::Sym {
-                    sym: s2,
-                    off: o2,
-                },
-            ) => {
-                if s1 == s2 && o1 == o2 {
-                    Self::Sym { sym: s1, off: o1 }
-                } else {
-                    let mut v = vec![(s1, o1), (s2, o2)];
-                    v.sort();
-                    Self::SymSet(v)
-                }
+            (Self::Sym { sym, off }, Self::Sym { sym: b, off: bo }) => {
+                let mut set = vec![(std::mem::take(sym), *off), (b, bo)];
+                set.sort_unstable();
+                Self::SymSet(set)
             }
-            (Self::SymSet(mut set), Self::Sym { sym, off })
-            | (Self::Sym { sym, off }, Self::SymSet(mut set)) => {
-                let pair = (sym, off);
+            (Self::Sym { sym, off }, Self::SymSet(mut set)) => {
+                let pair = (std::mem::take(sym), *off);
                 if !set.contains(&pair) {
                     set.push(pair);
-                    set.sort();
+                    set.sort_unstable();
                 }
                 if set.len() <= MAX_SYMSET_LEN {
                     Self::SymSet(set)
                 } else {
-                    Self::Range {
-                        min: 1,
-                        max: u64::MAX,
-                        non_null: true,
-                        align_log2: 0,
-                    }
+                    Self::NON_NULL
                 }
             }
-            (Self::SymSet(mut a), Self::SymSet(b)) => {
-                for pair in b {
-                    if !a.contains(&pair) {
-                        a.push(pair);
-                    }
+            (Self::SymSet(set), item @ (Self::Sym { .. } | Self::SymSet(_))) => {
+                let before = set.len();
+                match item {
+                    Self::Sym { sym, off } => set.push((sym, off)),
+                    Self::SymSet(more) => set.extend(more),
+                    _ => unreachable!(),
                 }
-                a.sort();
-                if a.len() <= MAX_SYMSET_LEN {
-                    Self::SymSet(a)
-                } else {
-                    Self::Range {
-                        min: 1,
-                        max: u64::MAX,
-                        non_null: true,
-                        align_log2: 0,
-                    }
+                set.sort_unstable();
+                set.dedup();
+                if set.len() <= MAX_SYMSET_LEN {
+                    return set.len() != before;
                 }
+                Self::NON_NULL
             }
             (Self::Sym { .. } | Self::SymSet(_), Self::Range { non_null: true, .. })
-            | (Self::Range { non_null: true, .. }, Self::Sym { .. } | Self::SymSet(_)) => {
-                Self::Range {
-                    min: 1,
-                    max: u64::MAX,
-                    non_null: true,
-                    align_log2: 0,
-                }
-            }
+            | (Self::Range { non_null: true, .. }, Self::Sym { .. } | Self::SymSet(_)) => Self::NON_NULL,
             _ => Self::Bottom,
         };
-        let prev_eq = false;
-        let _ = prev_eq;
-        // Compare against original state via helper below; caller uses `join_changed`.
-        *self = next;
-        true
-    }
-
-    /// Monotone join returning `true` iff the lattice state strictly moved upward.
-    pub fn join_changed(&mut self, incoming: IpLattice) -> bool {
-        if incoming == Self::Top || *self == Self::Bottom {
+        if *self == next {
             return false;
         }
-        let before = self.clone();
-        self.join(incoming);
-        *self != before
+        *self = next;
+        true
     }
 }
 
@@ -207,17 +139,26 @@ impl IpLattice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ParamSlot {
     Direct(usize),
+    Narrow(usize),
     PairLo(usize),
     PairHi(usize),
 }
 
 fn extract_value_lattice(f: &Function, raw_v: ValueId) -> IpLattice {
     let v = peel_copy_cast(f, raw_v);
+    let rec = f.inst(v);
+    if rec.op == Opcode::SymbolAddr
+        || (rec.op == Opcode::Const
+            && matches!(
+                f.consts.get(rec.aux as usize),
+                Some(ConstData::SymbolAddress { .. })
+            ))
+    {
+        return symbol_addr_of(f, v)
+            .map_or(IpLattice::Bottom, |(sym, off)| IpLattice::Sym { sym, off });
+    }
     if let Some(c) = scalar_const_u64(f, v) {
         return IpLattice::Const(c);
-    }
-    if let Some((sym, off)) = symbol_addr_of(f, v) {
-        return IpLattice::Sym { sym, off };
     }
     match f.fact(v) {
         ValueFact::Const(c) => return IpLattice::Const(c),
@@ -229,7 +170,6 @@ fn extract_value_lattice(f: &Function, raw_v: ValueId) -> IpLattice {
                 min,
                 max,
                 non_null: min >= 1,
-                align_log2: 0,
             };
         }
         ValueFact::NonNull => {
@@ -237,43 +177,35 @@ fn extract_value_lattice(f: &Function, raw_v: ValueId) -> IpLattice {
                 min: 1,
                 max: u64::MAX,
                 non_null: true,
-                align_log2: 0,
             };
         }
         ValueFact::KnownVariant(_) | ValueFact::Unknown => {}
     }
-    let rec = f.inst(v);
     if rec.op == Opcode::SlotAddr {
-        let align = f
-            .slots
-            .get(rec.aux as usize)
-            .map_or(1, |s| s.align.max(1));
-        return IpLattice::Range {
-            min: 1,
-            max: u64::MAX,
-            non_null: true,
-            align_log2: (align.trailing_zeros() as u8).min(6),
-        };
+        return IpLattice::NON_NULL;
     }
     IpLattice::Bottom
 }
 
-/// Extract `(lo_val, hi_val)` if `arg` is a 2-word `MakeSlice`, `PackWords`, or 2-field `MakeAggregate`
-/// (which `rustc_codegen_kfrc/src/convert/unsize.rs` emits for `&dyn Trait` and `&[T]` fat pointers!).
-fn split_pair_arg(f: &Function, raw_v: ValueId) -> Option<(ValueId, ValueId)> {
-    let v = peel_copy_cast(f, raw_v);
+/// A Param's aux index alone is not a proof that this particular slot
+/// participates in the fixed point (e.g. a float transmuted to u64).
+fn param_index(f: &Function, v: ValueId) -> Option<usize> {
     let rec = f.inst(v);
-    if rec.is_dead() {
-        return None;
+    let k = rec.aux as usize;
+    (rec.op == Opcode::Param && f.param_values.get(k) == Some(&v)).then_some(k)
+}
+
+fn scalar_source(f: &Function, v: ValueId) -> Option<ParamSlot> {
+    if let Some(k) = param_index(f, v) {
+        return Some(ParamSlot::Direct(k));
     }
-    match rec.op {
-        Opcode::MakeSlice | Opcode::PackWords => Some((ValueId(rec.a), ValueId(rec.b))),
-        Opcode::MakeAggregate if rec.b == 2 => {
-            let fields = f.extra_slice(rec.a, rec.b);
-            Some((ValueId(fields[0]), ValueId(fields[1])))
-        }
-        _ => None,
-    }
+    let word = crate::semantic::projection_word(f, v)?;
+    let k = param_index(f, peel_copy_cast(f, ValueId(f.inst(v).a)))?;
+    Some(if word == 0 {
+        ParamSlot::PairLo(k)
+    } else {
+        ParamSlot::PairHi(k)
+    })
 }
 
 fn is_trackable_direct_param(f: &Function, k: usize, pv: ValueId) -> bool {
@@ -328,7 +260,11 @@ fn read_rodata_reloc(
         let rs = r.offset as usize;
         let re = rs.saturating_add(8);
         if rs < end && start < re {
-            if found.is_some() || rs != start || r.addend != 0 {
+            if found.is_some()
+                || rs != start
+                || r.addend != 0
+                || func.weak_extern_symbols.contains(&r.target)
+            {
                 return None;
             }
             found = Some(r.target.clone());
@@ -406,7 +342,7 @@ fn match_vtable_slot_from_pair_param(f: &Function, mut callee_ptr: ValueId, pv: 
                 let brec = f.inst(base);
                 if !brec.is_dead()
                     && matches!(brec.op, Opcode::ExtractWord | Opcode::Field)
-                    && brec.aux == 1
+                    && crate::semantic::projection_word(f, base) == Some(1)
                     && peel_copy_cast(f, ValueId(brec.a)) == pv
                 {
                     return u32::try_from(off).ok();
@@ -455,9 +391,13 @@ pub fn run_module_ipsccp(
         return stats;
     }
     let ir_taken = collect_ir_addr_taken(funcs);
+    let scalar = (!kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_scalar")
+        && funcs.values().all(|f| f.inline_asms.is_empty()))
+        .then(|| narrow::relocated(funcs, module_data));
 
     // 1. Identify eligible internal non-root non-address-taken callees & tracked param slots.
-    let mut cand: HashMap<String, HashMap<ParamSlot, IpLattice>> = HashMap::default();
+    let mut cand: HashMap<String, HashMap<ParamSlot, usize>> = HashMap::default();
+    let mut facts = Vec::new();
     for (sym, f) in funcs.iter() {
         if !internal_symbols.contains(sym)
             || address_taken.contains(sym)
@@ -468,13 +408,20 @@ pub fn run_module_ipsccp(
         {
             continue;
         }
-        let mut slots: HashMap<ParamSlot, IpLattice> = HashMap::default();
+        let allow_narrow = scalar.as_ref().is_some_and(|set| !set.contains(sym));
+        let mut slots = HashMap::default();
+        let mut track = |slot| {
+            slots.insert(slot, facts.len());
+            facts.push(IpLattice::Top);
+        };
         for (k, &pv) in f.param_values.iter().enumerate() {
             if is_trackable_direct_param(f, k, pv) {
-                slots.insert(ParamSlot::Direct(k), IpLattice::Top);
+                track(ParamSlot::Direct(k));
+            } else if allow_narrow && narrow::parameter(f, k, pv) {
+                track(ParamSlot::Narrow(k));
             } else if is_trackable_pair_param(f, k, pv) {
-                slots.insert(ParamSlot::PairLo(k), IpLattice::Top);
-                slots.insert(ParamSlot::PairHi(k), IpLattice::Top);
+                track(ParamSlot::PairLo(k));
+                track(ParamSlot::PairHi(k));
             }
         }
         if !slots.is_empty() {
@@ -483,9 +430,11 @@ pub fn run_module_ipsccp(
     }
 
     // 2. Scan all call sites to seed incoming lattice facts and param-forwarding edges.
-    let mut forwarded: HashMap<(String, ParamSlot), Vec<(String, ParamSlot)>> = HashMap::default();
+    // Dense slot ids separate immutable edge lookup from mutable lattice state.
+    // An untracked source is an unknown input, never an absent call edge.
+    let mut forwarded = vec![Vec::new(); facts.len()];
     for (caller_sym, f) in funcs.iter() {
-        let track_caller = cand.contains_key(caller_sym);
+        let caller = cand.get(caller_sym);
         for blk in &f.blocks {
             for &v in &blk.insts {
                 let rec = f.inst(v);
@@ -493,121 +442,52 @@ pub fn run_module_ipsccp(
                     continue;
                 }
                 let callee_sym = &f.callees[rec.aux as usize].symbol;
-                let Some(callee_slots) = cand.get_mut(callee_sym) else {
-                    continue;
-                };
+                let Some(slots) = cand.get(callee_sym) else { continue };
                 let args = f.extra_slice(rec.a, rec.b);
-                let callee_nparams = funcs
-                    .get(callee_sym)
-                    .map_or(0, |cf| cf.param_values.len());
-                if args.len() != callee_nparams {
-                    for st in callee_slots.values_mut() {
-                        *st = IpLattice::Bottom;
+                if args.len() != funcs[callee_sym].param_values.len() {
+                    for &dst in slots.values() {
+                        facts[dst] = IpLattice::Bottom;
                     }
                     continue;
                 }
-
-                for (k, &raw_arg) in args.iter().enumerate() {
-                    // Direct 1..=8B parameter slot
-                    if let Some(st) = callee_slots.get_mut(&ParamSlot::Direct(k)) {
-                        if *st != IpLattice::Bottom {
-                            let arg = peel_copy_cast(f, ValueId(raw_arg));
-                            let arec = f.inst(arg);
-                            if track_caller
-                                && arec.op == Opcode::Param
-                                && (arec.aux as usize) < f.param_values.len()
-                            {
-                                forwarded
-                                    .entry((caller_sym.clone(), ParamSlot::Direct(arec.aux as usize)))
-                                    .or_default()
-                                    .push((callee_sym.clone(), ParamSlot::Direct(k)));
-                            } else if track_caller
-                                && matches!(
-                                    arec.op,
-                                    Opcode::SlicePtr
-                                        | Opcode::SliceLen
-                                        | Opcode::ExtractWord
-                                        | Opcode::Field
-                                )
-                            {
-                                let base = peel_copy_cast(f, ValueId(arec.a));
-                                let brec = f.inst(base);
-                                if brec.op == Opcode::Param
-                                    && (brec.aux as usize) < f.param_values.len()
-                                {
-                                    let pslot = match arec.op {
-                                        Opcode::SlicePtr => Some(ParamSlot::PairLo(brec.aux as usize)),
-                                        Opcode::SliceLen => Some(ParamSlot::PairHi(brec.aux as usize)),
-                                        Opcode::ExtractWord | Opcode::Field if arec.aux == 0 => {
-                                            Some(ParamSlot::PairLo(brec.aux as usize))
-                                        }
-                                        Opcode::ExtractWord | Opcode::Field if arec.aux == 1 => {
-                                            Some(ParamSlot::PairHi(brec.aux as usize))
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(src_slot) = pslot {
-                                        forwarded
-                                            .entry((caller_sym.clone(), src_slot))
-                                            .or_default()
-                                            .push((callee_sym.clone(), ParamSlot::Direct(k)));
-                                        continue;
-                                    }
-                                }
-                                st.join_changed(extract_value_lattice(f, arg));
-                            } else {
-                                st.join_changed(extract_value_lattice(f, arg));
-                            }
-                        }
+                for (&slot, &dst) in slots {
+                    if facts[dst] == IpLattice::Bottom {
                         continue;
                     }
-
-                    // Pair / ScalarPair 16B parameter (`&[T]` or `&dyn Trait`)
-                    if callee_slots.contains_key(&ParamSlot::PairLo(k)) {
-                        let arg = peel_copy_cast(f, ValueId(raw_arg));
-                        let arec = f.inst(arg);
-                        if track_caller
-                            && arec.op == Opcode::Param
-                            && (arec.aux as usize) < f.param_values.len()
-                        {
-                            let p = arec.aux as usize;
-                            forwarded
-                                .entry((caller_sym.clone(), ParamSlot::PairLo(p)))
-                                .or_default()
-                                .push((callee_sym.clone(), ParamSlot::PairLo(k)));
-                            forwarded
-                                .entry((caller_sym.clone(), ParamSlot::PairHi(p)))
-                                .or_default()
-                                .push((callee_sym.clone(), ParamSlot::PairHi(k)));
-                        } else if let Some((lo_v, hi_v)) = split_pair_arg(f, arg) {
-                            for (sub_v, sub_slot) in
-                                [(lo_v, ParamSlot::PairLo(k)), (hi_v, ParamSlot::PairHi(k))]
-                            {
-                                let sv = peel_copy_cast(f, sub_v);
-                                let srec = f.inst(sv);
-                                if track_caller
-                                    && srec.op == Opcode::Param
-                                    && (srec.aux as usize) < f.param_values.len()
-                                {
-                                    forwarded
-                                        .entry((
-                                            caller_sym.clone(),
-                                            ParamSlot::Direct(srec.aux as usize),
-                                        ))
-                                        .or_default()
-                                        .push((callee_sym.clone(), sub_slot));
-                                } else if let Some(st) = callee_slots.get_mut(&sub_slot) {
-                                    st.join_changed(extract_value_lattice(f, sv));
-                                }
-                            }
-                        } else {
-                            if let Some(st) = callee_slots.get_mut(&ParamSlot::PairLo(k)) {
-                                *st = IpLattice::Bottom;
-                            }
-                            if let Some(st) = callee_slots.get_mut(&ParamSlot::PairHi(k)) {
-                                *st = IpLattice::Bottom;
+                    let (source, literal) = match slot {
+                        ParamSlot::Narrow(k) => {
+                            let literal = narrow::literal(f, rec, &funcs[callee_sym], k, ValueId(args[k]));
+                            facts[dst].join(literal.map_or(IpLattice::Bottom, IpLattice::Const));
+                            continue;
+                        }
+                        ParamSlot::Direct(k) => {
+                            let arg = peel_copy_cast(f, ValueId(args[k]));
+                            (scalar_source(f, arg), Some(arg))
+                        }
+                        ParamSlot::PairLo(k) | ParamSlot::PairHi(k) => {
+                            let arg = peel_copy_cast(f, ValueId(args[k]));
+                            let hi = matches!(slot, ParamSlot::PairHi(_));
+                            if let Some(i) = param_index(f, arg) {
+                                let src = if hi {
+                                    ParamSlot::PairHi(i)
+                                } else {
+                                    ParamSlot::PairLo(i)
+                                };
+                                (Some(src), None)
+                            } else if let Some(words) = crate::semantic::pair_words(f, arg) {
+                                let word = peel_copy_cast(f, words[hi as usize]);
+                                (scalar_source(f, word), Some(word))
+                            } else {
+                                (None, None)
                             }
                         }
+                    };
+                    if let Some(&src) = source.and_then(|s| caller?.get(&s)) {
+                        forwarded[src].push(dst);
+                    } else {
+                        facts[dst].join(
+                            literal.map_or(IpLattice::Bottom, |x| extract_value_lattice(f, x)),
+                        );
                     }
                 }
             }
@@ -615,37 +495,24 @@ pub fn run_module_ipsccp(
     }
 
     // 3. Bounded monotone worklist fixpoint over forwarded parameter edges.
-    let mut updates: HashMap<(String, ParamSlot), u8> = HashMap::default();
-    let mut work: Vec<(String, ParamSlot)> = forwarded
-        .keys()
-        .filter(|(s, slot)| {
-            cand.get(s)
-                .and_then(|m| m.get(slot))
-                .is_some_and(|v| *v != IpLattice::Top)
-        })
-        .cloned()
+    let mut updates = vec![0u8; facts.len()];
+    let mut work: Vec<usize> = (0..facts.len())
+        .filter(|&i| !forwarded[i].is_empty() && facts[i] != IpLattice::Top)
         .collect();
-    while let Some(key) = work.pop() {
-        let Some(incoming) = cand.get(&key.0).and_then(|m| m.get(&key.1)).cloned() else {
-            continue;
-        };
-        if incoming == IpLattice::Top {
-            continue;
-        }
-        if let Some(dests) = forwarded.get(&key) {
-            for dest in dests {
-                if let Some(st) = cand.get_mut(&dest.0).and_then(|m| m.get_mut(&dest.1)) {
-                    let changed = if *updates.get(dest).unwrap_or(&0) >= MAX_SLOT_UPDATES {
-                        st.join_changed(IpLattice::Bottom)
-                    } else {
-                        st.join_changed(incoming.clone())
-                    };
-                    if changed {
-                        *updates.entry(dest.clone()).or_insert(0) += 1;
-                        if forwarded.contains_key(dest) {
-                            work.push(dest.clone());
-                        }
-                    }
+    while let Some(src) = work.pop() {
+        for &dst in &forwarded[src] {
+            if dst == src || facts[dst] == IpLattice::Bottom {
+                continue;
+            }
+            let incoming = if updates[dst] >= MAX_SLOT_UPDATES {
+                IpLattice::Bottom
+            } else {
+                facts[src].clone()
+            };
+            if facts[dst].join(incoming) {
+                updates[dst] += 1;
+                if !forwarded[dst].is_empty() {
+                    work.push(dst);
                 }
             }
         }
@@ -661,7 +528,7 @@ pub fn run_module_ipsccp(
             if let Terminator::Return(Some(rv)) = blk.term {
                 saw_ret = true;
                 let fact = extract_value_lattice(f, rv);
-                joined.join_changed(fact);
+                joined.join(fact);
                 if joined == IpLattice::Bottom {
                     break;
                 }
@@ -676,13 +543,22 @@ pub fn run_module_ipsccp(
     //    and populate Stock `rustc` vtable `SymSet` entries into `cha_table`.
     let mut touched_set: HashSet<String> = HashSet::default();
     for (sym, slots) in cand {
+        let uniform = slots.iter().any(|(slot, &id)| {
+            matches!(slot, ParamSlot::Narrow(_)) && matches!(facts[id], IpLattice::Const(_))
+        });
+        let can_specialize = uniform && narrow::acyclic(funcs, &sym);
         let Some(f) = funcs.get_mut(&sym) else {
             continue;
         };
         let mut changed = false;
-        for (slot, fact) in slots {
+        for (slot, id) in slots {
+            let fact = std::mem::replace(&mut facts[id], IpLattice::Top);
             match slot {
-                ParamSlot::Direct(k) => {
+                ParamSlot::Direct(k) | ParamSlot::Narrow(k) => {
+                    let narrow = matches!(slot, ParamSlot::Narrow(_));
+                    if narrow && !(can_specialize && matches!(fact, IpLattice::Const(_))) {
+                        continue;
+                    }
                     let pv = f.param_values[k];
                     let pty = f.ty(pv);
                     match fact {
@@ -695,7 +571,8 @@ pub fn run_module_ipsccp(
                             } else {
                                 (1u64 << bits) - 1
                             };
-                            let c = c & mask;
+                            // Narrow literals already have canonical sign/zero extension.
+                            let c = if narrow { c } else { c & mask };
                             let cid = f.add_const(ConstData::Scalar(u128::from(c)));
                             let cv = f.alloc_inst(
                                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
@@ -712,36 +589,7 @@ pub fn run_module_ipsccp(
                         }
                         IpLattice::Sym { sym: target_sym, off } => {
                             record_literal_table(f, &target_sym, module_data);
-                            let sid = f.intern_symbol(&target_sym);
-                            let sv = if off == 0 {
-                                f.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::SymbolAddr,
-                                        AliasDomain::READONLY_CONST,
-                                        sid.0,
-                                        0,
-                                        0,
-                                    ),
-                                    pty,
-                                    ValueFact::NonNull,
-                                )
-                            } else {
-                                let cid = f.add_const(ConstData::SymbolAddress {
-                                    symbol: sid,
-                                    addend: off,
-                                });
-                                f.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::Const,
-                                        AliasDomain::READONLY_CONST,
-                                        cid.0,
-                                        0,
-                                        0,
-                                    ),
-                                    pty,
-                                    ValueFact::NonNull,
-                                )
-                            };
+                            let sv = f.alloc_symbol_address(&target_sym, off, pty);
                             if replace_all_uses(f, pv, sv) {
                                 f.blocks[0].insts.insert(0, sv);
                                 stats.sym_args_propagated += 1;
@@ -809,17 +657,9 @@ pub fn run_module_ipsccp(
                                     if rec.is_dead() {
                                         continue;
                                     }
-                                    let matches_word = if is_hi {
-                                        (rec.op == Opcode::SliceLen
-                                            || (matches!(rec.op, Opcode::ExtractWord | Opcode::Field)
-                                                && rec.aux == 1))
-                                            && peel_copy_cast(f, ValueId(rec.a)) == pv
-                                    } else {
-                                        (rec.op == Opcode::SlicePtr
-                                            || (matches!(rec.op, Opcode::ExtractWord | Opcode::Field)
-                                                && rec.aux == 0))
-                                            && peel_copy_cast(f, ValueId(rec.a)) == pv
-                                    };
+                                    let matches_word = crate::semantic::projection_word(f, u)
+                                        == Some(is_hi as usize)
+                                        && peel_copy_cast(f, ValueId(rec.a)) == pv;
                                     if matches_word && f.scalar_int_info(f.ty(u)).is_some() {
                                         sites.push((BlockId(bi as u32), u));
                                     }
@@ -854,16 +694,14 @@ pub fn run_module_ipsccp(
                                     if rec.is_dead() {
                                         continue;
                                     }
-                                    let matches_word = if is_hi {
-                                        (matches!(rec.op, Opcode::ExtractWord | Opcode::Field)
-                                            && rec.aux == 1)
-                                            && peel_copy_cast(f, ValueId(rec.a)) == pv
-                                    } else {
-                                        (rec.op == Opcode::SlicePtr
-                                            || (matches!(rec.op, Opcode::ExtractWord | Opcode::Field)
-                                                && rec.aux == 0))
-                                            && peel_copy_cast(f, ValueId(rec.a)) == pv
-                                    };
+                                    let matches_word = crate::semantic::projection_word(f, u)
+                                        == Some(is_hi as usize)
+                                        && peel_copy_cast(f, ValueId(rec.a)) == pv
+                                        && rec.op != Opcode::SliceLen
+                                        && !matches!(
+                                            f.types.shape(f.ty(u)),
+                                            TypeShape::Float { .. }
+                                        );
                                     if matches_word
                                         && f.types
                                             .size_align(f.ty(u))
@@ -876,36 +714,7 @@ pub fn run_module_ipsccp(
                             for (bb, u) in sites {
                                 let ty = f.ty(u);
                                 record_literal_table(f, &target_sym, module_data);
-                                let sid = f.intern_symbol(&target_sym);
-                                let sv = if off == 0 {
-                                    f.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::SymbolAddr,
-                                            AliasDomain::READONLY_CONST,
-                                            sid.0,
-                                            0,
-                                            0,
-                                        ),
-                                        ty,
-                                        ValueFact::NonNull,
-                                    )
-                                } else {
-                                    let cid = f.add_const(ConstData::SymbolAddress {
-                                        symbol: sid,
-                                        addend: off,
-                                    });
-                                    f.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::Const,
-                                            AliasDomain::READONLY_CONST,
-                                            cid.0,
-                                            0,
-                                            0,
-                                        ),
-                                        ty,
-                                        ValueFact::NonNull,
-                                    )
-                                };
+                                let sv = f.alloc_symbol_address(&target_sym, off, ty);
                                 if let Some(pos) =
                                     f.blocks[bb.index()].insts.iter().position(|&x| x == u)
                                 {
@@ -1086,36 +895,7 @@ pub fn run_module_ipsccp(
                             continue;
                         }
                         record_literal_table(f, &rsym, module_data);
-                        let sid = f.intern_symbol(&rsym);
-                        let sv = if off == 0 {
-                            f.alloc_inst(
-                                InstRec::new(
-                                    Opcode::SymbolAddr,
-                                    AliasDomain::READONLY_CONST,
-                                    sid.0,
-                                    0,
-                                    0,
-                                ),
-                                ty,
-                                ValueFact::NonNull,
-                            )
-                        } else {
-                            let cid = f.add_const(ConstData::SymbolAddress {
-                                symbol: sid,
-                                addend: off,
-                            });
-                            f.alloc_inst(
-                                InstRec::new(
-                                    Opcode::Const,
-                                    AliasDomain::READONLY_CONST,
-                                    cid.0,
-                                    0,
-                                    0,
-                                ),
-                                ty,
-                                ValueFact::NonNull,
-                            )
-                        };
+                        let sv = f.alloc_symbol_address(&rsym, off, ty);
                         if replace_all_uses(f, call_v, sv) {
                             if let Some(pos) =
                                 f.blocks[bb.index()].insts.iter().position(|&x| x == call_v)

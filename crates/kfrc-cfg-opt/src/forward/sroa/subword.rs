@@ -441,9 +441,11 @@ mod tests {
             ValueFact::Unknown,
         );
         f.blocks[bb.index()].term = Terminator::Return(Some(sum));
+        let graph = SlotGraph::new(&f);
         assert!(!promote_local_slots_once(
             &mut f,
-            &mut ForwardStats::default()
+            &mut ForwardStats::default(),
+            &graph,
         ));
         assert_eq!(
             (f.inst(first).op, f.inst(second).op),
@@ -454,9 +456,11 @@ mod tests {
     #[test]
     fn fresh_partial_lifetime_does_not_widen_a_narrow_write() {
         let mut f = fixture(1, 7, false, true, true);
+        let graph = SlotGraph::new(&f);
         assert!(!promote_local_slots_once(
             &mut f,
-            &mut ForwardStats::default()
+            &mut ForwardStats::default(),
+            &graph,
         ));
         assert!(!f.is_slot_retired(SlotId(0)));
     }

@@ -100,6 +100,15 @@ impl AliasDomain {
     }
 
     #[inline]
+    pub const fn frozen_index(self) -> Option<u8> {
+        if self.0 >= Self::FROZEN_BASE && self.0 < Self::READONLY_CONST.0 {
+            Some(self.0 - Self::FROZEN_BASE)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub const fn is_frozen_or_const(self) -> bool {
         self.0 >= Self::FROZEN_BASE && self.0 <= Self::READONLY_CONST.0
     }
@@ -107,6 +116,20 @@ impl AliasDomain {
     #[inline]
     pub const fn is_shared_unknown(self) -> bool {
         self.0 == Self::SHARED_UNKNOWN.0
+    }
+
+    /// A raw callee access can acquire a concrete address when inlined.
+    /// Recover only mutable storage domains, never a new freeze guarantee.
+    /// The address domain must come from `value_ptr_alias`, not a Load's tag.
+    #[inline]
+    pub const fn through(self, address: Self) -> Self {
+        if !self.is_none() && !self.is_shared_unknown() {
+            self
+        } else if address.is_local() || address.unique_index().is_some() {
+            address
+        } else {
+            Self::SHARED_UNKNOWN
+        }
     }
 
     /// Returns whether this domain has escaped (either mutably or read-only) under `escape`.

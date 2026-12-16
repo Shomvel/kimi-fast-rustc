@@ -115,7 +115,7 @@ pub enum ConstantKind {
     Function(Callee),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DataRelocation {
     pub offset: u64,
     pub target: String,
@@ -168,6 +168,8 @@ pub struct CalleeHints {
     pub noreturn: bool,
     /// Call target carries `#[cold]` in Rust source / std metadata.
     pub cold: bool,
+    /// Compiler-recognized three-argument Rust deallocation shim.
+    pub deallocator: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -249,6 +251,20 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// The total integer operation with the same result wherever this
+    /// operation's extra precondition holds. Excludes trapping operations.
+    pub const fn without_precondition(self) -> Option<Self> {
+        Some(match self {
+            Self::AddUnchecked => Self::Add,
+            Self::SubUnchecked => Self::Sub,
+            Self::MulUnchecked => Self::Mul,
+            Self::ShlUnchecked => Self::Shl,
+            Self::ShrUnchecked => Self::Shr,
+            Self::BitOrDisjoint => Self::BitOr,
+            _ => return None,
+        })
+    }
+
     /// Returns true if this binary operation can trap (e.g. `#DE` on divide-by-zero or overflow).
     #[inline]
     pub const fn may_trap(self) -> bool {
@@ -495,10 +511,22 @@ pub enum Simd128Op {
     UnpackLo16,
     UnpackHi8,
     UnpackHi16,
+    /// Low half of each 16x16-bit product (signed or unsigned).
+    MulLo16,
+    /// High half of each unsigned 16x16-bit product.
+    MulHiU16,
+    /// Per-lane saturating subtraction, with signedness defined by the opcode.
+    SatSubU8,
+    SatSubU16,
+    SatSubS8,
+    SatSubS16,
+    /// AVX2 VPERMD: dst[i] = data[indices[i] & 7] across the entire 256-bit vector.
+    /// Operand order is (indices, data), allowing the data load to fold into the instruction.
+    PermD,
 }
 
 impl Simd128Op {
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 81] = [
         Self::BitAnd,
         Self::BitOr,
         Self::BitXor,
@@ -573,6 +601,13 @@ impl Simd128Op {
         Self::UnpackHi8,
         Self::UnpackHi16,
         Self::Broadcast128,
+        Self::MulLo16,
+        Self::MulHiU16,
+        Self::SatSubU8,
+        Self::SatSubU16,
+        Self::SatSubS8,
+        Self::SatSubS16,
+        Self::PermD,
     ];
 
     pub fn to_payload(self) -> u32 {
@@ -651,6 +686,13 @@ impl Simd128Op {
             Self::UnpackHi8 => 71,
             Self::UnpackHi16 => 72,
             Self::Broadcast128 => 73,
+            Self::MulLo16 => 74,
+            Self::MulHiU16 => 75,
+            Self::SatSubU8 => 76,
+            Self::SatSubU16 => 77,
+            Self::SatSubS8 => 78,
+            Self::SatSubS16 => 79,
+            Self::PermD => 80,
             Self::Palignr(imm) => 0x0100 | u32::from(imm),
             Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
             Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),
@@ -1036,25 +1078,27 @@ pub enum Terminator {
 }
 
 impl Terminator {
+    /// Normal edges in source order, including parallel switch arms.
+    pub fn normal_successors(&self) -> impl Iterator<Item = BlockId> + '_ {
+        let mut cases: &[(u128, BlockId)] = &[];
+        let last = match self {
+            Self::Goto(target) | Self::Assert { target, .. } | Self::Drop { target, .. } => {
+                Some(*target)
+            }
+            Self::SwitchInt { targets, .. } => {
+                cases = &targets.cases;
+                Some(targets.otherwise)
+            }
+            Self::Return | Self::Unreachable | Self::UnwindResume | Self::UnwindTerminate => None,
+            Self::Call { target, .. } | Self::CallIndirect { target, .. } => *target,
+            Self::InlineAsm(asm) => asm.target,
+        };
+        cases.iter().map(|&(_, target)| target).chain(last)
+    }
+
     /// Normal (non-unwind) successors.
     pub fn successors(&self) -> Vec<BlockId> {
-        match self {
-            Self::Goto(target) => vec![*target],
-            Self::SwitchInt { targets, .. } => {
-                let mut successors: Vec<BlockId> =
-                    targets.cases.iter().map(|(_, target)| *target).collect();
-                successors.push(targets.otherwise);
-                successors
-            }
-            Self::Return | Self::Unreachable | Self::UnwindResume | Self::UnwindTerminate => {
-                Vec::new()
-            }
-            Self::Call { target, .. } | Self::CallIndirect { target, .. } => {
-                target.iter().copied().collect()
-            }
-            Self::Assert { target, .. } | Self::Drop { target, .. } => vec![*target],
-            Self::InlineAsm(asm) => asm.target.iter().copied().collect(),
-        }
+        self.normal_successors().collect()
     }
 
     pub fn unwind(&self) -> Option<UnwindAction> {
@@ -1088,6 +1132,8 @@ pub struct Body {
     pub projections: Vec<Vec<ProjectionElem>>,
     pub constants: Vec<Constant>,
     pub data_objects: Vec<DataObject>,
+    /// Undefined ELF symbols whose addresses can resolve to zero.
+    pub weak_extern_symbols: crate::fx_hash::HashSet<String>,
     pub abi: FunctionAbi,
     pub types: RecordedTypes,
     pub callee_hints: std::collections::BTreeMap<String, CalleeHints>,
@@ -1140,7 +1186,7 @@ impl Body {
     pub fn predecessors(&self) -> Vec<Vec<BlockId>> {
         let mut predecessors = vec![Vec::new(); self.blocks.len()];
         for (index, block) in self.blocks.iter().enumerate() {
-            for successor in block.terminator.successors() {
+            for successor in block.terminator.normal_successors() {
                 predecessors[successor.index()].push(BlockId(index as u32));
             }
         }
@@ -1168,6 +1214,7 @@ impl BodyBuilder {
                 projections: vec![Vec::new()],
                 constants: Vec::new(),
                 data_objects: Vec::new(),
+                weak_extern_symbols: Default::default(),
                 abi,
                 types,
                 callee_hints: std::collections::BTreeMap::new(),
@@ -1202,10 +1249,11 @@ impl BodyBuilder {
     }
 
     pub fn record_callee_hints(&mut self, symbol: String, hints: CalleeHints) {
-        if hints.noreturn || hints.cold {
+        if hints.noreturn || hints.cold || hints.deallocator {
             let entry = self.body.callee_hints.entry(symbol).or_default();
             entry.noreturn |= hints.noreturn;
             entry.cold |= hints.cold;
+            entry.deallocator |= hints.deallocator;
         }
     }
 
@@ -1220,6 +1268,10 @@ impl BodyBuilder {
         } else {
             self.body.call_heap_allocs.push((block, decl));
         }
+    }
+
+    pub fn record_weak_extern(&mut self, symbol: String) {
+        self.body.weak_extern_symbols.insert(symbol);
     }
 
     pub fn add_data_object(&mut self, object: DataObject) {
