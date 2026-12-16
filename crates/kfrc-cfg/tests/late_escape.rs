@@ -332,6 +332,23 @@ fn terminal_call_observes_last_word_including_zero_trips() {
 }
 
 #[test]
+fn stale_single_use_does_not_hide_a_second_raw_pointer_consumer() {
+    let (mut f, _) = call_accumulator();
+    let store = *f.blocks[2].insts.last().unwrap();
+    let cast = ValueId(f.inst(store).a);
+    assert_eq!(f.inst(cast).uses, 1);
+    f.append_inst(
+        BlockId(2),
+        InstRec::new(Opcode::Copy, AliasDomain::SHARED_UNKNOWN, 0, cast.0, 0),
+        f.ty(cast),
+        ValueFact::Unknown,
+    );
+    f.inst_mut(cast).uses = 1;
+    promote_local_slots(&mut f, &mut ForwardStats::default());
+    assert_eq!(loop_accesses(&f), 2);
+}
+
+#[test]
 fn reject_observers_and_partial_writes_at_terminal_call() {
     let (base, _) = call_accumulator();
     let ptr = base.blocks[0].insts[2];

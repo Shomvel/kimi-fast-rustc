@@ -1495,8 +1495,21 @@ impl Function {
     pub fn recompute_uses_and_visit(
         &mut self,
         rpo: &[BlockId],
-        mut visit: impl FnMut(BlockId, ValueId),
+        visit: impl FnMut(BlockId, ValueId),
     ) {
+        let counts = self.use_counts_and_visit(rpo, visit);
+        for (rec, c) in self.insts_mut().iter_mut().zip(counts) {
+            rec.uses = c;
+        }
+    }
+
+    /// Saturating counts for a read-only snapshot of the reachable blocks.
+    /// Discard after changing instructions or edges.
+    pub fn use_counts_and_visit(
+        &self,
+        rpo: &[BlockId],
+        mut visit: impl FnMut(BlockId, ValueId),
+    ) -> Vec<u8> {
         let mut counts = vec![0u8; self.num_insts()];
         for &bb in rpo {
             let block = &self.blocks[bb.index()];
@@ -1524,9 +1537,7 @@ impl Function {
                 }
             });
         }
-        for (rec, c) in self.insts_mut().iter_mut().zip(counts) {
-            rec.uses = c;
-        }
+        counts
     }
 
     /// Compute Reverse Post-Order (RPO) of reachable blocks starting from `BlockId(0)`.
