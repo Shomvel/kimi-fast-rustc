@@ -43,7 +43,7 @@ pub(super) fn hoist_scan_fields(
             };
             let arg = f.inst(base);
             if arg.op != Opcode::Param
-                || r.alias != AliasDomain::frozen(arg.aux)
+                || r.alias != f.value_ptr_alias(base)
                 || !query.is_speculatable_load(
                     bb,
                     v,

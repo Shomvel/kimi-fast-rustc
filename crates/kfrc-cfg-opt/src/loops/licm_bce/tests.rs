@@ -3,6 +3,117 @@ use crate::forward::NoCallees;
 use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::{ir::inst_flags, verify::verify_function};
 
+// A branch can end a lifetime even though it does not dominate the preheader.
+// Keep one positive case so this check cannot disable speculative LICM entirely.
+#[test]
+fn previous_reads_require_an_unbroken_lifetime_on_every_path() {
+    for effect in [
+        None,
+        Some(Opcode::HeapFree),
+        Some(Opcode::Call),
+        Some(Opcode::StorageDead),
+    ] {
+        for side in [true, false] {
+            let mut types = RecordedTypes::new();
+            let word = types.intern(
+                TypeShape::Int {
+                    width: IntegerWidth::W64,
+                    signed: false,
+                },
+                Some(SizeAlign { size: 8, align: 8 }),
+            );
+            let ptr = types.intern_shape(TypeShape::RawPointer {
+                pointee: word,
+                mutability: Mutability::Mut,
+            });
+            let unit = types.intern_shape(TypeShape::Unit);
+            let bit = types.intern_shape(TypeShape::Bool);
+            let abi = FunctionAbi {
+                args: vec![PassMode::Direct; 2],
+                ret: PassMode::Ignore,
+                c_variadic: false,
+            };
+            let mut f = Function::new("zero_trip", abi, unit, types);
+            let arg = f.add_param(ptr, ValueFact::Unknown, 0);
+            let go = f.add_param(bit, ValueFact::Unknown, 0);
+            let [entry, arm, pre, head, body, done] = [(); 6].map(|_| f.new_block());
+            let target = |block| JumpTarget {
+                block,
+                args: RangeU32::EMPTY,
+            };
+            let branch = |yes, no| Terminator::Branch {
+                cond: go,
+                then_target: target(yes),
+                else_target: target(no),
+            };
+            let (alias, address) = if effect == Some(Opcode::StorageDead) {
+                let alias = AliasDomain::local(0);
+                let slot = f.add_slot(StackSlotDecl {
+                    ty: word,
+                    size: 8,
+                    align: 8,
+                    alias,
+                    is_indirect_ret: false,
+                });
+                let addr = f.append_inst(
+                    entry,
+                    InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                    ptr,
+                    ValueFact::NonNull,
+                );
+                (alias, addr)
+            } else {
+                (AliasDomain::SHARED_UNKNOWN, arg)
+            };
+            let load = InstRec::new(Opcode::Load, alias, 0, address.0, 0);
+            f.append_inst(entry, load, word, ValueFact::Unknown);
+            f.set_term(entry, branch(pre, arm));
+            f.set_term(arm, Terminator::Goto(target(pre)));
+
+            let at = if side { arm } else { pre };
+            if let Some(op) = effect {
+                let r = match op {
+                    Opcode::HeapFree => {
+                        let n = crate::reducers::emit_scalar_const(&mut f, at, 8, word);
+                        let (a, b) = f.push_extra(&[arg.0, n.0, n.0]);
+                        InstRec::new(op, alias, 0, a, b)
+                    }
+                    Opcode::Call => {
+                        let callee = f.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
+                            symbol: "release".into(),
+                            abi: FunctionAbi {
+                                args: vec![PassMode::Direct],
+                                ret: PassMode::Ignore,
+                                c_variadic: false,
+                            },
+                            calling_conv: kfrc_cfg_ir::ir::CallingConv::SysV,
+                            atomic_kind: None,
+                        });
+                        let (a, b) = f.push_extra(&[arg.0]);
+                        InstRec::new(op, AliasDomain::NONE, callee.0, a, b)
+                    }
+                    _ => InstRec::new(op, alias, 0, 0, 0),
+                };
+                f.append_inst(at, r, unit, ValueFact::Unknown);
+            }
+            f.set_term(pre, Terminator::Goto(target(head)));
+            f.set_term(head, branch(body, done));
+            let read = f.append_inst(body, load, word, ValueFact::Unknown);
+            f.set_term(body, Terminator::Goto(target(head)));
+            f.set_term(done, Terminator::Return(None));
+            f.analyze_cfg_and_uses();
+            let dom = DomTree::build(&f);
+            run_alias_licm(&mut f, &dom, &NoCallees, &[], &mut LoopOptStats::default());
+            verify_function(&f).unwrap();
+            assert_eq!(
+                f.blocks[pre.index()].insts.contains(&read),
+                effect.is_none(),
+                "{effect:?} side={side}"
+            );
+        }
+    }
+}
+
 #[test]
 fn reread_a_local_updated_through_a_remapped_destination() {
     use kfrc_cfg_ir::eval::eval_function;
@@ -126,8 +237,10 @@ fn reachable_predecessors_and_load_safety_both_gate_hoisting() {
                 };
                 let unit = types.intern_shape(TypeShape::Unit);
                 let mut f = Function::new("invariant", abi, unit, types);
-                let base = f.add_param(ptr, ValueFact::Unknown, deref);
                 let go = f.add_param(bit, ValueFact::Unknown, 0);
+                let base = f.add_param(ptr, ValueFact::Unknown, deref);
+                // The first shared reference need not be parameter zero.
+                f.inst_mut(base).alias = AliasDomain::frozen(0);
                 let [entry, head, body, side, latch, done] = [(); 6].map(|_| f.new_block());
                 let target = |block| JumpTarget {
                     block,

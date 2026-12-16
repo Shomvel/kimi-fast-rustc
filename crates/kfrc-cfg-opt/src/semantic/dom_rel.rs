@@ -1692,6 +1692,16 @@ impl<'a> SemanticQuery<'a> {
         load_v: ValueId,
         mode: SpecLoadMode<'_>,
     ) -> bool {
+        self.can_move_load(bb, load_v, mode, &[])
+    }
+
+    pub(crate) fn can_move_load(
+        &self,
+        bb: BlockId,
+        load_v: ValueId,
+        mode: SpecLoadMode<'_>,
+        marked_slots: &[bool],
+    ) -> bool {
         if !load_v.is_valid()
             || load_v.index() >= self.func.num_insts()
             || bb.index() >= self.func.blocks.len()
@@ -1749,6 +1759,9 @@ impl<'a> SemanticQuery<'a> {
                     if sid.index() >= self.func.slots.len()
                         || self.func.is_slot_retired(sid)
                         || live_slots_in_arm.contains(&sid)
+                        // A slot's size proves bounds, not that it is live at
+                        // the preheader. Require an available read instead.
+                        || marked_slots.get(sid.index()).copied().unwrap_or(false)
                     {
                         return false;
                     }
