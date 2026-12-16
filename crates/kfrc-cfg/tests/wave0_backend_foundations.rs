@@ -221,6 +221,33 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
         ValueFact::Unknown,
     );
 
+    // Reverse the direction: only the destination now has narrow stores.
+    // Include a scalar tail next to each full vector.
+    for n in [15u64, 16, 17, 24, 31, 32, 33, 47] {
+        let mut g = f.clone();
+        let count = g.add_const(ConstData::Scalar(n.into()));
+        let len = g.append_inst(
+            bb, InstRec::new(Opcode::Const, AliasDomain::NONE, count.0, 0, 0),
+            u64_ty, ValueFact::Const(n),
+        );
+        let (start, size) = g.push_extra(&[a0.0, a1.0, len.0]);
+        g.append_inst(
+            bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, start, size),
+            unit_ty, ValueFact::Unknown,
+        );
+        let result = g.append_inst(
+            bb, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a0.0, 0),
+            u64_ty, ValueFact::Unknown,
+        );
+        g.set_term(bb, Terminator::Return(Some(result)));
+        g.analyze_cfg_and_uses();
+        let lir = LirFunction::try_seal(g).unwrap();
+        let m = kfrc_cfg_x64::isel::select_instructions(&lir);
+        let stores = m.blocks.iter().flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, MInst::StoreXmm128 { .. })).count();
+        assert_eq!(stores as u64, n / 16, "copy length {n}");
+    }
+
     // A 16-byte vector copied eight bytes forward over its own source must
     // read the old upper half. A second consumer still needs the entire vector.
     // Also exercise the ordinary vector path (no CopyBytes or vector

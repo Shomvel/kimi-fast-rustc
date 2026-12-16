@@ -511,30 +511,20 @@ impl<'a> IselCtx<'a> {
                     });
                     return;
                 }
-                // Expand small fixed-size copies locally (covers `Vec`, `String`,
-                // `&[T]`, `Result`, `__m256i`, `__m512i` without `call memcpy@plt` overhead and
-                // caller-saved register clobbering!). Use 16B XMM `movdqu` for `>= 48B` or
-                // non-slot `>= 32B` copies, and 8B GPR for `<= 32B` slot copies (zero STLF).
+                // A stack destination is no reason to split a wide load.
+                // Keep narrow chunks only when a recent narrow store to
+                // the source slot could stall store-to-load forwarding.
                 let mut off = 0u64;
                 let mut rem = total;
-                let is_slot_copy = matches!(
-                    self.func.inst(src_id).op,
-                    Opcode::SlotAddr | Opcode::FieldAddr
-                ) || matches!(
-                    self.func.inst(dst_id).op,
-                    Opcode::SlotAddr | Opcode::FieldAddr
-                );
-                let src_narrow_written = !kfrc_cfg_ir::PassEnv::get().is_disabled("stlf_copy_guard")
-                    && self.ptr_is_narrow_written_slot(src_id);
-                let allow_rodata_xmm = !kfrc_cfg_ir::PassEnv::get().is_disabled("rodata_copy_xmm");
-                let src_rodata = allow_rodata_xmm && self.rodata_src_key(src_id, 0).is_some();
-                let allow_wide_copy = !kfrc_cfg_ir::PassEnv::get().is_disabled("inline_fixed_copy_wide");
-                if !src_narrow_written
-                    && (total >= 48
-                        || (total >= 32 && (!is_slot_copy || src_rodata))
-                        || (total >= 16 && src_rodata))
+                let env = kfrc_cfg_ir::PassEnv::get();
+                if total >= 16
+                    && (env.is_disabled("stlf_copy_guard") || !self.ptr_is_narrow_written_slot(src_id))
                 {
-                    if allow_wide_copy && allows_avx512f && !src_rodata {
+                    let src_rodata = (!env.is_disabled("rodata_copy_xmm"))
+                        .then(|| self.rodata_src_key(src_id))
+                        .flatten();
+                    let allow_wide_copy = !env.is_disabled("inline_fixed_copy_wide");
+                    if allow_wide_copy && allows_avx512f && src_rodata.is_none() {
                         while rem >= 64 {
                             let tmp_z = self.alloc_xmm_vreg(RegClass::Vec512);
                             out.push(MInst::LoadVecWide {
@@ -551,7 +541,7 @@ impl<'a> IselCtx<'a> {
                             rem -= 64;
                         }
                     }
-                    if allow_wide_copy && (allows_avx2 || allows_avx512f) && !src_rodata {
+                    if allow_wide_copy && (allows_avx2 || allows_avx512f) && src_rodata.is_none() {
                         while rem >= 32 {
                             let tmp_y = self.alloc_xmm_vreg(RegClass::Vec256);
                             out.push(MInst::LoadVecWide {
@@ -569,10 +559,10 @@ impl<'a> IselCtx<'a> {
                         }
                     }
                     while rem >= 16 {
-                        let tmp_x = if let Some(key) = allow_rodata_xmm
-                            .then(|| self.rodata_src_key(src_id, off as i64))
-                            .flatten()
-                        {
+                        let key = src_rodata.and_then(|(symbol, start)| {
+                            start.checked_add(off as i64).map(|at| (symbol, at))
+                        });
+                        let tmp_x = if let Some(key) = key {
                             if let Some(&cached) = self.rodata_xmm_cache.get(&key) {
                                 cached
                             } else {
@@ -663,9 +653,8 @@ impl<'a> IselCtx<'a> {
     fn rodata_src_key(
         &self,
         mut ptr: ValueId,
-        extra_off: i64,
     ) -> Option<(kfrc_cfg_ir::ir::SymbolId, i64)> {
-        let mut off = extra_off;
+        let mut off = 0i64;
         for _ in 0..8 {
             let r = self.func.inst(ptr);
             match r.op {
