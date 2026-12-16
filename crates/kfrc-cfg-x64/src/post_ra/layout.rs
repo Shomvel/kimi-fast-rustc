@@ -227,13 +227,20 @@ fn place_ext_tsp(
         let preds = crate::flow::predecessors(&succs);
         let tree = crate::flow::compute_idom(&preds, &succs);
         let depths = tree.loop_depths(&preds);
-        (tree, depths)
+        (tree, depths, preds)
     });
-    let depth = |i: usize| loops.as_ref().map_or(0, |(_, d)| d[i]);
+    let depth = |i: usize| loops.as_ref().map_or(0, |(_, d, _)| d[i]);
     let backedge = |src: usize, dst: usize| {
         loops
             .as_ref()
-            .is_some_and(|(tree, _)| tree.dominates(dst, src))
+            .is_some_and(|(tree, _, _)| tree.dominates(dst, src))
+    };
+    // A shared latch can follow only one of its incoming branches.
+    // Placing it just before the header saves its unconditional jump
+    // on every iteration, at the cost of a jump on entry to the loop.
+    let shared_latch = |src: usize, dst: usize| {
+        next(src) == [Some(dst), None]
+            && loops.as_ref().is_some_and(|(_, _, preds)| preds[src].len() > 1)
     };
     let has_call_or_ret = |j: usize| {
         blocks[j].insts.iter().any(|inst| {
@@ -322,11 +329,13 @@ fn place_ext_tsp(
 
     // Build disjoint fallthrough chains greedily from hottest edges first.
     // Keep hot/warm and slow partitions strictly disjoint, pin entry `0` at head,
-    // and never merge along a backward loop latch edge (so preheaders fall into headers).
+    // and normally allow preheaders to fall into headers.
     let mut merge_edges: Vec<(usize, usize, i64)> = edges
         .iter()
         .copied()
-        .filter(|&(a, b, _)| b != 0 && slow[a] == slow[b] && !backedge(a, b))
+        .filter(|&(a, b, _)| {
+            b != 0 && slow[a] == slow[b] && (!backedge(a, b) || shared_latch(a, b))
+        })
         .collect();
     merge_edges.sort_by_key(|&(a, b, w)| (std::cmp::Reverse(w), a, b));
 

@@ -898,6 +898,28 @@ fn natural_loops_count_headers_once_and_ignore_unreachable_predecessors() {
 }
 
 #[test]
+fn shared_unconditional_step_falls_into_the_loop_header() {
+    let input = Reg::Phys(PReg::Rdi);
+    let dec = MInst::AluRI {
+        op: AluOp::Sub, dst: input, lhs: input, imm: 1, is_32: false,
+    };
+    let mut blocks = vec![
+        bb(0, 0, vec![j(1)]),
+        bb(1, 1, vec![MInst::CmpRI { lhs: input, imm: 1, is_32: false }, je(4), j(2)]),
+        bb(2, 1, vec![cmp(), je(3), j(4)]),
+        bb(3, 0, vec![MInst::Mov { dst: Reg::Phys(PReg::Rax), src: input }, ret()]),
+        bb(4, 1, vec![dec, j(1)]),
+    ];
+    super::layout::place(&mut blocks);
+    let labels: Vec<_> = blocks.iter().map(|b| b.label).collect();
+    assert!(labels.windows(2).any(|w| w == [4, 1]), "{labels:?}");
+    let m = machine(blocks);
+    for n in [0, 1, 2, 17] {
+        assert_eq!(crate::eval::eval_machine(&m, &[n]).unwrap().0, 0);
+    }
+}
+
+#[test]
 fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
     let n = Reg::Phys(PReg::Rdi);
     let step = || MInst::AluRI {
