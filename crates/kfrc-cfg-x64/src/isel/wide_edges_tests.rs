@@ -487,6 +487,19 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
             ValueFact::Unknown,
         );
         f.set_term(b, Terminator::Return(Some(dst)));
+        // A real source load must not be deferred past an ordered operation.
+        // Pin the address to disable caller-side forwarding.
+        let mut ordered = f.clone();
+        ordered.inst_mut(from).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
+        ordered.append_inst(
+            b,
+            InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, k.0, 0),
+            word,
+            ValueFact::Unknown,
+        );
+        ordered.analyze_cfg_and_uses();
+        let mf = select_instructions(&LirFunction::try_seal(ordered).unwrap());
+        assert!(mf.local_frame_bytes >= 512 + 32);
         for pin in [true, false] {
             let mut kept = f.clone();
             if pin {
@@ -534,5 +547,72 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
                 | MInst::StoreImm { .. }
                 | MInst::SlotAddr { .. }
         )));
+    }
+}
+
+#[test]
+fn wide_return_preserves_pair_lanes_and_partial_overwrites() {
+    let mut types = RecordedTypes::new();
+    let [byte, word, pair] = [
+        (IntegerWidth::W8, 1),
+        (IntegerWidth::W64, 8),
+        (IntegerWidth::W128, 16),
+    ].map(|(width, size)| types.intern(
+        TypeShape::Int { width, signed: false },
+        Some(SizeAlign { size, align: size }),
+    ));
+    let body = types.intern(
+        TypeShape::Array { element: word, length: 4 },
+        Some(SizeAlign { size: 32, align: 8 }),
+    );
+    let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: body });
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
+    };
+    let mut base = Function::new("pair", abi, ptr, types);
+    base.calling_conv = CallingConv::WideMultiRegReturn { gprs: 4, xmms: 0 };
+    let dst = base.add_param(ptr, ValueFact::NonNull, 32);
+    let b = base.new_block();
+    let bits = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdefu128;
+    for off in [None, Some(0), Some(5), Some(8), Some(15), Some(19), Some(31)] {
+        let mut f = base.clone();
+        let mut store = |ty, offset, value| {
+            let c = f.add_const(ConstData::Scalar(value));
+            let v = f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                ty, ValueFact::Unknown);
+            f.append_inst(b, InstRec::new(Opcode::Store, AliasDomain::unique(0), offset, dst.0, v.0),
+                ty, ValueFact::Unknown);
+        };
+        store(pair, 0, bits);
+        let mut expected = bits.to_le_bytes();
+        if let Some(i) = off {
+            store(byte, i, 0x5a);
+            if i < 16 {
+                expected[i as usize] = 0x5a;
+            }
+        }
+        f.set_term(b, Terminator::Return(Some(dst)));
+        f.analyze_cfg_and_uses();
+        let mut m = select_instructions(&LirFunction::try_seal(f).unwrap());
+        assert_eq!(m.local_frame_bytes != 0, off.is_some_and(|i| i < 16));
+        crate::regalloc::allocate_registers(&mut m);
+        // The interpreter reports RAX. Observe each other ABI lane in
+        // turn only after all allocation and parallel moves have finished.
+        let read = |lane: usize| {
+            let mut probe = m.clone();
+            let insts = &mut probe.blocks[0].insts;
+            assert!(matches!(insts.last(), Some(MInst::Ret { .. })));
+            insts.insert(insts.len()-1, MInst::Mov {
+                dst: Reg::Phys(PReg::Rax),
+                src: Reg::Phys(PReg::from_u8(WIDE_RET_REGS[lane])),
+            });
+            crate::eval::eval_machine(&probe, &[]).unwrap().0
+        };
+        for (k, bytes) in expected.chunks_exact(8).enumerate() {
+            assert_eq!(read(k), u64::from_le_bytes(bytes.try_into().unwrap()), "lane={k}, offset={off:?}");
+        }
+        if let Some(i) = off.filter(|&i| i >= 16) {
+            assert_eq!(read((i / 8) as usize).to_le_bytes()[(i % 8) as usize], 0x5a);
+        }
     }
 }

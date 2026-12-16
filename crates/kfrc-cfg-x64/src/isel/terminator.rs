@@ -248,8 +248,23 @@ impl<'a> IselCtx<'a> {
                                     ret_copies.push((Reg::Phys(pr), Reg::Virt(tv)));
                                     ret_regs.push(pr);
                                 }
-                                super::wide_edges::WideCalleeWord::Val { val } => {
-                                    let vr = self.ensure_gpr_vreg(val, &mut out);
+                                super::wide_edges::WideCalleeWord::Val { val, high, shift } => {
+                                    let mut vr = if high {
+                                        self.ensure_gpr_hi_vreg(val, &mut out)
+                                    } else {
+                                        self.ensure_gpr_vreg(val, &mut out)
+                                    };
+                                    if shift != 0 {
+                                        let dst = self.alloc_vreg();
+                                        out.push(MInst::AluRI {
+                                            op: AluOp::Shl,
+                                            dst: Reg::Virt(dst),
+                                            lhs: Reg::Virt(vr),
+                                            imm: i32::from(shift),
+                                            is_32: false,
+                                        });
+                                        vr = dst;
+                                    }
                                     self.reg_hints.insert(vr, pr);
                                     ret_copies.push((Reg::Phys(pr), Reg::Virt(vr)));
                                     ret_regs.push(pr);

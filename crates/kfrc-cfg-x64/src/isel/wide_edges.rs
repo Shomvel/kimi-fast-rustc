@@ -29,7 +29,7 @@ pub(super) struct WideSubLoad {
 pub(super) enum WideCalleeWord {
     Uninit,
     Mem,
-    Val { val: ValueId },
+    Val { val: ValueId, high: bool, shift: u8 },
     CopyWord { copy_inst: ValueId, src_ptr: ValueId, src_off: i32 },
 }
 
@@ -626,8 +626,8 @@ impl IselCtx<'_> {
     }
 
     /// Callee-side `WideMultiRegReturn` direct register forwarding (`wide_edges_general`):
-    /// when `sret` (`param_values[0]`) does not escape, forward direct block-local 8B (and
-    /// tag-only 1/2/4B on uninit words) `Store`s and `CopyBytes` directly into `WIDE_RET_REGS`,
+    /// when `sret` does not escape, forward direct block-local 8/16B (and single
+    /// subword on uninitialized words) `Store`s and `CopyBytes` directly into `WIDE_RET_REGS`,
     /// and skip loading provably uninitialized upper words on tag-only return paths.
     fn prepare_wide_callee_ret(&mut self, rpo: &[BlockId]) {
         let Some((_, gprs)) = self.wide_sret_slot else {
@@ -792,23 +792,12 @@ impl IselCtx<'_> {
                 continue;
             }
 
-            #[derive(Clone, Copy)]
-            enum Track {
-                Uninit,
-                Mem,
-                Val(ValueId),
-                Copy { src_ptr: ValueId, src_off: i32, copy_inst: ValueId },
-            }
-            let init_state = if sret_live_in[bb.index()] {
-                Track::Mem
-            } else {
-                Track::Uninit
-            };
-            let mut words = vec![init_state; words_n];
-            let mut word_stores: Vec<Vec<ValueId>> = vec![Vec::new(); words_n];
-            let mut copy_word_counts: HashMap<ValueId, usize> = HashMap::default();
+            use WideCalleeWord as Word;
+            let initial = if sret_live_in[bb.index()] { Word::Mem } else { Word::Uninit };
+            let mut words = vec![initial; words_n];
+            let mut stores = Vec::new();
+            let mut copies = Vec::new();
             let mut has_copy_word = false;
-
             for &v in &block.insts {
                 let r = f.inst(v);
                 if r.is_dead() {
@@ -817,41 +806,42 @@ impl IselCtx<'_> {
                 if r.op == Opcode::Store
                     && let Some(&base_off) = sret_addrs.get(&ValueId(r.a))
                 {
-                    let Some(total_off) = base_off.checked_add(r.aux) else {
-                        for w in &mut words {
-                            *w = Track::Mem;
-                        }
+                    let Some(offset) = base_off.checked_add(r.aux) else {
+                        words.fill(Word::Mem);
                         break;
                     };
-                    let val_v = ValueId(r.b);
-                    let ty = f.ty(val_v);
-                    let sz = f.types.size_align(ty).map_or(0, |s| s.size);
-                    if sz == 0 {
+                    let val = ValueId(r.b);
+                    let ty = f.ty(val);
+                    let size = f.types.size_align(ty).map_or(8, |s| s.size);
+                    if size == 0 {
                         continue;
                     }
-                    let is_gpr = self.float_bits_of_ty(ty).is_none()
-                        && self.vec_class_of_ty(ty).is_none();
-                    if is_gpr && sz == 8 && total_off % 8 == 0 && total_off < bytes {
-                        let k = (total_off / 8) as usize;
-                        words[k] = Track::Val(val_v);
-                        word_stores[k].push(v);
-                    } else if is_gpr
-                        && matches!(sz, 1 | 2 | 4)
-                        && total_off % 8 == 0
-                        && total_off < bytes
-                        && matches!(words[(total_off / 8) as usize], Track::Uninit)
+                    let Some(end) = u64::from(offset).checked_add(size)
+                        .filter(|&end| end <= u64::from(bytes))
+                    else {
+                        words.fill(Word::Mem);
+                        break;
+                    };
+                    let first = (offset / 8) as usize;
+                    let range = first..end.div_ceil(8) as usize;
+                    let whole = matches!(size, 8 | 16) && offset % 8 == 0;
+                    // A partial write can supply a whole result register only
+                    // if its remaining bytes are uninitialized on this path.
+                    let partial = matches!(size, 1 | 2 | 4) && range.len() == 1
+                        && matches!(words[first], Word::Uninit);
+                    if (whole || partial) && self.float_bits_of_ty(ty).is_none()
+                        && self.vec_class_of_ty(ty).is_none()
                     {
-                        let k = (total_off / 8) as usize;
-                        words[k] = Track::Val(val_v);
-                        word_stores[k].push(v);
-                    } else {
-                        let lo_w = (total_off / 8) as usize;
-                        let hi_w = ((total_off.saturating_add(sz as u32).saturating_sub(1)) / 8)
-                            as usize;
-                        for k in lo_w..=hi_w.min(words_n - 1) {
-                            words[k] = Track::Mem;
-                            word_stores[k].clear();
+                        for k in range.clone() {
+                            words[k] = Word::Val {
+                                val,
+                                high: k != first,
+                                shift: (offset % 8 * 8) as u8,
+                            };
                         }
+                        stores.push((v, range));
+                    } else {
+                        words[range].fill(Word::Mem);
                     }
                     continue;
                 }
@@ -870,92 +860,55 @@ impl IselCtx<'_> {
                             let src_ptr = ValueId(sl[1]);
                             let w0 = (base_off / 8) as usize;
                             let wn = (n_bytes / 8) as usize;
-                            copy_word_counts.insert(v, wn);
+                            copies.push((v, w0..w0 + wn));
                             for j in 0..wn {
-                                words[w0 + j] = Track::Copy {
+                                words[w0 + j] = Word::CopyWord {
                                     src_ptr,
                                     src_off: (j * 8) as i32,
                                     copy_inst: v,
                                 };
-                                word_stores[w0 + j].clear();
                             }
                             has_copy_word = true;
                         } else {
-                            for k in 0..words_n {
-                                words[k] = Track::Mem;
-                                word_stores[k].clear();
-                            }
+                            words.fill(Word::Mem);
                         }
                         continue;
                     }
                 }
-                // Any intervening memory write or call invalidates deferred `CopyBytes` loads.
-                if has_copy_word
-                    && matches!(
-                        r.op,
-                        Opcode::Store
-                            | Opcode::CopyBytes
-                            | Opcode::Call
-                            | Opcode::CallIndirect
-                            | Opcode::InlineAsm
-                            | Opcode::HeapFree
-                    )
-                {
-                    for w in &mut words {
-                        if matches!(w, Track::Copy { .. }) {
-                            *w = Track::Mem;
+                // These loads execute at the return, not the original copy.
+                // Honor the same lifetime, trap and ordering barriers as DAG folding.
+                if has_copy_word && (r.op == Opcode::Store || r.blocks_load_motion()) {
+                    for word in &mut words {
+                        if matches!(word, Word::CopyWord { .. }) {
+                            *word = Word::Mem;
                         }
                     }
                     has_copy_word = false;
                 }
             }
 
-            // Only skip a `CopyBytes` if ALL words it wrote are still referencing it intact.
-            let mut surviving_copy_counts: HashMap<ValueId, usize> = HashMap::default();
-            for w in &words {
-                if let Track::Copy { copy_inst, .. } = *w {
-                    *surviving_copy_counts.entry(copy_inst).or_insert(0) += 1;
-                }
-            }
-            for w in &mut words {
-                if let Track::Copy { copy_inst, .. } = *w
-                    && surviving_copy_counts.get(&copy_inst) != copy_word_counts.get(&copy_inst)
-                {
-                    *w = Track::Mem;
-                }
-            }
-
-            let mut any_opt = false;
-            let mut plan = Vec::with_capacity(words_n);
-            for (k, w) in words.into_iter().enumerate() {
-                match w {
-                    Track::Uninit => {
-                        any_opt = true;
-                        plan.push(WideCalleeWord::Uninit);
-                    }
-                    Track::Mem => {
-                        plan.push(WideCalleeWord::Mem);
-                    }
-                    Track::Val(val) => {
-                        any_opt = true;
-                        for &st in &word_stores[k] {
-                            self.wide_edges.callee_skipped_writes.insert(st);
-                        }
-                        plan.push(WideCalleeWord::Val { val });
-                    }
-                    Track::Copy {
-                        src_ptr,
-                        src_off,
-                        copy_inst,
-                    } => {
-                        any_opt = true;
-                        self.wide_edges.callee_skipped_writes.insert(copy_inst);
-                        plan.push(WideCalleeWord::CopyWord { copy_inst, src_ptr, src_off });
+            // Keep the entire copy if even one lane was overwritten. The
+            // surviving lanes must then read their saved snapshot in memory.
+            for (v, range) in copies {
+                let from_copy = |w: &Word| matches!(w, Word::CopyWord { copy_inst, .. } if *copy_inst == v);
+                let lanes = &mut words[range];
+                if lanes.iter().all(from_copy) {
+                    self.wide_edges.callee_skipped_writes.insert(v);
+                } else {
+                    for w in lanes.iter_mut().filter(|w| from_copy(w)) {
+                        *w = Word::Mem;
                     }
                 }
             }
-            if any_opt {
-                self.wide_edges.callee_rets.insert(bb, plan);
+            // A two-word store is indivisible. A partial overwrite of
+            // either lane can still need the original bytes in memory.
+            for (v, range) in stores {
+                if words[range].iter().all(|w| !matches!(w, Word::Mem)) {
+                    self.wide_edges.callee_skipped_writes.insert(v);
+                }
+            }
+            if words.iter().any(|w| !matches!(w, Word::Mem)) {
+                self.wide_edges.callee_rets.insert(bb, words);
             }
         }
 
