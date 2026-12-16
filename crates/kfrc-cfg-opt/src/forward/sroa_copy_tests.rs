@@ -118,9 +118,10 @@ fn keep_fragmented_copy_without_losing_unpromoted_bytes() {
         (16, true, false, false),  // single-vector return
     ] {
         let (mut f, copy) = copy_through_tagged_slot(bytes, byte_tag, write_fields);
-        sroa_split_slot_copies_and_pairs(&mut f, &mut ForwardStats::default());
+        let graph = SlotGraph::new(&f);
+        sroa_split_slot_copies_and_pairs(&mut f, &mut ForwardStats::default(), &graph.dom.rpo);
         assert_eq!(!f.inst(copy).is_dead(), retain);
-        promote_local_slots_once(&mut f, &mut ForwardStats::default());
+        promote_local_slots_once(&mut f, &mut ForwardStats::default(), &graph);
         f.recompute_uses();
         verify_function(&f).unwrap();
         let data: Vec<_> = (0..bytes)
@@ -289,7 +290,8 @@ fn only_private_typed_copies_can_drop_demand_free_bytes() {
         if typed {f.inst_mut(first).flags |= kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;}
         let raw = *f.blocks[0].insts.last().unwrap();
         if !outgoing { f.mark_dead(raw); }
-        super::super::byte_demand::narrow_private_copies(&mut f);
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
         assert_eq!(f.inst(first).is_dead(), narrowed);
         let mut memory = Memory::new();
         let from = memory.alloc(32,1);
@@ -328,7 +330,8 @@ fn a_move_reader_stops_at_source_reinitialization() {
             };
             f.blocks[0].insts.insert(i+3,val);
         }
-        super::super::byte_demand::narrow_private_copies(&mut f);
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
         assert_eq!(f.inst(field).a==addr.0,boundary==0);
     }
 }
@@ -345,7 +348,8 @@ fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
         f.blocks[0].insts.insert(pos,field);
         f.extra[r.a as usize]=field.0;
         f.inst_mut(site).flags|=kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;
-        super::super::byte_demand::narrow_private_copies(&mut f);
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
         assert!(!f.inst(site).is_dead(),"raw observers retain every copied byte at {off}");
     }
 }

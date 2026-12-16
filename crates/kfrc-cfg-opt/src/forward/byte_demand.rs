@@ -12,7 +12,7 @@ fn mask(off: u32, width: u32) -> Option<u64> {
     Some((u64::MAX >> (64 - width)) << off)
 }
 
-pub(super) fn narrow_private_copies(f: &mut Function) {
+pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
     if !f
         .insts()
         .iter()
@@ -33,7 +33,7 @@ pub(super) fn narrow_private_copies(f: &mut Function) {
         })
         .collect();
     let mut sites = Vec::new();
-    for bb in f.compute_rpo() {
+    for &bb in rpo {
         for &v in &f.blocks[bb.index()].insts {
             let r = f.inst(v);
             if r.is_dead() {

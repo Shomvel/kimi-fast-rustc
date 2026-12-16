@@ -162,7 +162,7 @@ fn collect_pure_simd_leaves(
 /// the enum followed by an integer cast. Give mem2reg the same access type on
 /// both sides. Only change the load when its entire representation is the tag
 /// and the cast is the only observer of that representation.
-fn normalize_tag_reads(func: &mut Function) {
+fn normalize_tag_reads(func: &mut Function, rpo: &[BlockId]) {
     let mut candidates = Vec::new();
     for block in &func.blocks {
         for &v in &block.insts {
@@ -197,7 +197,7 @@ fn normalize_tag_reads(func: &mut Function) {
         }
     }
     if !candidates.is_empty() {
-        func.recompute_uses();
+        func.recompute_uses_in(rpo);
         for (cast, load, tag_ty) in candidates {
             if func.inst(load).uses == 1 {
                 func.set_ty(load, tag_ty);
@@ -205,6 +205,27 @@ fn normalize_tag_reads(func: &mut Function) {
                 *func.inst_mut(cast) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, load.0, 0);
             }
         }
+    }
+}
+
+// Splits and promotions change instructions, block parameters and edge
+// arguments, but never targets or their order. Keep the graph across rounds;
+// slot lifetime and access facts still have to be collected each time.
+struct SlotGraph {
+    dom: DomTree,
+    preds: Vec<Vec<BlockId>>,
+    reachable: Vec<bool>,
+    has_loop: bool,
+}
+
+impl SlotGraph {
+    fn new(func: &Function) -> Self {
+        let (dom, preds) = DomTree::build_with_predecessors(func);
+        let reachable = dom.rpo_pos.iter().map(|&pos| pos != u32::MAX).collect();
+        // A rebuilt forward graph inherits block depths but does not refresh
+        // the function-level loop flag until after this pass.
+        let has_loop = dom.rpo.iter().any(|bb| func.blocks[bb.index()].loop_depth != 0);
+        Self { dom, preds, reachable, has_loop }
     }
 }
 
@@ -217,11 +238,13 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
-    super::byte_demand::narrow_private_copies(func);
-    normalize_tag_reads(func);
+    let graph = SlotGraph::new(func);
+    let rpo = &graph.dom.rpo;
+    super::byte_demand::narrow_private_copies(func, rpo);
+    normalize_tag_reads(func, rpo);
     for _pass in 0..5 {
-        let split = sroa_split_slot_copies_and_pairs(func, stats);
-        let promoted = promote_local_slots_once(func, stats);
+        let split = sroa_split_slot_copies_and_pairs(func, stats, rpo);
+        let promoted = promote_local_slots_once(func, stats, &graph);
         if !split && !promoted {
             break;
         }
@@ -413,6 +436,18 @@ struct SplitAccess {
 }
 
 impl SplitAccess {
+    // Both pair and sub-word splitting require a narrower observation in
+    // the same slot. A CopyBytes can create one in a later round, so this
+    // predicate is local to the current access table.
+    fn needs_pair_scan(&self) -> bool {
+        self.slot_acc.iter().enumerate().any(|(i, accesses)| {
+            self.slot_has_non_pow2_access[i]
+                || accesses.split_first().is_some_and(|(first, rest)| {
+                    rest.iter().any(|other| other.1 != first.1)
+                })
+        })
+    }
+
     fn collect(func: &Function, rpo: &[BlockId], slot_is_pure_simd_agg: &[bool]) -> Self {
         let n_slots = func.slots.len();
         let mut copy_blocks = Vec::new();
@@ -600,7 +635,11 @@ impl SplitAccess {
 ///    slot into exact per-field `Load`s followed by `Store`s (filling any padding gaps with
 ///    aligned `{8,4,2,1}` integer chunks so every byte is preserved), eliminating the `CopyBytes`
 ///    blocker so `promote_local_slots_once` can promote the entire temporary copy chain into SSA!
-pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStats) -> bool {
+fn sroa_split_slot_copies_and_pairs(
+    func: &mut Function,
+    stats: &mut ForwardStats,
+    rpo: &[BlockId],
+) -> bool {
     let n_slots = func.slots.len();
     if n_slots == 0 {
         return false;
@@ -638,7 +677,6 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
     // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
     // field layouts hop-by-hop before any unguided fallback runs.
     // Splitting changes instructions, never the CFG or slot declarations.
-    let rpo = func.compute_rpo();
     let slot_is_pure_simd_agg: Vec<bool> = func
         .slots
         .iter()
@@ -650,14 +688,18 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
     loop {
         let guided_only = guided_left != 0;
         let fallback = unchanged.is_some();
-        let analysis = unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, &rpo, &slot_is_pure_simd_agg));
+        let analysis = unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, rpo, &slot_is_pure_simd_agg));
         let SplitAccess {
             exact_slot_off, slot_acc, slot_non_promotable, slot_has_unsplittable_copy,
             slot_has_non_pow2_access, copy_blocks, gate_subword,
         } = &analysis;
         let gate_subword = *gate_subword;
+        let scan_pairs = !fallback && analysis.needs_pair_scan();
+        if !scan_pairs && copy_blocks.is_empty() {
+            break;
+        }
         let snapshots = if !guided_only && !PassEnv::get().is_disabled("sroa_word_snapshot") {
-            private_word_snapshots(func, &rpo, exact_slot_off, slot_non_promotable)
+            private_word_snapshots(func, rpo, exact_slot_off, slot_non_promotable)
         } else {
             HashMap::default()
         };
@@ -822,7 +864,7 @@ pub(super) fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut 
             };
 
         let mut iter_changed = false;
-        for &bb in if fallback { copy_blocks } else { &rpo } {
+        for &bb in if scan_pairs { rpo } else { copy_blocks } {
             let len = func.blocks[bb.index()].insts.len();
             new_insts.clear();
             new_insts.reserve(len);
@@ -1493,17 +1535,9 @@ fn is_last_slot_use(
     true
 }
 
-pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats) -> bool {
+fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph: &SlotGraph) -> bool {
     let n_slots = func.slots.len();
-    let (dom, preds) = DomTree::build_with_predecessors(func);
-    let mut in_rpo = vec![false; func.blocks.len()];
-    // A freshly rebuilt forward graph inherits block depths but does not
-    // refresh the function-level loop flag until after this pass.
-    let mut has_loop = false;
-    for &bb in &dom.rpo {
-        in_rpo[bb.index()] = true;
-        has_loop |= func.blocks[bb.index()].loop_depth != 0;
-    }
+    let SlotGraph { dom, preds, reachable: in_rpo, has_loop } = graph;
     let mut promoted_any = false;
 
     // Track exact `(slot_idx, const_byte_off)` through `SlotAddr`, `Copy`, `PtrToPtr`, and `FieldAddr`!
@@ -1609,7 +1643,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
     // A final store of &slot or a call taking &slot can consume an SSA value:
     // keep the original slot addressable, but materialize it only at publication.
     let allow_late = !PassEnv::get().is_disabled("sroa_late_escape");
-    let late_call = allow_late && has_loop && !PassEnv::get().is_disabled("sroa_final_call");
+    let late_call = allow_late && *has_loop && !PassEnv::get().is_disabled("sroa_final_call");
     let mut publish = HashMap::default();
     for (si, s) in func.slots.iter().enumerate() {
         if s.is_indirect_ret || func.is_slot_retired(SlotId(si as u32)) || s.size == 0 {
@@ -1862,7 +1896,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
         }
         if overlaps {
             if !has_field_escapes && !has_cold_escapes {
-                subword::plan(func, &dom, si, &mut fields, &stores_of_slot[si], &loads_of_slot[si],
+                subword::plan(func, dom, si, &mut fields, &stores_of_slot[si], &loads_of_slot[si],
                               &storage_lives_of_slot[si], &mut subword_plans);
             }
             continue;
@@ -2213,7 +2247,7 @@ pub(super) fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardS
                 }
             }
             used_sl_undef |= reaching::trace(
-                &preds, &in_rpo, &block_last_store, &block_exit_is_sl_undef, &mut live_in, work,
+                preds, in_rpo, &block_last_store, &block_exit_is_sl_undef, &mut live_in, work,
             );
             let all_live_defined = !live_in[0];
             let live_in_count = live_in.iter().filter(|&&b| b).count();
