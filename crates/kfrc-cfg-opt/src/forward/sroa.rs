@@ -2,6 +2,7 @@ use super::*;
 use kfrc_cfg_ir::ir::SlotId;
 
 mod reaching;
+mod slot_join;
 mod subword;
 
 /// Return the byte size, signedness and register bank of a promotable scalar, pair or vector.
@@ -238,7 +239,10 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     if func.slots.is_empty() {
         return;
     }
-    let graph = SlotGraph::new(func);
+    let mut graph = SlotGraph::new(func);
+    if slot_join::split(func, &graph, stats) {
+        graph = SlotGraph::new(func);
+    }
     let rpo = &graph.dom.rpo;
     super::byte_demand::narrow_private_copies(func, rpo);
     normalize_tag_reads(func, rpo);
