@@ -15,6 +15,9 @@ use kfrc_cfg_ir::ir::{
 use super::facts::{SemanticFacts, SemanticVal};
 use super::{const_u64_with_vals, value_facts};
 
+#[cfg(test)]
+mod tests;
+
 /// Mode governing speculative `Load` safety in [`SemanticQuery::is_speculatable_load`].
 #[derive(Clone, Copy, Debug)]
 pub enum SpecLoadMode<'a> {
@@ -687,6 +690,23 @@ impl<'a> SemanticQuery<'a> {
             let cv = rel.canonical_var(self.func, v);
             if cv != v && rel.is_not_eq_const(cv, k) {
                 return false;
+            }
+            // A strict unsigned bound excludes both endpoints even if
+            // neither operand is constant: x < y implies x != MAX, y != 0.
+            if !rel.lt_u.is_empty()
+                && k & k.wrapping_add(1) == 0
+                && let TypeShape::Int { width, signed: false } = self.func.types.shape(self.func.ty(v))
+                && width.bits(64) <= 64
+            {
+                let bits = width.bits(64);
+                let max = u64::MAX >> (64 - bits);
+                let same_width = |other| matches!(self.func.types.shape(self.func.ty(other)),
+                    TypeShape::Int { width, signed: false } if width.bits(64) == bits);
+                if rel.lt_u.iter().any(|&(x, y)| {
+                    (k == max && x == v && same_width(y)) || (k == 0 && y == v && same_width(x))
+                }) {
+                    return false;
+                }
             }
         }
         !self.val_facts(v, at_block).excludes_const(k)
@@ -1878,7 +1898,11 @@ fn difference_zero_test(
     else {
         return None;
     };
-    if width.bits(64) > 64 || func.ty(x) != ty || func.ty(y) != ty {
+    // Stack promotion can expose a word-sized capacity (u64) alongside
+    // a usize length. Equality requires identical bits, not identical TyIds.
+    let compatible = |v| matches!(func.types.shape(func.ty(v)),
+        TypeShape::Int { width: w, signed: s } if s == ty_signed && w.bits(64) == width.bits(64));
+    if width.bits(64) > 64 || !compatible(x) || !compatible(y) {
         return None;
     }
     let unsigned = !signed && !ty_signed;
