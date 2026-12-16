@@ -8,6 +8,7 @@ impl<'a> IselCtx<'a> {
         is_entry: bool,
         fallthrough: Option<BlockId>,
     ) -> MBlock {
+        self.cur_block = bb;
         self.const_div_cache.clear();
         self.rodata_xmm_cache.clear();
         self.u128_hi_dead.clear();
@@ -1272,6 +1273,8 @@ impl<'a> IselCtx<'a> {
                     | Simd128Op::Add64
                     | Simd128Op::MulLo16
                     | Simd128Op::MulHiU16
+                    | Simd128Op::PsadBw
+                    | Simd128Op::PmaddWd
                     | Simd128Op::CmpEq8
                     | Simd128Op::CmpEq16
                     | Simd128Op::CmpEq32
@@ -1742,7 +1745,6 @@ impl<'a> IselCtx<'a> {
             super::match_dag::BlockDagPlan::default()
         };
 
-        self.cur_block_is_cold = block.is_cold;
         for &v in &block.insts {
             let rec = self.func.inst(v);
             if rec.is_dead()

@@ -622,39 +622,9 @@ fn eval_inst_lattice(
                     .unwrap_or(u128::from(var));
                 SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc))
             } else if let Some(c) = src.as_const() {
-                if let Some(el) = func.types.enum_layout(base_ty) {
-                    match &el.encoding {
-                        kfrc_body::TagEncoding::Single { discriminant, .. } => {
-                            SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                                func,
-                                dst_ty,
-                                *discriminant,
-                            ))
-                        }
-                        kfrc_body::TagEncoding::Direct { .. } => {
-                            SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                                func,
-                                dst_ty,
-                                u128::from(c),
-                            ))
-                        }
-                        kfrc_body::TagEncoding::Niche { .. } => {
-                            if let Some((_, disc)) = kfrc_cfg_ir::abi::decode_niche_variant(
-                                &func.types,
-                                base_ty,
-                                u128::from(c),
-                            ) {
-                                SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                                    func,
-                                    dst_ty,
-                                    u128::from(disc),
-                                ))
-                            } else {
-                                SemanticVal::Bottom
-                            }
-                        }
-                        kfrc_body::TagEncoding::Empty => SemanticVal::Bottom,
-                    }
+                if func.types.enum_layout(base_ty).is_some() {
+                    kfrc_cfg_ir::abi::scalar_discriminant(func, base_ty, dst_ty, c)
+                        .map_or(SemanticVal::Bottom, SemanticVal::constant)
                 } else {
                     SemanticVal::constant(c)
                 }

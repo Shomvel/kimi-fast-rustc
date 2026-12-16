@@ -85,21 +85,27 @@ impl<'tcx> Converter<'tcx> {
             "llvm.x86.sse2.psad.bw"
             | "llvm.x86.avx2.psad.bw"
             | "llvm.x86.avx512.psad.bw.512" => {
-                self.lower_x86_psad_bw(symbol, instance, args, destination)?;
+                self.lower_x86_packed_sum(
+                    symbol, instance, args, destination, kfrc_body::Simd128Op::PsadBw,
+                )?;
                 let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
                 Ok(Some(Terminator::Goto(next)))
             }
             "llvm.x86.ssse3.pmadd.ub.sw.128"
             | "llvm.x86.avx2.pmadd.ub.sw"
             | "llvm.x86.avx512.pmaddubs.w.512" => {
-                self.lower_x86_pmadd_ub_sw(symbol, instance, args, destination)?;
+                self.lower_x86_packed_sum(
+                    symbol, instance, args, destination, kfrc_body::Simd128Op::PmaddUbSw,
+                )?;
                 let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
                 Ok(Some(Terminator::Goto(next)))
             }
             "llvm.x86.sse2.pmadd.wd"
             | "llvm.x86.avx2.pmadd.wd"
             | "llvm.x86.avx512.pmaddw.d.512" => {
-                self.lower_x86_pmadd_wd(symbol, instance, args, destination)?;
+                self.lower_x86_packed_sum(
+                    symbol, instance, args, destination, kfrc_body::Simd128Op::PmaddWd,
+                )?;
                 let next = target.ok_or_else(|| format!("`{symbol}` has no successor"))?;
                 Ok(Some(Terminator::Goto(next)))
             }
@@ -533,15 +539,23 @@ impl<'tcx> Converter<'tcx> {
         self.simd_write_chunks_128(destination, simd, &out_chunks)
     }
 
-    /// Lowers `llvm.x86.{sse2,avx2,avx512}.psad.bw` (sum of absolute differences
-    /// of unsigned bytes in 8-byte groups, stored as u64 lanes).
-    fn lower_x86_psad_bw(
+    /// PSADBW and PMADD reduce adjacent input lanes without changing the
+    /// vector width. Keep the full AVX2 value across chains of reductions.
+    fn lower_x86_packed_sum(
         &mut self,
         symbol: &str,
         instance: Instance<'tcx>,
         args: &[Operand],
         destination: Place,
+        op: kfrc_body::Simd128Op,
     ) -> Result<(), String> {
+        use kfrc_body::Simd128Op::{PmaddUbSw, PmaddWd, PsadBw};
+        let (input_bits, output_bits, gate) = match op {
+            PsadBw => (8, 64, "wide_sad"),
+            PmaddUbSw => (8, 16, "wide_madd"),
+            PmaddWd => (16, 32, "wide_madd"),
+            _ => unreachable!("not a packed sum"),
+        };
         if args.len() != 2 {
             return Err(format!("{symbol} expects 2 arguments"));
         }
@@ -556,17 +570,31 @@ impl<'tcx> Converter<'tcx> {
         let a_simd = self.simd_type(in0_ty)?;
         let b_simd = self.simd_type(in1_ty)?;
         let out_simd = self.simd_type(out_ty)?;
-        if a_simd.bits != 8
-            || b_simd.bits != 8
+        if a_simd.bits != input_bits
+            || b_simd.bits != input_bits
             || a_simd.lanes != b_simd.lanes
-            || out_simd.bits != 64
-            || a_simd.lanes != out_simd.lanes * 8
+            || out_simd.bits != output_bits
+            || a_simd.lanes * input_bits != out_simd.lanes * output_bits
         {
             return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
         }
-        let vec128_id = self.simd_vec128_ty_id();
         let chunks = Self::simd_chunks_128_count(out_simd)
             .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
+        if chunks == 2
+            && self.cfg_supports_simd_wide(256)
+            && !kfrc_cfg::PassEnv::get().is_disabled(gate)
+        {
+            self.builder.push_statement(StatementKind::Assign(
+                destination,
+                Rvalue::SimdWide {
+                    bits: 256,
+                    op,
+                    args: vec![args[0], args[1]],
+                },
+            ));
+            return Ok(());
+        }
+        let vec128_id = self.simd_vec128_ty_id();
         let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
         let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
         let out: Vec<_> = a_chunks
@@ -575,105 +603,7 @@ impl<'tcx> Converter<'tcx> {
             .map(|(a, b)| {
                 self.intrinsic_temp_id(
                     vec128_id,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::PsadBw, vec![a, b]),
-                )
-            })
-            .collect();
-        self.simd_write_chunks_128(destination, out_simd, &out)
-    }
-
-    /// Lowers `llvm.x86.{ssse3,avx2,avx512}.pmadd.ub.sw` (multiply pairs of
-    /// unsigned u8 * signed i8 and add with signed 16-bit saturation).
-    fn lower_x86_pmadd_ub_sw(
-        &mut self,
-        symbol: &str,
-        instance: Instance<'tcx>,
-        args: &[Operand],
-        destination: Place,
-    ) -> Result<(), String> {
-        if args.len() != 2 {
-            return Err(format!("{symbol} expects 2 arguments"));
-        }
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let in0_ty = self.monomorphize(sig.inputs()[0]);
-        let in1_ty = self.monomorphize(sig.inputs()[1]);
-        let out_ty = self.monomorphize(sig.output());
-        let a_simd = self.simd_type(in0_ty)?;
-        let b_simd = self.simd_type(in1_ty)?;
-        let out_simd = self.simd_type(out_ty)?;
-        if a_simd.bits != 8
-            || b_simd.bits != 8
-            || a_simd.lanes != b_simd.lanes
-            || out_simd.bits != 16
-            || a_simd.lanes != out_simd.lanes * 2
-        {
-            return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
-        }
-        let vec128_id = self.simd_vec128_ty_id();
-        let chunks = Self::simd_chunks_128_count(out_simd)
-            .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
-        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
-        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
-        let out: Vec<_> = a_chunks
-            .into_iter()
-            .zip(b_chunks)
-            .map(|(a, b)| {
-                self.intrinsic_temp_id(
-                    vec128_id,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::PmaddUbSw, vec![a, b]),
-                )
-            })
-            .collect();
-        self.simd_write_chunks_128(destination, out_simd, &out)
-    }
-
-    /// Lowers `llvm.x86.{sse2,avx2,avx512}.pmadd.wd` (multiply pairs of
-    /// signed i16 * i16 and add into i32).
-    fn lower_x86_pmadd_wd(
-        &mut self,
-        symbol: &str,
-        instance: Instance<'tcx>,
-        args: &[Operand],
-        destination: Place,
-    ) -> Result<(), String> {
-        if args.len() != 2 {
-            return Err(format!("{symbol} expects 2 arguments"));
-        }
-        let sig = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
-        let in0_ty = self.monomorphize(sig.inputs()[0]);
-        let in1_ty = self.monomorphize(sig.inputs()[1]);
-        let out_ty = self.monomorphize(sig.output());
-        let a_simd = self.simd_type(in0_ty)?;
-        let b_simd = self.simd_type(in1_ty)?;
-        let out_simd = self.simd_type(out_ty)?;
-        if a_simd.bits != 16
-            || b_simd.bits != 16
-            || a_simd.lanes != b_simd.lanes
-            || out_simd.bits != 32
-            || a_simd.lanes != out_simd.lanes * 2
-        {
-            return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
-        }
-        let vec128_id = self.simd_vec128_ty_id();
-        let chunks = Self::simd_chunks_128_count(out_simd)
-            .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
-        let a_chunks = self.simd_read_chunks_128(args[0], a_simd, chunks);
-        let b_chunks = self.simd_read_chunks_128(args[1], b_simd, chunks);
-        let out: Vec<_> = a_chunks
-            .into_iter()
-            .zip(b_chunks)
-            .map(|(a, b)| {
-                self.intrinsic_temp_id(
-                    vec128_id,
-                    Rvalue::Simd128(kfrc_body::Simd128Op::PmaddWd, vec![a, b]),
+                    Rvalue::Simd128(op, vec![a, b]),
                 )
             })
             .collect();
