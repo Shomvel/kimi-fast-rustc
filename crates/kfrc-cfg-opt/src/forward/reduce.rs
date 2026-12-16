@@ -2520,19 +2520,12 @@ pub(super) fn reduce_single_inst(
                             && let Some(field) = out.types.field(out.ty(cached.val), None, 0)
                             && field.ty == ty
                             && u64::from(norm_off - ckey.offset) == field.offset
+                            && let Some(op) = decode_binop(checked.aux).checked_value_op()
                         {
-                            let op = match decode_binop(checked.aux) {
-                                BinaryOp::AddWithOverflow => Some(BinaryOp::Add),
-                                BinaryOp::SubWithOverflow => Some(BinaryOp::Sub),
-                                BinaryOp::MulWithOverflow => Some(BinaryOp::Mul),
-                                _ => None,
-                            };
-                            if let Some(op) = op {
-                                checked_result = Some(InstRec::binop(
-                                    op, checked.is_signed(), checked.a, checked.b,
-                                ));
-                                break;
-                            }
+                            checked_result = Some(InstRec::binop(
+                                op, checked.is_signed(), checked.a, checked.b,
+                            ));
+                            break;
                         }
                         let c_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, TyId(ckey.ty));
                         // A niche may be written as u64 and inspected as usize
@@ -3920,146 +3913,22 @@ fn try_fold_checked_binop_field(
     if cb_rec.op != Opcode::CheckedBinOp {
         return None;
     }
-    let op = decode_binop(cb_rec.aux);
-    let lhs = ValueId(cb_rec.a);
-    let rhs = ValueId(cb_rec.b);
-    let (bits, ty_signed) = out.scalar_int_info(out.ty(lhs))?;
-    if !matches!(bits, 8 | 16 | 32 | 64) {
-        return None;
-    }
-    let signed = cb_rec.is_signed() || ty_signed;
-    let lc = const_scalar_of(out, lhs);
-    let rc = const_scalar_of(out, rhs);
-
-    // 1. Const x Const folding.
-    if let (Some(l), Some(r)) = (lc, rc)
-        && let Some((res, ovf)) =
-            kfrc_cfg_ir::eval::eval_checked_binop_typed(op, l, r, bits, signed)
-    {
-        stats.constants_folded += 1;
-        return Some(emit_const_scalar(
-            out,
-            bb,
-            if field_idx == 0 { res } else { u64::from(ovf) },
-            dst_ty,
-            gvn,
-        ));
-    }
-
-    // 2. Algebraic identities (`+ 0`, `- 0`, `x - x`, `* 1`, `* 0`).
-    match op {
-        BinaryOp::AddWithOverflow => {
-            if rc == Some(0) {
-                if field_idx == 1 {
-                    stats.constants_folded += 1;
-                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
-                }
-                if let Some(coerced) = coerce_extracted_value(out, bb, lhs, dst_ty, gvn, stats) {
-                    stats.constants_folded += 1;
-                    return Some(coerced);
-                }
-            }
-            if lc == Some(0) {
-                if field_idx == 1 {
-                    stats.constants_folded += 1;
-                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
-                }
-                if let Some(coerced) = coerce_extracted_value(out, bb, rhs, dst_ty, gvn, stats) {
-                    stats.constants_folded += 1;
-                    return Some(coerced);
-                }
-            }
-        }
-        BinaryOp::SubWithOverflow => {
-            if rc == Some(0) {
-                if field_idx == 1 {
-                    stats.constants_folded += 1;
-                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
-                }
-                if let Some(coerced) = coerce_extracted_value(out, bb, lhs, dst_ty, gvn, stats) {
-                    stats.constants_folded += 1;
-                    return Some(coerced);
-                }
-            }
-            if lhs == rhs {
-                stats.constants_folded += 1;
-                return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
-            }
-        }
-        BinaryOp::MulWithOverflow => {
-            if rc == Some(1) {
-                if field_idx == 1 {
-                    stats.constants_folded += 1;
-                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
-                }
-                if let Some(coerced) = coerce_extracted_value(out, bb, lhs, dst_ty, gvn, stats) {
-                    stats.constants_folded += 1;
-                    return Some(coerced);
-                }
-            }
-            if lc == Some(1) {
-                if field_idx == 1 {
-                    stats.constants_folded += 1;
-                    return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
-                }
-                if let Some(coerced) = coerce_extracted_value(out, bb, rhs, dst_ty, gvn, stats) {
-                    stats.constants_folded += 1;
-                    return Some(coerced);
-                }
-            }
-            if rc == Some(0) || lc == Some(0) {
-                stats.constants_folded += 1;
-                return Some(emit_const_scalar(out, bb, 0, dst_ty, gvn));
-            }
-        }
-        _ => return None,
-    }
-
-    // 3. Unsigned range-proven overflow / non-overflow on `field 1`.
-    if !signed && field_idx == 1 {
-        let max_val = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        let (lmin, lmax) = unsigned_range_of(out, lhs, lc, max_val);
-        let (rmin, rmax) = unsigned_range_of(out, rhs, rc, max_val);
-        let known_ovf = match op {
-            BinaryOp::AddWithOverflow => {
-                if u128::from(lmax) + u128::from(rmax) <= u128::from(max_val) {
-                    Some(0u64)
-                } else if u128::from(lmin) + u128::from(rmin) > u128::from(max_val) {
-                    Some(1u64)
-                } else {
-                    None
-                }
-            }
-            BinaryOp::SubWithOverflow => {
-                if lmin >= rmax {
-                    Some(0u64)
-                } else if lmax < rmin {
-                    Some(1u64)
-                } else {
-                    None
-                }
-            }
-            BinaryOp::MulWithOverflow => {
-                if u128::from(lmax) * u128::from(rmax) <= u128::from(max_val) {
-                    Some(0u64)
-                } else if u128::from(lmin) * u128::from(rmin) > u128::from(max_val) {
-                    Some(1u64)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(ovf_bit) = known_ovf {
-            stats.constants_folded += 1;
-            return Some(emit_const_scalar(out, bb, ovf_bit, dst_ty, gvn));
-        }
-    }
-    None
+    use crate::checked_fold::{self, Field};
+    let [lhs, rhs] = [ValueId(cb_rec.a), ValueId(cb_rec.b)];
+    let [l, r] = [lhs, rhs].map(|v| const_scalar_of(out, v));
+    let folded = checked_fold::fold(out, cb_rec, field_idx, [l, r], |max| {
+        (field_idx == 1).then(|| [
+            unsigned_range_of(out, lhs, l, max),
+            unsigned_range_of(out, rhs, r, max),
+        ])
+    })?;
+    let result = match folded {
+        Field::Constant(c) => emit_const_scalar(out, bb, c, dst_ty, gvn),
+        Field::Identity(v) => coerce_extracted_value(out, bb, v, dst_ty, gvn, stats)?,
+        Field::Range(..) => return None,
+    };
+    stats.constants_folded += 1;
+    Some(result)
 }
 
 /// Sound unsigned `[min, max]` range for an unsigned integer value, incorporating

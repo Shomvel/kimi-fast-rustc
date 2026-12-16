@@ -73,10 +73,7 @@ fn prove(caller: &mut Function, f: &Function) -> Option<Checked> {
         || check.a != x.0
         || check.b != y.0
         || check.is_signed()
-        || !matches!(
-            decode_binop(check.aux),
-            BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow
-        )
+        || decode_binop(check.aux).checked_value_op().is_none()
     {
         return None;
     }

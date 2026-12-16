@@ -1601,12 +1601,7 @@ pub(super) fn downgrade_dead_overflow_binops(
             let rec = func.inst(v);
             if !rec.is_dead()
                 && rec.op == Opcode::CheckedBinOp
-                && matches!(
-                    decode_binop(rec.aux),
-                    BinaryOp::AddWithOverflow
-                        | BinaryOp::SubWithOverflow
-                        | BinaryOp::MulWithOverflow
-                )
+                && decode_binop(rec.aux).checked_value_op().is_some()
             {
                 is_cand[v.index()] = true;
                 any_cand = true;
@@ -1646,59 +1641,12 @@ pub(super) fn downgrade_dead_overflow_binops(
                 }
             });
         }
-        // Any CheckedBinOp used directly in a terminator (Return / edge args / etc.) is disqualified.
-        match &blk.term {
-            Terminator::Goto(t) => {
-                for &a in func.edge_arg_slice(t.args) {
-                    if a.is_valid() && a.index() < n_insts {
-                        is_cand[a.index()] = false;
-                    }
-                }
+        // A return, predicate or edge argument observes the full tuple.
+        func.for_each_term_operand(&blk.term, |v| {
+            if v.is_valid() && v.index() < n_insts {
+                is_cand[v.index()] = false;
             }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                if cond.is_valid() && cond.index() < n_insts {
-                    is_cand[cond.index()] = false;
-                }
-                for t in [then_target, else_target] {
-                    for &a in func.edge_arg_slice(t.args) {
-                        if a.is_valid() && a.index() < n_insts {
-                            is_cand[a.index()] = false;
-                        }
-                    }
-                }
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                if discriminant.is_valid() && discriminant.index() < n_insts {
-                    is_cand[discriminant.index()] = false;
-                }
-                for (_, t) in cases {
-                    for &a in func.edge_arg_slice(t.args) {
-                        if a.is_valid() && a.index() < n_insts {
-                            is_cand[a.index()] = false;
-                        }
-                    }
-                }
-                for &a in func.edge_arg_slice(otherwise.args) {
-                    if a.is_valid() && a.index() < n_insts {
-                        is_cand[a.index()] = false;
-                    }
-                }
-            }
-            Terminator::Return(Some(rv)) => {
-                if rv.is_valid() && rv.index() < n_insts {
-                    is_cand[rv.index()] = false;
-                }
-            }
-            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
+        });
     }
 
     for (vi, users) in field0_users {
@@ -1706,24 +1654,9 @@ pub(super) fn downgrade_dead_overflow_binops(
             continue;
         }
         let rec = func.inst(ValueId(vi as u32));
-        let plain_op = match decode_binop(rec.aux) {
-            BinaryOp::AddWithOverflow => BinaryOp::Add,
-            BinaryOp::SubWithOverflow => BinaryOp::Sub,
-            BinaryOp::MulWithOverflow => BinaryOp::Mul,
-            _ => continue,
-        };
+        let Some(op) = decode_binop(rec.aux).checked_value_op() else { continue };
         let scalar_ty = func.ty(users[0]);
-        let mut new_rec = InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(plain_op),
-            rec.a,
-            rec.b,
-        );
-        if rec.is_signed() {
-            new_rec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-        }
-        func.insts_mut()[vi] = new_rec;
+        func.insts_mut()[vi] = InstRec::binop(op, rec.is_signed(), rec.a, rec.b);
         func.set_ty(ValueId(vi as u32), scalar_ty);
         func.facts_mut()[vi] = ValueFact::Unknown;
         for u in users {

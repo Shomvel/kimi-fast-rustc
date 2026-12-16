@@ -1561,134 +1561,18 @@ fn eval_checked_binop_field_lattice(
     if l == SemanticVal::Top || r == SemanticVal::Top {
         return Some(SemanticVal::Top);
     }
-    let op = decode_binop(cb_rec.aux);
-    let (bits, ty_signed) = func.scalar_int_info(func.ty(ValueId(cb_rec.a)))?;
-    if !matches!(bits, 8 | 16 | 32 | 64) {
-        return None;
-    }
-    let signed = cb_rec.is_signed() || ty_signed;
-
-    if let (Some(lc), Some(rc)) = (l.as_const(), r.as_const())
-        && let Some((res, ovf)) =
-            kfrc_cfg_ir::eval::eval_checked_binop_typed(op, lc, rc, bits, signed)
-    {
-        return Some(SemanticVal::constant(if field_idx == 0 {
-            res
-        } else {
-            u64::from(ovf)
-        }));
-    }
-
-    match op {
-        BinaryOp::AddWithOverflow => {
-            if r.as_const() == Some(0) {
-                return Some(if field_idx == 0 {
-                    l
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if l.as_const() == Some(0) {
-                return Some(if field_idx == 0 {
-                    r
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-        }
-        BinaryOp::SubWithOverflow => {
-            if r.as_const() == Some(0) {
-                return Some(if field_idx == 0 {
-                    l
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if cb_rec.a == cb_rec.b {
-                return Some(SemanticVal::constant(0));
-            }
-        }
-        BinaryOp::MulWithOverflow => {
-            if r.as_const() == Some(1) {
-                return Some(if field_idx == 0 {
-                    l
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if l.as_const() == Some(1) {
-                return Some(if field_idx == 0 {
-                    r
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if r.as_const() == Some(0) || l.as_const() == Some(0) {
-                return Some(SemanticVal::constant(0));
-            }
-        }
-        _ => return None,
-    }
-
-    if !signed {
-        let max_val = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        let lf = l.facts();
-        let rf = r.facts();
-        let lmin = lf.umin;
-        let lmax = lf.umax.min(max_val);
-        let rmin = rf.umin;
-        let rmax = rf.umax.min(max_val);
-        if lmin <= lmax && rmin <= rmax {
-            match op {
-                BinaryOp::AddWithOverflow => {
-                    let sum_max = u128::from(lmax) + u128::from(rmax);
-                    let sum_min = u128::from(lmin) + u128::from(rmin);
-                    if sum_max <= u128::from(max_val) {
-                        return Some(if field_idx == 1 {
-                            SemanticVal::constant(0)
-                        } else {
-                            SemanticVal::range(sum_min as u64, sum_max as u64)
-                        });
-                    }
-                    if field_idx == 1 && sum_min > u128::from(max_val) {
-                        return Some(SemanticVal::constant(1));
-                    }
-                }
-                BinaryOp::SubWithOverflow => {
-                    if lmin >= rmax {
-                        return Some(if field_idx == 1 {
-                            SemanticVal::constant(0)
-                        } else {
-                            SemanticVal::range(lmin - rmax, lmax - rmin)
-                        });
-                    }
-                    if field_idx == 1 && lmax < rmin {
-                        return Some(SemanticVal::constant(1));
-                    }
-                }
-                BinaryOp::MulWithOverflow => {
-                    let prod_max = u128::from(lmax) * u128::from(rmax);
-                    let prod_min = u128::from(lmin) * u128::from(rmin);
-                    if prod_max <= u128::from(max_val) {
-                        return Some(if field_idx == 1 {
-                            SemanticVal::constant(0)
-                        } else {
-                            SemanticVal::range(prod_min as u64, prod_max as u64)
-                        });
-                    }
-                    if field_idx == 1 && prod_min > u128::from(max_val) {
-                        return Some(SemanticVal::constant(1));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
+    use crate::checked_fold::{self, Field};
+    let folded = checked_fold::fold(func, cb_rec, field_idx, [l.as_const(), r.as_const()], |max| {
+        Some([l, r].map(|val| {
+            let facts = val.facts();
+            (facts.umin, facts.umax.min(max))
+        }))
+    })?;
+    Some(match folded {
+        Field::Constant(c) => SemanticVal::constant(c),
+        Field::Identity(v) => vals[v.index()],
+        Field::Range(min, max) => SemanticVal::range(min, max),
+    })
 }
 
 #[test]

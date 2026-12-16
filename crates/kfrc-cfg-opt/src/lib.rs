@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod algebra;
+mod checked_fold;
 pub mod devirt;
 pub mod forward;
 pub mod fsched;
