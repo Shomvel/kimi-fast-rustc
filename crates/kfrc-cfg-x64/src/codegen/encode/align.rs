@@ -133,17 +133,47 @@ pub(super) fn plan(
             ends[i] = ends[i].max(at + if long { 4 } else { 1 });
         }
     }
-    let mut headers: Vec<(usize, usize, usize, u8)> = Vec::new(); // block, offset, size, padding limit
-    for (i, end) in ends.into_iter().enumerate().filter(|(_, e)| *e != 0) {
-        let off = offsets[i];
-        // An empty block at the same address must not split the labels.
-        let first = offsets.partition_point(|&x| x < off);
-        if let Some(last) = headers.last_mut()
-            && last.1 == off
-        {
-            last.2 = last.2.max(end - off);
-        } else {
-            headers.push((first, off, end - off, 31));
+    struct Header {
+        first: usize,
+        offset: usize,
+        end: usize,
+        limit: u8,
+        backedge: Option<(usize, usize)>,
+    }
+    let mut headers = Vec::new();
+    let fuse_align = max_align >= 32 && !ctx.jcc_spans.is_empty()
+        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
+    // Empty blocks can share the header's address. Group all labels at
+    // that address, reusing the end-offset scratch space as a reverse map.
+    let mut first = 0;
+    while first < offsets.len() {
+        let offset = offsets[first];
+        let mut next = first + 1;
+        let mut end = ends[first];
+        while next < offsets.len() && offsets[next] == offset {
+            end = end.max(ends[next]);
+            next += 1;
+        }
+        if end != 0 {
+            if fuse_align {
+                ends[first..next].fill(headers.len() + 1);
+            }
+            headers.push(Header { first, offset, end, limit: 31, backedge: None });
+        }
+        first = next;
+    }
+    if fuse_align {
+        // Spans are recorded in emission order: the last eligible jump
+        // wins. Visit each once, even for functions with many tiny loops.
+        let header_ids = ends;
+        for &(start, end, label) in &ctx.jcc_spans {
+            let Some(&i) = indices.get(&label) else { continue };
+            if let Some(id) = header_ids[i].checked_sub(1) {
+                let h = &mut headers[id];
+                if start >= h.offset && end <= h.end && end.saturating_sub(start) <= 15 {
+                    h.backedge = Some((start, end));
+                }
+            }
         }
     }
     if respect_rel8_slack {
@@ -152,8 +182,8 @@ pub(super) fn plan(
                 continue;
             }
             let to = ctx.label_offsets[&label];
-            let lo = headers.partition_point(|h| h.1 <= at.min(to));
-            let hi = headers.partition_point(|h| h.1 <= at.max(to));
+            let lo = headers.partition_point(|h| h.offset <= at.min(to));
+            let hi = headers.partition_point(|h| h.offset <= at.max(to));
             if hi == lo {
                 continue;
             }
@@ -162,18 +192,17 @@ pub(super) fn plan(
             let share = slack as usize / (hi - lo);
             // Each rel8 spans at most 128 distinct header addresses.
             for h in &mut headers[lo..hi] {
-                h.3 = h.3.min(share as u8);
+                h.limit = h.limit.min(share as u8);
             }
         }
     }
-    let fuse_align = max_align >= 32 && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
     let mut pads = vec![0; blocks.len()];
     let mut added = 0;
     let move_padding = !respect_rel8_slack
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_skip_padding");
     let bound_padding = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_bound_padding");
     let mut previous_header = None;
-    for (i, off, size, mut limit) in headers {
+    for Header { first: i, offset: off, end, mut limit, backedge } in headers {
         // A fallthrough preheader otherwise executes all padding on entry.
         // If it is itself entered only by branches, put the NOPs before its
         // label. Do not move a prior header, split co-located labels, or
@@ -191,26 +220,13 @@ pub(super) fn plan(
             }
         }
         previous_header = Some(i);
-        let target = if size <= 32 { 32 } else { 16 };
-        let header_lbl = blocks[i].label;
-        // Collect macro-fused `cmp/test + jcc` backedge spans belonging to this loop.
-        let backedge_span = if fuse_align {
-            ctx.jcc_spans
-                .iter()
-                .copied()
-                .filter(|&(ps, pe, lbl)| {
-                    lbl == header_lbl && ps >= off && pe <= off + size && pe.saturating_sub(ps) <= 15
-                })
-                .max_by_key(|&(_, pe, _)| pe)
-        } else {
-            None
-        };
+        let target = if end - off <= 32 { 32 } else { 16 };
         for alignment in [max_align.min(target), 16] {
             let mut pad = (off + added).wrapping_neg() & (alignment - 1);
             if pad <= usize::from(limit) {
                 // The opposite 16-byte phase can require *less* padding
                 // than a 32-byte header. Only choose it with a known base.
-                if let Some((ps, pe, _)) = backedge_span {
+                if let Some((ps, pe)) = backedge {
                     let other = pad ^ 16;
                     if other <= usize::from(limit)
                         && touches_boundary(ps + added + pad, pe + added + pad)

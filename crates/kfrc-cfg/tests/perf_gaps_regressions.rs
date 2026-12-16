@@ -522,7 +522,7 @@ fn a_shared_comparison_branches_on_its_own_flags() {
                 );
                 let fallback = if clobber {
                     f.append_inst(
-                        entry, InstRec::binop(BinaryOp::Eq, signed, x.0, y.0),
+                        entry, InstRec::binop(BinaryOp::Lt, signed, y.0, x.0),
                         boolean, ValueFact::Unknown,
                     )
                 } else {
@@ -547,7 +547,7 @@ fn a_shared_comparison_branches_on_its_own_flags() {
                 let m = lower_to_x86_64(&lir).mfunc;
                 for (a, b) in [(0, 0), (1, 2), (2, 1), (u64::MAX, 1), (0, 1 << 63)] {
                     let less = if signed { (a as i64) < (b as i64) } else { a < b };
-                    let expected = less || (clobber && a == b);
+                    let expected = less || (clobber && a != b);
                     assert_eq!(eval_machine(&m, &[a, b]).unwrap().0, u64::from(expected));
                 }
             }
@@ -702,8 +702,6 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
                         else_target: target(on_clear),
                     }
                 };
-                // Materializing a constant between the checked operation
-                // and the branch must preserve CF, even for a zero idiom.
                 let fallback = if shared {
                     ovf
                 } else if uses_result {
@@ -720,6 +718,24 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
                 // With no numeric result or boolean materialization, only Jcc
                 // observes the arithmetic. The flag producer must survive DCE.
                 branch.blocks[on_clear.index()].term = Terminator::Return(Some(if uses_result { prod } else { pa }));
+                if uses_result && !shared {
+                    // Ordinary SIR lowering can sink the constant past Jcc.
+                    // Exercise the encoder with it still inside the live CF range.
+                    let mut direct = branch.clone();
+                    direct.analyze_cfg_and_uses();
+                    let lir = kfrc_cfg_ir::LirFunction::try_seal(direct).unwrap();
+                    let lowered = lower_to_x86_64(&lir);
+                    let body = &lowered.mfunc.blocks[0].insts;
+                    let producer = body.iter().position(|i| matches!(i,
+                        MInst::MulWide { .. } | MInst::AddCarry { .. })).unwrap();
+                    let jump = body.iter().position(|i| matches!(i, MInst::Jcc { .. })).unwrap();
+                    assert!(body[producer + 1..jump].iter().any(|i| matches!(i, MInst::MovImm { .. })), "{body:?}");
+                    if switch {
+                        // mov r32, 0 (B8+rd), never xor r32, r32 while CF is live.
+                        assert!(lowered.encoded.bytes.windows(5).any(|w|
+                            matches!(w, [0xb8..=0xbf, 0, 0, 0, 0])), "{:02x?}", lowered.encoded.bytes);
+                    }
+                }
                 let lir = lower_sir_to_lir(SirFunction::new(branch)).unwrap();
                 let lowered = lower_to_x86_64(&lir);
                 let entry = &lowered.mfunc.blocks[0].insts;
