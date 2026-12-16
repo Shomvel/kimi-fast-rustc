@@ -30,16 +30,8 @@ fn store_loaded_halves(out: &mut [MInst], src: VReg, mem: MemOp) -> bool {
         return false;
     };
     let (a, b) = (*a, *b);
-    *lo = MInst::Store {
-        mem,
-        src: a,
-        bytes: 8,
-    };
-    *hi = MInst::Store {
-        mem: MemOp { disp, ..mem },
-        src: b,
-        bytes: 8,
-    };
+    *lo = MInst::store(mem, a, 8);
+    *hi = MInst::store(MemOp { disp, ..mem }, b, 8);
     true
 }
 
@@ -81,14 +73,10 @@ impl<'a> IselCtx<'a> {
     pub(super) fn emit_load_exact(&mut self, dst: Reg, mem: MemOp, size: u64, out: &mut Vec<MInst>) {
         match size {
             0 => {
-                out.push(MInst::MovImm { dst, imm: 0 });
+                out.push(MInst::mov_imm(dst, 0));
             }
             1 | 2 | 4 | 8 => {
-                out.push(MInst::Load {
-                    dst,
-                    mem,
-                    bytes: size as u8,
-                });
+                out.push(MInst::load(dst, mem, size as u8));
             }
             _ => {
                 // Decompose non-power-of-two sizes (3, 5, 6, 7) into exact non-overlapping chunks
@@ -107,26 +95,12 @@ impl<'a> IselCtx<'a> {
                     let mut m = mem;
                     m.disp = mem.disp.wrapping_add(offset as i32);
                     if first {
-                        out.push(MInst::Load {
-                            dst,
-                            mem: m,
-                            bytes: chunk as u8,
-                        });
+                        out.push(MInst::load(dst, m, chunk as u8));
                         first = false;
                     } else {
                         let part = self.alloc_vreg();
-                        out.push(MInst::Load {
-                            dst: Reg::Virt(part),
-                            mem: m,
-                            bytes: chunk as u8,
-                        });
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(part),
-                            lhs: Reg::Virt(part),
-                            imm: (offset * 8) as i32,
-                            is_32: false,
-                        });
+                        out.push(MInst::load(part, m, chunk as u8));
+                        out.push(MInst::alu_imm64(AluOp::Shl, part, part, (offset * 8) as i32));
                         out.push(MInst::AluRR {
                             op: AluOp::Or,
                             dst,
@@ -146,11 +120,7 @@ impl<'a> IselCtx<'a> {
         match size {
             0 => {}
             1 | 2 | 4 | 8 => {
-                out.push(MInst::Store {
-                    mem,
-                    src,
-                    bytes: size as u8,
-                });
+                out.push(MInst::store(mem, src, size as u8));
             }
             _ => {
                 // Decompose non-power-of-two sizes (3, 5, 6, 7) into exact non-overlapping stores
@@ -180,11 +150,7 @@ impl<'a> IselCtx<'a> {
                         });
                         Reg::Virt(shifted)
                     };
-                    out.push(MInst::Store {
-                        mem: m,
-                        src: chunk_src,
-                        bytes: chunk as u8,
-                    });
+                    out.push(MInst::store(m, chunk_src, chunk as u8));
                     offset += chunk;
                     rem -= chunk;
                 }
@@ -200,13 +166,7 @@ impl<'a> IselCtx<'a> {
                         sub.src_reg
                     } else {
                         let t = self.alloc_vreg();
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(t),
-                            lhs: Reg::Virt(sub.src_reg),
-                            imm: i32::from(sub.shift_bits),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu_imm64(AluOp::Shr, t, sub.src_reg, i32::from(sub.shift_bits)));
                         t
                     };
                     if sub.signed {
@@ -217,28 +177,13 @@ impl<'a> IselCtx<'a> {
                         });
                     } else {
                         match sub.bytes {
-                            1 => out.push(MInst::AluRI {
-                                op: AluOp::And,
-                                dst: Reg::Virt(dst),
-                                lhs: Reg::Virt(shifted),
-                                imm: 0xff,
-                                is_32: true,
-                            }),
-                            2 => out.push(MInst::AluRI {
-                                op: AluOp::And,
-                                dst: Reg::Virt(dst),
-                                lhs: Reg::Virt(shifted),
-                                imm: 0xffff,
-                                is_32: true,
-                            }),
+                            1 => out.push(MInst::alu_imm32(AluOp::And, dst, shifted, 0xff)),
+                            2 => out.push(MInst::alu_imm32(AluOp::And, dst, shifted, 0xffff)),
                             4 => out.push(MInst::Mov32 {
                                 dst: Reg::Virt(dst),
                                 src: Reg::Virt(shifted),
                             }),
-                            _ => out.push(MInst::Mov {
-                                dst: Reg::Virt(dst),
-                                src: Reg::Virt(shifted),
-                            }),
+                            _ => out.push(MInst::mov(dst, shifted)),
                         }
                     }
                     return;
@@ -268,18 +213,10 @@ impl<'a> IselCtx<'a> {
                                 // and pack into Bank-1 `Vec128`.
                                 let lo_g = self.alloc_vreg();
                                 let hi_g = self.alloc_vreg();
-                                out.push(MInst::Load {
-                                    dst: Reg::Virt(lo_g),
-                                    mem,
-                                    bytes: 8,
-                                });
+                                out.push(MInst::load(lo_g, mem, 8));
                                 let mut mem_hi = mem;
                                 mem_hi.disp = mem.disp.wrapping_add(8);
-                                out.push(MInst::Load {
-                                    dst: Reg::Virt(hi_g),
-                                    mem: mem_hi,
-                                    bytes: 8,
-                                });
+                                out.push(MInst::load(hi_g, mem_hi, 8));
                                 let lo_x = self.alloc_xmm_vreg(RegClass::Vec128);
                                 let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
                                 out.push(MInst::MovToXmm {
@@ -317,17 +254,10 @@ impl<'a> IselCtx<'a> {
                 let dst = self.vreg_of(v);
                 if sa_size == 0 {
                     self.remat_consts.insert(dst, 0);
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(dst),
-                        imm: 0,
-                    });
+                    out.push(MInst::mov_imm(dst, 0));
                 } else if sa_size > 8 && sa_size <= 16 {
                     // 2-word load (`&[T]`, `&str`, 16B enum/struct/tuple): load lo @ +0 and hi @ +8!
-                    out.push(MInst::Load {
-                        dst: Reg::Virt(dst),
-                        mem,
-                        bytes: 8,
-                    });
+                    out.push(MInst::load(dst, mem, 8));
                     let hi = self.alloc_vreg();
                     self.val_to_vreg_hi[v.index()] = Some(hi);
                     let mut mem_hi = mem;
@@ -351,27 +281,11 @@ impl<'a> IselCtx<'a> {
                             src_bytes: bytes,
                         });
                     } else {
-                        out.push(MInst::Load {
-                            dst: Reg::Virt(dst),
-                            mem,
-                            bytes,
-                        });
+                        out.push(MInst::load(dst, mem, bytes));
                         if signed && bits < 64 {
                             let shift = (64 - bits) as i32;
-                            out.push(MInst::AluRI {
-                                op: AluOp::Shl,
-                                dst: Reg::Virt(dst),
-                                lhs: Reg::Virt(dst),
-                                imm: shift,
-                                is_32: false,
-                            });
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sar,
-                                dst: Reg::Virt(dst),
-                                lhs: Reg::Virt(dst),
-                                imm: shift,
-                                is_32: false,
-                            });
+                            out.push(MInst::alu_imm64(AluOp::Shl, dst, dst, shift));
+                            out.push(MInst::alu_imm64(AluOp::Sar, dst, dst, shift));
                         }
                     }
                 } else {
@@ -430,11 +344,7 @@ impl<'a> IselCtx<'a> {
                 if sa_size > 8 && sa_size <= 16 {
                     let lo = self.ensure_gpr_vreg(val_id, out);
                     let hi = self.ensure_gpr_hi_vreg(val_id, out);
-                    out.push(MInst::Store {
-                        mem,
-                        src: Reg::Virt(lo),
-                        bytes: 8,
-                    });
+                    out.push(MInst::store(mem, lo, 8));
                     let mut mem_hi = mem;
                     mem_hi.disp = mem.disp.wrapping_add(8);
                     self.emit_store_exact(mem_hi, Reg::Virt(hi), sa_size - 8, out);
@@ -444,11 +354,7 @@ impl<'a> IselCtx<'a> {
                         out.push(MInst::StoreImm { mem, imm, bytes });
                     } else {
                         let val = self.ensure_gpr_vreg(val_id, out);
-                        out.push(MInst::Store {
-                            mem,
-                            src: Reg::Virt(val),
-                            bytes,
-                        });
+                        out.push(MInst::store(mem, val, bytes));
                     }
                 } else {
                     let sz = sa_size.min(8);
@@ -474,11 +380,7 @@ impl<'a> IselCtx<'a> {
             for k in 0..wc.num_words {
                 let mem = self.select_mem_op(dst, (k * 8) as i32);
                 let src_reg = self.wide_edges.calls[&wc.call][wc.start_word + k];
-                out.push(MInst::Store {
-                    mem,
-                    src: Reg::Virt(src_reg),
-                    bytes: 8,
-                });
+                out.push(MInst::store(mem, src_reg, 8));
             }
             return;
         }
@@ -566,8 +468,8 @@ impl<'a> IselCtx<'a> {
                     } else {
                         let tmp = Reg::Virt(self.alloc_vreg());
                         let bytes = chunk as u8;
-                        out.push(MInst::Load { dst: tmp, mem: from, bytes });
-                        out.push(MInst::Store { mem: to, src: tmp, bytes });
+                        out.push(MInst::load(tmp, from, bytes));
+                        out.push(MInst::store(to, tmp, bytes));
                     }
                     off += chunk;
                 }
@@ -579,13 +481,7 @@ impl<'a> IselCtx<'a> {
             cnt
         } else {
             let tv = self.alloc_vreg();
-            out.push(MInst::AluRI {
-                op: AluOp::Imul,
-                dst: Reg::Virt(tv),
-                lhs: Reg::Virt(cnt),
-                imm: elem_sz as i32,
-                is_32: false,
-            });
+            out.push(MInst::alu_imm64(AluOp::Imul, tv, cnt, elem_sz as i32));
             tv
         };
         self.has_calls = true;

@@ -1117,7 +1117,7 @@ impl<'a> IselCtx<'a> {
                 let store = self.func.inst(v);
                 let mem = self.select_mem_op(ValueId(store.a), store.aux as i32);
                 let src = Reg::Virt(self.ensure_gpr_vreg(src, out));
-                out.push(MInst::Store { mem, src, bytes });
+                out.push(MInst::store(mem, src, bytes));
             }
             DagMatch::RmwImm {
                 op,
@@ -1171,11 +1171,7 @@ impl<'a> IselCtx<'a> {
                         src_bytes,
                     });
                 } else {
-                    out.push(MInst::Load {
-                        dst: Reg::Virt(dst),
-                        mem,
-                        bytes: src_bytes,
-                    });
+                    out.push(MInst::load(dst, mem, src_bytes));
                 }
             }
             DagMatch::AluMem {
@@ -1206,14 +1202,10 @@ impl<'a> IselCtx<'a> {
                 let base = self.ensure_gpr_vreg(base_val, out);
                 let idx = self.ensure_gpr_vreg(idx_val, out);
                 let dst = self.vreg_of(v);
-                out.push(MInst::Lea {
-                    dst: Reg::Virt(dst),
-                    mem: MemOp {
-                        base: Reg::Virt(base),
-                        index: Some((Reg::Virt(idx), scale)),
-                        disp,
-                    },
-                });
+                out.push(MInst::lea(
+                    dst,
+                    MemOp { base: Reg::Virt(base), index: Some((Reg::Virt(idx), scale)), disp, },
+                ));
             }
         }
     }

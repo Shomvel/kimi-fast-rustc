@@ -154,10 +154,7 @@ pub(super) fn run_mem_cache_pass(
                         if d != PReg::R11 {
                             reg_imm[d as usize] = cached_imm;
                         }
-                        cached_out.push(MInst::Mov {
-                            dst: Reg::Phys(d),
-                            src: Reg::Phys(cached_reg),
-                        });
+                        cached_out.push(MInst::mov(d, cached_reg));
                         if d != PReg::R11
                             && mem.base != Reg::Phys(d)
                             && mem.index.is_none_or(|(ir, _)| ir != Reg::Phys(d))
@@ -174,11 +171,7 @@ pub(super) fn run_mem_cache_pass(
                 {
                     mem_cache.push((mem, bytes, d, false));
                 }
-                cached_out.push(MInst::Load {
-                    dst: Reg::Phys(d),
-                    mem,
-                    bytes,
-                });
+                cached_out.push(MInst::load(d, mem, bytes));
             }
             MInst::LoadSx {
                 dst: Reg::Phys(d),
@@ -287,11 +280,7 @@ pub(super) fn run_mem_cache_pass(
                 if s != PReg::R11 && (bytes == 8 || bytes == 4) {
                     mem_cache.push((mem, bytes, s, true));
                 }
-                cached_out.push(MInst::Store {
-                    mem,
-                    src: Reg::Phys(s),
-                    bytes,
-                });
+                cached_out.push(MInst::store(mem, s, bytes));
             }
             MInst::StoreImm { mem, imm, bytes } => {
                 inval_mem_write(mem, bytes, &mut mem_cache, &mut xmm_cache);
@@ -316,11 +305,7 @@ pub(super) fn run_mem_cache_pass(
                     if s != PReg::R11 && (bytes == 8 || bytes == 4) {
                         mem_cache.push((mem, bytes, s, true));
                     }
-                    cached_out.push(MInst::Store {
-                        mem,
-                        src: Reg::Phys(s),
-                        bytes,
-                    });
+                    cached_out.push(MInst::store(mem, s, bytes));
                 } else {
                     cached_out.push(MInst::StoreImm { mem, imm, bytes });
                 }
@@ -357,16 +342,10 @@ pub(super) fn run_mem_cache_pass(
                             src: Reg::Phys(s),
                         });
                     } else {
-                        cached_out.push(MInst::Mov {
-                            dst: Reg::Phys(d),
-                            src: Reg::Phys(s),
-                        });
+                        cached_out.push(MInst::mov(d, s));
                     }
                 } else {
-                    cached_out.push(MInst::MovImm {
-                        dst: Reg::Phys(d),
-                        imm,
-                    });
+                    cached_out.push(MInst::mov_imm(d, imm));
                 }
             }
             MInst::Mov {
@@ -379,10 +358,7 @@ pub(super) fn run_mem_cache_pass(
                 let s_imm = reg_imm[s as usize];
                 inval_reg(d, &mut mem_cache, &mut xmm_cache, &mut reg_imm);
                 reg_imm[d as usize] = s_imm;
-                cached_out.push(MInst::Mov {
-                    dst: Reg::Phys(d),
-                    src: Reg::Phys(s),
-                });
+                cached_out.push(MInst::mov(d, s));
             }
             MInst::Mov32 {
                 dst: Reg::Phys(d),

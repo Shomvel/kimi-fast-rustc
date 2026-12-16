@@ -739,10 +739,7 @@ fn bypass_return_copy(blocks: &mut [MBlock]) {
         }
         if let Some(last @ MInst::Mov { .. }) = prev.insts.last_mut()
             && *last
-                == (MInst::Mov {
-                    dst: *src,
-                    src: rax,
-                })
+                == (MInst::mov(*src, rax))
         {
             *last = ret.clone();
         }

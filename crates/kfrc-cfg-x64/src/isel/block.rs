@@ -55,10 +55,7 @@ impl<'a> IselCtx<'a> {
                         if live {
                             let dst = self.vreg_of(pv);
                             self.remat_consts.insert(dst, 0);
-                            out.push(MInst::MovImm {
-                                dst: Reg::Virt(dst),
-                                imm: 0,
-                            });
+                            out.push(MInst::mov_imm(dst, 0));
                         }
                         continue;
                     }
@@ -367,11 +364,7 @@ impl<'a> IselCtx<'a> {
                 });
             }
             for (dst, disp) in stack_gpr_entries {
-                out.push(MInst::Load {
-                    dst: Reg::Virt(dst),
-                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
-                    bytes: 8,
-                });
+                out.push(MInst::load(dst, MemOp::base_disp(Reg::Phys(PReg::Rbp), disp), 8));
             }
             for (dst, disp, is_f32) in stack_float_entries {
                 out.push(MInst::LoadFloat {
@@ -396,10 +389,7 @@ impl<'a> IselCtx<'a> {
                 }
             }
             for (dst, disp) in stack_byval_entries {
-                out.push(MInst::Lea {
-                    dst: Reg::Virt(dst),
-                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
-                });
+                out.push(MInst::lea(dst, MemOp::base_disp(Reg::Phys(PReg::Rbp), disp)));
             }
             // SysV x86-64 callers (including LLVM) may leave upper bits of narrow integer
             // arguments (`bool`/`u8`/`u16`/`u32`/`i8`/`i16`/`i32`) undefined in 64-bit GPRs.
@@ -1764,17 +1754,11 @@ impl<'a> IselCtx<'a> {
                 let cc = bt.cc;
                 if let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id)) {
                     if tc == 1 && ec == 0 {
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(dst),
-                            cc,
-                        });
+                        out.push(MInst::setcc(dst, cc));
                         continue;
                     }
                     if tc == 0 && ec == 1 {
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(dst),
-                            cc: cc.invert(),
-                        });
+                        out.push(MInst::setcc(dst, cc.invert()));
                         continue;
                     }
                 }
@@ -1800,10 +1784,7 @@ impl<'a> IselCtx<'a> {
                 let dst = self.vreg_of(v);
                 self.emit_bit_test(bt, &mut out);
                 let cc = bt.cc;
-                out.push(MInst::SetCc {
-                    dst: Reg::Virt(dst),
-                    cc,
-                });
+                out.push(MInst::setcc(dst, cc));
                 if self.is_128_int(self.func.ty(v)).is_some() && !self.u128_hi_dead.contains(&v) {
                     let dst_hi = self.val_to_vreg_hi[v.index()].unwrap_or_else(|| {
                         let h = self.alloc_vreg();
@@ -1811,10 +1792,7 @@ impl<'a> IselCtx<'a> {
                         h
                     });
                     self.remat_consts.insert(dst_hi, 0);
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(dst_hi),
-                        imm: 0,
-                    });
+                    out.push(MInst::mov_imm(dst_hi, 0));
                 }
                 continue;
             }

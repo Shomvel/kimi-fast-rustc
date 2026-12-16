@@ -176,10 +176,7 @@ impl<'a> IselCtx<'a> {
         }
         let z = self.alloc_vreg();
         self.remat_consts.insert(z, 0);
-        out.push(MInst::MovImm {
-            dst: Reg::Virt(z),
-            imm: 0,
-        });
+        out.push(MInst::mov_imm(z, 0));
         z
     }
 
@@ -359,21 +356,9 @@ impl<'a> IselCtx<'a> {
         }
         let shift = (64 - src_bits) as i32;
         let tmp = self.alloc_vreg();
-        out.push(MInst::AluRI {
-            op: AluOp::Shl,
-            dst: Reg::Virt(tmp),
-            lhs: Reg::Virt(src),
-            imm: shift,
-            is_32: false,
-        });
+        out.push(MInst::alu_imm64(AluOp::Shl, tmp, src, shift));
         let dst = self.alloc_vreg();
-        out.push(MInst::AluRI {
-            op: AluOp::Sar,
-            dst: Reg::Virt(dst),
-            lhs: Reg::Virt(tmp),
-            imm: shift,
-            is_32: false,
-        });
+        out.push(MInst::alu_imm64(AluOp::Sar, dst, tmp, shift));
         dst
     }
 
@@ -390,13 +375,7 @@ impl<'a> IselCtx<'a> {
             return dst;
         }
         let dst = self.alloc_vreg();
-        out.push(MInst::AluRI {
-            op: AluOp::And,
-            dst: Reg::Virt(dst),
-            lhs: Reg::Virt(src),
-            imm: ((1u64 << bits) - 1) as i32,
-            is_32: true,
-        });
+        out.push(MInst::alu_imm32(AluOp::And, dst, src, ((1u64 << bits) - 1) as i32));
         dst
     }
 
@@ -420,33 +399,15 @@ impl<'a> IselCtx<'a> {
                 return;
             }
             let shift = (64 - bits) as i32;
-            out.push(MInst::AluRI {
-                op: AluOp::Shl,
-                dst: Reg::Virt(reg),
-                lhs: Reg::Virt(reg),
-                imm: shift,
-                is_32: false,
-            });
-            out.push(MInst::AluRI {
-                op: AluOp::Sar,
-                dst: Reg::Virt(reg),
-                lhs: Reg::Virt(reg),
-                imm: shift,
-                is_32: false,
-            });
+            out.push(MInst::alu_imm64(AluOp::Shl, reg, reg, shift));
+            out.push(MInst::alu_imm64(AluOp::Sar, reg, reg, shift));
         } else if bits == 32 {
             out.push(MInst::Mov32 {
                 dst: Reg::Virt(reg),
                 src: Reg::Virt(reg),
             });
         } else {
-            out.push(MInst::AluRI {
-                op: AluOp::And,
-                dst: Reg::Virt(reg),
-                lhs: Reg::Virt(reg),
-                imm: ((1u64 << bits) - 1) as i32,
-                is_32: true,
-            });
+            out.push(MInst::alu_imm32(AluOp::And, reg, reg, ((1u64 << bits) - 1) as i32));
         }
     }
 
@@ -498,10 +459,7 @@ impl<'a> IselCtx<'a> {
     ) -> Reg {
         if !s.is_float && s.bits < 64 && s.extension != kfrc_body::CastExtension::None {
             let ext = self.alloc_vreg();
-            out.push(MInst::Mov {
-                dst: Reg::Virt(ext),
-                src: Reg::Virt(raw),
-            });
+            out.push(MInst::mov(ext, raw));
             self.emit_canonicalize_bits_in_place(
                 ext,
                 s.bits,

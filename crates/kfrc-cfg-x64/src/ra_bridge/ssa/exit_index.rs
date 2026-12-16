@@ -88,10 +88,7 @@ pub(super) fn sink(blocks: &mut [MBlock], preds: &[Vec<usize>], args: &[Vec<VReg
         blocks[src].insts.remove(pos);
         blocks[edge].insts.insert(
             0,
-            MInst::Lea {
-                dst: Reg::Virt(dst),
-                mem: MemOp::base_disp(base, disp),
-            },
+            MInst::lea(dst, MemOp::base_disp(base, disp)),
         );
     }
 }

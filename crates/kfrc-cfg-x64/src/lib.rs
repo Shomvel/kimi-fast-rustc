@@ -166,32 +166,7 @@ pub fn compute_ipra_clobber_mask(
     // Soundness: mirror `encode/frame.rs`:
     // 1. If the callee emits `vzeroupper` (`uses_wide_vec && func_allows_avx`), the upper
     //    bits of ALL 16 YMM/ZMM registers are clobbered upon return.
-    let uses_wide_vec = mfunc.ret_is_wide_vec
-        || mfunc.vreg_classes.iter().any(|c| {
-            matches!(
-                c,
-                kfrc_cfg_regalloc::RegClass::Vec256 | kfrc_cfg_regalloc::RegClass::Vec512
-            )
-        })
-        || mfunc.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    MInst::ZeroVecWide { .. }
-                        | MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVecWide { .. }
-                        | MInst::StoreVecWide { .. }
-                        | MInst::MovVecWide { .. }
-                        | MInst::SimdWideXmm { .. }
-                        | MInst::Vpternlogq512 { .. }
-                ) || matches!(
-                    i,
-                    MInst::InlineAsmRendered(asm)
-                        if asm.rendered.contains("ymm") || asm.rendered.contains("zmm")
-                )
-            })
-        });
-    if uses_wide_vec && mfunc.func_allows_avx {
+    if mfunc.func_allows_avx && mfunc.uses_wide_vectors() {
         body_xmm = 0xFFFF;
     }
 

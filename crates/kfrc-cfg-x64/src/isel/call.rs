@@ -169,18 +169,11 @@ impl<'a> IselCtx<'a> {
             });
             let Some(dst_ptr) = dst_ptr else { return };
             for (k, rv) in ret_vregs.into_iter().enumerate() {
-                out.push(MInst::Store {
-                    mem: MemOp::base_disp(Reg::Virt(dst_ptr), (k as i32) * 8),
-                    src: Reg::Virt(rv),
-                    bytes: 8,
-                });
+                out.push(MInst::store(MemOp::base_disp(Reg::Virt(dst_ptr), (k as i32) * 8), rv, 8));
             }
             if self.func.inst(v).uses > 0 {
                 let rv = self.vreg_of(v);
-                out.push(MInst::Mov {
-                    dst: Reg::Virt(rv),
-                    src: Reg::Virt(dst_ptr),
-                });
+                out.push(MInst::mov(rv, dst_ptr));
             }
             return;
         }

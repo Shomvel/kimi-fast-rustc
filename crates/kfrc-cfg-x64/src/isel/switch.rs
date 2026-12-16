@@ -161,10 +161,7 @@ impl IselCtx<'_> {
                 }
             }
             let mask = Reg::Virt(self.alloc_vreg());
-            out.push(MInst::MovImm {
-                dst: mask,
-                imm: bits as i64,
-            });
+            out.push(MInst::mov_imm(mask, bits as i64));
             out.push(MInst::Bt {
                 lhs: mask,
                 rhs: idx,
@@ -276,10 +273,7 @@ impl IselCtx<'_> {
             });
         } else {
             let tmp = Reg::Virt(self.alloc_vreg());
-            out.push(MInst::MovImm {
-                dst: tmp,
-                imm: key as i64,
-            });
+            out.push(MInst::mov_imm(tmp, key as i64));
             out.push(MInst::CmpRR {
                 lhs: dv,
                 rhs: tmp,
@@ -303,10 +297,7 @@ impl IselCtx<'_> {
             } else {
                 let lo = Reg::Virt(self.alloc_vreg());
                 let idx = Reg::Virt(self.alloc_vreg());
-                out.push(MInst::MovImm {
-                    dst: lo,
-                    imm: r.lo as i64,
-                });
+                out.push(MInst::mov_imm(lo, r.lo as i64));
                 out.push(MInst::AluRR {
                     op: AluOp::Sub,
                     dst: idx,

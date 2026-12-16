@@ -111,10 +111,7 @@ impl IselCtx<'_> {
         let index = self.switch_offset(dv, offset, is_32, true, out);
         let sentinel = Reg::Virt(self.alloc_vreg());
         let bounded = Reg::Virt(self.alloc_vreg());
-        out.push(MInst::MovImm {
-            dst: sentinel,
-            imm: count as i64,
-        });
+        out.push(MInst::mov_imm(sentinel, count as i64));
         out.push(MInst::CmpRI {
             lhs: index,
             imm: span as i32,
@@ -131,20 +128,14 @@ impl IselCtx<'_> {
         for col in columns {
             let dst = Reg::Virt(self.alloc_vreg());
             if col.iter().all(|v| *v == col[0]) {
-                out.push(MInst::MovImm {
-                    dst,
-                    imm: col[0] as i64,
-                });
+                out.push(MInst::mov_imm(dst, col[0] as i64));
             } else if col.len() <= 64 && col.iter().all(|&v| v <= 1) {
                 let bits = col
                     .iter()
                     .enumerate()
                     .fold(0u64, |mask, (i, &v)| mask | (v << i));
                 let mask = Reg::Virt(self.alloc_vreg());
-                out.push(MInst::MovImm {
-                    dst: mask,
-                    imm: bits as i64,
-                });
+                out.push(MInst::mov_imm(mask, bits as i64));
                 out.push(MInst::Bt {
                     lhs: mask,
                     rhs: bounded,
@@ -178,7 +169,7 @@ impl IselCtx<'_> {
                         src_bytes: bytes,
                     }
                 } else {
-                    MInst::Load { dst, mem, bytes }
+                    MInst::load(dst, mem, bytes)
                 });
             }
             results.push(dst);

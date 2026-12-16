@@ -479,10 +479,7 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
                             (Reg::Virt(dv), Reg::Phys(sp)) => {
                                 let idx = self.var_to_idx[dv.0 as usize];
                                 let fresh = self.alloc_v(RegClass::Int);
-                                out.push(MInst::Mov {
-                                    dst: Reg::Virt(fresh),
-                                    src: Reg::Phys(sp),
-                                });
+                                out.push(MInst::mov(fresh, sp));
                                 if idx != usize::MAX {
                                     self.stacks[idx].push(fresh);
                                     pushed.push(idx);
@@ -632,14 +629,8 @@ pub(super) fn construct_strict_ssa(mfunc: &mut MFunc) -> (Vec<Vec<VReg>>, Vec<Ve
         let mut prefix: Vec<MInst> = entry_undef_inits
             .into_iter()
             .map(|init| match init {
-                EntryUndefInit::GprPhys(pr, v) => MInst::Mov {
-                    dst: Reg::Virt(v),
-                    src: Reg::Phys(pr),
-                },
-                EntryUndefInit::GprZero(v) => MInst::MovImm {
-                    dst: Reg::Virt(v),
-                    imm: 0,
-                },
+                EntryUndefInit::GprPhys(pr, v) => MInst::mov(v, pr),
+                EntryUndefInit::GprZero(v) => MInst::mov_imm(v, 0),
                 EntryUndefInit::XmmPhys(xr, v) => {
                     let cls = vreg_classes[v.0 as usize];
                     bank1_mov(cls, XmmOperand::Virt(v), XmmOperand::Phys(xr))
@@ -682,16 +673,10 @@ fn emit_phys_parallel_copy(pairs: &[(Reg, Reg)], out: &mut Vec<MInst>) {
             .position(|&(d, _)| !phys_to_phys.iter().any(|&(_, s)| s == d))
         {
             let (d, s) = phys_to_phys.swap_remove(pos);
-            out.push(MInst::Mov {
-                dst: Reg::Phys(d),
-                src: Reg::Phys(s),
-            });
+            out.push(MInst::mov(d, s));
         } else {
             let (d, _) = phys_to_phys[0];
-            out.push(MInst::Mov {
-                dst: Reg::Phys(PReg::R11),
-                src: Reg::Phys(d),
-            });
+            out.push(MInst::mov(PReg::R11, d));
             for (_, s) in &mut phys_to_phys {
                 if *s == d {
                     *s = PReg::R11;
@@ -700,10 +685,7 @@ fn emit_phys_parallel_copy(pairs: &[(Reg, Reg)], out: &mut Vec<MInst>) {
         }
     }
     for (dp, sv) in virt_to_phys {
-        out.push(MInst::Mov {
-            dst: Reg::Phys(dp),
-            src: Reg::Virt(sv),
-        });
+        out.push(MInst::mov(dp, sv));
     }
 }
 

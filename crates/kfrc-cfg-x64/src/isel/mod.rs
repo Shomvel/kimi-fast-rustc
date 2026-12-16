@@ -396,6 +396,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
 }
 
 mod abi;
+mod build;
 mod block;
 mod call;
 mod inline_asm;

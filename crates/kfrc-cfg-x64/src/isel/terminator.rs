@@ -112,18 +112,8 @@ impl<'a> IselCtx<'a> {
                     let cv = self.vreg_of(*cond);
                     if let Some(hi) = self.val_to_vreg_hi[cond.index()] {
                         let tmp = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Or,
-                            dst: Reg::Virt(tmp),
-                            lhs: Reg::Virt(cv),
-                            rhs: Reg::Virt(hi),
-                            is_32: false,
-                        });
-                        out.push(MInst::CmpRI {
-                            lhs: Reg::Virt(tmp),
-                            imm: 0,
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Or, tmp, cv, hi));
+                        out.push(MInst::cmp_imm64(tmp, 0));
                         CondCode::Ne
                     } else if let Some(cc) = live_condition(&out, Reg::Virt(cv)) {
                         cc
@@ -238,14 +228,11 @@ impl<'a> IselCtx<'a> {
                                 super::wide_edges::WideCalleeWord::Mem => {
                                     let tv = self.alloc_vreg();
                                     self.reg_hints.insert(tv, pr);
-                                    out.push(MInst::Load {
-                                        dst: Reg::Virt(tv),
-                                        mem: MemOp::base_disp(
-                                            Reg::Phys(PReg::Rbp),
-                                            sret_off + (k as i32) * 8,
-                                        ),
-                                        bytes: 8,
-                                    });
+                                    out.push(MInst::load(
+                                        tv,
+                                        MemOp::base_disp(Reg::Phys(PReg::Rbp), sret_off + (k as i32) * 8),
+                                        8,
+                                    ));
                                     ret_copies.push((Reg::Phys(pr), Reg::Virt(tv)));
                                     ret_regs.push(pr);
                                 }
@@ -257,13 +244,7 @@ impl<'a> IselCtx<'a> {
                                     };
                                     if shift != 0 {
                                         let dst = self.alloc_vreg();
-                                        out.push(MInst::AluRI {
-                                            op: AluOp::Shl,
-                                            dst: Reg::Virt(dst),
-                                            lhs: Reg::Virt(vr),
-                                            imm: i32::from(shift),
-                                            is_32: false,
-                                        });
+                                        out.push(MInst::alu_imm64(AluOp::Shl, dst, vr, i32::from(shift)));
                                         vr = dst;
                                     }
                                     self.reg_hints.insert(vr, pr);
@@ -288,11 +269,7 @@ impl<'a> IselCtx<'a> {
                                     let tv = self.alloc_vreg();
                                     self.reg_hints.insert(tv, pr);
                                     let mem = self.select_mem_op(src_ptr, src_off);
-                                    out.push(MInst::Load {
-                                        dst: Reg::Virt(tv),
-                                        mem,
-                                        bytes: 8,
-                                    });
+                                    out.push(MInst::load(tv, mem, 8));
                                     ret_copies.push((Reg::Phys(pr), Reg::Virt(tv)));
                                     ret_regs.push(pr);
                                 }
@@ -304,14 +281,11 @@ impl<'a> IselCtx<'a> {
                     } else {
                         for k in 0..usize::from(gprs) {
                             let pr = PReg::from_u8(WIDE_RET_REGS[k]);
-                            out.push(MInst::Load {
-                                dst: Reg::Phys(pr),
-                                mem: MemOp::base_disp(
-                                    Reg::Phys(PReg::Rbp),
-                                    sret_off + (k as i32) * 8,
-                                ),
-                                bytes: 8,
-                            });
+                            out.push(MInst::load(
+                                pr,
+                                MemOp::base_disp(Reg::Phys(PReg::Rbp), sret_off + (k as i32) * 8),
+                                8,
+                            ));
                             ret_regs.push(pr);
                         }
                     }

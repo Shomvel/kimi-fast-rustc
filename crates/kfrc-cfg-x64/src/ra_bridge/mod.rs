@@ -798,10 +798,7 @@ pub fn allocate_registers_wimmer_with_ipra(
                 } else {
                     frame_reg
                 };
-                inst = MInst::Lea {
-                    dst,
-                    mem: MemOp::base_disp(Reg::Phys(base_reg), slot_offset),
-                };
+                inst = MInst::lea(dst, MemOp::base_disp(Reg::Phys(base_reg), slot_offset));
             }
             // Elide trivial no-op register moves (`dst == src`).
             if matches!(

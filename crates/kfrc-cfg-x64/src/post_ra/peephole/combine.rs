@@ -99,7 +99,7 @@ pub(super) fn run_combine_pass(
                         _ => {}
                     }
                 }
-                out.push(MInst::Mov { dst, src });
+                out.push(MInst::mov(dst, src));
             }
             // Fuse `Mov d, s; AluRI(Add|Sub|Imul|Shl1, d, d, imm)` -> 3-operand `AluRI(op, d, s, imm)`
             // so `encode.rs` emits 1 compact `lea d, [s + imm]` / `imul d, s, imm` (3-4B vs 7-10B)!
@@ -378,7 +378,7 @@ pub(super) fn run_combine_pass(
                     });
                     continue;
                 }
-                out.push(MInst::Store { mem, src, bytes });
+                out.push(MInst::store(mem, src, bytes));
             }
             // Fold `MovImm scratch, imm32; CmpRR lhs, scratch` -> `CmpRI lhs, imm32`!
             MInst::CmpRR { lhs, rhs, is_32 } => {
@@ -401,7 +401,7 @@ pub(super) fn run_combine_pass(
             // Note: Store->Load and Load->Load forwarding is handled by Pass 1.5's
             // `mem_cache` below, which properly emits `Mov32` for 4-byte zero-extension.
             MInst::Load { dst, mem, bytes } => {
-                out.push(MInst::Load { dst, mem, bytes });
+                out.push(MInst::load(dst, mem, bytes));
             }
             other => out.push(other),
         }

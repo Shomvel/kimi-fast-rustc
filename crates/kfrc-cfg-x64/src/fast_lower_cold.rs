@@ -359,10 +359,7 @@ impl ColdAllocState {
                     continue;
                 }
                 match (dst, src) {
-                    (Reg::Phys(d), Reg::Phys(s)) => out.push(MInst::Mov {
-                        dst: Reg::Phys(d),
-                        src: Reg::Phys(s),
-                    }),
+                    (Reg::Phys(d), Reg::Phys(s)) => out.push(MInst::mov(d, s)),
                     (Reg::Phys(d), Reg::Virt(sv)) => out.push(MInst::Load {
                         dst: Reg::Phys(d),
                         mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), self.home_disp[sv.0 as usize]),
@@ -374,22 +371,16 @@ impl ColdAllocState {
                         bytes: 8,
                     }),
                     (Reg::Virt(dv), Reg::Virt(sv)) => {
-                        out.push(MInst::Load {
-                            dst: Reg::Phys(scratch),
-                            mem: MemOp::base_disp(
-                                Reg::Phys(PReg::Rbp),
-                                self.home_disp[sv.0 as usize],
-                            ),
-                            bytes: 8,
-                        });
-                        out.push(MInst::Store {
-                            mem: MemOp::base_disp(
-                                Reg::Phys(PReg::Rbp),
-                                self.home_disp[dv.0 as usize],
-                            ),
-                            src: Reg::Phys(scratch),
-                            bytes: 8,
-                        });
+                        out.push(MInst::load(
+                            scratch,
+                            MemOp::base_disp(Reg::Phys(PReg::Rbp), self.home_disp[sv.0 as usize]),
+                            8,
+                        ));
+                        out.push(MInst::store(
+                            MemOp::base_disp(Reg::Phys(PReg::Rbp), self.home_disp[dv.0 as usize]),
+                            scratch,
+                            8,
+                        ));
                     }
                 }
             }
@@ -400,22 +391,14 @@ impl ColdAllocState {
             let tmp_mem =
                 MemOp::base_disp(Reg::Phys(PReg::Rbp), self.copy_tmp_disp - (k as i32) * 8);
             match src {
-                Reg::Phys(s) => out.push(MInst::Store {
-                    mem: tmp_mem,
-                    src: Reg::Phys(s),
-                    bytes: 8,
-                }),
+                Reg::Phys(s) => out.push(MInst::store(tmp_mem, s, 8)),
                 Reg::Virt(sv) => {
                     out.push(MInst::Load {
                         dst: Reg::Phys(scratch),
                         mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), self.home_disp[sv.0 as usize]),
                         bytes: 8,
                     });
-                    out.push(MInst::Store {
-                        mem: tmp_mem,
-                        src: Reg::Phys(scratch),
-                        bytes: 8,
-                    });
+                    out.push(MInst::store(tmp_mem, scratch, 8));
                 }
             }
         }
@@ -423,17 +406,9 @@ impl ColdAllocState {
             let tmp_mem =
                 MemOp::base_disp(Reg::Phys(PReg::Rbp), self.copy_tmp_disp - (k as i32) * 8);
             match dst {
-                Reg::Phys(d) => out.push(MInst::Load {
-                    dst: Reg::Phys(d),
-                    mem: tmp_mem,
-                    bytes: 8,
-                }),
+                Reg::Phys(d) => out.push(MInst::load(d, tmp_mem, 8)),
                 Reg::Virt(dv) => {
-                    out.push(MInst::Load {
-                        dst: Reg::Phys(scratch),
-                        mem: tmp_mem,
-                        bytes: 8,
-                    });
+                    out.push(MInst::load(scratch, tmp_mem, 8));
                     out.push(MInst::Store {
                         mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), self.home_disp[dv.0 as usize]),
                         src: Reg::Phys(scratch),
@@ -757,10 +732,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
                 MInst::SlotAddr { dst, slot_offset } => {
                     // Lower `SlotAddr` to `Lea [rbp + slot_offset]` (matching `ra_bridge`;
                     // `encode_x86_64` treats raw `SlotAddr` as a no-op).
-                    inst = MInst::Lea {
-                        dst,
-                        mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), slot_offset),
-                    };
+                    inst = MInst::lea(dst, MemOp::base_disp(Reg::Phys(PReg::Rbp), slot_offset));
                 }
                 _ => {}
             }

@@ -66,7 +66,7 @@ pub(super) fn fold(insts: &mut [MInst], ipra: Option<&HashMap<String, IpraClobbe
                     *out = dst;
                     // The adjacent combiner removes identity moves. Process
                     // the rewritten definition on the next iteration.
-                    *mi = MInst::Mov { dst, src: dst };
+                    *mi = MInst::mov(dst, dst);
                     continue;
                 }
                 if let Some(dst) = destination(mi) {

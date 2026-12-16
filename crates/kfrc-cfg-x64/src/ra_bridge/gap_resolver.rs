@@ -184,10 +184,7 @@ pub(super) fn emit_gap_edits(
         };
         let emit_remat_to = |dst: PReg, from: Loc, out: &mut Vec<MInst>| match from {
             Loc::Remat(v) => match &remat_info[v as usize] {
-                RematKind::Imm(imm) => out.push(MInst::MovImm {
-                    dst: Reg::Phys(dst),
-                    imm: *imm,
-                }),
+                RematKind::Imm(imm) => out.push(MInst::mov_imm(dst, *imm)),
                 RematKind::Sym { symbol, addend } => out.push(MInst::LeaSymbol {
                     dst: Reg::Phys(dst),
                     symbol: symbol.clone(),
@@ -206,10 +203,7 @@ pub(super) fn emit_gap_edits(
                     RematKind::AddBase(d) => d,
                     _ => unreachable!("invalid RematKind for RematBase({v})"),
                 };
-                out.push(MInst::Lea {
-                    dst: Reg::Phys(dst),
-                    mem: MemOp::base_disp(Reg::Phys(base), disp),
-                });
+                out.push(MInst::lea(dst, MemOp::base_disp(Reg::Phys(base), disp)));
             }
             _ => unreachable!(),
         };
@@ -218,23 +212,14 @@ pub(super) fn emit_gap_edits(
             (Loc::Reg(s), Loc::Reg(d)) => {
                 let (sp, dp) = (from_wpreg(s), from_wpreg(d));
                 if sp != dp {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(dp),
-                        src: Reg::Phys(sp),
-                    });
+                    out.push(MInst::mov(dp, sp));
                 }
             }
             (Loc::Reg(s), Loc::Scratch) => {
-                out.push(MInst::Mov {
-                    dst: Reg::Phys(PReg::R11),
-                    src: Reg::Phys(from_wpreg(s)),
-                });
+                out.push(MInst::mov(PReg::R11, from_wpreg(s)));
             }
             (Loc::Scratch, Loc::Reg(d)) => {
-                out.push(MInst::Mov {
-                    dst: Reg::Phys(from_wpreg(d)),
-                    src: Reg::Phys(PReg::R11),
-                });
+                out.push(MInst::mov(from_wpreg(d), PReg::R11));
             }
             (Loc::Stack(s), to) if dst_phys(to).is_some() => {
                 reloads.push(out.len());

@@ -31,32 +31,10 @@ impl<'a> IselCtx<'a> {
                     let x0 = self.alloc_vreg();
                     let x1 = self.alloc_vreg();
                     let orv = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Xor,
-                        dst: Reg::Virt(x0),
-                        lhs: Reg::Virt(a_lo),
-                        rhs: Reg::Virt(b_lo),
-                        is_32: false,
-                    });
-                    out.push(MInst::AluRR {
-                        op: AluOp::Xor,
-                        dst: Reg::Virt(x1),
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(b_hi),
-                        is_32: false,
-                    });
-                    out.push(MInst::AluRR {
-                        op: AluOp::Or,
-                        dst: Reg::Virt(orv),
-                        lhs: Reg::Virt(x0),
-                        rhs: Reg::Virt(x1),
-                        is_32: false,
-                    });
-                    out.push(MInst::CmpRI {
-                        lhs: Reg::Virt(orv),
-                        imm: 0,
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Xor, x0, a_lo, b_lo));
+                    out.push(MInst::alu64(AluOp::Xor, x1, a_hi, b_hi));
+                    out.push(MInst::alu64(AluOp::Or, orv, x0, x1));
+                    out.push(MInst::cmp_imm64(orv, 0));
                     out.push(MInst::SetCc {
                         dst: Reg::Virt(dst),
                         cc: if op == BinaryOp::Eq {
@@ -71,11 +49,7 @@ impl<'a> IselCtx<'a> {
                     let hi_lt = self.alloc_vreg();
                     let lo_gt = self.alloc_vreg();
                     let lo_lt = self.alloc_vreg();
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(b_hi),
-                        is_32: false,
-                    });
+                    out.push(MInst::cmp64(a_hi, b_hi));
                     out.push(MInst::SetCc {
                         dst: Reg::Virt(hi_gt),
                         cc: if signed { CondCode::G } else { CondCode::A },
@@ -85,54 +59,16 @@ impl<'a> IselCtx<'a> {
                         cc: if signed { CondCode::L } else { CondCode::B },
                     });
                     let hi_ord = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Sub,
-                        dst: Reg::Virt(hi_ord),
-                        lhs: Reg::Virt(hi_gt),
-                        rhs: Reg::Virt(hi_lt),
-                        is_32: true,
-                    });
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(a_lo),
-                        rhs: Reg::Virt(b_lo),
-                        is_32: false,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(lo_gt),
-                        cc: CondCode::A,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(lo_lt),
-                        cc: CondCode::B,
-                    });
+                    out.push(MInst::alu32(AluOp::Sub, hi_ord, hi_gt, hi_lt));
+                    out.push(MInst::cmp64(a_lo, b_lo));
+                    out.push(MInst::setcc(lo_gt, CondCode::A));
+                    out.push(MInst::setcc(lo_lt, CondCode::B));
                     let lo_ord = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Sub,
-                        dst: Reg::Virt(lo_ord),
-                        lhs: Reg::Virt(lo_gt),
-                        rhs: Reg::Virt(lo_lt),
-                        is_32: true,
-                    });
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(b_hi),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu32(AluOp::Sub, lo_ord, lo_gt, lo_lt));
+                    out.push(MInst::cmp64(a_hi, b_hi));
                     let sel = self.alloc_vreg();
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(sel),
-                        cc: CondCode::E,
-                        src: Reg::Virt(lo_ord),
-                        fallback: Reg::Virt(hi_ord),
-                        is_32: true,
-                    });
-                    out.push(MInst::AluRI {
-                        op: AluOp::And,
-                        dst: Reg::Virt(dst),
-                        lhs: Reg::Virt(sel),
-                        imm: 0xff,
-                        is_32: true,
-                    });
+                    out.push(MInst::cmov32(sel, CondCode::E, lo_ord, hi_ord));
+                    out.push(MInst::alu_imm32(AluOp::And, dst, sel, 0xff));
                 }
                 _ => {
                     let hi_cc = match (op, signed) {
@@ -148,37 +84,13 @@ impl<'a> IselCtx<'a> {
                         _ => CondCode::Ae,
                     };
                     let hi_res = self.alloc_vreg();
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(b_hi),
-                        is_32: false,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(hi_res),
-                        cc: hi_cc,
-                    });
+                    out.push(MInst::cmp64(a_hi, b_hi));
+                    out.push(MInst::setcc(hi_res, hi_cc));
                     let lo_res = self.alloc_vreg();
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(a_lo),
-                        rhs: Reg::Virt(b_lo),
-                        is_32: false,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(lo_res),
-                        cc: lo_cc,
-                    });
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(b_hi),
-                        is_32: false,
-                    });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(dst),
-                        cc: CondCode::E,
-                        src: Reg::Virt(lo_res),
-                        fallback: Reg::Virt(hi_res),
-                        is_32: true,
-                    });
+                    out.push(MInst::cmp64(a_lo, b_lo));
+                    out.push(MInst::setcc(lo_res, lo_cc));
+                    out.push(MInst::cmp64(a_hi, b_hi));
+                    out.push(MInst::cmov32(dst, CondCode::E, lo_res, hi_res));
                 }
             }
             return;
@@ -207,20 +119,8 @@ impl<'a> IselCtx<'a> {
                     BinaryOp::BitXor => AluOp::Xor,
                     _ => AluOp::Or,
                 };
-                out.push(MInst::AluRR {
-                    op: alu,
-                    dst: Reg::Virt(dst),
-                    lhs: Reg::Virt(a_lo),
-                    rhs: Reg::Virt(b_lo),
-                    is_32: false,
-                });
-                out.push(MInst::AluRR {
-                    op: alu,
-                    dst: Reg::Virt(dst_hi),
-                    lhs: Reg::Virt(a_hi),
-                    rhs: Reg::Virt(b_hi),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(alu, dst, a_lo, b_lo));
+                out.push(MInst::alu64(alu, dst_hi, a_hi, b_hi));
             }
             BinaryOp::Add | BinaryOp::AddUnchecked => {
                 let a_hi_zero = self.remat_consts.get(&a_hi) == Some(&0);
@@ -235,80 +135,28 @@ impl<'a> IselCtx<'a> {
                     rhs: Reg::Virt(b_lo),
                 });
                 if a_hi_zero && b_hi_zero {
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst_hi),
-                        src: Reg::Virt(carry),
-                    });
+                    out.push(MInst::mov(dst_hi, carry));
                 } else if b_hi_zero {
-                    out.push(MInst::AluRR {
-                        op: AluOp::Add,
-                        dst: Reg::Virt(dst_hi),
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(carry),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Add, dst_hi, a_hi, carry));
                 } else if a_hi_zero {
                     let b_hi = b_hi_opt.unwrap();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Add,
-                        dst: Reg::Virt(dst_hi),
-                        lhs: Reg::Virt(b_hi),
-                        rhs: Reg::Virt(carry),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Add, dst_hi, b_hi, carry));
                 } else {
                     let b_hi = b_hi_opt.unwrap();
                     let sum_hi = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Add,
-                        dst: Reg::Virt(sum_hi),
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(b_hi),
-                        is_32: false,
-                    });
-                    out.push(MInst::AluRR {
-                        op: AluOp::Add,
-                        dst: Reg::Virt(dst_hi),
-                        lhs: Reg::Virt(sum_hi),
-                        rhs: Reg::Virt(carry),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Add, sum_hi, a_hi, b_hi));
+                    out.push(MInst::alu64(AluOp::Add, dst_hi, sum_hi, carry));
                 }
             }
             BinaryOp::Sub | BinaryOp::SubUnchecked => {
                 let b_hi = self.vreg_hi_or_zero(rhs_id, out);
                 let borrow = self.alloc_vreg();
-                out.push(MInst::CmpRR {
-                    lhs: Reg::Virt(a_lo),
-                    rhs: Reg::Virt(b_lo),
-                    is_32: false,
-                });
-                out.push(MInst::SetCc {
-                    dst: Reg::Virt(borrow),
-                    cc: CondCode::B,
-                });
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Reg::Virt(dst),
-                    lhs: Reg::Virt(a_lo),
-                    rhs: Reg::Virt(b_lo),
-                    is_32: false,
-                });
+                out.push(MInst::cmp64(a_lo, b_lo));
+                out.push(MInst::setcc(borrow, CondCode::B));
+                out.push(MInst::alu64(AluOp::Sub, dst, a_lo, b_lo));
                 let diff_hi = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Reg::Virt(diff_hi),
-                    lhs: Reg::Virt(a_hi),
-                    rhs: Reg::Virt(b_hi),
-                    is_32: false,
-                });
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Reg::Virt(dst_hi),
-                    lhs: Reg::Virt(diff_hi),
-                    rhs: Reg::Virt(borrow),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Sub, diff_hi, a_hi, b_hi));
+                out.push(MInst::alu64(AluOp::Sub, dst_hi, diff_hi, borrow));
             }
             BinaryOp::Mul | BinaryOp::MulUnchecked => {
                 let ir_hi_zero = |vid: ValueId| -> bool {
@@ -360,39 +208,15 @@ impl<'a> IselCtx<'a> {
                     });
                     if !b_hi_zero {
                         let p1 = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Imul,
-                            dst: Reg::Virt(p1),
-                            lhs: Reg::Virt(a_lo),
-                            rhs: Reg::Virt(b_hi),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Imul, p1, a_lo, b_hi));
                         let next = if a_hi_zero { dst_hi } else { self.alloc_vreg() };
-                        out.push(MInst::AluRR {
-                            op: AluOp::Add,
-                            dst: Reg::Virt(next),
-                            lhs: Reg::Virt(acc),
-                            rhs: Reg::Virt(p1),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Add, next, acc, p1));
                         acc = next;
                     }
                     if !a_hi_zero {
                         let p2 = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Imul,
-                            dst: Reg::Virt(p2),
-                            lhs: Reg::Virt(a_hi),
-                            rhs: Reg::Virt(b_lo),
-                            is_32: false,
-                        });
-                        out.push(MInst::AluRR {
-                            op: AluOp::Add,
-                            dst: Reg::Virt(dst_hi),
-                            lhs: Reg::Virt(acc),
-                            rhs: Reg::Virt(p2),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Imul, p2, a_hi, b_lo));
+                        out.push(MInst::alu64(AluOp::Add, dst_hi, acc, p2));
                     }
                 }
             }
@@ -430,45 +254,18 @@ impl<'a> IselCtx<'a> {
                 if let Some(imm) = self.const_i32(rhs_id) {
                     let k = imm & 127;
                     if k == 0 {
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(a_lo),
-                        });
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst_hi),
-                            src: Reg::Virt(a_hi),
-                        });
+                        out.push(MInst::mov(dst, a_lo));
+                        out.push(MInst::mov(dst_hi, a_hi));
                     } else if k == 64 {
                         self.remat_consts.insert(dst, 0);
-                        out.push(MInst::MovImm {
-                            dst: Reg::Virt(dst),
-                            imm: 0,
-                        });
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst_hi),
-                            src: Reg::Virt(a_lo),
-                        });
+                        out.push(MInst::mov_imm(dst, 0));
+                        out.push(MInst::mov(dst_hi, a_lo));
                     } else if k > 64 {
                         self.remat_consts.insert(dst, 0);
-                        out.push(MInst::MovImm {
-                            dst: Reg::Virt(dst),
-                            imm: 0,
-                        });
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(dst_hi),
-                            lhs: Reg::Virt(a_lo),
-                            imm: k - 64,
-                            is_32: false,
-                        });
+                        out.push(MInst::mov_imm(dst, 0));
+                        out.push(MInst::alu_imm64(AluOp::Shl, dst_hi, a_lo, k - 64));
                     } else {
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(a_lo),
-                            imm: k,
-                            is_32: false,
-                        });
+                        out.push(MInst::alu_imm64(AluOp::Shl, dst, a_lo, k));
                         // `(a_hi << k) | (a_lo >> (64 - k))` in ONE `shrdq $(64-k), a_hi, a_lo`!
                         out.push(MInst::ShrdImm {
                             dst: Reg::Virt(dst_hi),
@@ -482,202 +279,88 @@ impl<'a> IselCtx<'a> {
                 if hi_dead {
                     // Upper 64 bits are dead: `dst = (b_lo & 64 != 0) ? 0 : (a_lo << (b_lo & 63))`.
                     let lo_sm = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Shl,
-                        dst: Reg::Virt(lo_sm),
-                        lhs: Reg::Virt(a_lo),
-                        rhs: Reg::Virt(b_lo),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Shl, lo_sm, a_lo, b_lo));
                     let zero = self.alloc_vreg();
                     self.remat_consts.insert(zero, 0);
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(zero),
-                        imm: 0,
-                    });
+                    out.push(MInst::mov_imm(zero, 0));
                     out.push(MInst::TestRI {
                         lhs: Reg::Virt(b_lo),
                         imm: 64,
                         is_32: true,
                     });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(dst),
-                        cc: CondCode::Ne,
-                        src: Reg::Virt(zero),
-                        fallback: Reg::Virt(lo_sm),
-                        is_32: false,
-                    });
+                    out.push(MInst::cmov64(dst, CondCode::Ne, zero, lo_sm));
                     return;
                 }
                 let amt = self.alloc_vreg();
-                out.push(MInst::AluRI {
-                    op: AluOp::And,
-                    dst: Reg::Virt(amt),
-                    lhs: Reg::Virt(b_lo),
-                    imm: 127,
-                    is_32: true,
-                });
+                out.push(MInst::alu_imm32(AluOp::And, amt, b_lo, 127));
                 let s = self.alloc_vreg();
-                out.push(MInst::AluRI {
-                    op: AluOp::And,
-                    dst: Reg::Virt(s),
-                    lhs: Reg::Virt(amt),
-                    imm: 63,
-                    is_32: true,
-                });
+                out.push(MInst::alu_imm32(AluOp::And, s, amt, 63));
                 // Small shift (< 64): lo_sm = a_lo << s, hi_sm = (a_hi << s) | (s == 0 ? 0 : a_lo >> (64 - s))
                 let lo_sm = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Shl,
-                    dst: Reg::Virt(lo_sm),
-                    lhs: Reg::Virt(a_lo),
-                    rhs: Reg::Virt(s),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Shl, lo_sm, a_lo, s));
                 let hi_part = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Shl,
-                    dst: Reg::Virt(hi_part),
-                    lhs: Reg::Virt(a_hi),
-                    rhs: Reg::Virt(s),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Shl, hi_part, a_hi, s));
                 let c64 = self.alloc_vreg();
                 self.remat_consts.insert(c64, 64);
-                out.push(MInst::MovImm {
-                    dst: Reg::Virt(c64),
-                    imm: 64,
-                });
+                out.push(MInst::mov_imm(c64, 64));
                 let rshift = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Reg::Virt(rshift),
-                    lhs: Reg::Virt(c64),
-                    rhs: Reg::Virt(s),
-                    is_32: true,
-                });
+                out.push(MInst::alu32(AluOp::Sub, rshift, c64, s));
                 let carry_raw = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Shr,
-                    dst: Reg::Virt(carry_raw),
-                    lhs: Reg::Virt(a_lo),
-                    rhs: Reg::Virt(rshift),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Shr, carry_raw, a_lo, rshift));
                 let zero = self.alloc_vreg();
                 self.remat_consts.insert(zero, 0);
-                out.push(MInst::MovImm {
-                    dst: Reg::Virt(zero),
-                    imm: 0,
-                });
+                out.push(MInst::mov_imm(zero, 0));
                 let carry = self.alloc_vreg();
                 out.push(MInst::CmpRI {
                     lhs: Reg::Virt(s),
                     imm: 0,
                     is_32: true,
                 });
-                out.push(MInst::CMov {
-                    dst: Reg::Virt(carry),
-                    cc: CondCode::E,
-                    src: Reg::Virt(zero),
-                    fallback: Reg::Virt(carry_raw),
-                    is_32: false,
-                });
+                out.push(MInst::cmov64(carry, CondCode::E, zero, carry_raw));
                 let hi_sm = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Or,
-                    dst: Reg::Virt(hi_sm),
-                    lhs: Reg::Virt(hi_part),
-                    rhs: Reg::Virt(carry),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Or, hi_sm, hi_part, carry));
                 // If amt >= 64: dst = 0, dst_hi = lo_sm; else dst = lo_sm, dst_hi = hi_sm
                 out.push(MInst::TestRI {
                     lhs: Reg::Virt(amt),
                     imm: 64,
                     is_32: true,
                 });
-                out.push(MInst::CMov {
-                    dst: Reg::Virt(dst),
-                    cc: CondCode::Ne,
-                    src: Reg::Virt(zero),
-                    fallback: Reg::Virt(lo_sm),
-                    is_32: false,
-                });
+                out.push(MInst::cmov64(dst, CondCode::Ne, zero, lo_sm));
                 out.push(MInst::TestRI {
                     lhs: Reg::Virt(amt),
                     imm: 64,
                     is_32: true,
                 });
-                out.push(MInst::CMov {
-                    dst: Reg::Virt(dst_hi),
-                    cc: CondCode::Ne,
-                    src: Reg::Virt(lo_sm),
-                    fallback: Reg::Virt(hi_sm),
-                    is_32: false,
-                });
+                out.push(MInst::cmov64(dst_hi, CondCode::Ne, lo_sm, hi_sm));
             }
             BinaryOp::Shr | BinaryOp::ShrUnchecked => {
                 let r_op = if signed { AluOp::Sar } else { AluOp::Shr };
                 if let Some(imm) = self.const_i32(rhs_id) {
                     let k = imm & 127;
                     if k == 0 {
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(a_lo),
-                        });
+                        out.push(MInst::mov(dst, a_lo));
                         if !hi_dead {
-                            out.push(MInst::Mov {
-                                dst: Reg::Virt(dst_hi),
-                                src: Reg::Virt(a_hi),
-                            });
+                            out.push(MInst::mov(dst_hi, a_hi));
                         }
                     } else if k == 64 {
                         // Ultra-hot `u128 >> 64` (`fastrand`, `itoa`, `ryu`): 1 move!
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(a_hi),
-                        });
+                        out.push(MInst::mov(dst, a_hi));
                         if !hi_dead {
                             if signed {
-                                out.push(MInst::AluRI {
-                                    op: AluOp::Sar,
-                                    dst: Reg::Virt(dst_hi),
-                                    lhs: Reg::Virt(a_hi),
-                                    imm: 63,
-                                    is_32: false,
-                                });
+                                out.push(MInst::alu_imm64(AluOp::Sar, dst_hi, a_hi, 63));
                             } else {
                                 self.remat_consts.insert(dst_hi, 0);
-                                out.push(MInst::MovImm {
-                                    dst: Reg::Virt(dst_hi),
-                                    imm: 0,
-                                });
+                                out.push(MInst::mov_imm(dst_hi, 0));
                             }
                         }
                     } else if k > 64 {
-                        out.push(MInst::AluRI {
-                            op: r_op,
-                            dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(a_hi),
-                            imm: k - 64,
-                            is_32: false,
-                        });
+                        out.push(MInst::alu_imm64(r_op, dst, a_hi, k - 64));
                         if !hi_dead {
                             if signed {
-                                out.push(MInst::AluRI {
-                                    op: AluOp::Sar,
-                                    dst: Reg::Virt(dst_hi),
-                                    lhs: Reg::Virt(a_hi),
-                                    imm: 63,
-                                    is_32: false,
-                                });
+                                out.push(MInst::alu_imm64(AluOp::Sar, dst_hi, a_hi, 63));
                             } else {
                                 self.remat_consts.insert(dst_hi, 0);
-                                out.push(MInst::MovImm {
-                                    dst: Reg::Virt(dst_hi),
-                                    imm: 0,
-                                });
+                                out.push(MInst::mov_imm(dst_hi, 0));
                             }
                         }
                     } else {
@@ -689,13 +372,7 @@ impl<'a> IselCtx<'a> {
                             imm: k as u8,
                         });
                         if !hi_dead {
-                            out.push(MInst::AluRI {
-                                op: r_op,
-                                dst: Reg::Virt(dst_hi),
-                                lhs: Reg::Virt(a_hi),
-                                imm: k,
-                                is_32: false,
-                            });
+                            out.push(MInst::alu_imm64(r_op, dst_hi, a_hi, k));
                         }
                     }
                     return;
@@ -711,43 +388,22 @@ impl<'a> IselCtx<'a> {
                         cnt: Reg::Virt(b_lo),
                     });
                     let hi_sm = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: r_op,
-                        dst: Reg::Virt(hi_sm),
-                        lhs: Reg::Virt(a_hi),
-                        rhs: Reg::Virt(b_lo),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(r_op, hi_sm, a_hi, b_lo));
                     out.push(MInst::TestRI {
                         lhs: Reg::Virt(b_lo),
                         imm: 64,
                         is_32: true,
                     });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(dst),
-                        cc: CondCode::Ne,
-                        src: Reg::Virt(hi_sm),
-                        fallback: Reg::Virt(lo_sm),
-                        is_32: false,
-                    });
+                    out.push(MInst::cmov64(dst, CondCode::Ne, hi_sm, lo_sm));
                     if !hi_dead {
                         let hi_lg = if signed {
                             let sg = self.alloc_vreg();
-                            out.push(MInst::AluRI {
-                                op: AluOp::Sar,
-                                dst: Reg::Virt(sg),
-                                lhs: Reg::Virt(a_hi),
-                                imm: 63,
-                                is_32: false,
-                            });
+                            out.push(MInst::alu_imm64(AluOp::Sar, sg, a_hi, 63));
                             sg
                         } else {
                             let z = self.alloc_vreg();
                             self.remat_consts.insert(z, 0);
-                            out.push(MInst::MovImm {
-                                dst: Reg::Virt(z),
-                                imm: 0,
-                            });
+                            out.push(MInst::mov_imm(z, 0));
                             z
                         };
                         out.push(MInst::TestRI {
@@ -755,106 +411,40 @@ impl<'a> IselCtx<'a> {
                             imm: 64,
                             is_32: true,
                         });
-                        out.push(MInst::CMov {
-                            dst: Reg::Virt(dst_hi),
-                            cc: CondCode::Ne,
-                            src: Reg::Virt(hi_lg),
-                            fallback: Reg::Virt(hi_sm),
-                            is_32: false,
-                        });
+                        out.push(MInst::cmov64(dst_hi, CondCode::Ne, hi_lg, hi_sm));
                     }
                     return;
                 }
                 let amt = self.alloc_vreg();
-                out.push(MInst::AluRI {
-                    op: AluOp::And,
-                    dst: Reg::Virt(amt),
-                    lhs: Reg::Virt(b_lo),
-                    imm: 127,
-                    is_32: true,
-                });
+                out.push(MInst::alu_imm32(AluOp::And, amt, b_lo, 127));
                 let s = self.alloc_vreg();
-                out.push(MInst::AluRI {
-                    op: AluOp::And,
-                    dst: Reg::Virt(s),
-                    lhs: Reg::Virt(amt),
-                    imm: 63,
-                    is_32: true,
-                });
+                out.push(MInst::alu_imm32(AluOp::And, s, amt, 63));
                 let hi_sm = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: r_op,
-                    dst: Reg::Virt(hi_sm),
-                    lhs: Reg::Virt(a_hi),
-                    rhs: Reg::Virt(s),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(r_op, hi_sm, a_hi, s));
                 let lo_part = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Shr,
-                    dst: Reg::Virt(lo_part),
-                    lhs: Reg::Virt(a_lo),
-                    rhs: Reg::Virt(s),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Shr, lo_part, a_lo, s));
                 let c64 = self.alloc_vreg();
                 self.remat_consts.insert(c64, 64);
-                out.push(MInst::MovImm {
-                    dst: Reg::Virt(c64),
-                    imm: 64,
-                });
+                out.push(MInst::mov_imm(c64, 64));
                 let lshift = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Reg::Virt(lshift),
-                    lhs: Reg::Virt(c64),
-                    rhs: Reg::Virt(s),
-                    is_32: true,
-                });
+                out.push(MInst::alu32(AluOp::Sub, lshift, c64, s));
                 let carry_raw = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Shl,
-                    dst: Reg::Virt(carry_raw),
-                    lhs: Reg::Virt(a_hi),
-                    rhs: Reg::Virt(lshift),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Shl, carry_raw, a_hi, lshift));
                 let zero = self.alloc_vreg();
                 self.remat_consts.insert(zero, 0);
-                out.push(MInst::MovImm {
-                    dst: Reg::Virt(zero),
-                    imm: 0,
-                });
+                out.push(MInst::mov_imm(zero, 0));
                 let carry = self.alloc_vreg();
                 out.push(MInst::CmpRI {
                     lhs: Reg::Virt(s),
                     imm: 0,
                     is_32: true,
                 });
-                out.push(MInst::CMov {
-                    dst: Reg::Virt(carry),
-                    cc: CondCode::E,
-                    src: Reg::Virt(zero),
-                    fallback: Reg::Virt(carry_raw),
-                    is_32: false,
-                });
+                out.push(MInst::cmov64(carry, CondCode::E, zero, carry_raw));
                 let lo_sm = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Or,
-                    dst: Reg::Virt(lo_sm),
-                    lhs: Reg::Virt(lo_part),
-                    rhs: Reg::Virt(carry),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Or, lo_sm, lo_part, carry));
                 let hi_lg = if signed {
                     let sg = self.alloc_vreg();
-                    out.push(MInst::AluRI {
-                        op: AluOp::Sar,
-                        dst: Reg::Virt(sg),
-                        lhs: Reg::Virt(a_hi),
-                        imm: 63,
-                        is_32: false,
-                    });
+                    out.push(MInst::alu_imm64(AluOp::Sar, sg, a_hi, 63));
                     sg
                 } else {
                     zero
@@ -864,25 +454,13 @@ impl<'a> IselCtx<'a> {
                     imm: 64,
                     is_32: true,
                 });
-                out.push(MInst::CMov {
-                    dst: Reg::Virt(dst),
-                    cc: CondCode::Ne,
-                    src: Reg::Virt(hi_sm),
-                    fallback: Reg::Virt(lo_sm),
-                    is_32: false,
-                });
+                out.push(MInst::cmov64(dst, CondCode::Ne, hi_sm, lo_sm));
                 out.push(MInst::TestRI {
                     lhs: Reg::Virt(amt),
                     imm: 64,
                     is_32: true,
                 });
-                out.push(MInst::CMov {
-                    dst: Reg::Virt(dst_hi),
-                    cc: CondCode::Ne,
-                    src: Reg::Virt(hi_lg),
-                    fallback: Reg::Virt(hi_sm),
-                    is_32: false,
-                });
+                out.push(MInst::cmov64(dst_hi, CondCode::Ne, hi_lg, hi_sm));
             }
             _ => {}
         }
@@ -945,7 +523,7 @@ impl<'a> IselCtx<'a> {
                             rhs: Reg::Virt(b),
                         });
                     }
-                    out.push(MInst::SetCc { dst: Reg::Virt(ovf), cc: CondCode::B });
+                    out.push(MInst::setcc(ovf, CondCode::B));
                 } else if !signed && bits == 32 {
                     out.push(MInst::AluOverflow {
                         is_sub: false,
@@ -978,49 +556,20 @@ impl<'a> IselCtx<'a> {
                         rhs: Reg::Virt(b),
                     });
                     let res = self.emit_sext_from_bits(raw, 32, out);
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(res),
-                    });
+                    out.push(MInst::mov(dst, res));
                 } else {
                     let raw = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Add,
-                        dst: Reg::Virt(raw),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Add, raw, a, b));
                     if !signed {
                         let res = self.emit_mask_bits(raw, bits, out);
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(res),
-                        });
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(res),
-                            rhs: Reg::Virt(a),
-                            is_32: false,
-                        });
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(ovf),
-                            cc: CondCode::B,
-                        });
+                        out.push(MInst::mov(dst, res));
+                        out.push(MInst::cmp64(res, a));
+                        out.push(MInst::setcc(ovf, CondCode::B));
                     } else {
                         let res = self.emit_sext_from_bits(raw, bits, out);
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(res),
-                        });
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(res),
-                            rhs: Reg::Virt(raw),
-                            is_32: false,
-                        });
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(ovf),
-                            cc: CondCode::Ne,
-                        });
+                        out.push(MInst::mov(dst, res));
+                        out.push(MInst::cmp64(res, raw));
+                        out.push(MInst::setcc(ovf, CondCode::Ne));
                     }
                 }
             }
@@ -1058,49 +607,20 @@ impl<'a> IselCtx<'a> {
                         rhs: Reg::Virt(b),
                     });
                     let res = self.emit_sext_from_bits(raw, 32, out);
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(res),
-                    });
+                    out.push(MInst::mov(dst, res));
                 } else {
                     let raw = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Sub,
-                        dst: Reg::Virt(raw),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Sub, raw, a, b));
                     if !signed {
                         let res = self.emit_mask_bits(raw, bits, out);
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(res),
-                        });
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(a),
-                            rhs: Reg::Virt(b),
-                            is_32: false,
-                        });
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(ovf),
-                            cc: CondCode::B,
-                        });
+                        out.push(MInst::mov(dst, res));
+                        out.push(MInst::cmp64(a, b));
+                        out.push(MInst::setcc(ovf, CondCode::B));
                     } else {
                         let res = self.emit_sext_from_bits(raw, bits, out);
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(res),
-                        });
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(res),
-                            rhs: Reg::Virt(raw),
-                            is_32: false,
-                        });
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(ovf),
-                            cc: CondCode::Ne,
-                        });
+                        out.push(MInst::mov(dst, res));
+                        out.push(MInst::cmp64(res, raw));
+                        out.push(MInst::setcc(ovf, CondCode::Ne));
                     }
                 }
             }
@@ -1108,31 +628,15 @@ impl<'a> IselCtx<'a> {
                 // MulWithOverflow
                 if bits < 64 {
                     let raw = self.alloc_vreg();
-                    out.push(MInst::AluRR {
-                        op: AluOp::Imul,
-                        dst: Reg::Virt(raw),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                        is_32: false,
-                    });
+                    out.push(MInst::alu64(AluOp::Imul, raw, a, b));
                     let res = if signed {
                         self.emit_sext_from_bits(raw, bits, out)
                     } else {
                         self.emit_mask_bits(raw, bits, out)
                     };
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(res),
-                    });
-                    out.push(MInst::CmpRR {
-                        lhs: Reg::Virt(res),
-                        rhs: Reg::Virt(raw),
-                        is_32: false,
-                    });
-                    out.push(MInst::SetCc {
-                        dst: Reg::Virt(ovf),
-                        cc: CondCode::Ne,
-                    });
+                    out.push(MInst::mov(dst, res));
+                    out.push(MInst::cmp64(res, raw));
+                    out.push(MInst::setcc(ovf, CondCode::Ne));
                 } else {
                     // Single hardware `mul`/`imul` producing both `dst` (`rax`) and `hi` (`rdx`)!
                     let hi = self.alloc_vreg();
@@ -1145,25 +649,12 @@ impl<'a> IselCtx<'a> {
                     });
                     if signed {
                         let sign_ext = self.alloc_vreg();
-                        out.push(MInst::AluRI {
-                            op: AluOp::Sar,
-                            dst: Reg::Virt(sign_ext),
-                            lhs: Reg::Virt(dst),
-                            imm: 63,
-                            is_32: false,
-                        });
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(hi),
-                            rhs: Reg::Virt(sign_ext),
-                            is_32: false,
-                        });
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(ovf),
-                            cc: CondCode::Ne,
-                        });
+                        out.push(MInst::alu_imm64(AluOp::Sar, sign_ext, dst, 63));
+                        out.push(MInst::cmp64(hi, sign_ext));
+                        out.push(MInst::setcc(ovf, CondCode::Ne));
                     } else {
                         // Unsigned MUL sets CF iff its high word is nonzero.
-                        out.push(MInst::SetCc { dst: Reg::Virt(ovf), cc: CondCode::B });
+                        out.push(MInst::setcc(ovf, CondCode::B));
                     }
                 }
             }
@@ -1206,13 +697,7 @@ impl<'a> IselCtx<'a> {
                                 src: Reg::Virt(hi),
                                 nonzero: false,
                             });
-                            out.push(MInst::AluRR {
-                                op: AluOp::Add,
-                                dst: Reg::Virt(dst),
-                                lhs: Reg::Virt(c0),
-                                rhs: Reg::Virt(c1),
-                                is_32: true,
-                            });
+                            out.push(MInst::alu32(AluOp::Add, dst, c0, c1));
                         }
                         BitCountKind::LeadingZeros => {
                             let lz_hi = self.alloc_vreg();
@@ -1232,25 +717,9 @@ impl<'a> IselCtx<'a> {
                                 src: Reg::Virt(lo),
                                 nonzero: false,
                             });
-                            out.push(MInst::AluRI {
-                                op: AluOp::Add,
-                                dst: Reg::Virt(lz_lo_plus),
-                                lhs: Reg::Virt(lz_lo),
-                                imm: 64,
-                                is_32: true,
-                            });
-                            out.push(MInst::CmpRI {
-                                lhs: Reg::Virt(hi),
-                                imm: 0,
-                                is_32: false,
-                            });
-                            out.push(MInst::CMov {
-                                dst: Reg::Virt(dst),
-                                cc: CondCode::E,
-                                src: Reg::Virt(lz_lo_plus),
-                                fallback: Reg::Virt(lz_hi),
-                                is_32: true,
-                            });
+                            out.push(MInst::alu_imm32(AluOp::Add, lz_lo_plus, lz_lo, 64));
+                            out.push(MInst::cmp_imm64(hi, 0));
+                            out.push(MInst::cmov32(dst, CondCode::E, lz_lo_plus, lz_hi));
                         }
                         BitCountKind::TrailingZeros => {
                             let tz_lo = self.alloc_vreg();
@@ -1270,25 +739,9 @@ impl<'a> IselCtx<'a> {
                                 src: Reg::Virt(hi),
                                 nonzero: false,
                             });
-                            out.push(MInst::AluRI {
-                                op: AluOp::Add,
-                                dst: Reg::Virt(tz_hi_plus),
-                                lhs: Reg::Virt(tz_hi),
-                                imm: 64,
-                                is_32: true,
-                            });
-                            out.push(MInst::CmpRI {
-                                lhs: Reg::Virt(lo),
-                                imm: 0,
-                                is_32: false,
-                            });
-                            out.push(MInst::CMov {
-                                dst: Reg::Virt(dst),
-                                cc: CondCode::E,
-                                src: Reg::Virt(tz_hi_plus),
-                                fallback: Reg::Virt(tz_lo),
-                                is_32: true,
-                            });
+                            out.push(MInst::alu_imm32(AluOp::Add, tz_hi_plus, tz_hi, 64));
+                            out.push(MInst::cmp_imm64(lo, 0));
+                            out.push(MInst::cmov32(dst, CondCode::E, tz_hi_plus, tz_lo));
                         }
                     }
                 } else {
@@ -1354,50 +807,17 @@ impl<'a> IselCtx<'a> {
                     ] {
                         let m = this.alloc_vreg();
                         this.remat_consts.insert(m, mask);
-                        out.push(MInst::MovImm {
-                            dst: Reg::Virt(m),
-                            imm: mask,
-                        });
+                        out.push(MInst::mov_imm(m, mask));
                         let p1 = this.alloc_vreg();
                         let p1s = this.alloc_vreg();
                         let p2 = this.alloc_vreg();
                         let p2s = this.alloc_vreg();
                         let nxt = this.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::And,
-                            dst: Reg::Virt(p1),
-                            lhs: Reg::Virt(cur),
-                            rhs: Reg::Virt(m),
-                            is_32: false,
-                        });
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(p1s),
-                            lhs: Reg::Virt(p1),
-                            imm: shift,
-                            is_32: false,
-                        });
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(p2s),
-                            lhs: Reg::Virt(cur),
-                            imm: shift,
-                            is_32: false,
-                        });
-                        out.push(MInst::AluRR {
-                            op: AluOp::And,
-                            dst: Reg::Virt(p2),
-                            lhs: Reg::Virt(p2s),
-                            rhs: Reg::Virt(m),
-                            is_32: false,
-                        });
-                        out.push(MInst::AluRR {
-                            op: AluOp::Or,
-                            dst: Reg::Virt(nxt),
-                            lhs: Reg::Virt(p1s),
-                            rhs: Reg::Virt(p2),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::And, p1, cur, m));
+                        out.push(MInst::alu_imm64(AluOp::Shl, p1s, p1, shift));
+                        out.push(MInst::alu_imm64(AluOp::Shr, p2s, cur, shift));
+                        out.push(MInst::alu64(AluOp::And, p2, p2s, m));
+                        out.push(MInst::alu64(AluOp::Or, nxt, p1s, p2));
                         cur = nxt;
                     }
                     this.emit_mask_bits(cur, w, out)
@@ -1412,21 +832,12 @@ impl<'a> IselCtx<'a> {
                     });
                     let r_hi = rev64(self, hi, 64, out);
                     let r_lo = rev64(self, lo, 64, out);
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(r_hi),
-                    });
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(d_hi),
-                        src: Reg::Virt(r_lo),
-                    });
+                    out.push(MInst::mov(dst, r_hi));
+                    out.push(MInst::mov(d_hi, r_lo));
                 } else {
                     let s = self.vreg_of(op0);
                     let r = rev64(self, s, bits, out);
-                    out.push(MInst::Mov {
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(r),
-                    });
+                    out.push(MInst::mov(dst, r));
                 }
             }
             IntegerIntrinsic::FunnelShift { direction, .. } => {
@@ -1441,10 +852,7 @@ impl<'a> IselCtx<'a> {
                         let s = ((amt_c as u32) & (u32::from(bits) - 1)) as u8;
                         if s == 0 {
                             let res = self.emit_mask_bits(a_raw, bits, out);
-                            out.push(MInst::Mov {
-                                dst: Reg::Virt(dst),
-                                src: Reg::Virt(res),
-                            });
+                            out.push(MInst::mov(dst, res));
                         } else {
                             out.push(MInst::RotateImm {
                                 dst: Reg::Virt(dst),
@@ -1476,10 +884,7 @@ impl<'a> IselCtx<'a> {
                             FunnelDirection::Left => a_raw,
                             FunnelDirection::Right => b_raw,
                         };
-                        out.push(MInst::Mov {
-                            dst: Reg::Virt(dst),
-                            src: Reg::Virt(src),
-                        });
+                        out.push(MInst::mov(dst, src));
                     } else {
                         let imm = match direction {
                             FunnelDirection::Right => s,
@@ -1498,88 +903,37 @@ impl<'a> IselCtx<'a> {
                 let b = self.emit_mask_bits(b_raw, bits, out);
                 let raw_amt = self.vreg_of(ValueId(ops[2]));
                 let s = self.alloc_vreg();
-                out.push(MInst::AluRI {
-                    op: AluOp::And,
-                    dst: Reg::Virt(s),
-                    lhs: Reg::Virt(raw_amt),
-                    imm: (bits as i32) - 1,
-                    is_32: true,
-                });
+                out.push(MInst::alu_imm32(AluOp::And, s, raw_amt, (bits as i32) - 1));
                 let cw = self.alloc_vreg();
                 self.remat_consts.insert(cw, bits as i64);
-                out.push(MInst::MovImm {
-                    dst: Reg::Virt(cw),
-                    imm: bits as i64,
-                });
+                out.push(MInst::mov_imm(cw, bits as i64));
                 let inv_s = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: Reg::Virt(inv_s),
-                    lhs: Reg::Virt(cw),
-                    rhs: Reg::Virt(s),
-                    is_32: true,
-                });
+                out.push(MInst::alu32(AluOp::Sub, inv_s, cw, s));
                 let (p1, p2, zero_case) = match direction {
                     FunnelDirection::Left => {
                         let l = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(l),
-                            lhs: Reg::Virt(a),
-                            rhs: Reg::Virt(s),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Shl, l, a, s));
                         let r = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(r),
-                            lhs: Reg::Virt(b),
-                            rhs: Reg::Virt(inv_s),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Shr, r, b, inv_s));
                         (l, r, a)
                     }
                     FunnelDirection::Right => {
                         let r = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(r),
-                            lhs: Reg::Virt(b),
-                            rhs: Reg::Virt(s),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Shr, r, b, s));
                         let l = self.alloc_vreg();
-                        out.push(MInst::AluRR {
-                            op: AluOp::Shl,
-                            dst: Reg::Virt(l),
-                            lhs: Reg::Virt(a),
-                            rhs: Reg::Virt(inv_s),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::Shl, l, a, inv_s));
                         (l, r, b)
                     }
                 };
                 let combined = self.alloc_vreg();
-                out.push(MInst::AluRR {
-                    op: AluOp::Or,
-                    dst: Reg::Virt(combined),
-                    lhs: Reg::Virt(p1),
-                    rhs: Reg::Virt(p2),
-                    is_32: false,
-                });
+                out.push(MInst::alu64(AluOp::Or, combined, p1, p2));
                 let masked = self.emit_mask_bits(combined, bits, out);
                 out.push(MInst::CmpRI {
                     lhs: Reg::Virt(s),
                     imm: 0,
                     is_32: true,
                 });
-                out.push(MInst::CMov {
-                    dst: Reg::Virt(dst),
-                    cc: CondCode::E,
-                    src: Reg::Virt(zero_case),
-                    fallback: Reg::Virt(masked),
-                    is_32: false,
-                });
+                out.push(MInst::cmov64(dst, CondCode::E, zero_case, masked));
             }
             IntegerIntrinsic::SaturatingAdd | IntegerIntrinsic::SaturatingSub => {
                 let is_add = matches!(intr, IntegerIntrinsic::SaturatingAdd);
@@ -1616,30 +970,13 @@ impl<'a> IselCtx<'a> {
                         0
                     };
                     self.remat_consts.insert(sat_val, sat_imm);
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(sat_val),
-                        imm: sat_imm,
-                    });
+                    out.push(MInst::mov_imm(sat_val, sat_imm));
                     if is_add {
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(res),
-                            rhs: Reg::Virt(a),
-                            is_32: false,
-                        });
+                        out.push(MInst::cmp64(res, a));
                     } else {
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(a),
-                            rhs: Reg::Virt(b),
-                            is_32: false,
-                        });
+                        out.push(MInst::cmp64(a, b));
                     }
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(dst),
-                        cc: CondCode::B,
-                        src: Reg::Virt(sat_val),
-                        fallback: Reg::Virt(res),
-                        is_32: false,
-                    });
+                    out.push(MInst::cmov64(dst, CondCode::B, sat_val, res));
                 } else {
                     let smin: i64 = -1i64 << (bits - 1);
                     let smax: i64 = ((1u64 << (bits - 1)) - 1) as i64;
@@ -1647,95 +984,29 @@ impl<'a> IselCtx<'a> {
                     let vmax = self.alloc_vreg();
                     self.remat_consts.insert(vmin, smin);
                     self.remat_consts.insert(vmax, smax);
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(vmin),
-                        imm: smin,
-                    });
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(vmax),
-                        imm: smax,
-                    });
+                    out.push(MInst::mov_imm(vmin, smin));
+                    out.push(MInst::mov_imm(vmax, smax));
                     let sat_target = self.alloc_vreg();
-                    out.push(MInst::CmpRI {
-                        lhs: Reg::Virt(a),
-                        imm: 0,
-                        is_32: false,
-                    });
-                    out.push(MInst::CMov {
-                        dst: Reg::Virt(sat_target),
-                        cc: CondCode::L,
-                        src: Reg::Virt(vmin),
-                        fallback: Reg::Virt(vmax),
-                        is_32: false,
-                    });
+                    out.push(MInst::cmp_imm64(a, 0));
+                    out.push(MInst::cmov64(sat_target, CondCode::L, vmin, vmax));
                     if bits < 64 {
                         let res = self.emit_sext_from_bits(raw, bits, out);
-                        out.push(MInst::CmpRR {
-                            lhs: Reg::Virt(res),
-                            rhs: Reg::Virt(raw),
-                            is_32: false,
-                        });
-                        out.push(MInst::CMov {
-                            dst: Reg::Virt(dst),
-                            cc: CondCode::Ne,
-                            src: Reg::Virt(sat_target),
-                            fallback: Reg::Virt(res),
-                            is_32: false,
-                        });
+                        out.push(MInst::cmp64(res, raw));
+                        out.push(MInst::cmov64(dst, CondCode::Ne, sat_target, res));
                     } else {
                         let x1 = self.alloc_vreg();
                         let x2 = self.alloc_vreg();
                         let ov = self.alloc_vreg();
                         if is_add {
-                            out.push(MInst::AluRR {
-                                op: AluOp::Xor,
-                                dst: Reg::Virt(x1),
-                                lhs: Reg::Virt(a),
-                                rhs: Reg::Virt(raw),
-                                is_32: false,
-                            });
-                            out.push(MInst::AluRR {
-                                op: AluOp::Xor,
-                                dst: Reg::Virt(x2),
-                                lhs: Reg::Virt(b),
-                                rhs: Reg::Virt(raw),
-                                is_32: false,
-                            });
+                            out.push(MInst::alu64(AluOp::Xor, x1, a, raw));
+                            out.push(MInst::alu64(AluOp::Xor, x2, b, raw));
                         } else {
-                            out.push(MInst::AluRR {
-                                op: AluOp::Xor,
-                                dst: Reg::Virt(x1),
-                                lhs: Reg::Virt(a),
-                                rhs: Reg::Virt(b),
-                                is_32: false,
-                            });
-                            out.push(MInst::AluRR {
-                                op: AluOp::Xor,
-                                dst: Reg::Virt(x2),
-                                lhs: Reg::Virt(a),
-                                rhs: Reg::Virt(raw),
-                                is_32: false,
-                            });
+                            out.push(MInst::alu64(AluOp::Xor, x1, a, b));
+                            out.push(MInst::alu64(AluOp::Xor, x2, a, raw));
                         }
-                        out.push(MInst::AluRR {
-                            op: AluOp::And,
-                            dst: Reg::Virt(ov),
-                            lhs: Reg::Virt(x1),
-                            rhs: Reg::Virt(x2),
-                            is_32: false,
-                        });
-                        out.push(MInst::CmpRI {
-                            lhs: Reg::Virt(ov),
-                            imm: 0,
-                            is_32: false,
-                        });
-                        out.push(MInst::CMov {
-                            dst: Reg::Virt(dst),
-                            cc: CondCode::L,
-                            src: Reg::Virt(sat_target),
-                            fallback: Reg::Virt(raw),
-                            is_32: false,
-                        });
+                        out.push(MInst::alu64(AluOp::And, ov, x1, x2));
+                        out.push(MInst::cmp_imm64(ov, 0));
+                        out.push(MInst::cmov64(dst, CondCode::L, sat_target, raw));
                     }
                 }
             }

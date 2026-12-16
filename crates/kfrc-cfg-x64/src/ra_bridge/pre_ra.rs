@@ -670,14 +670,11 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                                 mem: MemOp::base_disp(src_ptr, copied as i32),
                                 bytes: step as u8,
                             });
-                            out.push(MInst::Store {
-                                mem: MemOp::base_disp(
-                                    Reg::Phys(PReg::Rsp),
-                                    (offset + copied) as i32,
-                                ),
-                                src: tmp,
-                                bytes: step as u8,
-                            });
+                            out.push(MInst::store(
+                                MemOp::base_disp(Reg::Phys(PReg::Rsp), (offset + copied) as i32),
+                                tmp,
+                                step as u8,
+                            ));
                             copied += step;
                         }
                     }
@@ -714,10 +711,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
                     for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
                         let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
-                        out.push(MInst::Mov {
-                            dst: Reg::Phys(pr),
-                            src: a,
-                        });
+                        out.push(MInst::mov(pr, a));
                         phys_args.push(Reg::Phys(pr));
                     }
                     let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
@@ -739,10 +733,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         .map(|&(pr, _)| (pr, Reg::Phys(pr)))
                         .collect();
                     if let Some(al) = varargs_al {
-                        out.push(MInst::MovImm {
-                            dst: Reg::Phys(PReg::Rax),
-                            imm: al as i64,
-                        });
+                        out.push(MInst::mov_imm(PReg::Rax, al as i64));
                     }
                     out.push(MInst::CallDirect {
                         symbol,
@@ -759,26 +750,17 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     });
                     if let Some(r) = ret {
                         if r != Reg::Phys(PReg::Rax) {
-                            out.push(MInst::Mov {
-                                dst: r,
-                                src: Reg::Phys(PReg::Rax),
-                            });
+                            out.push(MInst::mov(r, PReg::Rax));
                         }
                     }
                     if let Some(r2) = ret2 {
                         if r2 != Reg::Phys(PReg::Rdx) {
-                            out.push(MInst::Mov {
-                                dst: r2,
-                                src: Reg::Phys(PReg::Rdx),
-                            });
+                            out.push(MInst::mov(r2, PReg::Rdx));
                         }
                     }
                     for (pr, dst) in extra_rets {
                         if dst != Reg::Phys(pr) {
-                            out.push(MInst::Mov {
-                                dst,
-                                src: Reg::Phys(pr),
-                            });
+                            out.push(MInst::mov(dst, pr));
                         }
                     }
                     for (x_idx, dst_x) in xmm_rets {
@@ -806,10 +788,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
                     for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
                         let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
-                        out.push(MInst::Mov {
-                            dst: Reg::Phys(pr),
-                            src: a,
-                        });
+                        out.push(MInst::mov(pr, a));
                         phys_args.push(Reg::Phys(pr));
                     }
                     let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
@@ -828,15 +807,9 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         .collect();
                     // Move indirect target to `R10` BEFORE setting `%al` in `Rax` so a target
                     // residing in `Rax` is never clobbered by the SysV varargs `%al` write!
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::R10),
-                        src: target,
-                    });
+                    out.push(MInst::mov(PReg::R10, target));
                     if let Some(al) = varargs_al {
-                        out.push(MInst::MovImm {
-                            dst: Reg::Phys(PReg::Rax),
-                            imm: al as i64,
-                        });
+                        out.push(MInst::mov_imm(PReg::Rax, al as i64));
                     }
                     out.push(MInst::CallIndirect {
                         target: Reg::Phys(PReg::R10),
@@ -851,18 +824,12 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     });
                     if let Some(r) = ret {
                         if r != Reg::Phys(PReg::Rax) {
-                            out.push(MInst::Mov {
-                                dst: r,
-                                src: Reg::Phys(PReg::Rax),
-                            });
+                            out.push(MInst::mov(r, PReg::Rax));
                         }
                     }
                     if let Some(r2) = ret2 {
                         if r2 != Reg::Phys(PReg::Rdx) {
-                            out.push(MInst::Mov {
-                                dst: r2,
-                                src: Reg::Phys(PReg::Rdx),
-                            });
+                            out.push(MInst::mov(r2, PReg::Rdx));
                         }
                     }
                     for (x_idx, dst_x) in xmm_rets {
@@ -879,10 +846,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
                     for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
                         let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
-                        out.push(MInst::Mov {
-                            dst: Reg::Phys(pr),
-                            src: a,
-                        });
+                        out.push(MInst::mov(pr, a));
                         phys_args.push(Reg::Phys(pr));
                     }
                     let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
@@ -896,10 +860,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         out.push(MInst::ParallelCopyXmm(xmm_pairs));
                     }
                     if let Some(al) = varargs_al {
-                        out.push(MInst::MovImm {
-                            dst: Reg::Phys(PReg::Rax),
-                            imm: al as i64,
-                        });
+                        out.push(MInst::mov_imm(PReg::Rax, al as i64));
                     }
                     out.push(MInst::TailCallDirect {
                         symbol,
@@ -944,10 +905,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     is_32,
                 } => {
                     let res_pr = if is_rem { PReg::Rdx } else { PReg::Rax };
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::Rax),
-                        src: lhs,
-                    });
+                    out.push(MInst::mov(PReg::Rax, lhs));
                     out.push(MInst::Div {
                         dst: Reg::Phys(res_pr),
                         lhs: Reg::Phys(PReg::Rax),
@@ -957,10 +915,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         is_32,
                     });
                     if dst != Reg::Phys(res_pr) {
-                        out.push(MInst::Mov {
-                            dst,
-                            src: Reg::Phys(res_pr),
-                        });
+                        out.push(MInst::mov(dst, res_pr));
                     }
                 }
                 MInst::MulHi {
@@ -969,10 +924,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     rhs,
                     signed,
                 } => {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::Rax),
-                        src: lhs,
-                    });
+                    out.push(MInst::mov(PReg::Rax, lhs));
                     out.push(MInst::MulHi {
                         dst: Reg::Phys(PReg::Rdx),
                         lhs: Reg::Phys(PReg::Rax),
@@ -980,10 +932,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         signed,
                     });
                     if dst != Reg::Phys(PReg::Rdx) {
-                        out.push(MInst::Mov {
-                            dst,
-                            src: Reg::Phys(PReg::Rdx),
-                        });
+                        out.push(MInst::mov(dst, PReg::Rdx));
                     }
                 }
                 MInst::DivRem {
@@ -994,10 +943,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     signed,
                     is_32,
                 } => {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::Rax),
-                        src: lhs,
-                    });
+                    out.push(MInst::mov(PReg::Rax, lhs));
                     out.push(MInst::DivRem {
                         dst_q: Reg::Phys(PReg::Rax),
                         dst_r: Reg::Phys(PReg::Rdx),
@@ -1007,16 +953,10 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         is_32,
                     });
                     if dst_q != Reg::Phys(PReg::Rax) {
-                        out.push(MInst::Mov {
-                            dst: dst_q,
-                            src: Reg::Phys(PReg::Rax),
-                        });
+                        out.push(MInst::mov(dst_q, PReg::Rax));
                     }
                     if dst_r != Reg::Phys(PReg::Rdx) {
-                        out.push(MInst::Mov {
-                            dst: dst_r,
-                            src: Reg::Phys(PReg::Rdx),
-                        });
+                        out.push(MInst::mov(dst_r, PReg::Rdx));
                     }
                 }
                 MInst::MulWide {
@@ -1026,10 +966,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     rhs,
                     signed,
                 } => {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::Rax),
-                        src: lhs,
-                    });
+                    out.push(MInst::mov(PReg::Rax, lhs));
                     out.push(MInst::MulWide {
                         dst_lo: Reg::Phys(PReg::Rax),
                         dst_hi: Reg::Phys(PReg::Rdx),
@@ -1038,16 +975,10 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         signed,
                     });
                     if dst_lo != Reg::Phys(PReg::Rax) {
-                        out.push(MInst::Mov {
-                            dst: dst_lo,
-                            src: Reg::Phys(PReg::Rax),
-                        });
+                        out.push(MInst::mov(dst_lo, PReg::Rax));
                     }
                     if dst_hi != Reg::Phys(PReg::Rdx) {
-                        out.push(MInst::Mov {
-                            dst: dst_hi,
-                            src: Reg::Phys(PReg::Rdx),
-                        });
+                        out.push(MInst::mov(dst_hi, PReg::Rdx));
                     }
                 }
                 MInst::AluRR {
@@ -1057,10 +988,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     rhs,
                     is_32,
                 } => {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::Rcx),
-                        src: rhs,
-                    });
+                    out.push(MInst::mov(PReg::Rcx, rhs));
                     out.push(MInst::AluRR {
                         op,
                         dst,
@@ -1070,10 +998,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     });
                 }
                 MInst::ShrdCl { dst, lo, hi, cnt } => {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::Rcx),
-                        src: cnt,
-                    });
+                    out.push(MInst::mov(PReg::Rcx, cnt));
                     out.push(MInst::ShrdCl {
                         dst,
                         lo,
@@ -1088,10 +1013,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     left,
                     bits,
                 } => {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(PReg::Rcx),
-                        src: cnt,
-                    });
+                    out.push(MInst::mov(PReg::Rcx, cnt));
                     out.push(MInst::RotateCl {
                         dst,
                         src,
@@ -1111,10 +1033,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                 } => {
                     let mut phys_inputs = Vec::with_capacity(inputs.len());
                     for (pr, src) in inputs {
-                        out.push(MInst::Mov {
-                            dst: Reg::Phys(pr),
-                            src,
-                        });
+                        out.push(MInst::mov(pr, src));
                         phys_inputs.push((pr, Reg::Phys(pr)));
                     }
                     let phys_outputs: Vec<(Reg, PReg)> =
@@ -1130,10 +1049,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     });
                     for (dst, pr) in outputs {
                         if dst != Reg::Phys(pr) {
-                            out.push(MInst::Mov {
-                                dst,
-                                src: Reg::Phys(pr),
-                            });
+                            out.push(MInst::mov(dst, pr));
                         }
                     }
                 }
@@ -1194,10 +1110,7 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                     let in_gprs = std::mem::take(&mut asm.in_gprs);
                     let mut phys_in_gprs = Vec::with_capacity(in_gprs.len());
                     for (pr, src) in in_gprs {
-                        out.push(MInst::Mov {
-                            dst: Reg::Phys(pr),
-                            src,
-                        });
+                        out.push(MInst::mov(pr, src));
                         phys_in_gprs.push((pr, Reg::Phys(pr)));
                     }
                     asm.in_gprs = phys_in_gprs;
