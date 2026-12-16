@@ -124,6 +124,24 @@ impl PathFacts {
             .max_u_of(v, None, depth)
     }
 
+    /// Bound both operands independently of the result. In particular,
+    /// a strict comparison may exclude MAX without a constant bound.
+    pub(super) fn unsigned_sum_fits(&self, f: &Function, ty: TyId, a: ValueId, b: ValueId) -> bool {
+        let Some((bits, false)) = crate::util::integer(f, a) else {
+            return false;
+        };
+        if f.ty(a) != ty || crate::util::integer(f, b) != Some((bits, false)) {
+            return false;
+        }
+        let max = u64::MAX >> (64 - bits);
+        let q = crate::semantic::SemanticQuery::with_block_rel(f, &[], Some(&self.rel));
+        let upper = |v| {
+            let bound = q.max_u_of(v, None, 1).unwrap_or(max).min(max);
+            bound - u64::from(bound == max && !q.may_equal_const(v, max, None))
+        };
+        upper(a) <= max - upper(b)
+    }
+
     pub(super) fn eval_cmp(
         &self,
         out: &Function,

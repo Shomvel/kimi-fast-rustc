@@ -179,7 +179,11 @@ fn checked_region_reuses_the_increment_in_either_order() {
                 inside,
                 InstRec::binop(op, false, x.0, one.0),
                 t,
-                ValueFact::Unknown,
+                if op == BinaryOp::AddUnchecked {
+                    ValueFact::UnsignedRange { min: 1, max: 255 }
+                } else {
+                    ValueFact::Unknown
+                },
             )
         });
         let square = f.append_inst(
@@ -212,6 +216,30 @@ fn checked_region_reuses_the_increment_in_either_order() {
                         eval_function(g, &args, &Default::default()).unwrap().value,
                         EvalValue::Scalar(expected & 255)
                     );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_result_range_does_not_prove_the_operands_fit() {
+    for max in [248, 249] {
+        let (mut f, bb, x, y) = pair(IntegerWidth::W8, IntegerWidth::W8);
+        f.set_fact(x, ValueFact::UnsignedRange { min: 0, max });
+        f.set_fact(y, ValueFact::UnsignedRange { min: 3, max: 7 });
+        let a = bin(&mut f, bb, BinaryOp::AddUnchecked, x, y);
+        f.set_fact(a, ValueFact::UnsignedRange { min: 3, max: 255 });
+        let b = bin(&mut f, bb, BinaryOp::Add, y, x);
+        let product = bin(&mut f, bb, BinaryOp::Mul, a, b);
+        let after = reduced(f, bb, product);
+        let mul = after.insts().iter().find(|r| !r.is_dead()
+            && r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Mul).unwrap();
+        assert_eq!(mul.a == mul.b, max == 248);
+        for x in 0..=max {
+            for y in 3..=7 {
+                if x + y <= 255 {
+                    check(&after, x, y, (x + y).pow(2) & 255);
                 }
             }
         }

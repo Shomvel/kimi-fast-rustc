@@ -2324,6 +2324,14 @@ pub(super) fn reduce_single_inst(
                 cb.0,
             );
             nrec.flags = rec.flags;
+            // A range on the result can be retained on the wrapping form
+            // only when the inputs already rule out overflow.
+            if final_op == BinaryOp::AddUnchecked && !rec.is_signed() && !rec.is_pinned()
+                && matches!(fact, ValueFact::UnsignedRange { .. })
+                && path_facts.unsigned_sum_fits(out, ty, ca, cb)
+            {
+                nrec.aux = encode_binop(BinaryOp::Add);
+            }
             let fact = if final_op == BinaryOp::Sub && !rec.is_signed()
                 && fact == ValueFact::Unknown
                 && matches!(out.types.shape(ty), TypeShape::Int { signed: false, .. })
