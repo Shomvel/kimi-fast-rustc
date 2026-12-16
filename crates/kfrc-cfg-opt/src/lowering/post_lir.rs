@@ -1280,6 +1280,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     }
     if optimize && !env.is_disabled("loop_offset") {
         super::loop_offset::fold(func);
+        if func.has_loops && !env.is_disabled("paired_iv") {
+            super::loop_offset::paired::reduce(func);
+        }
     }
     if optimize && !env.is_disabled("scaled_iv") && crate::loops::scaled_iv::reduce(func) {
         lir_cleanup(func);

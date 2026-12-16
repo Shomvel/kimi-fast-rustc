@@ -163,7 +163,7 @@ fn has_const_rhs(func: &Function, v: ValueId) -> bool {
     rec.op == Opcode::Const && matches!(func.consts.get(rec.aux as usize), Some(ConstData::Scalar(_)))
 }
 
-fn dom_lca(dom: &DomTree, mut a: BlockId, mut b: BlockId) -> BlockId {
+pub(crate) fn dom_lca(dom: &DomTree, mut a: BlockId, mut b: BlockId) -> BlockId {
     if a == BlockId::NONE {
         return b;
     }

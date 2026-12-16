@@ -118,6 +118,119 @@ fn wrapping_base_preserves_every_position() {
 }
 
 #[test]
+fn conditional_counters_require_the_same_delta_on_every_edge() {
+    #[derive(PartialEq)]
+    enum Case {
+        HoldMismatch,
+        StepMismatch,
+        SeedMismatch,
+        Shared,
+        Sink,
+    }
+    use Case::*;
+    for case in [HoldMismatch, StepMismatch, SeedMismatch, Shared, Sink] {
+        let sink = case == Sink;
+        let mut f = sample(false);
+        let [entry, head, latch, exit] = [0, 1, 2, 3].map(BlockId);
+        let ty = f.ty(f.param_values[0]);
+        let bit = f.ty(*f.blocks[head.index()].insts.last().unwrap());
+        let [current, next] = [(); 2].map(|_| f.add_block_param(head, ty));
+        let start = crate::reducers::emit_scalar_const(&mut f, entry, u64::MAX - 1, ty);
+        let delta = crate::reducers::emit_scalar_const(&mut f, entry, 3, ty);
+        let first = crate::reducers::emit_scalar_const(
+            &mut f,
+            entry,
+            if case == SeedMismatch { 2 } else { 1 },
+            ty,
+        );
+        let mut extend = |block: BlockId, a: ValueId, b: ValueId| {
+            let Terminator::Goto(t) = f.blocks[block.index()].term else {
+                unreachable!()
+            };
+            let mut args = f.edge_arg_slice(t.args).to_vec();
+            args.extend([a, b]);
+            JumpTarget {
+                block: head,
+                args: f.push_edge_args(&args),
+            }
+        };
+        let init = extend(entry, start, first);
+        let mut hold = extend(
+            latch,
+            current,
+            if case == HoldMismatch { current } else { next },
+        );
+        f.set_term(entry, Terminator::Goto(init));
+        let copied = f.append_inst(
+            latch,
+            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, next.0, 0),
+            ty,
+            ValueFact::Unknown,
+        );
+        let bump = f.append_inst(
+            latch,
+            InstRec::binop(BinaryOp::Add, false, copied.0, delta.0),
+            ty,
+            ValueFact::Unknown,
+        );
+        let cond = f.append_inst(
+            latch,
+            InstRec::binop(BinaryOp::Lt, false, current.0, f.param_values[0].0),
+            bit,
+            ValueFact::Unknown,
+        );
+        let mut args = f.edge_arg_slice(hold.args).to_vec();
+        args[4] = copied;
+        args[5] = bump;
+        if case == StepMismatch {
+            let other = crate::reducers::emit_scalar_const(&mut f, latch, 4, ty);
+            let wrong = f.append_inst(
+                latch,
+                InstRec::binop(BinaryOp::Add, false, copied.0, other.0),
+                ty,
+                ValueFact::Unknown,
+            );
+            let mut different = args.clone();
+            different[5] = wrong;
+            hold.args = f.push_edge_args(&different);
+        }
+        let advance = JumpTarget {
+            block: head,
+            args: f.push_edge_args(&args),
+        };
+        f.set_term(
+            latch,
+            Terminator::Branch {
+                cond,
+                then_target: advance,
+                else_target: hold,
+            },
+        );
+        f.set_term(
+            exit,
+            Terminator::Return(Some(if sink { current } else { next })),
+        );
+        f.analyze_cfg_and_uses();
+        verify_function(&f).unwrap();
+        let before = f.clone();
+        assert_eq!(paired::reduce(&mut f), matches!(case, Shared | Sink));
+        if sink {
+            let k = ValueId(f.inst(next).b);
+            assert!(f.blocks[latch.index()].insts.starts_with(&[k, next]));
+        }
+        verify_function(&f).unwrap();
+        for limit in [0, 1, 7, u64::MAX] {
+            for count in [0, 1, 2, 9, 15] {
+                let args = [limit, 0, 0, count].map(EvalValue::Scalar);
+                let run =
+                    |g: &Function| eval_function(g, &args, &Default::default()).unwrap().value;
+                assert_eq!(run(&before), run(&f));
+            }
+        }
+    }
+}
+
+#[test]
 fn skip_shared_pinned_or_different_bases() {
     for case in 0..5 {
         let mut f = sample(false);

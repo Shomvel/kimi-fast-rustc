@@ -158,7 +158,7 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
         let ty = f.ty(current);
         let scaled = f.add_block_param(h, ty);
         let seed = base.unwrap_or_else(|| {
-            let zero = super::bump::alloc_scalar_const_in(f, 0, ty);
+            let zero = crate::util::alloc_scalar_const_in(f, 0, ty);
             f.blocks[pre.index()].insts.push(zero);
             zero
         });

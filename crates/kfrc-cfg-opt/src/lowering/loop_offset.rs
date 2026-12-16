@@ -5,6 +5,8 @@ use kfrc_cfg_ir::ir::{
     BlockId, DomTree, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
 };
 
+pub(super) mod paired;
+
 struct Offset {
     index: usize,
     value: ValueId,

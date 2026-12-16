@@ -546,23 +546,25 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
         if !changed {
             break;
         }
-        func.bump_cfg_epoch();
-        // Only append filtered args: an existing range may be shared.
-        for &bb in &rpo {
-            let args = &mut func.edge_args;
-            func.blocks[bb.index()].term.for_each_target_mut(|t| {
-                if let Some(mask) = &keep_masks[t.block.index()] {
-                    let start = args.len();
-                    for (i, index) in t.args.as_usize_range().enumerate() {
-                        if mask.get(i).copied().unwrap_or(false) {
-                            args.push(args[index]);
-                        }
-                    }
-                    t.args = RangeU32::new(start as u32, (args.len() - start) as u32);
-                }
-            });
-        }
+        filter_edge_args(func, &rpo, &keep_masks);
     }
 }
 
-
+pub(crate) fn filter_edge_args(func: &mut Function, rpo: &[BlockId], keep_masks: &[Option<Vec<bool>>]) {
+    func.bump_cfg_epoch();
+    // Only append filtered args: an existing range may be shared.
+    for &bb in rpo {
+        let args = &mut func.edge_args;
+        func.blocks[bb.index()].term.for_each_target_mut(|t| {
+            if let Some(mask) = &keep_masks[t.block.index()] {
+                let start = args.len();
+                for (i, index) in t.args.as_usize_range().enumerate() {
+                    if mask.get(i).copied().unwrap_or(false) {
+                        args.push(args[index]);
+                    }
+                }
+                t.args = RangeU32::new(start as u32, (args.len() - start) as u32);
+            }
+        });
+    }
+}
