@@ -1420,6 +1420,7 @@ fn fused_forward_reduce_impl(
     // 4. Linear reverse DCE pass using the 1-byte saturating use count!
     let rpo_out = out.compute_rpo();
     out.recompute_uses_in(&rpo_out);
+    let mut has_checked_binop = false;
     let mut ops = Vec::new();
     for &bb in rpo_out.iter().rev() {
         let mut insts = std::mem::take(&mut out.blocks[bb.index()].insts);
@@ -1471,6 +1472,7 @@ fn fused_forward_reduce_impl(
                 }
                 stats.dead_insts_removed += 1;
             } else {
+                has_checked_binop |= rec.op == Opcode::CheckedBinOp;
                 kept_start -= 1;
                 insts[kept_start] = v;
             }
@@ -1488,7 +1490,10 @@ fn fused_forward_reduce_impl(
     chk(&out, "dce");
 
     // 4.2. Downgrade `CheckedBinOp` whose overflow flag is dead to plain wrapping `BinOp`!
-    downgrade_dead_overflow_binops(&mut out, &mut stats);
+    if has_checked_binop {
+        // DCE removed only instructions, so the traversal is still valid.
+        downgrade_dead_overflow_binops(&mut out, &rpo_out, &mut stats);
+    }
     chk(&out, "downgrade_dead_overflow");
 
     // 4.5. Prune Branch/Switch arms targeting pure `Unreachable` blocks (e.g. truncated `Assume(0)`
