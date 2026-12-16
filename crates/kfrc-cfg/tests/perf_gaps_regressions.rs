@@ -193,6 +193,102 @@ fn test_gap1_simd_shuffles_128_and_256_eval_and_encode() {
 }
 
 #[test]
+fn low_vector_lanes_use_the_same_signed_switch_keys_as_scalar_loads() {
+    for (width, splat) in [
+        (IntegerWidth::W8, Simd128Op::Splat8),
+        (IntegerWidth::W16, Simd128Op::Splat16),
+        (IntegerWidth::W32, Simd128Op::Splat32),
+    ] {
+        let bits = width.bits(64);
+        let n = u64::from(bits / 8);
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let lane = types.intern(
+            TypeShape::Int {
+                width,
+                signed: true,
+            },
+            Some(SizeAlign { size: n, align: n }),
+        );
+        let min = u64::MAX << (bits - 1);
+        for op in [Some(splat), Some(Simd128Op::ScalarToVecZero), None] {
+            let abi = FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            };
+            let mut f = Function::new("signed_lane", abi, word, types.clone());
+            let input = f.add_param(lane, ValueFact::Unknown, 0);
+            let vector = f.intern_simd_ty(lane, (16 / n) as u16);
+            let entry = f.new_block();
+            let packed = if let Some(op) = op {
+                InstRec::new(
+                    Opcode::VecUnary,
+                    AliasDomain::NONE,
+                    encode_simd_op(op),
+                    input.0,
+                    0,
+                )
+            } else {
+                let k = f.add_const(ConstData::Scalar(u128::MAX));
+                InstRec::new(Opcode::Const, AliasDomain::NONE, k.0, 0, 0)
+            };
+            let v = f.append_inst(entry, packed, vector, ValueFact::Unknown);
+            let extract = InstRec::new(
+                Opcode::VecUnary,
+                AliasDomain::NONE,
+                encode_simd_op(Simd128Op::ExtractLane0),
+                v.0,
+                0,
+            );
+            let disc = f.append_inst(entry, extract, lane, ValueFact::Unknown);
+            let [other, negative, smallest] = [0, 1, 2].map(|value| {
+                let block = f.new_block();
+                let k = f.add_const(ConstData::Scalar(value));
+                let r = InstRec::new(Opcode::Const, AliasDomain::NONE, k.0, 0, 0);
+                let result = f.append_inst(block, r, word, ValueFact::Const(value as u64));
+                f.set_term(block, Terminator::Return(Some(result)));
+                JumpTarget {
+                    block,
+                    args: RangeU32::EMPTY,
+                }
+            });
+            f.set_term(
+                entry,
+                Terminator::Switch {
+                    discriminant: disc,
+                    cases: vec![(u64::MAX, negative), (min, smallest)],
+                    otherwise: other,
+                },
+            );
+            f.analyze_cfg_and_uses();
+            let (opt, _) = optimize_function(f.clone(), &NoCallees, OptConfig::default());
+            for ir in [f, opt] {
+                let lir = lower_sir_to_lir(SirFunction::new(ir.clone())).unwrap();
+                let m = lower_to_x86_64(&lir).mfunc;
+                for (arg, expected) in [(u64::MAX, 1), (min, 2), (0, 0), (1, 0)] {
+                    let want = if op.is_none() { 1 } else { expected };
+                    let result =
+                        eval_function(&ir, &[EvalValue::Scalar(arg)], &HashMap::default()).unwrap();
+                    assert_eq!(result.value, EvalValue::Scalar(want), "{bits} {op:?} {arg}");
+                    assert_eq!(
+                        eval_machine(&m, &[arg]).unwrap().0,
+                        want,
+                        "{bits} {op:?} {arg}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_gap1_half_f16c_lane0_store_promote_and_extract_eliminates_stack_roundtrip() {
     let mut types = RecordedTypes::default();
     let u16_ty = types.intern(

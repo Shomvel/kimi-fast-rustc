@@ -844,7 +844,12 @@ fn eval_with_memory(
                             .clamp(1, 8) as usize;
                         let mut le = [0u8; 8];
                         le[..dst_bytes].copy_from_slice(&ab[..dst_bytes]);
-                        EvalValue::Scalar(u64::from_le_bytes(le))
+                        let signed = matches!(func.scalar_int_info(func.ty(v)), Some((_, true)));
+                        EvalValue::Scalar(mask_or_sext(
+                            u64::from_le_bytes(le),
+                            (dst_bytes * 8) as u8,
+                            signed,
+                        ))
                     } else if sop == kfrc_body::Simd128Op::ZeroExt128To256 {
                         let ab = a_val.to_vec_bytes(16)?;
                         let mut out = vec![0u8; width_bytes];

@@ -3120,13 +3120,12 @@ pub(super) fn reduce_single_inst(
                             stats.constants_folded += 1;
                             return emit_const_scalar(out, bb, 0, ty, gvn);
                         }
-                        Some(&ConstData::Scalar(c))
-                            if out.scalar_int_info(ty).is_some_and(|(b, _)| b <= 64) =>
-                        {
-                            let (bits, _) = out.scalar_int_info(ty).unwrap();
-                            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-                            stats.constants_folded += 1;
-                            return emit_const_scalar(out, bb, (c as u64) & mask, ty, gvn);
+                        Some(&ConstData::Scalar(c)) => {
+                            if let Some((bits, signed)) = out.word_int_info(ty) {
+                                let value = kfrc_cfg_ir::eval::mask_or_sext(c as u64, bits, signed);
+                                stats.constants_folded += 1;
+                                return emit_const_scalar(out, bb, value, ty, gvn);
+                            }
                         }
                         _ => {}
                     }

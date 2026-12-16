@@ -425,26 +425,16 @@ impl<'a> IselCtx<'a> {
             } else {
                 let dst_bytes = kfrc_cfg_ir::summary::mem_access_bytes(self.func, dst_ty);
                 let dst_g = self.vreg_of(v);
-                if dst_bytes == 1 || dst_bytes == 2 {
-                    let raw_g = self.alloc_vreg();
-                    out.push(MInst::MovFromXmm {
-                        dst: Reg::Virt(raw_g),
-                        xmm: XmmOperand::Virt(src_x),
-                        is_f32: true,
-                    });
-                    out.push(MInst::AluRI {
-                        op: AluOp::And,
-                        dst: Reg::Virt(dst_g),
-                        lhs: Reg::Virt(raw_g),
-                        imm: if dst_bytes == 1 { 0xff } else { 0xffff },
-                        is_32: true,
-                    });
-                } else {
-                    out.push(MInst::MovFromXmm {
-                        dst: Reg::Virt(dst_g),
-                        xmm: XmmOperand::Virt(src_x),
-                        is_f32: dst_bytes <= 4,
-                    });
+                out.push(MInst::MovFromXmm {
+                    dst: Reg::Virt(dst_g),
+                    xmm: XmmOperand::Virt(src_x),
+                    is_f32: dst_bytes <= 4,
+                });
+                // MOVD already zero-extends u32. Narrow signed lanes need
+                // the same representation as scalar loads and switch keys.
+                let signed = matches!(self.func.scalar_int_info(dst_ty), Some((_, true)));
+                if dst_bytes < 4 || (dst_bytes == 4 && signed) {
+                    self.emit_canonicalize_bits_in_place(dst_g, (dst_bytes * 8) as u8, signed, out);
                 }
             }
             return;
