@@ -4,24 +4,8 @@ use super::*;
 /// particular do not merge unrelated SlotAddr nodes across lifetimes.
 fn key(f: &Function, v: ValueId) -> Option<(ValueId, u32, u64)> {
     let r = f.inst(v);
-    let mut p = ValueId(r.a);
-    let mut off = r.aux;
-    loop {
-        let addr = f.inst(p);
-        match addr.op {
-            Opcode::Copy => p = ValueId(addr.a),
-            Opcode::Cast
-                if kfrc_cfg_ir::ir::decode_cast(addr.aux) == kfrc_body::CastKind::PtrToPtr =>
-            {
-                p = ValueId(addr.a);
-            }
-            Opcode::FieldAddr => {
-                off = off.checked_add(addr.aux)?;
-                p = ValueId(addr.a);
-            }
-            _ => break,
-        }
-    }
+    let (p, delta) = kfrc_cfg_ir::pointer::trace_field_offset(f, ValueId(r.a))?;
+    let off = r.aux.checked_add(u32::try_from(delta).ok()?)?;
     Some((p, off, f.types.size_align(f.ty(v))?.size))
 }
 

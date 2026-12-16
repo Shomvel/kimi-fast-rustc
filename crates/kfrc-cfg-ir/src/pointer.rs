@@ -116,7 +116,19 @@ pub fn trace_base_offset_signed(func: &Function, mut ptr: ValueId, extra_off: u3
 
 /// Trace a pointer value `v` through `Copy`, `Cast(PtrToPtr | Transmute)`, `FieldAddr`,
 /// and constant `IndexAddr` into `(root_base, non_negative_u64_offset)`.
-pub fn trace_base_offset_u64(func: &Function, mut v: ValueId) -> Option<(ValueId, u64)> {
+pub fn trace_base_offset_u64(func: &Function, v: ValueId) -> Option<(ValueId, u64)> {
+    trace_offset(func, v, true)
+}
+
+/// Trace only copies, pointer reborrows and constant field offsets. Keep
+/// the intermediate SSA root at the depth limit; equal offsets alone do
+/// not establish that different roots have the same lifetime.
+pub fn trace_field_offset(func: &Function, v: ValueId) -> Option<(ValueId, u64)> {
+    trace_offset(func, v, false)
+}
+
+#[inline]
+fn trace_offset(func: &Function, mut v: ValueId, extended: bool) -> Option<(ValueId, u64)> {
     let mut off = 0u64;
     for _ in 0..8 {
         if !v.is_valid() || v.index() >= func.num_insts() {
@@ -129,10 +141,8 @@ pub fn trace_base_offset_u64(func: &Function, mut v: ValueId) -> Option<(ValueId
         match rec.op {
             Opcode::Copy => v = ValueId(rec.a),
             Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
+                if decode_cast(rec.aux) == CastKind::PtrToPtr
+                    || (extended && decode_cast(rec.aux) == CastKind::Transmute) =>
             {
                 v = ValueId(rec.a);
             }
@@ -140,7 +150,7 @@ pub fn trace_base_offset_u64(func: &Function, mut v: ValueId) -> Option<(ValueId
                 off = off.checked_add(u64::from(rec.aux))?;
                 v = ValueId(rec.a);
             }
-            Opcode::IndexAddr => {
+            Opcode::IndexAddr if extended => {
                 let Some(k) = scalar_const_u64(func, ValueId(rec.b)) else {
                     break;
                 };

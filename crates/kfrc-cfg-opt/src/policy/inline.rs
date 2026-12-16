@@ -557,14 +557,6 @@ impl InlinePolicy {
         let is_sole = callees.is_sole_call_site(ctx.callee_sym);
         let incoming = callees.incoming_calls(ctx.callee_sym);
         let call_sites_total = incoming.map_or(1, |i| i.sites);
-        if in_loop && call_sites_total > 1 && !is_always_inline
-            && !summary.has_loops && summary.sret_bytes > 0 && ctx.arg_const_mask == 0
-            && !inline_cfg.is_disabled("prefix_lut")
-            && !inline_cfg.is_disabled("prefix_lut_wrapper")
-            && crate::reducers::prefix_lut::wraps_search(ctx.callee_fn, callees)
-        {
-            return InlineDecision::Reject(InlineRejectReason::LoopProfileDisallowed);
-        }
         let caller_in_hot_loop = callees
             .incoming_calls(&ctx.caller.symbol)
             .is_some_and(|i| i.in_hot_loop);

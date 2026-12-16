@@ -324,3 +324,43 @@ fn reachable_predecessors_and_load_safety_both_gate_hoisting() {
         }
     }
 }
+
+#[test]
+fn prior_read_evidence_requires_the_same_projection_root() {
+    use kfrc_cfg_ir::ir::encode_cast;
+    use kfrc_body::CastKind;
+    let mut types = RecordedTypes::new();
+    let word = types.intern_shape(TypeShape::Int { width: IntegerWidth::W64, signed: false });
+    let ptr = types.intern_shape(TypeShape::RawPointer { pointee: word, mutability: Mutability::Not });
+    let abi = FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false };
+    let mut f = Function::new("fields", abi, word, types);
+    let arg = f.add_param(ptr, ValueFact::Unknown, 0);
+    let [entry, next] = [(); 2].map(|_| f.new_block());
+    let alias = AliasDomain::SHARED_UNKNOWN;
+    let mut field = arg;
+    for _ in 0..64 {
+        let r = InstRec::new(Opcode::FieldAddr, alias, 1, field.0, 0);
+        field = f.append_inst(entry, r, ptr, ValueFact::Unknown);
+    }
+    let load = |base: ValueId, off| InstRec::new(Opcode::Load, alias, off, base.0, 0);
+    f.append_inst(entry, load(field, 0), word, ValueFact::Unknown);
+    f.set_term(entry, Terminator::Goto(JumpTarget { block: next, args: RangeU32::EMPTY }));
+    let zero = crate::reducers::emit_scalar_const(&mut f, next, 0, word);
+    let mut reads = Vec::new();
+    for r in [
+        InstRec::new(Opcode::Cast, alias, encode_cast(CastKind::Transmute), field.0, 0),
+        InstRec::new(Opcode::IndexAddr, alias, 8, field.0, zero.0),
+    ] {
+        let base = f.append_inst(next, r, ptr, ValueFact::Unknown);
+        reads.push(f.append_inst(next, load(base, 0), word, ValueFact::Unknown));
+    }
+    reads.push(f.append_inst(next, load(field, 1), word, ValueFact::Unknown));
+    let same = f.append_inst(next, load(field, 0), word, ValueFact::Unknown);
+    f.set_term(next, Terminator::Return(Some(same)));
+    f.analyze_cfg_and_uses();
+    let (dom, preds) = DomTree::build_with_predecessors(&f);
+    let mut available = available_reads::AvailableReads::default();
+    available.collect(&f, &dom, &preds, entry, &NoCallees);
+    assert!(available.contains(&f, same));
+    assert!(reads.into_iter().all(|v| !available.contains(&f, v)));
+}
