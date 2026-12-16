@@ -18,20 +18,7 @@
 use super::*;
 use kfrc_cfg_ir::ir::DomTree;
 
-fn scalar_const_of(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    if v.is_valid() && v.index() < func.num_insts() {
-        let r = func.inst(v);
-        if r.op == Opcode::Const
-            && let ConstData::Scalar(c) = func.consts[r.aux as usize]
-        {
-            return Some(c as u64);
-        }
-    }
-    None
-}
+use crate::util::const_scalar_of as scalar_const_of;
 
 #[inline]
 fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {

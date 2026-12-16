@@ -619,7 +619,7 @@ impl<'a> BlockLowerCtx<'a> {
                             let norm = crate::eval::mask_or_sext(*bits as u64, w, signed);
                             (ConstData::Scalar(u128::from(norm)), ValueFact::Const(norm))
                         } else {
-                            (ConstData::Scalar(*bits), ValueFact::Const(*bits as u64))
+                            (ConstData::Scalar(*bits), ValueFact::from_scalar(*bits))
                         }
                     }
                     ConstantKind::ZeroSized | ConstantKind::Function(_) => {

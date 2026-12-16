@@ -1336,7 +1336,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                                 let tv = func.alloc_inst(
                                     InstRec::new(Opcode::Const, AliasDomain::NONE, tc.0, 0, 0),
                                     tag_ty,
-                                    ValueFact::Const(niche_bits as u64),
+                                    ValueFact::from_scalar(niche_bits),
                                 );
                                 new_insts.push(tv);
                                 store_value_to_slot(

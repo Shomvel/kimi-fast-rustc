@@ -32,18 +32,7 @@ pub struct SlpStats {
 const MAX_BLOCK_INSTS: usize = 512;
 const MAX_TREE_DEPTH: u32 = 8;
 
-fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
-    {
-        return Some(*c as u64);
-    }
-    None
-}
+use crate::util::const_scalar_of as scalar_const_u64;
 
 /// Decompose a pointer value + static byte offset into `(root_base, byte_offset)`.
 #[inline]

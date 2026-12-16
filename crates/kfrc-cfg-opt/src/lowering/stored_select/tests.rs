@@ -1,7 +1,7 @@
 use super::*;
 use crate::lowering::post_lir::lir_cleanup;
 use crate::reducers::{emit_scalar_const, plain_target};
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{StackSlotDecl, inst_flags};
 use kfrc_cfg_ir::verify::verify_function;

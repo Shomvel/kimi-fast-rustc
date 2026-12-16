@@ -7,7 +7,7 @@
 use kfrc_body::{BinaryOp, CastKind, TypeShape};
 
 use crate::ir::{
-    ConstData, Function, Opcode, SlotId, ValueFact, ValueId, decode_binop, decode_cast,
+    Function, Opcode, SlotId, ValueFact, ValueId, decode_binop, decode_cast,
 };
 
 /// Extract a non-float, non-vector scalar constant as `u64` from `ValueFact::Const` or `Opcode::Const`.
@@ -17,21 +17,17 @@ pub fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
         return None;
     }
     let ty = func.ty(v);
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) || func.vec_width_bits(ty).is_some()
+    if matches!(
+        func.types.shape(ty),
+        TypeShape::Float { .. } | TypeShape::Int { width: kfrc_body::IntegerWidth::W128, .. }
+    ) || func.vec_width_bits(ty).is_some()
     {
         return None;
     }
     if let ValueFact::Const(c) = func.fact(v) {
         return Some(c);
     }
-    let rec = func.inst(v);
-    if !rec.is_dead()
-        && rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
-    {
-        return Some(*c as u64);
-    }
-    None
+    func.scalar_literal(v)?.try_into().ok()
 }
 
 /// Trace a pointer value `ptr` plus `extra_off` through `Copy`, `Cast(PtrToPtr | Transmute)`,

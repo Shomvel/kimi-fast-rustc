@@ -1225,7 +1225,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                                     0,
                                 ),
                                 hole_ty,
-                                ValueFact::Const(*c as u64),
+                                ValueFact::from_scalar(*c),
                             )
                         }
                         HoleValue::SymAddr(s, addend) => {

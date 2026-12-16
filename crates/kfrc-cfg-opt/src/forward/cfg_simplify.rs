@@ -1339,7 +1339,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                                 .size_align(ty)
                                 .is_some_and(|sa| sa.size > 8) =>
                         {
-                            ValueFact::Const(c as u64)
+                            ValueFact::from_scalar(c)
                         }
                         _ => ValueFact::Unknown,
                     };

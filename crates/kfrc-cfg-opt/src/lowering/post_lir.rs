@@ -1,16 +1,8 @@
-//! 3-step L2 `post_lir` cleanup and scheduling pipeline (ir-and-simd.md §2.4):
+//! Clean up unsealed L-IR, simplify joins and copies, then schedule it.
 //!
-//! 1. `lir_cleanup`: 1-pass RPO `Copy` / `ExtractWord(PackWords)` chain folding,
-//!    post-`legalize_i128` scalar constant folding (`Const op Const`, `UnaryOp(Const)`,
-//!    `Cast(Const)`, `Select(Const, ...)`, `Branch(Const)`, `Switch(Const)`),
-//!    2-way `Switch -> Branch`, algebraic identity folding (`x ^ 0 -> x`, `x | 0 -> x`,
-//!    `x & 0 -> 0`, `x + 0 -> x`, `Select(c, k, k) -> k`), shared `dead_slot_dse`,
-//!    and reverse-RPO linear DCE.
-//! 2. `cleanup_layout_cfg`: empty-block threading & linear block merging (refreshing `loop_depth`).
-//! 3. `fsched`: unconditional `sink_constants` (absorbing `abi::sink_single_use_constants`,
-//!    including hot→cold cross-loop-depth sinking) + `optimize`-gated `sink_increments` &
-//!    list scheduling, followed by final post-`fsched` single-block slot lifetime extraction
-//!    and `StorageLive`/`StorageDead` erasure (C3).
+//! Preserve storage markers until cross-block conflicts have been recorded.
+//! CFG cleanup exposes return forwarding and loop reductions. Schedule after
+//! these rewrites, then extract single-block lifetimes before sealing.
 
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 use kfrc_cfg_ir::PassEnv;
@@ -1209,56 +1201,55 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
 #[cfg(test)]
 mod tests;
 
-/// Run the full 3-step L2 `post_lir` sequence on unsealed L-IR `func`.
+/// Run post-legalization cleanup on unsealed L-IR `func`.
 pub fn run_post_lir(func: &mut Function, optimize: bool) {
-    // Step 1: RPO copy/pack/i128 constant & identity cleanup + shared dead-slot DSE + linear DCE.
+    let env = PassEnv::get();
     if optimize {
-        if !PassEnv::get().is_disabled("select_guard") {
+        if !env.is_disabled("select_guard") {
             super::select_guard::fold(func);
         }
         super::guarded_args::fold(func);
         super::range_pair::fold(func);
-        if !PassEnv::get().is_disabled("memcpyopt") {
-            if !PassEnv::get().is_disabled("word_prefix") {
+        if !env.is_disabled("memcpyopt") {
+            if !env.is_disabled("word_prefix") {
                 crate::memcpyopt::forward_word_prefixes(func);
             }
             crate::memcpyopt::sink_discarded_copies(func);
         }
     }
-    let peeled = optimize && func.has_loops && !PassEnv::get().is_disabled("peel_checked")
+    let peeled = optimize && func.has_loops && !env.is_disabled("peel_checked")
         && super::peel_checked::fold(func);
     let mut term_folded = lir_cleanup(func) || peeled;
-    let ordered = optimize && !PassEnv::get().is_disabled("ordering_join")
+    let ordered = optimize && !env.is_disabled("ordering_join")
         && super::ordering_join::fold(func);
-    let stepped = optimize && func.has_loops && !PassEnv::get().is_disabled("step_join")
+    let stepped = optimize && func.has_loops && !env.is_disabled("step_join")
         && super::step_join::fold(func);
-    let projected = optimize && !PassEnv::get().is_disabled("stored_select")
+    let projected = optimize && !env.is_disabled("stored_select")
         && super::stored_select::fold(func);
-    let niche = optimize && !PassEnv::get().is_disabled("niche_guard")
+    let niche = optimize && !env.is_disabled("niche_guard")
         && super::select_guard::niche::fold(func);
-    let cached = optimize && !PassEnv::get().is_disabled("cached_field")
+    let cached = optimize && !env.is_disabled("cached_field")
         && super::cached_field::fold(func);
-    let pair = optimize && !PassEnv::get().is_disabled("pair_guard")
+    let pair = optimize && !env.is_disabled("pair_guard")
         && super::pair_guard::fold(func);
     if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected || stepped || ordered) {
         lir_cleanup(func);
-        if stepped && !PassEnv::get().is_disabled("step_compare") {
+        if stepped && !env.is_disabled("step_compare") {
             super::step_join::compare::fold(func);
         }
         term_folded = true;
     }
 
-    // Step 1.5 (C3 + Wave 1.1): Extract cross-block call-aware slot conflict bitsets FIRST
+    // Extract cross-block call-aware slot conflict bitsets FIRST
     // while cross-block markers are intact, then ALWAYS erase non-single-block markers before
     // `cleanup_layout_cfg` and `forward_final_return` so `StorageDead`-only blocks never block
     // return-edge threading. (`fsched` strictly serializes all memory/call effects in order.)
     super::abi_lower::extract_cross_block_slot_conflicts(func);
     super::abi_lower::erase_non_single_block_storage_markers(func);
 
-    // Step 2: Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
+    // Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
     let before_blocks = func.blocks.len();
     crate::forward::cleanup_layout_cfg(func);
-    let env = PassEnv::get();
     let exposed = optimize && !env.is_disabled("wide_ret_join")
         && !env.is_disabled("wide_edges_general") && super::wide_return::expose_returns(func);
     let threaded = optimize && !env.is_disabled("stored_guard")
@@ -1267,8 +1258,6 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         func.analyze_cfg_and_escapes();
     }
 
-    // Step 3: `fsched` — unconditional `sink_constants` (even at `-O0`, including hot→cold sinking),
-    // plus `optimize`-gated `sink_increments` + critical-path list scheduling.
     // Threading return edges exposes final-destination stores that did not
     // jump directly to the ABI return block earlier in the pipeline.
     if optimize && !env.is_disabled("memcpyopt") && crate::memcpyopt::forward_final_return(func) {
@@ -1323,7 +1312,7 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // instruction selection patterns never see stale counts.
     func.recompute_uses();
 
-    // Step 4 (C3): Extract exact post-`fsched` single-block slot lifetimes, then erase every
+    // Extract exact post-`fsched` single-block slot lifetimes, then erase every
     // remaining `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
     super::abi_lower::extract_and_erase_storage_lifetimes(func);
 }

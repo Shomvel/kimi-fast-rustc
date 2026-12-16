@@ -4,7 +4,7 @@ use kfrc_body::{
     BinaryOp, FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{BlockId, CalleeDecl, CallingConv, InstRec};
+use kfrc_cfg_ir::ir::{BlockId, CalleeDecl, CallingConv, InstRec, ValueFact};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{StackSlotDecl, encode_binop};
 use kfrc_cfg_ir::verify::verify_function;

@@ -2,7 +2,7 @@
 //! test the sign of the result. Merge booleans instead. The original
 //! operand comparison stays at its definition; in particular no load is
 //! moved or speculated across the first unequal field.
-use super::range_table::literal;
+use super::matchers::literal;
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape};
 use kfrc_cfg_ir::{
     alias::AliasDomain,

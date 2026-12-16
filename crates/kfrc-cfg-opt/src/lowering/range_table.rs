@@ -1,35 +1,13 @@
 //! Read-only interval tables. The comparison "high >= key" is true on
 //! the path "low > key" if every potentially indexed record has low <= high.
 //! Prove this while S-IR still has the index bound supplied by the producer.
+use super::matchers::{key_bits, literal, op};
+use crate::util::unsigned_word as word;
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId,
 };
-
-pub(super) fn op(f: &Function, v: ValueId, op: BinaryOp) -> Option<(ValueId, ValueId)> {
-    let r = f.inst(v);
-    (r.op == Opcode::BinOp
-        && !r.is_dead()
-        && !r.is_signed()
-        && !r.is_pinned()
-        && decode_binop(r.aux) == op)
-        .then_some((ValueId(r.a), ValueId(r.b)))
-}
-
-pub(super) fn literal(f: &Function, v: ValueId) -> Option<u64> {
-    let r = f.inst(v);
-    if r.op == Opcode::Const
-        && let ConstData::Scalar(n) = f.consts[r.aux as usize]
-    {
-        return n.try_into().ok();
-    }
-    None
-}
-
-fn word(f: &Function, v: ValueId) -> bool {
-    f.scalar_int_info(f.ty(v)) == Some((64, false))
-}
 
 fn index_bound(f: &Function, bb: BlockId, row: ValueId, index: ValueId) -> Option<ValueId> {
     let insts = &f.blocks[bb.index()].insts;
@@ -168,14 +146,7 @@ fn ordered(f: &Function, bb: BlockId, low: ValueId, high: ValueId, key: ValueId)
 
 fn field_width(f: &Function, key: ValueId) -> Option<usize> {
     let ty = f.ty(key);
-    let bits = match f.types.shape(ty) {
-        TypeShape::Char => 32,
-        TypeShape::Int {
-            signed: false,
-            width,
-        } => width.bits(64),
-        _ => return None,
-    };
+    let bits = key_bits(f, key)?;
     if !matches!(bits, 8 | 16 | 32 | 64) || f.types.size_align(ty)?.size != u64::from(bits / 8) {
         return None;
     }
@@ -260,7 +231,7 @@ pub(super) fn fold(f: &mut Function) {
 mod tests {
     use super::*;
     use kfrc_body::{DataBinding, DataObject, FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
-    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32};
+    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32, decode_binop};
 
     fn sample() -> (Function, ValueId, ValueId) {
         let mut types = RecordedTypes::new();

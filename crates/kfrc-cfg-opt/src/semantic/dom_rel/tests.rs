@@ -44,6 +44,32 @@ fn literal(f: &mut Function, bb: BlockId, t: TyId, n: u64) -> ValueId {
 }
 
 #[test]
+fn wide_literals_never_alias_their_low_word_in_constant_queries() {
+    let (mut f, bb, x, y) = pair(IntegerWidth::W128, IntegerWidth::W64);
+    let bits = (1u128 << 100) | 7;
+    let id = f.add_const(ConstData::Scalar(bits));
+    let wide = f.append_inst(
+        bb,
+        InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+        f.ty(x),
+        ValueFact::Unknown,
+    );
+    assert_eq!(ValueFact::from_scalar(bits), ValueFact::Unknown);
+    f.set_fact(x, ValueFact::Const(7));
+    f.set_fact(y, ValueFact::Const(7));
+    assert_eq!(f.scalar_literal(wide), Some(bits));
+    assert_eq!(f.scalar_literal(y), None);
+    for query in [
+        crate::util::const_scalar_of,
+        kfrc_cfg_ir::pointer::scalar_const_u64,
+    ] {
+        assert_eq!(query(&f, wide), None);
+        assert_eq!(query(&f, x), None);
+        assert_eq!(query(&f, y), Some(7));
+    }
+}
+
+#[test]
 fn equality_propagates_through_promoted_words_but_not_truncations() {
     for width in [IntegerWidth::Pointer, IntegerWidth::W32, IntegerWidth::W64] {
         let (mut f, bb, x, y) = pair(IntegerWidth::W64, IntegerWidth::W64);

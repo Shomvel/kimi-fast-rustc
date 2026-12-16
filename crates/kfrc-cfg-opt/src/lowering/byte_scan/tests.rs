@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
     ir::{JumpTarget, StackSlotDecl, inst_flags},

@@ -1,6 +1,6 @@
 use super::*;
 use kfrc_body::{
-    BinaryOp, CastKind, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign,
+    BinaryOp, CastKind, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},

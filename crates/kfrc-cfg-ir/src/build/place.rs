@@ -178,7 +178,7 @@ impl<'a> BlockLowerCtx<'a> {
             self.bb,
             InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
             tag.ty,
-            ValueFact::Const(tag_bits as u64),
+            ValueFact::from_scalar(tag_bits),
         );
         self.func.append_inst(
             self.bb,
@@ -273,7 +273,7 @@ impl<'a> BlockLowerCtx<'a> {
                         self.bb,
                         InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                         dst_ty,
-                        ValueFact::Const(disc as u64),
+                        ValueFact::from_scalar(disc),
                     );
                 };
                 let tag_sz = self.func.types.size_align(tag.ty).map_or(8, |sa| sa.size);

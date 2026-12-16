@@ -1,7 +1,7 @@
 //! Thread a cheap direct item through a comparison at the end of a
 //! variable-step scan. The index is needed only on a successful match.
 use super::*;
-use crate::{lowering::range_table::literal, reducers::plain_target};
+use crate::{lowering::matchers::literal, reducers::plain_target};
 use kfrc_cfg_ir::ir::JumpTarget;
 
 fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {

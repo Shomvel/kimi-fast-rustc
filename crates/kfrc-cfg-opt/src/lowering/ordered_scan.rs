@@ -3,7 +3,8 @@
 //! A nested "a != b ? a < b : compare_next()" has three outcomes. Test
 //! the one that stays in the loop with a single branch. Test the opposite
 //! order on the remaining edge, leaving equal keys to compare_next().
-use kfrc_body::{BinaryOp, CastKind, TypeShape};
+use super::matchers::key_bits;
+use kfrc_body::{BinaryOp, CastKind};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     ir::{
@@ -28,17 +29,6 @@ fn branch(f: &Function, b: BlockId) -> Option<(ValueId, JumpTarget, JumpTarget)>
     }
 }
 
-fn integer(f: &Function, v: ValueId) -> Option<u8> {
-    match f.types.shape(f.ty(v)) {
-        TypeShape::Char => Some(32),
-        TypeShape::Int {
-            signed: false,
-            width,
-        } if width.bits(64) <= 64 => Some(width.bits(64)),
-        _ => None,
-    }
-}
-
 // On the continuing edge a <= b (or the reverse); both < and ==
 // imply this. Only strip widening unsigned conversions, never narrowing.
 fn source(f: &Function, v: ValueId) -> Option<ValueId> {
@@ -46,7 +36,7 @@ fn source(f: &Function, v: ValueId) -> Option<ValueId> {
     if r.op == Opcode::Cast
         && !r.is_pinned()
         && decode_cast(r.aux) == CastKind::IntToInt
-        && integer(f, ValueId(r.a))? <= integer(f, v)?
+        && key_bits(f, ValueId(r.a))? <= key_bits(f, v)?
     {
         Some(ValueId(r.a))
     } else {
@@ -69,7 +59,7 @@ fn fold_min_max(f: &mut Function, join: BlockId, lo: ValueId, hi: ValueId) {
         if !((s.a == x.0 && s.b == y.0) || (s.a == y.0 && s.b == x.0))
             || f.ty(v) != f.ty(x)
             || f.ty(x) != f.ty(y)
-            || integer(f, x).is_none()
+            || key_bits(f, x).is_none()
         {
             continue;
         }
@@ -104,7 +94,7 @@ fn rewrite(f: &mut Function, start: BlockId, incoming: &[u8]) -> Option<()> {
     };
     let a = ValueId(eq.a);
     let b = ValueId(eq.b);
-    integer(f, a)?;
+    key_bits(f, a)?;
     if f.ty(a) != f.ty(b)
         || a == b
         || order.block == start

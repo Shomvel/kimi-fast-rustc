@@ -6,9 +6,10 @@
 //!
 //! Merge the updated indices instead. No pointer is ever dereferenced by
 //! this transformation and no assumption about the scanned data is needed.
-use super::range_table::op;
+use crate::util::unsigned_word as word;
+use super::matchers::op;
 use crate::reducers::emit_scalar_const;
-use kfrc_body::{BinaryOp, CastKind, TypeShape};
+use kfrc_body::{BinaryOp, CastKind};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     ir::{
@@ -16,9 +17,6 @@ use kfrc_cfg_ir::{
     },
 };
 
-fn word(f: &Function, v: ValueId) -> bool {
-    matches!(f.types.shape(f.ty(v)),TypeShape::Int{width,signed:false} if width.bits(64)==64)
-}
 fn sub(f: &Function, v: ValueId) -> Option<(ValueId, ValueId)> {
     op(f, v, BinaryOp::Sub).or_else(|| op(f, v, BinaryOp::SubUnchecked))
 }

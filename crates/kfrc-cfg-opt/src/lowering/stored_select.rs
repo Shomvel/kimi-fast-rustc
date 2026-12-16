@@ -1,18 +1,15 @@
 //! Project a tag-controlled read of a local pair onto the edges that
 //! initialized it. The inactive arm need not have stored any payload.
 //! The existing dead-store pass separately proves which writes can go.
-use super::range_table::literal;
-use kfrc_body::{TypeOracle, TypeShape};
+use crate::util::integer;
+use super::matchers::literal;
+use kfrc_body::TypeOracle;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{BlockId, Function, InstRec, Opcode, Terminator, ValueFact, ValueId};
 
 fn word(f: &Function, v: ValueId) -> bool {
-    matches!(f.types.shape(f.ty(v)), TypeShape::Int { .. })
-        && f.types
-            .size_align(f.ty(v))
-            .is_some_and(|layout| layout.size == 8)
-        && f.scalar_int_info(f.ty(v))
-            .is_some_and(|(bits, _)| bits == 64)
+    matches!(integer(f, v), Some((64, _)))
+        && f.types.size_align(f.ty(v)).is_some_and(|layout| layout.size == 8)
 }
 
 fn field(f: &Function, addr: ValueId, base: ValueId) -> bool {

@@ -1,8 +1,9 @@
 //! Replace a bounded search for the first nonzero byte of a nonzero
 //! local word. On a little-endian target the index is cttz(word) / 8.
 //! The word store stays in place for any other observers.
-use super::range_table::{literal, op};
-use kfrc_body::{BinaryOp, BitCountKind, CastKind, IntegerIntrinsic, TypeShape};
+use crate::util::unsigned_word as word;
+use super::matchers::{literal, op};
+use kfrc_body::{BinaryOp, BitCountKind, CastKind, IntegerIntrinsic};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     ir::{
@@ -23,10 +24,6 @@ fn ptr_base(f: &Function, mut v: ValueId) -> Option<ValueId> {
         v = ValueId(r.a);
     }
     None
-}
-
-fn word(f: &Function, v: ValueId) -> bool {
-    matches!(f.types.shape(f.ty(v)),TypeShape::Int{signed:false,width} if width.bits(64)==64)
 }
 
 fn nonzero_arm(f: &Function, guard: BlockId, pre: BlockId, value: ValueId) -> bool {

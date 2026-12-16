@@ -1,19 +1,13 @@
 //! Forward a register pair through an immediately unpacked tagged local.
 //! The absent case can skip the join only if its terminal arm is
 //! independent of the joined values. Keep all stores for ordinary DSE.
-use super::range_table::literal;
-use kfrc_body::{TypeOracle, TypeShape};
+use crate::util::integer;
+use super::matchers::literal;
+use kfrc_body::TypeOracle;
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     ir::{BlockId, Function, InstRec, JumpTarget, Opcode, Terminator, ValueId},
 };
-
-fn integer(f: &Function, v: ValueId) -> Option<(u8, bool)> {
-    match f.types.shape(f.ty(v)) {
-        TypeShape::Int { width, signed } if width.bits(64) <= 64 => Some((width.bits(64), *signed)),
-        _ => None,
-    }
-}
 
 fn tag_on_edge(
     f: &Function,

@@ -1,7 +1,7 @@
 //! Peel an initially empty checked multiply-add recurrence. A zero
 //! accumulator times any factor, plus the first unsigned item, is just
 //! that item. The range and length predicates still guard the first read.
-use super::range_table::{literal, op};
+use super::matchers::{literal, op};
 use crate::reducers::plain_target;
 use kfrc_body::{BinaryOp, CastKind, TypeShape};
 use kfrc_cfg_ir::ir::{

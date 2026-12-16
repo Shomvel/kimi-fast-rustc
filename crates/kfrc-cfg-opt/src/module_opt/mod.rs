@@ -17,7 +17,7 @@ pub use self::ipcp::{IpLattice, run_module_ipcp, run_module_ipsccp};
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet};
 use kfrc_body::{CastKind, TypeOracle};
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueFact, ValueId,
+    ConstData, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueId,
     decode_cast,
 };
 
@@ -45,18 +45,7 @@ pub struct FastpathStats {
     pub functions_split: u32,
 }
 
-pub(super) fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
-    {
-        return Some(*c as u64);
-    }
-    None
-}
+pub(super) use crate::util::const_scalar_of as scalar_const_u64;
 
 pub(crate) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..8 {

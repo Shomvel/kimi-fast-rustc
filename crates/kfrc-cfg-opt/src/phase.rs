@@ -190,16 +190,7 @@ impl<'a> CopyCtx<'a> {
     /// Look up a scalar constant value for an already-mapped output `ValueId`.
     #[inline]
     pub fn out_scalar_const_u64(&self, out_v: ValueId) -> Option<u64> {
-        if let ValueFact::Const(c) = self.output.fact(out_v) {
-            return Some(c);
-        }
-        let rec = self.output.inst(out_v);
-        if rec.op == Opcode::Const
-            && let Some(ConstData::Scalar(c)) = self.output.consts.get(rec.aux as usize)
-        {
-            return Some(*c as u64);
-        }
-        None
+        crate::util::const_scalar_of(&self.output, out_v)
     }
 
     #[inline]

@@ -4,28 +4,17 @@ mod tests;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape, fx_hash::HashMap};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
+    Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
 };
 
-fn literal(f: &Function, v: ValueId) -> Option<u128> {
-    let r = f.inst(v);
-    if r.op == Opcode::Const
-        && let Some(ConstData::Scalar(n)) = f.consts.get(r.aux as usize)
-    {
-        Some(*n)
-    } else {
-        None
-    }
-}
-
 fn bits128(f: &Function, v: ValueId) -> Option<u128> {
-    if let Some(n) = literal(f, v) {
+    if let Some(n) = f.scalar_literal(v) {
         return Some(n);
     }
     let r = f.inst(v);
     if r.op == Opcode::PackWords {
-        let lo = u64::try_from(literal(f, ValueId(r.a))?).ok()?;
-        let hi = u64::try_from(literal(f, ValueId(r.b))?).ok()?;
+        let lo = u64::try_from(f.scalar_literal(ValueId(r.a))?).ok()?;
+        let hi = u64::try_from(f.scalar_literal(ValueId(r.b))?).ok()?;
         return Some((u128::from(hi) << 64) | u128::from(lo));
     }
     None
@@ -85,7 +74,7 @@ fn word(f: &Function, v: ValueId) -> Option<Word> {
     ) {
         return None;
     }
-    Some(literal(f, v).map_or(Word::Val(v.0), |x| Word::Bits(x as u64)))
+    Some(f.scalar_literal(v).map_or(Word::Val(v.0), |x| Word::Bits(x as u64)))
 }
 
 fn low_input(f: &Function, v: ValueId) -> Option<Word> {
@@ -99,7 +88,7 @@ fn low_input(f: &Function, v: ValueId) -> Option<Word> {
     ) {
         return None;
     }
-    if let Some(n) = literal(f, v) {
+    if let Some(n) = f.scalar_literal(v) {
         return Some(Word::Bits(n as u64));
     }
     if r.op == Opcode::PackWords

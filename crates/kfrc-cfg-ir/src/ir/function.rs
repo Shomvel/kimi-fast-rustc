@@ -1062,6 +1062,18 @@ impl Function {
         &self.edge_args[range.as_usize_range()]
     }
 
+    /// Exact literal bits, without consulting inferred facts or narrowing to a word.
+    #[inline]
+    pub fn scalar_literal(&self, v: ValueId) -> Option<u128> {
+        let r = self.insts().get(v.index())?;
+        if r.op == Opcode::Const && !r.is_dead()
+            && let ConstData::Scalar(bits) = self.consts.get(r.aux as usize)?
+        {
+            return Some(*bits);
+        }
+        None
+    }
+
     #[inline]
     pub fn add_const(&mut self, data: ConstData) -> ConstId {
         if let Some(pos) = self.consts.iter().position(|c| *c == data) {

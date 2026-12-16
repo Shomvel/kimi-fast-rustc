@@ -6,13 +6,14 @@
 //!    `BoundsCheck`, `HeapAlloc`, 3-arg `HeapFree`, `Assume`, `Escape`) directly against
 //!    `&RecordedTypes` (zero `TrackedQueryOracle` / `RefCell<QueryDeps>` overhead).
 //! 2. `legalize::legalize_i128`: legalizes 128-bit integer ops into 64-bit `(lo, hi)` pairs.
-//! 3. `post_lir::run_post_lir`: 3-step L2 cleanup (`lir_cleanup` → `cleanup_layout_cfg` → `fsched`).
+//! 3. `post_lir::run_post_lir`: simplify L-IR, resolve slot lifetimes and schedule.
 //! 4. `LirFunction::try_seal`: unconditional L-IR verification & sealing gate (L49).
 
 pub mod abi_lower;
 mod cached_field;
 mod checked_tuple;
 mod guarded_args;
+mod matchers;
 mod result_layout;
 pub mod post_lir;
 mod sret_edge;

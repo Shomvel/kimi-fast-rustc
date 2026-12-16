@@ -3,7 +3,7 @@
 //! Swap the bounds and true destinations of two unsigned range tests.
 //! Their miss edges stay in place; intermediate guards must miss on both
 //! ranges. No comparisons are duplicated or speculated onto other paths.
-use super::range_table::{literal, op};
+use super::matchers::{literal, op};
 use kfrc_body::{BinaryOp, TypeShape};
 use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Terminator, ValueFact, ValueId};
 

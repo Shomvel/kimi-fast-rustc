@@ -6,6 +6,7 @@
 //! an optional field or prefix. Only redirect reads proved defined on their edge.
 //! This needs neither a Rust enum layout assumption nor an inlining budget.
 
+use crate::util::unsigned_word as word;
 use crate::forward::{CalleeProvider, compact_live_slots};
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::BlockId;
@@ -38,13 +39,9 @@ enum Payload {
     Bytes { field: ValueId, size: u32 },
 }
 
-fn word(f: &Function, v: ValueId) -> bool {
-    matches!(f.types.shape(f.ty(v)), TypeShape::Int { width, signed: false } if width.bits(64) == 64)
-}
-
 fn literal(f: &Function, v: ValueId) -> Option<u64> {
-    (f.inst(v).op == Opcode::Const && word(f, v)).then_some(())?;
-    scalar_const_u64(f, v)
+    word(f, v).then_some(())?;
+    f.scalar_literal(v)?.try_into().ok()
 }
 
 fn loads(f: &Function, v: ValueId, base: ValueId, offset: u32) -> bool {

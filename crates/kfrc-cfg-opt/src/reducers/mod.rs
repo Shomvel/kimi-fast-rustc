@@ -45,18 +45,7 @@ pub struct ScalarExtStats {
     pub tag_regions_split: u32,
 }
 
-pub(crate) fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c as u64);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let ConstData::Scalar(c) = func.consts[rec.aux as usize]
-    {
-        return Some(c as u64);
-    }
-    None
-}
+pub(crate) use crate::util::const_scalar_of as scalar_const_u64;
 
 pub(crate) fn plain_target(block: BlockId) -> JumpTarget {
     JumpTarget {
