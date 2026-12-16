@@ -959,19 +959,39 @@ impl IselCtx<'_> {
             }
         }
 
-        // No derived addresses: even an otherwise dead SlotAddr must not point
-        // outside the frame. Check every reachable exit, including mixed
-        // forwarded/memory plans, before removing the reservation.
+        // A projected address needs no backing buffer if its entire use
+        // chain consists of pure projections and forwarded stores. Require
+        // the usual whole-result return and no other consumer on any edge.
+        // Keep bulk copies out of this case: caller-side forwarding may
+        // independently be planning the source of such a copy.
         let edges = &self.wide_edges;
-        self.wide_edges.direct_sret = sret_addrs.len() == 1
-            && inst_users[sret_param.index()]
+        let direct = if sret_addrs.len() == 1 {
+            inst_users[sret_param.index()]
                 .iter()
                 .all(|v| edges.callee_skipped_writes.contains(v))
-            && rpo.iter().all(|&bb| {
-                !matches!(f.blocks[bb.index()].term, Terminator::Return(_))
-                    || edges.callee_rets.get(&bb).is_some_and(|plan| {
-                        plan.iter().all(|w| !matches!(w, WideCalleeWord::Mem))
+        } else {
+            !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_dead_fields")
+                && sret_addrs.keys().all(|&p| {
+                    !f.inst(p).is_pinned() && inst_users[p.index()].iter().all(|u| {
+                        sret_addrs.contains_key(u)
+                            || (f.inst(*u).op == Opcode::Store
+                                && edges.callee_skipped_writes.contains(u))
                     })
-            });
+                })
+                && rpo.iter().all(|&bb| {
+                    !matches!(f.blocks[bb.index()].term, Terminator::Return(ret) if ret != Some(sret_param))
+                })
+        };
+        if direct && rpo.iter().all(|&bb| {
+            !matches!(f.blocks[bb.index()].term, Terminator::Return(_))
+                || edges.callee_rets.get(&bb).is_some_and(|plan| {
+                    plan.iter().all(|w| !matches!(w, WideCalleeWord::Mem))
+                })
+        }) {
+            self.wide_edges.direct_sret = true;
+            self.wide_edges.dead_addrs.extend(
+                sret_addrs.keys().copied().filter(|&p| p != sret_param),
+            );
+        }
     }
 }

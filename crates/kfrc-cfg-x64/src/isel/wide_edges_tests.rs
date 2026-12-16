@@ -288,6 +288,84 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
     assert_eq!(fallback.local_frame_bytes, 32);
     assert!(fallback.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MInst::Load { .. })));
 
+    // A chain of field projections ending only at forwarded stores
+    // does not require a private return buffer or any address setup.
+    let mut fields = f.clone();
+    let first = fields.append_inst(
+        entry,
+        InstRec::new(Opcode::FieldAddr, AliasDomain::unique(0), 8, sret.0, 0),
+        ptr,
+        ValueFact::NonNull,
+    );
+    let second = fields.append_inst(
+        entry,
+        InstRec::new(Opcode::FieldAddr, AliasDomain::unique(0), 8, first.0, 0),
+        ptr,
+        ValueFact::NonNull,
+    );
+    for &v in &f.blocks[err_bb.index()].insts {
+        let r = fields.inst_mut(v);
+        if r.op == Opcode::Store && r.aux >= 16 {
+            r.a = second.0;
+            r.aux -= 16;
+        }
+    }
+    let select = |mut func: Function| {
+        func.analyze_cfg_and_uses();
+        select_instructions(&LirFunction::try_seal(func).unwrap())
+    };
+    let direct = select(fields.clone());
+    assert_eq!(direct.local_frame_bytes, 0);
+    assert!(!direct.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(
+            i,
+            MInst::SlotAddr { .. } | MInst::Lea { .. } | MInst::Load { .. }
+                | MInst::Store { .. } | MInst::StoreImm { .. }
+        )
+    }));
+    for mode in 0..3 {
+        let mut observed = fields.clone();
+        match mode {
+            0 => {
+                observed.append_inst(
+                    err_bb,
+                    InstRec::new(Opcode::Load, AliasDomain::unique(0), 0, second.0, 0),
+                    u64_ty,
+                    ValueFact::Unknown,
+                );
+            }
+            1 => {
+                let hidden = observed.append_inst(
+                    err_bb,
+                    InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, first.0, 0),
+                    ptr,
+                    ValueFact::Unknown,
+                );
+                observed.append_inst(
+                    err_bb,
+                    InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, hidden.0, 0),
+                    u64_ty,
+                    ValueFact::Unknown,
+                );
+            }
+            _ => observed.inst_mut(first).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED,
+        }
+        let kept = select(observed);
+        assert_eq!(kept.local_frame_bytes, 32, "observer {mode}");
+        // A pinned but unobserved projection still vetoes frame
+        // removal. Machine DCE can discard the unused address itself.
+        if mode != 2 {
+            let insts = kept.blocks.iter().flat_map(|b| &b.insts);
+            assert!(insts.clone().any(|i| matches!(i, MInst::Load { .. })), "load {mode}");
+            // Cover both immediate and register stores. The entry
+            // definition of the base can fold into a memory operand.
+            let stores = insts.filter(|i| matches!(i,
+                MInst::Store { bytes: 8, .. } | MInst::StoreImm { bytes: 8, .. }
+            )).count();
+            assert_eq!(stores, 4, "return words in memory {mode}");
+        }
+    }
+
     let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
     assert_eq!(mf.local_frame_bytes, 0);
     assert!(!mf.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MInst::SlotAddr { .. })));
