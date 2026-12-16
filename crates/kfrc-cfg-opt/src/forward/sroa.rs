@@ -159,6 +159,20 @@ fn collect_pure_simd_leaves(
     }
 }
 
+fn integer_word(f: &Function, ty: TyId, bytes: u64) -> bool {
+    matches!(f.types.shape(ty), TypeShape::Int { width, .. } if u64::from(width.bits(64)) == 8 * bytes)
+        && f.types.size_align(ty).is_some_and(|sa| sa.size == bytes)
+}
+
+// No payload, padding, or offset between the integer and the whole object.
+fn whole_integer_tag(f: &Function, ty: TyId) -> Option<(TyId, &kfrc_body::TagEncoding)> {
+    let layout = f.types.enum_layout(ty)?;
+    let tag = layout.tag?;
+    let bytes = f.types.size_align(ty)?.size;
+    (tag.offset == 0 && bytes <= 8 && integer_word(f, tag.ty, bytes))
+        .then_some((tag.ty, &layout.encoding))
+}
+
 /// MIR can write a fieldless enum through its signed integer tag but read it as
 /// the enum followed by an integer cast. Give mem2reg the same access type on
 /// both sides. Only change the load when its entire representation is the tag
@@ -180,20 +194,10 @@ fn normalize_tag_reads(func: &mut Function, rpo: &[BlockId]) {
                 continue;
             }
             let enum_ty = func.ty(src);
-            if let Some(layout) = func.types.enum_layout(enum_ty)
-                && matches!(layout.encoding, kfrc_body::TagEncoding::Direct { .. })
-                && let Some(tag) = layout.tag
-                && tag.offset == 0
-                && tag.ty == func.ty(v)
-                && matches!(func.types.shape(tag.ty), TypeShape::Int { .. })
-                && let (Some(a), Some(b)) = (
-                    func.types.size_align(enum_ty),
-                    func.types.size_align(tag.ty),
-                )
-                && a.size == b.size
-                && a.size <= 8
+            if let Some((tag, kfrc_body::TagEncoding::Direct { .. })) = whole_integer_tag(func, enum_ty)
+                && tag == func.ty(v)
             {
-                candidates.push((v, src, tag.ty));
+                candidates.push((v, src, tag));
             }
         }
     }
@@ -1543,6 +1547,78 @@ fn is_last_slot_use(
     true
 }
 
+// Mixed enum stores can share a neutral SSA word, never the semantic
+// discriminant or validity facts of a different enum.
+enum EnumWord {
+    Nullable,
+    Tags(Vec<u64>),
+}
+
+fn enum_word_join(
+    f: &Function,
+    stores: &[(BlockId, ValueId, ValueId, usize)],
+    join: BlockId,
+    load: ValueId,
+    bytes: u32,
+) -> Option<EnumWord> {
+    use kfrc_body::TagEncoding;
+    if f.inst(load).is_pinned()
+        || !stores.iter().all(|&(b, _, _, _)| {
+            b != join && matches!(f.blocks[b.index()].term, Terminator::Goto(t) if t.block == join)
+        })
+    {
+        return None;
+    }
+    let ty = f.ty(load);
+    let layout = f.types.enum_layout(ty)?;
+    let is_zero = |v: ValueId| {
+        matches!(f.types.shape(f.ty(v)), TypeShape::Int { signed: false, .. })
+            && f.scalar_literal(v) == Some(0)
+    };
+    if bytes == 8
+        && let TagEncoding::Niche {
+            untagged_variant,
+            niche_variants,
+            ..
+        } = &layout.encoding
+        && niche_variants.start() == niche_variants.end()
+        && cfg_simplify::excludes_zero_word(f, ty, *untagged_variant)
+        && stores.iter().any(|&(_, _, v, _)| is_zero(v))
+        && stores.iter().all(|&(_, _, v, _)| {
+            is_zero(v)
+                || matches!(
+                    f.types.shape(f.ty(v)),
+                    TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
+                )
+        })
+    {
+        return Some(EnumWord::Nullable);
+    }
+
+    // The entire stored object must be one integer tag. Do not invent
+    // padding, extract a payload, or turn pointers into integer literals.
+    if !matches!(whole_integer_tag(f, ty)?.1, TagEncoding::Direct { .. } | TagEncoding::Niche { .. }) {
+        return None;
+    }
+    let mask = kfrc_cfg_ir::abi::niche_tag_mask(&f.types, ty);
+    let mut tags = Vec::with_capacity(stores.len());
+    for &(_, _, v, _) in stores {
+        let r = f.inst(v);
+        let bits = if integer_word(f, f.ty(v), u64::from(bytes)) {
+            f.scalar_literal(v)?
+        } else if r.op == Opcode::MakeVariant
+            && r.b == 0
+            && let (_, TagEncoding::Direct { discriminants }) = whole_integer_tag(f, f.ty(v))?
+        {
+            *discriminants.get(r.aux as usize)?
+        } else {
+            return None;
+        };
+        tags.push(bits as u64 & mask);
+    }
+    Some(EnumWord::Tags(tags))
+}
+
 fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph: &SlotGraph) -> bool {
     let n_slots = func.slots.len();
     let SlotGraph { dom, preds, reachable: in_rpo, has_loop } = graph;
@@ -1952,36 +2028,17 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             let mixed_enum = floads.iter().map(|&(_, l, _)| func.ty(l)).find(|&ty| func.types.semantic().is_enum(ty))
                 .is_some_and(|ty| fstores.iter().any(|&(_, _, v, _)| func.ty(v) != ty)
                     || floads.iter().any(|&(_, l, _)| func.ty(l) != ty));
-            // A nullable pointer can arrive as two different *scalar*
-            // types, zero and a pointer. Carry a neutral word through SSA
-            // and reinterpret it only at the original enum read. Never copy
-            // a source enum's discriminant, or synthesize a missing word.
-            let nullable_word = mixed_enum && fstores.len() > 1 && floads.len() == 1
-                && !has_field_escapes && !has_cold_escapes && foff == 0 && fsz == 8
+            let enum_word = if mixed_enum && fstores.len() > 1
+                && let [(join, load, _)] = floads[..]
+                && all_fields_promoted && foff == 0 && matches!(fsz, 1 | 2 | 4 | 8)
+                && func.slots[si].ty == func.ty(load) && func.slots[si].size == fsz
                 && !PassEnv::get().is_disabled("sroa_niche_word")
-                && {
-                    let (join, load, _) = floads[0];
-                    let ty = func.ty(load);
-                    let slot = &func.slots[si];
-                    let is_zero = |v: ValueId| {
-                        matches!(func.types.shape(func.ty(v)), TypeShape::Int { signed: false, .. })
-                            && func.inst(v).op == Opcode::Const && const_scalar_of(func, v) == Some(0)
-                    };
-                    slot.ty == ty && slot.size == 8 && !func.inst(load).is_pinned()
-                        && func.types.enum_layout(ty).is_some_and(|layout| {
-                            matches!(&layout.encoding, kfrc_body::TagEncoding::Niche {
-                                untagged_variant, niche_variants, ..
-                            } if niche_variants.start() == niche_variants.end()
-                                && cfg_simplify::excludes_zero_word(func, ty, *untagged_variant))
-                        })
-                        && fstores.iter().any(|&(_, _, v, _)| is_zero(v))
-                        && fstores.iter().all(|&(b, _, v, _)| {
-                            matches!(func.blocks[b.index()].term, Terminator::Goto(t) if t.block == join)
-                                && (is_zero(v) || matches!(func.types.shape(func.ty(v)),
-                                    TypeShape::RawPointer { .. } | TypeShape::Reference { .. }))
-                        })
-                };
-            if mixed_enum && !nullable_word && (cold_pea_entries.is_some() || fstores.len() != 1) {
+            {
+                enum_word_join(func, &fstores, join, load, fsz)
+            } else {
+                None
+            };
+            if mixed_enum && enum_word.is_none() && (cold_pea_entries.is_some() || fstores.len() != 1) {
                 all_fields_promoted = false;
                 continue;
             }
@@ -2139,7 +2196,9 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             };
             let all_compat = fstores.iter().all(|&(_, _, sv, _)| types_compatible(func.ty(sv)))
                 && floads.iter().all(|&(_, li, _)| load_compatible(func.ty(li)));
-            if !all_compat {
+            // Literal tags are rebuilt from complete physical bits, so
+            // the signedness of the original operands is immaterial.
+            if !all_compat && !matches!(enum_word, Some(EnumWord::Tags(_))) {
                 all_fields_promoted = false;
                 continue;
             }
@@ -2174,7 +2233,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 }
             }
 
-            if mixed_enum && !nullable_word {
+            if mixed_enum && enum_word.is_none() {
                 all_fields_promoted = false;
                 continue;
             }
@@ -2252,7 +2311,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 && (!used_sl_undef
                     || is_small_gpr_scalar
                     || (live_in_count <= 3 && !live_in_hits_loop_header && !live_in[0]));
-            if (publication.is_some() || nullable_word) && (!all_live_defined || used_sl_undef) {
+            if (publication.is_some() || enum_word.is_some()) && (!all_live_defined || used_sl_undef) {
                 all_fields_promoted = false;
                 continue;
             }
@@ -2280,7 +2339,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             // A raw word *read* does not invalidate the provenance of the values
             // stored on every incoming edge. Mixed writes or an undef predecessor
             // still require a neutral representation (e.g. the null niche of None).
-            let written_nonzero = uniform_stores
+            let written_nonzero = enum_word.is_none() && uniform_stores
                 && !uniform_reads
                 && slot_layout.is_some_and(|(size, _, bank)| size <= 8 && bank == 0)
                 && !func.types.semantic().is_union(slot_ty)
@@ -2295,7 +2354,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             } else if let Some((_, _, 1 | 2)) = slot_layout {
                 (slot_ty, ValueFact::Unknown)
             } else if let Some((sz, signed, 0)) = slot_layout {
-                let signed = if needs_undef_zero { false } else { signed };
+                let signed = signed && !needs_undef_zero && enum_word.is_none();
                 let neutral = match sz {
                     1 => func.types.intern(
                         TypeShape::Int {
@@ -2338,6 +2397,18 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                     .unwrap_or(slot_ty);
                 (raw_fat, ValueFact::Unknown)
             };
+            // Reaching definitions above proved a store on every path.
+            // Only the last store on each edge is observable at the join.
+            if let Some(EnumWord::Tags(tags)) = enum_word.as_ref() {
+                for (&(b, _, v, _), &bits) in fstores.iter().zip(tags) {
+                    if block_last_store[b.index()] == Some(v)
+                        && (func.ty(v) != phi_ty || func.scalar_literal(v) != Some(u128::from(bits)))
+                    {
+                        block_last_store[b.index()] =
+                            Some(crate::reducers::emit_scalar_const(func, b, bits, phi_ty));
+                    }
+                }
+            }
             let undef_zero: Option<ValueId> = if needs_undef_zero {
                 let cid = func.consts.len() as u32;
                 let (cdata, cfact) = if func.vec_width_bits(phi_ty).is_some() {
@@ -2420,7 +2491,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                     Source::Written(value) => Some(value),
                     Source::Reset => undef_zero,
                 }.expect("verified load has reaching def");
-                let needs_transmute = nullable_word || (allow_signedness_cast
+                let needs_transmute = enum_word.is_some() || (allow_signedness_cast
                     && single_reg_layout(func, func.ty(v))
                         != single_reg_layout(func, func.ty(src)));
                 if needs_transmute {

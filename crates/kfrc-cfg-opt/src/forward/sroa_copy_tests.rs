@@ -486,3 +486,189 @@ fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
         }
     }
 }
+
+/// Two fieldless constructors and an integer niche all return through
+/// the same slot. Their physical tags differ from both variant indices.
+#[test]
+fn promote_whole_enum_tags_only_with_initialized_inputs() {
+    use crate::reducers::{emit_scalar_const, plain_target as edge};
+    use kfrc_body::{EnumLayout, FieldLayout, TagEncoding};
+    use kfrc_cfg_ir::ir::inst_flags;
+
+    for (width, signed_literals) in [
+        IntegerWidth::W8,
+        IntegerWidth::W16,
+        IntegerWidth::W32,
+        IntegerWidth::W64,
+    ]
+    .into_iter()
+    .flat_map(|w| [(w, false), (w, true)])
+    {
+        let mut types = RecordedTypes::new();
+        let size = u64::from(width.bits(64) / 8);
+        let niche = 1u64 << (width.bits(64) - 1);
+        let sa = Some(SizeAlign { size, align: size });
+        let word = types.intern(
+            TypeShape::Int {
+                width,
+                signed: false,
+            },
+            sa,
+        );
+        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let signed = types.intern(
+            TypeShape::Int {
+                width,
+                signed: true,
+            },
+            sa,
+        );
+        let inner = types.intern(
+            TypeShape::Adt {
+                name: "Inner".into(),
+            },
+            sa,
+        );
+        let outer = types.intern(
+            TypeShape::Adt {
+                name: "MaybeInner".into(),
+            },
+            sa,
+        );
+        let tag = Some(FieldLayout {
+            ty: word,
+            offset: 0,
+        });
+        types.record_semantic_enum(inner, vec![7, 51]);
+        types.record_semantic_enum(outer, vec![0, 1]);
+        types.enums.insert(
+            inner,
+            EnumLayout {
+                tag,
+                encoding: TagEncoding::Direct {
+                    discriminants: vec![7, 51],
+                },
+            },
+        );
+        types.enums.insert(
+            outer,
+            EnumLayout {
+                tag,
+                encoding: TagEncoding::Niche {
+                    untagged_variant: 0,
+                    niche_variants: 1..=1,
+                    niche_start: niche.into(),
+                },
+            },
+        );
+        let ptr = types.intern(
+            TypeShape::PlaceAddress { pointee: outer },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let mut f = Function::new(
+            "enum_join",
+            FunctionAbi {
+                args: vec![PassMode::Direct],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            },
+            outer,
+            types,
+        );
+        let input = f.add_param(word, ValueFact::Unknown, 0);
+        let [entry, left, right, other, join] = std::array::from_fn(|_| f.new_block());
+        let alias = AliasDomain::local(0);
+        let slot = f.add_slot(StackSlotDecl {
+            ty: outer,
+            size: size as u32,
+            align: size as u32,
+            alias,
+            is_indirect_ret: false,
+        });
+        let addr = f.append_inst(
+            entry,
+            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+            ptr,
+            ValueFact::Unknown,
+        );
+        f.set_term(
+            entry,
+            Terminator::Switch {
+                discriminant: input,
+                cases: vec![(0, edge(left)), (1, edge(right))],
+                otherwise: edge(other),
+            },
+        );
+        for (idx, b) in [left, right, other].into_iter().enumerate() {
+            let v = if signed_literals {
+                // Memory strips sign extension even when all incoming
+                // values already have the same signed integer type.
+                let bits = [7, 51, niche.wrapping_neg()][idx];
+                emit_scalar_const(&mut f, b, bits, signed)
+            } else if b == other {
+                emit_scalar_const(&mut f, b, niche, word)
+            } else {
+                f.append_inst(
+                    b,
+                    InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, idx as u32, 0, 0),
+                    inner,
+                    ValueFact::KnownVariant(idx as u32),
+                )
+            };
+            f.append_inst(
+                b,
+                InstRec::new(Opcode::Store, alias, 0, addr.0, v.0),
+                unit,
+                ValueFact::Unknown,
+            );
+            f.set_term(b, Terminator::Goto(edge(join)));
+        }
+        let read = f.append_inst(
+            join,
+            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
+            outer,
+            ValueFact::Unknown,
+        );
+        f.set_term(join, Terminator::Return(Some(read)));
+        f.analyze_cfg_and_escapes();
+        verify_function(&f).unwrap();
+
+        let mut promoted = f.clone();
+        promote_local_slots(&mut promoted, &mut ForwardStats::default());
+        verify_function(&promoted).unwrap();
+        assert!(promoted.is_slot_retired(slot));
+        for mut ir in [f.clone(), promoted] {
+            crate::lowering::lower_data_to_lir_in_place(&mut ir, false);
+            verify_function(&ir).unwrap();
+            for (arg, expect) in [(0, 7), (1, 51), (2, niche)] {
+                let r = kfrc_cfg_ir::eval::eval_function(
+                    &ir,
+                    &[EvalValue::Scalar(arg)],
+                    &HashMap::default(),
+                )
+                .unwrap();
+                assert_eq!(r.value, EvalValue::Scalar(expect));
+            }
+        }
+        let refuse = |mut ir: Function| {
+            ir.analyze_cfg_and_escapes();
+            promote_local_slots(&mut ir, &mut ForwardStats::default());
+            assert!(!ir.is_slot_retired(slot));
+        };
+        let mut pinned = f.clone();
+        pinned.inst_mut(read).flags |= inst_flags::PINNED;
+        refuse(pinned);
+        let mut reset = f.clone();
+        reset.append_inst(
+            other,
+            InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0),
+            unit,
+            ValueFact::Unknown,
+        );
+        refuse(reset);
+        let mut missing = f;
+        let store = missing.blocks[other.index()].insts.pop().unwrap();
+        missing.inst_mut(store).mark_dead();
+        refuse(missing);
+    }
+}
