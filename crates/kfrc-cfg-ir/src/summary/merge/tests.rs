@@ -96,6 +96,45 @@ fn program(op: Operation, width: IntegerWidth, signed: bool) -> Function {
 }
 
 #[test]
+fn splitting_a_shared_constant_can_reject_the_whole_merge() {
+    // At 26 instructions one extra argument pays off, but two do not.
+    let make = |name: &str, constants: [u64; 2]| {
+        let mut f = program(Operation::Saturate, IntegerWidth::W64, false);
+        f.symbol = name.into();
+        let bb = crate::ir::BlockId(0);
+        let mut v = *f.blocks[0].insts.last().unwrap();
+        for _ in 0..12 {
+            let rec = InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, v.0, 0);
+            v = f.append_inst(bb, rec, f.return_ty, ValueFact::Unknown);
+        }
+        for c in constants {
+            let id = f.add_const(crate::ir::ConstData::Scalar(c.into()));
+            let rec = InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0);
+            let k = f.append_inst(bb, rec, f.return_ty, ValueFact::Const(c));
+            let rec = InstRec::new(
+                Opcode::BinOp,
+                AliasDomain::NONE,
+                encode_binop(BinaryOp::Add),
+                v.0,
+                k.0,
+            );
+            v = f.append_inst(bb, rec, f.return_ty, ValueFact::Unknown);
+        }
+        f.set_term(bb, Terminator::Return(Some(v)));
+        f
+    };
+    let order = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let mut funcs = HashMap::default();
+    funcs.insert(order[0].clone(), make("a", [1, 1]));
+    funcs.insert(order[1].clone(), make("b", [2, 2]));
+    funcs.insert(order[2].clone(), make("c", [3, 4]));
+    let groups = merge_parameterized_functions(&funcs, &order[..2]);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].helper.abi.args.len(), 3);
+    assert!(merge_parameterized_functions(&funcs, &order).is_empty());
+}
+
+#[test]
 fn cache_tracks_parameter_type_even_without_typed_intermediates() {
     let make = |signed| {
         let mut types = RecordedTypes::new();

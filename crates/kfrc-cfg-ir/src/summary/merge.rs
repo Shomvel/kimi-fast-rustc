@@ -870,7 +870,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
     let mut group_id = 0usize;
     let mut claimed: kfrc_body::fx_hash::HashSet<String> = kfrc_body::fx_hash::HashSet::default();
 
-    for sym in live_order {
+    'canonical: for sym in live_order {
         if claimed.contains(sym) {
             continue;
         }
@@ -889,6 +889,17 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
         // Exact 0-diff cross-CGU duplicates (`diffs.is_empty()`) are STILL merged cleanly.
         let canon_fn: &Function = funcs[sym].borrow();
         let is_cold_tier = canon_fn.compile_tier == crate::ir::CompileTier::Tier0Cold;
+        let direct_cap = if is_cold_tier {
+            reg_holes_cap.min(2)
+        } else {
+            reg_holes_cap
+        };
+        let min_live = |holes: usize| match (is_cold_tier, holes > direct_cap) {
+            (true, false) => 12 + holes,
+            (true, true) => 18 + holes,
+            (false, false) => 22 + holes * 3,
+            (false, true) => 40 + holes * 2,
+        };
         let has_hot_loop = canon_fn
             .blocks
             .iter()
@@ -1005,6 +1016,13 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 }
             }
             if all_valid && logical_count >= 1 && logical_count <= max_holes {
+                // Appending a member can split equal columns but never coalesce
+                // distinct ones. The cost is monotone even at the descriptor
+                // boundary. Abandon this entire group, not just this candidate:
+                // keeping the prefix would change the greedy merge decision.
+                if canon_view.total_live < min_live(logical_count) {
+                    continue 'canonical;
+                }
                 union_diffs = trial_union;
                 members.push(cand.clone());
             }
@@ -1041,24 +1059,8 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             continue;
         }
 
-        let use_desc_table = num_holes > reg_holes_cap || (is_cold_tier && num_holes > 2);
-        // Only merge when the body is big enough to easily outweigh `members.len()` thunks!
-        let min_live = if num_holes == 0 {
-            10
-        } else if use_desc_table {
-            if is_cold_tier {
-                18 + num_holes
-            } else {
-                40 + num_holes * 2
-            }
-        } else if is_cold_tier {
-            12 + num_holes
-        } else {
-            22 + num_holes * 3
-        };
-        if canon_view.total_live < min_live {
-            continue;
-        }
+        // CanonView::build already checks the minimum size for exact duplicates.
+        let use_desc_table = num_holes > direct_cap;
 
         for m in &members {
             claimed.insert(m.clone());
