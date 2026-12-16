@@ -1,3 +1,4 @@
+use crate::json::push_json_string;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -615,26 +616,6 @@ fn push_hex(json: &mut String, bytes: &[u8]) {
     json.push('"');
     for byte in bytes {
         write!(json, "{byte:02x}").unwrap();
-    }
-    json.push('"');
-}
-
-fn push_json_string(json: &mut String, value: &str) {
-    json.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => json.push_str("\\\""),
-            '\\' => json.push_str("\\\\"),
-            '\u{08}' => json.push_str("\\b"),
-            '\u{0c}' => json.push_str("\\f"),
-            '\n' => json.push_str("\\n"),
-            '\r' => json.push_str("\\r"),
-            '\t' => json.push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
-                write!(json, "\\u{:04x}", u32::from(character)).unwrap();
-            }
-            _ => json.push(character),
-        }
     }
     json.push('"');
 }

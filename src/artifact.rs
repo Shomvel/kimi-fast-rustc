@@ -1,3 +1,4 @@
+use crate::json::{push_finite_f64, push_json_string, push_optional_number};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -155,46 +156,6 @@ fn system_time_to_unix_ms(time: SystemTime) -> Option<i64> {
         Err(error) => i64::try_from(error.duration().as_millis())
             .ok()
             .and_then(|milliseconds| milliseconds.checked_neg()),
-    }
-}
-
-fn push_json_string(json: &mut String, value: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    json.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => json.push_str("\\\""),
-            '\\' => json.push_str("\\\\"),
-            '\u{08}' => json.push_str("\\b"),
-            '\u{0c}' => json.push_str("\\f"),
-            '\n' => json.push_str("\\n"),
-            '\r' => json.push_str("\\r"),
-            '\t' => json.push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
-                let code = character as usize;
-                json.push_str("\\u00");
-                json.push(HEX[(code >> 4) & 0x0f] as char);
-                json.push(HEX[code & 0x0f] as char);
-            }
-            _ => json.push(character),
-        }
-    }
-    json.push('"');
-}
-
-fn push_optional_number(json: &mut String, value: Option<impl ToString>) {
-    match value {
-        Some(value) => json.push_str(&value.to_string()),
-        None => json.push_str("null"),
-    }
-}
-
-fn push_finite_f64(json: &mut String, value: f64) {
-    if value.is_finite() {
-        json.push_str(&value.to_string());
-    } else {
-        json.push_str("null");
     }
 }
 
