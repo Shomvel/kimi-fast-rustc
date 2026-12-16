@@ -931,12 +931,16 @@ impl Function {
                 self.bump_slot_epoch();
                 self.bump_mem_epoch();
             }
-            if let Some(lt) = self.slot_single_block_lifetime.get_mut(idx) {
-                *lt = None;
-            }
-            if let Some(v) = self.slot_liveness_verified.get_mut(idx) {
-                *v = false;
-            }
+            self.clear_slot_lifetime(slot);
+        }
+    }
+
+    fn clear_slot_lifetime(&mut self, slot: SlotId) {
+        if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
+            *lt = None;
+        }
+        if let Some(verified) = self.slot_liveness_verified.get_mut(slot.index()) {
+            *verified = false;
         }
     }
 
@@ -966,54 +970,60 @@ impl Function {
         }
     }
 
-    /// Erase all `StorageDead(slot)` markers for `slot` across the function (sound whenever
-    /// a pass extends `slot`'s lifetime past a `StorageDead` boundary).
-    pub fn erase_slot_storage_dead(&mut self, slot: SlotId) {
-        let target = slot.0;
+    fn erase_markers(&mut self, include_live: bool, mut selected: impl FnMut(SlotId) -> bool) -> bool {
         let mut erased = false;
-        for blk in &self.blocks {
-            for &v in &blk.insts {
+        for block in &self.blocks {
+            for &v in &block.insts {
                 let rec = self.inst_table.get_mut(v);
-                if !rec.is_dead() && rec.op == Opcode::StorageDead && rec.aux == target {
-                    rec.mark_dead();
-                    erased = true;
-                }
-            }
-        }
-        if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
-            *lt = None;
-        }
-        if let Some(v) = self.slot_liveness_verified.get_mut(slot.index()) {
-            *v = false;
-        }
-        if erased {
-            self.bump_mem_epoch();
-        }
-    }
-
-    /// Erase all `StorageLive(slot)` and `StorageDead(slot)` markers for `slot`.
-    pub fn erase_slot_storage_markers(&mut self, slot: SlotId) {
-        let target = slot.0;
-        let mut erased = false;
-        for blk in &self.blocks {
-            for &v in &blk.insts {
-                let rec = self.inst_table.get_mut(v);
-                if !rec.is_dead()
-                    && matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
-                    && rec.aux == target
+                if (rec.op == Opcode::StorageDead || (include_live && rec.op == Opcode::StorageLive))
+                    && !rec.is_dead() && selected(SlotId(rec.aux))
                 {
                     rec.mark_dead();
                     erased = true;
                 }
             }
         }
-        if let Some(lt) = self.slot_single_block_lifetime.get_mut(slot.index()) {
-            *lt = None;
+        erased
+    }
+
+    fn erase_slot_markers(&mut self, slot: SlotId, include_live: bool) {
+        self.clear_slot_lifetime(slot);
+        if self.erase_markers(include_live, |s| s == slot) {
+            self.bump_mem_epoch();
         }
-        if let Some(v) = self.slot_liveness_verified.get_mut(slot.index()) {
-            *v = false;
+    }
+
+    /// Remove only end markers when extending a slot's lifetime.
+    pub fn erase_slot_storage_dead(&mut self, slot: SlotId) {
+        self.erase_slot_markers(slot, false);
+    }
+
+    pub fn erase_slot_storage_markers(&mut self, slot: SlotId) {
+        self.erase_slot_markers(slot, true);
+    }
+
+    /// Retire a whole DSE result with one marker walk. Invalidate memory once
+    /// per affected slot, even if it had several disjoint live ranges.
+    pub fn retire_unused_slots(&mut self, used: &[bool]) {
+        debug_assert_eq!(used.len(), self.slots.len());
+        let Some(first) = used.iter().position(|&u| !u) else { return };
+        for (i, &live) in used.iter().enumerate().skip(first) {
+            if !live {
+                self.retire_slot(SlotId(i as u32));
+            }
         }
-        if erased {
+        let mut erased = Vec::new();
+        self.erase_markers(true, |s| {
+            if used.get(s.index()) != Some(&false) {
+                return false;
+            }
+            if erased.is_empty() {
+                erased.resize(used.len(), false);
+            }
+            erased[s.index()] = true;
+            true
+        });
+        for _ in erased.into_iter().filter(|&b| b) {
             self.bump_mem_epoch();
         }
     }

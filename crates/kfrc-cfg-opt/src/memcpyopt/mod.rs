@@ -15,6 +15,7 @@
 //!    - Merges nested wrapper slots (`dst = FieldAddr(outer_slot, base_off)`).
 
 mod copy_fwd;
+mod dead_slots;
 mod discarded;
 pub(crate) use discarded::sink_discarded_copies;
 mod inplace_nrvo;
@@ -29,11 +30,12 @@ mod variant_trim;
 mod word_prefix;
 pub(crate) use word_prefix::forward_word_prefixes;
 
-pub use self::copy_fwd::run_dead_slot_dse;
-pub(crate) use self::copy_fwd::run_dead_slot_dse_in;
+pub use self::dead_slots::run_dead_slot_dse;
+pub(crate) use self::dead_slots::run_dead_slot_dse_in;
 pub use self::inplace_nrvo::run_straight_line_overwrite_dse;
 pub use self::store_merge::run_store_merge;
-use self::copy_fwd::{run_copy_forwarding, run_dead_slot_write_dse};
+use self::copy_fwd::run_copy_forwarding;
+use self::dead_slots::run_dead_slot_write_dse;
 use self::inplace_nrvo::{run_narrow_and_inplace_copies, run_sret_nrvo};
 use self::store_merge::run_splat_store_coalesce;
 
