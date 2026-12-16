@@ -912,7 +912,7 @@ fn natural_loops_count_headers_once_and_ignore_unreachable_predecessors() {
     // Outer 1 has latches 3 and 4. Inner 2 has a self-edge.
     // 5 is dead, and 6/7 form a two-entry irreducible cycle.
     let edges = [
-        vec![1, 6, 7],
+        vec![1, 6, 7, 6],
         vec![2, 4],
         vec![2, 3],
         vec![1],
@@ -922,6 +922,7 @@ fn natural_loops_count_headers_once_and_ignore_unreachable_predecessors() {
         vec![6],
     ];
     let preds = crate::flow::predecessors(&edges);
+    assert_eq!(preds[6], [0, 7]);
     let tree = crate::flow::compute_idom(&preds, &edges);
     assert_eq!(tree.loop_depths(&preds), [0, 1, 2, 1, 1, 0, 0, 0]);
 }

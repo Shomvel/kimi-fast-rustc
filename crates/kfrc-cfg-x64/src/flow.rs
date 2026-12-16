@@ -85,7 +85,11 @@ pub(crate) fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut preds = vec![Vec::new(); succs.len()];
     for (from, edges) in succs.iter().enumerate() {
         for &to in edges {
-            preds[to].push(from);
+            // Sources are visited in order. A jump table or a conditional
+            // branch to its own fallthrough may repeat the same edge.
+            if preds[to].last() != Some(&from) {
+                preds[to].push(from);
+            }
         }
     }
     preds

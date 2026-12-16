@@ -235,12 +235,18 @@ fn place_ext_tsp(
             .as_ref()
             .is_some_and(|(tree, _, _)| tree.dominates(dst, src))
     };
-    // A shared latch can follow only one of its incoming branches.
-    // Placing it just before the header saves its unconditional jump
-    // on every iteration, at the cost of a jump on entry to the loop.
+    // When alternative conditional branches join at a step, rotating
+    // the step saves a jump on all paths. Keep a straight-line predecessor
+    // or an inner loop's exit connected instead of moving the jump there.
     let shared_latch = |src: usize, dst: usize| {
-        next(src) == [Some(dst), None]
-            && loops.as_ref().is_some_and(|(_, _, preds)| preds[src].len() > 1)
+        let Some((_, depths, preds)) = &loops else { return false };
+        preds[src].len() > 1
+            && next(src) == [Some(dst), None]
+            && !blocks[src].insts.iter().any(|i| matches!(i, MInst::Jcc { .. }))
+            && preds[src].iter().all(|&p| {
+                depths[p] == depths[src]
+                    && matches!(next(p), [Some(a), Some(b)] if a != b && (a == src || b == src))
+            })
     };
     let has_call_or_ret = |j: usize| {
         blocks[j].insts.iter().any(|inst| {
