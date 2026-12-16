@@ -353,62 +353,9 @@ fn fused_forward_reduce_impl(
     out.inst_table.reserve(input.num_insts());
     out.blocks.reserve(dom.rpo.len());
     out.consts.reserve(input.consts.len());
-    out.calling_conv = input.calling_conv;
-    out.compile_tier = input.compile_tier;
-    out.is_nounwind = input.is_nounwind;
-    out.slots = std::mem::take(&mut input.slots);
-    out.retired_slots = std::mem::take(&mut input.retired_slots);
-    out.symbols = std::mem::take(&mut input.symbols);
-    out.indirect_abis = std::mem::take(&mut input.indirect_abis);
-    out.inline_asms = std::mem::take(&mut input.inline_asms);
-    out.heap_allocs = std::mem::take(&mut input.heap_allocs);
-    out.owned_move_params = input.owned_move_params;
-    out.frozen_ref_params = input.frozen_ref_params;
-    out.container_elem_info = input.container_elem_info;
-    out.intrinsics = std::mem::take(&mut input.intrinsics);
-    out.data_objects = std::mem::take(&mut input.data_objects);
-    out.deref_args = std::mem::take(&mut input.deref_args);
-    out.protected_unique_mask = input.protected_unique_mask;
-    out.protected_frozen_mask = input.protected_frozen_mask;
-    out.target_features = std::mem::take(&mut input.target_features);
-    out.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
+    let (mut val_map, block_map) =
+        crate::phase::seed_copy(&mut input, &mut out, &dom.rpo, lat_reachable);
     let input = &input;
-
-    // Map old ValueId -> new ValueId in `out`.
-    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.num_insts()];
-    for (i, &old_p) in input.param_values.iter().enumerate() {
-        let rec = input.inst(old_p);
-        let ty = input.ty(old_p);
-        let fact = input.fact(old_p);
-        let new_p = out.alloc_inst(rec, ty, fact);
-        out.param_values.push(new_p);
-        out.param_tys.push(input.param_tys[i]);
-        val_map[old_p.index()] = new_p;
-    }
-
-    // Allocate reachable output blocks in RPO.
-    let mut block_map: Vec<Option<BlockId>> = vec![None; input.blocks.len()];
-    for &old_bb in &dom.rpo {
-        if let Some(reach) = lat_reachable
-            && !reach[old_bb.index()]
-        {
-            continue;
-        }
-        let new_bb = out.new_block();
-        out.blocks[new_bb.index()].loop_depth = input.blocks[old_bb.index()].loop_depth;
-        out.blocks[new_bb.index()].is_cold = input.blocks[old_bb.index()].is_cold;
-        out.blocks[new_bb.index()].returns_err = input.blocks[old_bb.index()].returns_err;
-        out.blocks[new_bb.index()].cold_path_hint = input.blocks[old_bb.index()].cold_path_hint;
-        out.blocks[new_bb.index()].required_features =
-            input.blocks[old_bb.index()].required_features;
-        out.blocks[new_bb.index()].is_feature_guard = input.blocks[old_bb.index()].is_feature_guard;
-        block_map[old_bb.index()] = Some(new_bb);
-        for &old_bp in &input.blocks[old_bb.index()].params {
-            let new_bp = out.add_block_param(new_bb, input.ty(old_bp));
-            out.facts_mut()[new_bp.index()] = input.fact(old_bp);
-            val_map[old_bp.index()] = new_bp;
-        }
-    }
 
     // Walk blocks in RPO, maintaining dominator-scoped GVN, path-sensitive facts, and mem_cache.
     let mut gvn_by_block: Vec<HashMap<GvnKey, ValueId>> = vec![HashMap::default(); out.blocks.len()];

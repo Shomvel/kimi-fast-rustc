@@ -211,6 +211,70 @@ impl Reducer for IdentityReducer {
     }
 }
 
+/// Transfer the tables whose indices survive both graph-copying passes
+/// unchanged. Constants, callees and slot liveness are pass-specific:
+/// the forward reducer re-interns or recomputes them as it rewrites the graph.
+pub(crate) fn seed_copy(
+    input: &mut Function,
+    output: &mut Function,
+    rpo: &[BlockId],
+    reachable: Option<&[bool]>,
+) -> (Vec<ValueId>, Vec<Option<BlockId>>) {
+    output.calling_conv = input.calling_conv;
+    output.compile_tier = input.compile_tier;
+    output.is_nounwind = input.is_nounwind;
+    output.slots = std::mem::take(&mut input.slots);
+    output.retired_slots = std::mem::take(&mut input.retired_slots);
+    output.symbols = std::mem::take(&mut input.symbols);
+    output.indirect_abis = std::mem::take(&mut input.indirect_abis);
+    output.inline_asms = std::mem::take(&mut input.inline_asms);
+    output.heap_allocs = std::mem::take(&mut input.heap_allocs);
+    output.owned_move_params = input.owned_move_params;
+    output.frozen_ref_params = input.frozen_ref_params;
+    output.container_elem_info = input.container_elem_info;
+    output.intrinsics = std::mem::take(&mut input.intrinsics);
+    output.data_objects = std::mem::take(&mut input.data_objects);
+    output.deref_args = std::mem::take(&mut input.deref_args);
+    output.protected_unique_mask = input.protected_unique_mask;
+    output.protected_frozen_mask = input.protected_frozen_mask;
+    output.target_features = std::mem::take(&mut input.target_features);
+    output.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
+
+    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.num_insts()];
+    for (i, &old_p) in input.param_values.iter().enumerate() {
+        let rec = input.inst(old_p);
+        let ty = input.ty(old_p);
+        let fact = input.fact(old_p);
+        let new_p = output.alloc_inst(rec, ty, fact);
+        output.param_values.push(new_p);
+        output.param_tys.push(input.param_tys[i]);
+        val_map[old_p.index()] = new_p;
+    }
+
+    let mut blk_map: Vec<Option<BlockId>> = vec![None; input.blocks.len()];
+    for &old_bb in rpo {
+        if reachable.is_some_and(|live| !live[old_bb.index()]) {
+            continue;
+        }
+        let new_bb = output.new_block();
+        let src = &input.blocks[old_bb.index()];
+        let dest = &mut output.blocks[new_bb.index()];
+        dest.loop_depth = src.loop_depth;
+        dest.is_cold = src.is_cold;
+        dest.returns_err = src.returns_err;
+        dest.cold_path_hint = src.cold_path_hint;
+        dest.required_features = src.required_features;
+        dest.is_feature_guard = src.is_feature_guard;
+        blk_map[old_bb.index()] = Some(new_bb);
+        for &old_bp in &src.params {
+            let new_bp = output.add_block_param(new_bb, input.ty(old_bp));
+            output.facts_mut()[new_bp.index()] = input.fact(old_bp);
+            val_map[old_bp.index()] = new_bp;
+        }
+    }
+    (val_map, blk_map)
+}
+
 /// Execute a single-pass RPO double-buffered [`CopyingPhase`] with a static [`Reducer`] stack.
 ///
 /// Unreachable input blocks are pruned automatically, and every SSA operand is remapped in
@@ -227,63 +291,13 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         input.return_ty,
         std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
-    output.calling_conv = input.calling_conv;
-    output.compile_tier = input.compile_tier;
-    output.is_nounwind = input.is_nounwind;
-    output.slots = std::mem::take(&mut input.slots);
-    output.retired_slots = std::mem::take(&mut input.retired_slots);
     output.slot_single_block_lifetime = std::mem::take(&mut input.slot_single_block_lifetime);
     output.slot_liveness_verified = std::mem::take(&mut input.slot_liveness_verified);
     output.slot_conflict_bits = std::mem::take(&mut input.slot_conflict_bits);
-    output.symbols = std::mem::take(&mut input.symbols);
     output.consts = std::mem::take(&mut input.consts);
     output.callees = std::mem::take(&mut input.callees);
-    output.indirect_abis = std::mem::take(&mut input.indirect_abis);
-    output.inline_asms = std::mem::take(&mut input.inline_asms);
-    output.heap_allocs = std::mem::take(&mut input.heap_allocs);
-    output.owned_move_params = input.owned_move_params;
-    output.frozen_ref_params = input.frozen_ref_params;
-    output.container_elem_info = input.container_elem_info;
-    output.intrinsics = std::mem::take(&mut input.intrinsics);
-    output.data_objects = std::mem::take(&mut input.data_objects);
-    output.deref_args = std::mem::take(&mut input.deref_args);
-    output.protected_unique_mask = input.protected_unique_mask;
-    output.protected_frozen_mask = input.protected_frozen_mask;
-    output.target_features = std::mem::take(&mut input.target_features);
-    output.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
-
+    let (val_map, blk_map) = seed_copy(&mut input, &mut output, &rpo, None);
     let input_ref = &input;
-    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input_ref.num_insts()];
-    for (i, &old_p) in input_ref.param_values.iter().enumerate() {
-        let rec = input_ref.inst(old_p);
-        let ty = input_ref.ty(old_p);
-        let fact = input_ref.fact(old_p);
-        let new_p = output.alloc_inst(rec, ty, fact);
-        output.param_values.push(new_p);
-        output.param_tys.push(input_ref.param_tys[i]);
-        val_map[old_p.index()] = new_p;
-    }
-
-    let mut blk_map: Vec<Option<BlockId>> = vec![None; input_ref.blocks.len()];
-    for &old_bb in &rpo {
-        let new_bb = output.new_block();
-        output.blocks[new_bb.index()].loop_depth = input_ref.blocks[old_bb.index()].loop_depth;
-        output.blocks[new_bb.index()].is_cold = input_ref.blocks[old_bb.index()].is_cold;
-        output.blocks[new_bb.index()].returns_err = input_ref.blocks[old_bb.index()].returns_err;
-        output.blocks[new_bb.index()].cold_path_hint =
-            input_ref.blocks[old_bb.index()].cold_path_hint;
-        output.blocks[new_bb.index()].required_features =
-            input_ref.blocks[old_bb.index()].required_features;
-        output.blocks[new_bb.index()].is_feature_guard =
-            input_ref.blocks[old_bb.index()].is_feature_guard;
-        blk_map[old_bb.index()] = Some(new_bb);
-        for &old_bp in &input_ref.blocks[old_bb.index()].params {
-            let new_bp = output.add_block_param(new_bb, input_ref.ty(old_bp));
-            output.facts_mut()[new_bp.index()] = input_ref.fact(old_bp);
-            val_map[old_bp.index()] = new_bp;
-        }
-    }
-
     let compile_tier = output.compile_tier;
     let mut ctx = CopyCtx {
         input: input_ref,
