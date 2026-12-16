@@ -26,6 +26,12 @@ for arm in llvm off kfrc; do
     if [[ $arm == off ]]; then compiler+=(KFRC_OPTIMIZE=0); fi
     "${compiler[@]}" rustc +"$toolchain" "${flags[@]}" "${backend_flags[@]}" \
         --crate-type=rlib --crate-name=semantic_facts "$here/library.rs" --out-dir="$dir"
+    # Both the bare user name and rustc's mangled allocator guard must
+    # survive. Only the final link is responsible for supplying the shim.
+    readelf -Ws "$dir/libsemantic_facts.rlib" > "$dir/semantic.symbols"
+    awk '$7 == "UND" && $8 == "__rust_no_alloc_shim_is_unstable_v2" { bare = 1 }
+         $7 == "UND" && $8 ~ /.+__rust_no_alloc_shim_is_unstable_v2$/ { internal = 1 }
+         END { exit !(bare && internal) }' "$dir/semantic.symbols"
     "${clean[@]}" rustc +"$toolchain" "${flags[@]}" "$here/driver.rs" \
         --extern=semantic_facts="$dir/libsemantic_facts.rlib" -o "$dir/driver"
     sha256sum "$dir/driver" "$dir/libsemantic_facts.rlib" > "$dir/outputs.sha256"

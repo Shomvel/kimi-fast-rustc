@@ -14,18 +14,6 @@ use rustc_session::config::OutputType;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_symbol_mangling::mangle_internal_symbol;
 
-/// Both rustc and this backend emit the internal allocator marker as
-/// an empty function. A user-defined symbol with the bare name is unrelated.
-pub(crate) fn is_empty_marker(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId, symbol: &str) -> bool {
-    use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Attr;
-    tcx.is_foreign_item(id)
-        && tcx
-            .codegen_fn_attrs(id)
-            .flags
-            .contains(Attr::RUSTC_STD_INTERNAL_SYMBOL)
-        && symbol == mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE)
-}
-
 pub(crate) fn codegen(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
     let kind = allocator_kind_for_codegen(tcx)?;
     let mut functions = Vec::new();

@@ -186,14 +186,6 @@ impl<'tcx> Converter<'tcx> {
             // projected aggregate field. Their nominal type identifies the
             // direct target; reading their operand cannot supply an address.
             let sym_name = self.tcx.symbol_name(instance).name;
-            if converted.is_empty()
-                && fn_sig.output().is_unit()
-                && !fn_sig.c_variadic
-                && let Some(next) = target.as_ref()
-                && crate::allocator::is_empty_marker(self.tcx, instance.def_id(), sym_name)
-            {
-                return Ok(Terminator::Goto(block(next)));
-            }
             if sym_name.starts_with("llvm.") {
                 let dest = self.place(*destination)?;
                 if let Some(term) = self.try_x86_llvm_intrinsic(

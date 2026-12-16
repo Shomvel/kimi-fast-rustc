@@ -35,6 +35,12 @@ extern "C" {
     fn __rust_no_alloc_shim_is_unstable_v2();
 }
 
+// In an rlib the empty internal marker must still demand the allocator shim.
+#[no_mangle]
+pub unsafe fn allocate_word() -> *mut u8 {
+    std::alloc::alloc(std::alloc::Layout::new::<u64>())
+}
+
 // This ordinary extern shares a spelling with a compiler-internal marker.
 // Its definition in the driver has observable effects.
 #[inline(never)]
