@@ -32,6 +32,14 @@ pub fn raw_metadata_mask(p: *const [u64]) -> usize {
 extern "C" {
     fn my_observer(p: *mut u64) -> u64;
     fn my_exchange_malloc_observer(p: *mut u64) -> u64;
+    fn __rust_no_alloc_shim_is_unstable_v2();
+}
+
+// This ordinary extern shares a spelling with a compiler-internal marker.
+// Its definition in the driver has observable effects.
+#[inline(never)]
+pub unsafe fn call_user_marker() {
+    __rust_no_alloc_shim_is_unstable_v2();
 }
 
 // The two observers have identical implementations in the separately built driver.

@@ -3405,22 +3405,6 @@ pub(super) fn reduce_single_inst(
                     } else {
                         None
                     };
-                    // Rust 1.94+ allocator unstable-shim marker is an empty `ret` function emitted
-                    // by `allocator.rs` before `__rust_alloc`; folding it away matches LLVM's
-                    // inlining of the empty `ret` and removes spurious call barriers in PEA/loops.
-                    if mapped.is_empty()
-                        && callee.atomic_kind.is_none()
-                        && callee.symbol == "__rust_no_alloc_shim_is_unstable_v2"
-                    {
-                        stats.constants_folded += 1;
-                        let cid = out.add_const(ConstData::ZeroSized);
-                        return out.append_inst(
-                            bb,
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                            ty,
-                            ValueFact::Unknown,
-                        );
-                    }
                     if let Some(s) = summary {
                         // Stage 3 ③ (Blueprint §4.1 ③ / ④): Interprocedural pure constant-return,
                         // identity passthrough, and parameter-relation `FastExitRule` call elision!

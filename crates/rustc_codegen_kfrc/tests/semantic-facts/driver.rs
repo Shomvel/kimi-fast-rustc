@@ -1,5 +1,13 @@
 use semantic_facts as subject;
 use std::ptr::{null, slice_from_raw_parts};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "C" fn __rust_no_alloc_shim_is_unstable_v2() {
+    MARKERS.fetch_add(1, Ordering::Relaxed);
+}
 
 #[no_mangle]
 #[inline(never)]
@@ -79,6 +87,8 @@ fn main() {
         println!("raw len {len:#x}: {result:?}");
     }
     let (mut a, mut b) = (10, 10);
+    unsafe { subject::call_user_marker() };
+    assert_eq!(MARKERS.load(Ordering::Relaxed), 1);
     let ordinary = unsafe { subject::ordinary_call(&mut a) };
     let substring = unsafe { subject::substring_call(&mut b) };
     assert_eq!((ordinary, a, substring, b), (105, 99, 105, 99));
