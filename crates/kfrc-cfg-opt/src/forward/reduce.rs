@@ -186,28 +186,39 @@ pub(super) fn unwrap_three_way_cmp(
     Some((ValueId(r.a), ValueId(r.b), r.is_signed(), rep))
 }
 
-/// Inlining can expose e.g. a constant alignment transmuted to a fieldless
-/// enum. Only look through the cast when the direct tag occupies the entire
-/// integer. Let the ABI decoder interpret signed tags before widening.
 pub(super) fn constant_discriminant(f: &Function, base: ValueId, dst: TyId) -> Option<u64> {
+    let raw = const_scalar_of(f, base)?;
     let ty = f.ty(base);
-    let raw = const_scalar_of(f, base).or_else(|| {
-        let cast = f.inst(base);
-        if cast.op != Opcode::Cast || decode_cast(cast.aux) != CastKind::Transmute {
-            return None;
-        }
-        let src = ValueId(cast.a);
-        let raw = const_scalar_of(f, src)?;
-        let (_, kfrc_body::TagEncoding::Direct { .. }) = super::sroa::whole_integer_tag(f, ty)?
-        else {
-            return None;
-        };
-        super::sroa::integer_word(f, f.ty(src), f.types.size_align(ty)?.size).then_some(raw)
-    })?;
     if f.types.enum_layout(ty).is_none() {
         return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(f, dst, u128::from(raw)));
     }
     kfrc_cfg_ir::abi::scalar_discriminant(f, ty, dst, raw)
+}
+
+/// A constant layout comparison can disappear completely. Recover integer
+/// bits behind a direct tag at the comparison, without rewriting unrelated
+/// uses (e.g. the same alignment may also be used in address arithmetic).
+fn ordering_operand(f: &Function, v: ValueId) -> Option<u64> {
+    let disc = f.inst(v);
+    if disc.op != Opcode::Discriminant {
+        return None;
+    }
+    let base = ValueId(disc.a);
+    let cast = f.inst(base);
+    if cast.op != Opcode::Cast || decode_cast(cast.aux) != CastKind::Transmute {
+        return None;
+    }
+    let src = ValueId(cast.a);
+    let raw = const_scalar_of(f, src)?;
+    let ty = f.ty(base);
+    let (_, kfrc_body::TagEncoding::Direct { .. }) = super::sroa::whole_integer_tag(f, ty)?
+    else {
+        return None;
+    };
+    if !super::sroa::integer_word(f, f.ty(src), f.types.size_align(ty)?.size) {
+        return None;
+    }
+    kfrc_cfg_ir::abi::scalar_discriminant(f, ty, f.ty(v), raw)
 }
 
 /// A real three-arm match needs two tests. Compare the operands directly
@@ -221,7 +232,11 @@ pub(super) fn split_ordering_switch(
     cases: &[(u64, JumpTarget)],
     otherwise: JumpTarget,
 ) -> Option<Terminator> {
+    // Leave comparisons against a constant intact for later inlining.
+    // A caller may expose the other operand as a constant layout tag.
+    // Otherwise hoisting two predicates can increase loop register pressure.
     if cases.len() != 2 || f.blocks[bb.index()].is_feature_guard
+        || const_scalar_of(f, x).is_some() || const_scalar_of(f, y).is_some()
         || f.ty(x) != f.ty(y)
         || !matches!(f.types.shape(f.ty(x)), TypeShape::Int { .. } | TypeShape::Char)
         || !matches!(f.scalar_int_info(f.ty(x))?.0, 8 | 16 | 32 | 64)
@@ -841,8 +856,13 @@ pub(super) fn reduce_single_inst(
                 return emit_const_scalar(out, bb, u64::from(answer), ty, gvn);
             }
 
+            let constant = |v| {
+                const_scalar_of(out, v).or_else(|| {
+                    if op == BinaryOp::Cmp { ordering_operand(out, v) } else { None }
+                })
+            };
             if let Some((int_bits, int_ty_signed)) = int_info
-                && let (Some(lc), Some(rc)) = (const_scalar_of(out, l), const_scalar_of(out, r))
+                && let (Some(lc), Some(rc)) = (constant(l), constant(r))
                 && let Ok(res) = kfrc_cfg_ir::eval::eval_binop_typed(
                     op,
                     lc,
