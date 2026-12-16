@@ -294,7 +294,8 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 continue;
             }
             let esc = func.blocks[bi].escape_out;
-            if write_may_clobber_read(st_rec.alias, ld_rec.alias, esc) {
+            let dst_alias = func.memory_access_alias(st_rec);
+            if write_may_clobber_read(dst_alias, func.memory_access_alias(ld_rec), esc) {
                 continue;
             }
             for &v in &func.blocks[bi].insts {
@@ -306,7 +307,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             let (es, el) = func.push_extra(&[dst_base.0, src_base.0, limit.0]);
             func.append_inst(
                 bb,
-                InstRec::new(Opcode::CopyBytes, st_rec.alias, elem_sz as u32, es, el),
+                InstRec::new(Opcode::CopyBytes, dst_alias, elem_sz as u32, es, el),
                 unit_ty,
                 ValueFact::Unknown,
             );
@@ -333,7 +334,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             func.inst_table.get_mut(iv).mark_dead();
             func.blocks[bi].params.clear();
             func.blocks[bi].insts.clear();
-            emit_fill(func, bb, dst_base, st_val, limit, st_rec.alias);
+            emit_fill(func, bb, dst_base, st_val, limit, func.memory_access_alias(st_rec));
             func.blocks[bi].term = Terminator::Goto(exit_target);
             func.blocks[pre_bb.index()].term.for_each_target_mut(|t| {
                 if t.block == bb {

@@ -380,16 +380,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                             }
                             Opcode::Store => {
                                 let w_slot = val_slot[mr.a as usize];
-                                let raw_w = if mr.alias.is_none() {
-                                    func.ptr_access_alias(ValueId(mr.a))
-                                } else {
-                                    mr.alias
-                                };
-                                let w_dom = if raw_w.is_none() {
-                                    AliasDomain::SHARED_UNKNOWN
-                                } else {
-                                    raw_w
-                                };
+                                let w_dom = func.memory_access_alias(mr);
                                 let same_or_unknown = match (w_slot, src_slot) {
                                     (Some((ws, _)), Some((ss_id, _))) => ws == ss_id,
                                     (Some((ws, _)), None)
@@ -412,20 +403,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                             Opcode::CopyBytes => {
                                 let margs = func.extra_slice(mr.a, mr.b);
                                 let w_slot = margs.first().and_then(|&a| val_slot[a as usize]);
-                                let raw_w = if mr.alias.is_none() {
-                                    margs
-                                        .first()
-                                        .map_or(AliasDomain::SHARED_UNKNOWN, |&a| {
-                                            func.ptr_access_alias(ValueId(a))
-                                        })
-                                } else {
-                                    mr.alias
-                                };
-                                let w_dom = if raw_w.is_none() {
-                                    AliasDomain::SHARED_UNKNOWN
-                                } else {
-                                    raw_w
-                                };
+                                let w_dom = func.memory_access_alias(mr);
                                 let same_or_unknown = match (w_slot, src_slot) {
                                     (Some((ws, _)), Some((ss_id, _))) => ws == ss_id,
                                     (Some((ws, _)), None)
@@ -997,7 +975,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                             base_ptr,
                             off: total_off,
                             len: w,
-                            alias: rec.alias,
+                            alias: func.memory_access_alias(rec),
                         });
                     }
                 }
@@ -1005,11 +983,12 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                     if pending.is_empty() {
                         continue;
                     }
+                    let load_alias = func.memory_access_alias(rec);
                     let ld_w = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v)));
                     let ld_loc = trace_base_off(func, ValueId(rec.a))
                         .and_then(|(bp, bo)| bo.checked_add(u64::from(rec.aux)).map(|o| (bp, o)));
                     pending.retain(|ps| {
-                        if !write_may_clobber_read(ps.alias, rec.alias, escape_out) {
+                        if !write_may_clobber_read(ps.alias, load_alias, escape_out) {
                             return true;
                         }
                         if ld_w > 0

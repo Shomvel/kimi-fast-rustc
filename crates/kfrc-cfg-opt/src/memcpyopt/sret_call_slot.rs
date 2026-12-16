@@ -545,13 +545,6 @@ fn run_one_round(
             } else {
                 insts.len()
             };
-            let norm_dom = |d: AliasDomain| {
-                if d.is_none() {
-                    AliasDomain::SHARED_UNKNOWN
-                } else {
-                    d
-                }
-            };
             let esc = func.blocks[blk_id.index()].escape_out;
             for &mid_v in &insts[start..end] {
                 let mr = func.inst(mid_v);
@@ -569,11 +562,7 @@ fn run_one_round(
                     }
                     Opcode::Load => {
                         let ptr = ValueId(mr.a);
-                        let m_dom = norm_dom(if mr.alias.is_none() {
-                            func.ptr_access_alias(ptr)
-                        } else {
-                            mr.alias
-                        });
+                        let m_dom = func.memory_access_alias(mr);
                         let touches_dst = match dest {
                             ElideDest::LocalSlot { sid, .. } => {
                                 if let Some((ps, _)) = val_slot[ptr.index()] {
@@ -596,11 +585,7 @@ fn run_one_round(
                     }
                     Opcode::Store => {
                         let ptr = ValueId(mr.a);
-                        let m_dom = norm_dom(if mr.alias.is_none() {
-                            func.ptr_access_alias(ptr)
-                        } else {
-                            mr.alias
-                        });
+                        let m_dom = func.memory_access_alias(mr);
                         let touches_dst = match dest {
                             ElideDest::LocalSlot { sid, .. } => {
                                 if let Some((ps, _)) = val_slot[ptr.index()] {
@@ -626,22 +611,14 @@ fn run_one_round(
                         let dst_hit = margs.first().is_some_and(|&a| match dest {
                             ElideDest::LocalSlot { sid, .. } => val_slot[a as usize].map_or_else(
                                 || {
-                                    let w_dom = norm_dom(if mr.alias.is_none() {
-                                        func.ptr_access_alias(ValueId(a))
-                                    } else {
-                                        mr.alias
-                                    });
+                                    let w_dom = func.memory_access_alias(mr);
                                     w_dom.is_shared_unknown()
                                         || write_may_clobber_read(w_dom, dst_dom, esc)
                                 },
                                 |(s, _)| s == sid,
                             ),
                             ElideDest::CallerSret { .. } => {
-                                let w_dom = norm_dom(if mr.alias.is_none() {
-                                    func.ptr_access_alias(ValueId(a))
-                                } else {
-                                    mr.alias
-                                });
+                                let w_dom = func.memory_access_alias(mr);
                                 val_sret_off[a as usize].is_some()
                                     || w_dom.is_shared_unknown()
                                     || write_may_clobber_read(w_dom, dst_dom, esc)
@@ -652,14 +629,14 @@ fn run_one_round(
                                 ElideDest::LocalSlot { sid, .. } => val_slot[a as usize]
                                     .map_or_else(
                                         || {
-                                            let r_dom = norm_dom(func.ptr_access_alias(ValueId(a)));
+                                            let r_dom = func.ptr_access_alias(ValueId(a));
                                             r_dom.is_shared_unknown()
                                                 || write_may_clobber_read(dst_dom, r_dom, esc)
                                         },
                                         |(s, _)| s == sid,
                                     ),
                                 ElideDest::CallerSret { .. } => {
-                                    let r_dom = norm_dom(func.ptr_access_alias(ValueId(a)));
+                                    let r_dom = func.ptr_access_alias(ValueId(a));
                                     val_sret_off[a as usize].is_some()
                                         || r_dom.is_shared_unknown()
                                         || write_may_clobber_read(dst_dom, r_dom, esc)

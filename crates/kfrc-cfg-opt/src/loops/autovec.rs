@@ -43,8 +43,8 @@ fn analyze_guardless_vectorizable_loops(
                     continue;
                 }
                 match rec.op {
-                    Opcode::Load => loads.push(rec.alias),
-                    Opcode::Store => stores.push(rec.alias),
+                    Opcode::Load => loads.push(func.memory_access_alias(rec)),
+                    Opcode::Store => stores.push(func.memory_access_alias(rec)),
                     Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::BoundsCheck => {
                         has_call_or_trap = true;
                     }
@@ -401,7 +401,7 @@ pub(super) fn run_guardless_simd_autovec(
 
                 if is_byte_sum && exit_ok {
                     let addr_form = addr_form.unwrap();
-                    let load_alias = ld_rec.alias;
+                    let load_alias = func.memory_access_alias(ld_rec);
                     let iv_ty = func.ty(iv_param);
                     let acc_ty = func.ty(acc_param);
 
@@ -803,7 +803,7 @@ pub(super) fn run_guardless_simd_autovec(
             {
                 let st_v = stores[0];
                 let st_rec = func.inst(st_v);
-                let dst_alias = st_rec.alias;
+                let dst_alias = func.memory_access_alias(st_rec);
                 let loop_escape = func.blocks[bb.index()].escape_in.merge(func.blocks[bb.index()].escape_out);
                 let elem_ty = func.ty(ValueId(st_rec.b));
                 let elem_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, elem_ty);
@@ -814,7 +814,7 @@ pub(super) fn run_guardless_simd_autovec(
                 // Guardless Alias Proof: `dst_alias` must be strictly disjoint from EVERY load domain!
                 let all_disjoint = loads.iter().all(|&lv| {
                     let lr = func.inst(lv);
-                    !write_may_clobber_read(dst_alias, lr.alias, loop_escape)
+                    !write_may_clobber_read(dst_alias, func.memory_access_alias(lr), loop_escape)
                         && func.scalar_int_info(func.ty(lv)).is_some()
                         && kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(lv)) == elem_bytes
                 });
@@ -867,7 +867,7 @@ pub(super) fn run_guardless_simd_autovec(
                         {
                             return Some(MapOperand::Load {
                                 base,
-                                alias: lr.alias,
+                                alias: func.memory_access_alias(lr),
                                 ptr_ty: func.ty(ValueId(lr.a)),
                             });
                         }

@@ -17,6 +17,9 @@ use kfrc_body::{
 };
 
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
+
+#[cfg(test)]
+mod tests;
 use kfrc_cfg_ir::ir::{
     Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
 };
@@ -157,7 +160,7 @@ fn match_shifted_byte_load(
     let &load_pos = pos_map.get(&load_v)?;
     let (base, base_off) = trace_ptr_const_off(func, ValueId(lrec.a))?;
     let total_off = base_off.checked_add(u64::from(lrec.aux))?;
-    Some((load_v, load_pos, base, total_off, lrec.alias, shift_byte))
+    Some((load_v, load_pos, base, total_off, func.memory_access_alias(lrec), shift_byte))
 }
 
 /// Recursively collect leaves of a `BitOr`/`BitOrDisjoint` tree (capped at 8 leaves) within the same block.
@@ -324,7 +327,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                                 trace_ptr_const_off(func, ValueId(rec.a))
                             && let Some(total_off) = base_off.checked_add(u64::from(rec.aux))
                         {
-                            let key = (base_ptr, rec.alias, src_int);
+                            let key = (base_ptr, func.memory_access_alias(rec), src_int);
                             if active != Some(key) {
                                 flush_run(&mut active, &mut run, &mut plans, func);
                                 active = Some(key);
@@ -514,7 +517,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                     }
                     match mr.op {
                         Opcode::Store => {
-                            if write_may_clobber_read(mr.alias, alias, block_escape) {
+                            if write_may_clobber_read(func.memory_access_alias(mr), alias, block_escape) {
                                 clobbered = true;
                                 break;
                             }

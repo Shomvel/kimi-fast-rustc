@@ -498,14 +498,14 @@ pub(super) fn run_alias_licm(
                         if loop_is_read_only || rec.alias.is_frozen_or_const() {
                             true
                         } else {
+                            let reader = func.memory_access_alias(rec);
                             let clobbered = written_domains
                                 .iter()
-                                .any(|&w| write_may_clobber_read(w, rec.alias, loop_escape));
+                                .any(|&w| write_may_clobber_read(w, reader, loop_escape));
                             !clobbered
                                 && !loop_has_call_or_fence
-                                && (rec.alias.is_local()
-                                    || rec.alias.unique_index().is_some())
-                                && !rec.alias.is_escaped(loop_escape)
+                                && (reader.is_local() || reader.unique_index().is_some())
+                                && !reader.is_escaped(loop_escape)
                         }
                     } else {
                         false

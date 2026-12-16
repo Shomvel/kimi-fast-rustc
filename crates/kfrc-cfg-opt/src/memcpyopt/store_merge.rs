@@ -124,7 +124,7 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                                 inst_pos: pos,
                                 inst_v: v,
                                 off: full_off,
-                                alias: rec.alias,
+                                alias: func.memory_access_alias(rec),
                             });
                         } else {
                             flush_run(&mut active_base, &mut run, &mut plans);
@@ -133,7 +133,7 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                                 inst_pos: pos,
                                 inst_v: v,
                                 off: full_off,
-                                alias: rec.alias,
+                                alias: func.memory_access_alias(rec),
                             });
                         }
                     } else {
@@ -480,9 +480,10 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                         if let Some(cval) = const_val {
                             let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
                             if let Some(total_off) = base_off.checked_add(u64::from(rec.aux)) {
-                                if active != Some((base_ptr, rec.alias)) {
+                                let alias = func.memory_access_alias(rec);
+                                if active != Some((base_ptr, alias)) {
                                     flush_const(&mut active, &mut run, &mut plans);
-                                    active = Some((base_ptr, rec.alias));
+                                    active = Some((base_ptr, alias));
                                 }
                                 run.push(ConstStore {
                                     pos,
@@ -676,7 +677,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                         {
                             AliasDomain::READONLY_CONST
                         } else {
-                            rec.alias
+                            func.memory_access_alias(rec)
                         };
                         if let Some((_, _, _, dst_alias, _)) = active_key
                             && write_may_clobber_read(dst_alias, eff_alias, block_escape)
@@ -704,11 +705,12 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                     }
                     Opcode::Store => {
                         let val_id = ValueId(rec.b);
+                        let dst_alias = func.memory_access_alias(rec);
                         let st_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(val_id));
                         if let Some((src_base, src_off, src_ptr_v, src_aux, ld_bytes, src_alias)) =
                             pending_loads.remove(&val_id)
                             && u32::from(ld_bytes) == st_bytes
-                            && !write_may_clobber_read(rec.alias, src_alias, block_escape)
+                            && !write_may_clobber_read(dst_alias, src_alias, block_escape)
                             && let Some((dst_base, base_off)) =
                                 trace_indexed_offset(func, ValueId(rec.a))
                             && src_base.root_val() != dst_base.root_val()
@@ -718,7 +720,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                                 src_base,
                                 dst_base,
                                 src_alias,
-                                rec.alias,
+                                dst_alias,
                                 dst_off.wrapping_sub(src_off),
                             );
                             if active_key != Some(key) {
@@ -739,7 +741,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
                             });
                             // Invalidate any pending load that this store could clobber.
                             pending_loads.retain(|_, &mut (_, _, _, _, _, sa)| {
-                                !write_may_clobber_read(rec.alias, sa, block_escape)
+                                !write_may_clobber_read(dst_alias, sa, block_escape)
                             });
                             continue;
                         }
@@ -1158,7 +1160,7 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
                                 pos,
                                 inst_v: v,
                                 off: full_off,
-                                alias: rec.alias,
+                                alias: func.memory_access_alias(rec),
                             });
                         } else {
                             flush_run(&mut active, &mut run, &mut plans);
@@ -1167,7 +1169,7 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
                                 pos,
                                 inst_v: v,
                                 off: full_off,
-                                alias: rec.alias,
+                                alias: func.memory_access_alias(rec),
                             });
                         }
                     } else {
@@ -1478,9 +1480,10 @@ fn run_simd_lane0_and_const_vec_promote(func: &mut Function) -> u32 {
                     if is_scalar {
                         let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
                         if let Some(total_off) = base_off.checked_add(u64::from(rec.aux)) {
-                            if active != Some((base_ptr, rec.alias)) {
+                            let alias = func.memory_access_alias(rec);
+                            if active != Some((base_ptr, alias)) {
                                 flush_run(&mut active, &mut run, &mut plans);
-                                active = Some((base_ptr, rec.alias));
+                                active = Some((base_ptr, alias));
                             }
                             run.push(ScalarStore {
                                 pos,

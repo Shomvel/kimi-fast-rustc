@@ -710,31 +710,36 @@ fn test_stage4_l28_copy_pair_flushes_on_aliasing_load() {
         ValueFact::Unknown,
     );
     f.blocks[bb0.index()].term = Terminator::Return(Some(mid64));
-    f.analyze_cfg_and_escapes();
+    f.inst_mut(dst).alias = AliasDomain::unique(0);
+    for tag in [AliasDomain::unique(0), AliasDomain::SHARED_UNKNOWN, AliasDomain::NONE] {
+        let mut f = f.clone();
+        f.inst_mut(mid).alias = tag;
+        f.analyze_cfg_and_uses();
 
-    // Run `run_store_merge` directly (without forwarding `mid` first) to test L28 directly!
-    let _ = kfrc_cfg::opt::memcpyopt::run_store_merge(&mut f);
+        // Run `run_store_merge` directly (without forwarding `mid` first) to test L28 directly!
+        let _ = kfrc_cfg::opt::memcpyopt::run_store_merge(&mut f);
 
-    let mut mem = Memory::new();
-    let dst_p = mem.alloc(8, 8);
-    let src_p = mem.alloc(8, 8);
-    mem.write_u64(dst_p, 0x2211).unwrap();
-    mem.write_u64(src_p, 0xBBAA).unwrap();
-    let got = eval_function_with_memory(
-        &f,
-        &[EvalValue::Scalar(dst_p), EvalValue::Scalar(src_p)],
-        &HashMap::default(),
-        &mut mem,
-    )
-    .unwrap()
-    .value
-    .as_u64()
-    .unwrap();
-    assert_eq!(
-        got, 0xAA,
-        "L28: Copy-Pair must flush before aliasing Load(dst[0]), expected 0xAA, got {got:#x}"
-    );
-    assert_eq!(mem.read_u64(dst_p).unwrap() & 0xFFFF, 0xBBAA);
+        let mut mem = Memory::new();
+        let dst_p = mem.alloc(8, 8);
+        let src_p = mem.alloc(8, 8);
+        mem.write_u64(dst_p, 0x2211).unwrap();
+        mem.write_u64(src_p, 0xBBAA).unwrap();
+        let got = eval_function_with_memory(
+            &f,
+            &[EvalValue::Scalar(dst_p), EvalValue::Scalar(src_p)],
+            &HashMap::default(),
+            &mut mem,
+        )
+        .unwrap()
+        .value
+        .as_u64()
+        .unwrap();
+        assert_eq!(
+            got, 0xAA,
+            "L28: Copy-Pair must flush before aliasing Load(dst[0]), expected 0xAA, got {got:#x}"
+        );
+        assert_eq!(mem.read_u64(dst_p).unwrap() & 0xFFFF, 0xBBAA);
+    }
 }
 
 #[test]
