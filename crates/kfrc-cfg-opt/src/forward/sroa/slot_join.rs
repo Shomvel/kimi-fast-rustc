@@ -102,10 +102,14 @@ fn inputs(
     };
     let mut edges = Vec::new();
     for pred in [a, b] {
-        if !graph.reachable[pred.index()] || graph.dom.dominates(join, pred) {
+        // Only forward edges. Never rescan a high-fanout switch once per join.
+        let term = &f.blocks[pred.index()].term;
+        if graph.dom.rpo_pos[pred.index()] >= graph.dom.rpo_pos[join.index()]
+            || !matches!(term, Terminator::Branch { .. } | Terminator::Goto(_))
+        {
             return None;
         }
-        f.blocks[pred.index()].term.for_each_target(|t| {
+        term.for_each_target(|t| {
             if t.block == join
                 && let &[v] = f.edge_arg_slice(t.args)
             {
@@ -268,9 +272,12 @@ fn specialize(f: &mut Function, mut region: Vec<BlockId>, choice: Choice) {
         // block, including any loop backedges. Fork only the memory suffix.
         let tail = f.new_block();
         let suffix = f.blocks[join.index()].insts.split_off(start);
-        f.blocks[tail.index()] = f.blocks[join.index()].clone();
-        f.blocks[tail.index()].params.clear();
-        f.blocks[tail.index()].insts = suffix;
+        f.blocks[tail.index()] = kfrc_cfg_ir::ir::BlockData {
+            insts: suffix,
+            params: Vec::new(),
+            term: f.blocks[join.index()].term.clone(),
+            ..f.blocks[join.index()]
+        };
         region[0] = tail;
     }
     // Clone one arm first; the second reuses the original blocks and SSA IDs.
