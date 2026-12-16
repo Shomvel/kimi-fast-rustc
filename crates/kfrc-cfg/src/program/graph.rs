@@ -853,8 +853,41 @@ impl ProgramGraph {
         let mut module_data: HashMap<String, DataObject> = HashMap::default();
         let mut sym_to_id: HashMap<String, GlobalSymId> = HashMap::default();
 
+        // Only S-IR bodies participate in the lattice. A direct call from
+        // L-IR or a relocation in encoded code is an unknown input even
+        // when the callee's address is never taken. Keep this exclusion
+        // local to IPSCCP; it does not change symbol identity or liveness.
+        let mut raw_asm = false;
+        for node in self.nodes.iter().filter(|n| n.is_live()) {
+            let scanned = matches!(node.kind(),
+                SymbolKind::Func(f) if matches!(f.stage, FuncStage::Sir(_)));
+            if self.opaque_pins.contains(&node.id)
+                || self.is_protected_by_pending_asm(node.id)
+                || node.origin == SymbolOrigin::ImportedReadOnly
+                || node.flags.has(SymbolFlags::ASM_REFERENCED)
+            {
+                root_symbols.insert(node.name.clone());
+            }
+            for edge in self.outgoing_refs(node.id) {
+                if !scanned || edge.kind != RefEdgeKind::DirectCall {
+                    root_symbols.insert(edge.target);
+                }
+            }
+            if let SymbolKind::Func(f) = node.kind() {
+                let body: &Function = match &f.stage {
+                    FuncStage::Sir(sir) => sir,
+                    FuncStage::Lir(lir) => lir,
+                    _ => continue,
+                };
+                raw_asm |= has_pending_raw_asm_template(body);
+                for obj in &body.data_objects {
+                    root_symbols.extend(obj.relocations.iter().map(|r| r.target.clone()));
+                }
+            }
+        }
+
         for node in &mut self.nodes {
-            if self.roots.contains(&node.id) {
+            if raw_asm || self.roots.contains(&node.id) {
                 root_symbols.insert(node.name.clone());
             }
             if node.flags.has(SymbolFlags::ADDR_TAKEN) {

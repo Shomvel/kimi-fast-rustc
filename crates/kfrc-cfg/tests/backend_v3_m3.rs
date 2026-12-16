@@ -1125,3 +1125,110 @@ fn test_v3_mem_cache_store_to_loadsx_stlf_forwarding() {
         assert_eq!(got, expect, "LoadSx forwarding mismatch for {input:#x}");
     }
 }
+
+#[test]
+fn ipsccp_preserves_callers_outside_the_sir_snapshot() {
+    use kfrc_body::{CastExtension, ScalarAbi};
+    use kfrc_cfg::program::SymbolKind;
+    let (types, _, _, _, _, boolean) = make_base_types();
+    let mode = PassMode::DirectScalar(ScalarAbi {
+        bits: 1,
+        extension: CastExtension::Zero,
+        is_float: false,
+    });
+    let abi = FunctionAbi {
+        args: vec![mode],
+        ret: mode,
+        c_variadic: false,
+    };
+    let mut helper = Function::new("identity", abi.clone(), boolean, types.clone());
+    let param = helper.add_param(boolean, ValueFact::Unknown, 0);
+    let bb = helper.new_block();
+    helper.set_term(bb, Terminator::Return(Some(param)));
+    helper.analyze_cfg_and_uses();
+    let caller = |name: &str, value: u64| {
+        let mut f = Function::new(
+            name,
+            FunctionAbi {
+                args: vec![],
+                ..abi.clone()
+            },
+            boolean,
+            types.clone(),
+        );
+        let bb = f.new_block();
+        let id = f.add_const(ConstData::Scalar(value.into()));
+        let arg = f.append_inst(
+            bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+            boolean,
+            ValueFact::Const(value),
+        );
+        let target = f.add_callee(CalleeDecl {
+            symbol: helper.symbol.clone(),
+            abi: abi.clone(),
+            calling_conv: CallingConv::SysV,
+            atomic_kind: None,
+        });
+        let (a, n) = f.push_extra(&[arg.0]);
+        let result = f.append_inst(
+            bb,
+            InstRec::new(Opcode::Call, AliasDomain::NONE, target.0, a, n),
+            boolean,
+            ValueFact::Unknown,
+        );
+        f.set_term(bb, Terminator::Return(Some(result)));
+        f.analyze_cfg_and_uses();
+        f
+    };
+    let lir = lower_sir_to_lir(SirFunction::new(caller("other", 0))).unwrap();
+    for (stage, pin, asm) in [
+        (FuncStage::Encoded(kfrc_cfg::encode_lowered_function(&lir)), false, false),
+        (FuncStage::Lir(lir), false, false),
+        (FuncStage::Sir(SirFunction::new(caller("other", 1))), true, false),
+        (FuncStage::Sir(SirFunction::new(caller("other", 1))), false, true),
+    ] {
+        let mut graph = ProgramGraph::new();
+        let other = FuncNode {
+            stage,
+            summary: None,
+            target_features: TargetFeatureSet::default(),
+        };
+        for (name, node) in [
+            ("identity", make_sir_node(helper.clone())),
+            ("visible", make_sir_node(caller("visible", 1))),
+            ("other", other),
+        ] {
+            let id = graph
+                .define_func(
+                    name,
+                    SymbolLinkage::Local,
+                    SymbolOrigin::Defined,
+                    SymbolFlags::EMPTY,
+                    node,
+                )
+                .unwrap();
+            if name != "identity" {
+                graph.roots.insert(id);
+            }
+        }
+        let target = graph.lookup("identity").unwrap();
+        if pin {
+            graph.opaque_pins.insert(target);
+        }
+        if asm {
+            graph.asm_refs.pending = true;
+            graph.asm_refs.protected.insert(target);
+        }
+        graph.refresh_symbol_flags();
+        let (st, _) = graph.run_ipsccp_and_cha();
+        assert_eq!(st.const_args_propagated, 0);
+        let SymbolKind::Func(node) = graph.node(graph.lookup("identity").unwrap()).kind() else {
+            panic!()
+        };
+        let FuncStage::Sir(f) = &node.stage else {
+            panic!()
+        };
+        assert!(matches!(f.blocks[0].term, Terminator::Return(Some(v)) if v == param));
+    }
+}

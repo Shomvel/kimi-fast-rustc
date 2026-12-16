@@ -30,6 +30,8 @@ use super::{
 const MAX_SYMSET_LEN: usize = 3;
 const MAX_SLOT_UPDATES: u8 = 8;
 
+mod narrow;
+
 /// Compact 64-bit interprocedural value-domain lattice (`backend-core-upgrades.md` §1.3).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum IpLattice {
@@ -137,6 +139,7 @@ impl IpLattice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ParamSlot {
     Direct(usize),
+    Narrow(usize),
     PairLo(usize),
     PairHi(usize),
 }
@@ -388,6 +391,9 @@ pub fn run_module_ipsccp(
         return stats;
     }
     let ir_taken = collect_ir_addr_taken(funcs);
+    let scalar = (!kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_scalar")
+        && funcs.values().all(|f| f.inline_asms.is_empty()))
+        .then(|| narrow::relocated(funcs, module_data));
 
     // 1. Identify eligible internal non-root non-address-taken callees & tracked param slots.
     let mut cand: HashMap<String, HashMap<ParamSlot, usize>> = HashMap::default();
@@ -402,6 +408,7 @@ pub fn run_module_ipsccp(
         {
             continue;
         }
+        let allow_narrow = scalar.as_ref().is_some_and(|set| !set.contains(sym));
         let mut slots = HashMap::default();
         let mut track = |slot| {
             slots.insert(slot, facts.len());
@@ -410,6 +417,8 @@ pub fn run_module_ipsccp(
         for (k, &pv) in f.param_values.iter().enumerate() {
             if is_trackable_direct_param(f, k, pv) {
                 track(ParamSlot::Direct(k));
+            } else if allow_narrow && narrow::parameter(f, k, pv) {
+                track(ParamSlot::Narrow(k));
             } else if is_trackable_pair_param(f, k, pv) {
                 track(ParamSlot::PairLo(k));
                 track(ParamSlot::PairHi(k));
@@ -445,13 +454,18 @@ pub fn run_module_ipsccp(
                     if facts[dst] == IpLattice::Bottom {
                         continue;
                     }
-                    let k = match slot {
-                        ParamSlot::Direct(k) | ParamSlot::PairLo(k) | ParamSlot::PairHi(k) => k,
-                    };
-                    let arg = peel_copy_cast(f, ValueId(args[k]));
                     let (source, literal) = match slot {
-                        ParamSlot::Direct(_) => (scalar_source(f, arg), Some(arg)),
-                        ParamSlot::PairLo(_) | ParamSlot::PairHi(_) => {
+                        ParamSlot::Narrow(k) => {
+                            let literal = narrow::literal(f, rec, &funcs[callee_sym], k, ValueId(args[k]));
+                            facts[dst].join(literal.map_or(IpLattice::Bottom, IpLattice::Const));
+                            continue;
+                        }
+                        ParamSlot::Direct(k) => {
+                            let arg = peel_copy_cast(f, ValueId(args[k]));
+                            (scalar_source(f, arg), Some(arg))
+                        }
+                        ParamSlot::PairLo(k) | ParamSlot::PairHi(k) => {
+                            let arg = peel_copy_cast(f, ValueId(args[k]));
                             let hi = matches!(slot, ParamSlot::PairHi(_));
                             if let Some(i) = param_index(f, arg) {
                                 let src = if hi {
@@ -529,6 +543,10 @@ pub fn run_module_ipsccp(
     //    and populate Stock `rustc` vtable `SymSet` entries into `cha_table`.
     let mut touched_set: HashSet<String> = HashSet::default();
     for (sym, slots) in cand {
+        let uniform = slots.iter().any(|(slot, &id)| {
+            matches!(slot, ParamSlot::Narrow(_)) && matches!(facts[id], IpLattice::Const(_))
+        });
+        let can_specialize = uniform && narrow::acyclic(funcs, &sym);
         let Some(f) = funcs.get_mut(&sym) else {
             continue;
         };
@@ -536,7 +554,11 @@ pub fn run_module_ipsccp(
         for (slot, id) in slots {
             let fact = std::mem::replace(&mut facts[id], IpLattice::Top);
             match slot {
-                ParamSlot::Direct(k) => {
+                ParamSlot::Direct(k) | ParamSlot::Narrow(k) => {
+                    let narrow = matches!(slot, ParamSlot::Narrow(_));
+                    if narrow && !(can_specialize && matches!(fact, IpLattice::Const(_))) {
+                        continue;
+                    }
                     let pv = f.param_values[k];
                     let pty = f.ty(pv);
                     match fact {
@@ -549,7 +571,8 @@ pub fn run_module_ipsccp(
                             } else {
                                 (1u64 << bits) - 1
                             };
-                            let c = c & mask;
+                            // Narrow literals already have canonical sign/zero extension.
+                            let c = if narrow { c } else { c & mask };
                             let cid = f.add_const(ConstData::Scalar(u128::from(c)));
                             let cv = f.alloc_inst(
                                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
