@@ -17,6 +17,7 @@ use kfrc_body::{
 };
 
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
+use crate::util::scalar_shift_count;
 
 #[cfg(test)]
 mod tests;
@@ -99,8 +100,8 @@ fn match_byte_extract(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
             BinaryOp::Shr | BinaryOp::ShrUnchecked
         )
         && let Some(sh) = const_u64(func, ValueId(srec.b))
+        && let Some(sh) = scalar_shift_count(func, ValueId(srec.a), sh)
         && sh % 8 == 0
-        && sh < 64
     {
         let src = ValueId(srec.a);
         if func.scalar_int_info(func.ty(src)).is_some_and(|(b, _)| b >= 16 && b <= 64) {
@@ -128,8 +129,8 @@ fn match_shifted_byte_load(
             BinaryOp::Shl | BinaryOp::ShlUnchecked
         )
         && let Some(sh) = const_u64(func, ValueId(rec.b))
+        && let Some(sh) = scalar_shift_count(func, ValueId(rec.a), sh)
         && sh % 8 == 0
-        && sh < 64
     {
         shift_byte = (sh / 8) as u8;
         cur = ValueId(rec.a);
@@ -658,7 +659,7 @@ fn possible_one_bits(func: &Function, v: ValueId) -> u64 {
         match decode_binop(rec.aux) {
             BinaryOp::Shl | BinaryOp::ShlUnchecked => {
                 if let Some(sh) = const_u64(func, ValueId(rec.b))
-                    && sh < 64
+                    && let Some(sh) = scalar_shift_count(func, ValueId(rec.a), sh)
                 {
                     mask &= u64::MAX << sh;
                 }
@@ -768,7 +769,7 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                     }
                 }
                 Opcode::BinOp => {
-                    let Some((bits, _)) = func.scalar_int_info(func.ty(v)) else {
+                    let Some((bits @ 1..=64, _)) = func.scalar_int_info(func.ty(v)) else {
                         continue;
                     };
                     let full = int_width_mask(bits);

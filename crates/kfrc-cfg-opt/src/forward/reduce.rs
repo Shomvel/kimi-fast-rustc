@@ -1491,8 +1491,8 @@ pub(super) fn reduce_single_inst(
                     // `(x >> a) >> b -> x >> (a + b)`, `(x << a) << b -> x << (a + b)`,
                     // `(zext_narrow(x) << a) >> b -> x << (a - b) / x >> (b - a)`,
                     // `(x & m1) & m2 -> x & (m1 & m2)`.
-                    BinaryOp::Shr | BinaryOp::ShrUnchecked if !rec.is_signed() => {
-                        let bits = out.scalar_int_info(ty).map_or(64, |(b, _)| b) as u64;
+                    BinaryOp::Shr | BinaryOp::ShrUnchecked if !rec.is_signed() && rc < int_bits_u64 => {
+                        let bits = int_bits_u64;
                         let lrec = out.inst(l);
                         // Unsigned `(lo | (hi << rc)) >> rc -> hi` when `lo < (1 << rc)` and
                         // `hi` fits in `bits - rc` unsigned bits (zero-cost SROA bit-unpack).
@@ -1502,7 +1502,6 @@ pub(super) fn reduce_single_inst(
                                 BinaryOp::BitOr | BinaryOp::BitOrDisjoint
                             )
                             && rc > 0
-                            && rc < bits
                         {
                             let fits_below = |val: ValueId, shift: u64| -> bool {
                                 let r = out.inst(val);
@@ -1577,10 +1576,10 @@ pub(super) fn reduce_single_inst(
                                 return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                             }
                             // `(zext(narrow) << a) >> b`: safe when `narrow_bits + a <= bits`.
-                            if matches!(lop, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
+                            if matches!(lop, BinaryOp::Shl | BinaryOp::ShlUnchecked) && prev_c < bits {
                                 let base = ValueId(lrec.a);
                                 let base_fits = match out.inst(base).op {
-                                    Opcode::Cast => {
+                                    Opcode::Cast if decode_cast(out.inst(base).aux) == CastKind::IntToInt => {
                                         let src_ty = out.ty(ValueId(out.inst(base).a));
                                         out.scalar_int_info(src_ty).is_some_and(|(sb, sgn)| {
                                             !sgn && (sb as u64) + prev_c <= bits
@@ -1588,7 +1587,7 @@ pub(super) fn reduce_single_inst(
                                     }
                                     _ => match out.fact(base) {
                                         ValueFact::UnsignedRange { max, .. } => {
-                                            prev_c < bits && max <= (u64::MAX >> (64 - bits + prev_c))
+                                            max <= (u64::MAX >> (64 - bits + prev_c))
                                         }
                                         _ => false,
                                     },
@@ -1625,7 +1624,7 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     BinaryOp::Shl | BinaryOp::ShlUnchecked => {
-                        let bits = out.scalar_int_info(ty).map_or(64, |(b, _)| b) as u64;
+                        let bits = int_bits_u64;
                         let lrec = out.inst(l);
                         if lrec.op == Opcode::BinOp
                             && matches!(
@@ -2055,7 +2054,6 @@ pub(super) fn reduce_single_inst(
             // - `Offset(p, 0) -> p`
             // - `Eq/Ne(Offset(p, a), Offset(p, b)) -> Eq/Ne(a, b)` ONLY when both have identical base `p`
             //   and known NON-ZERO element stride (`elem_size > 0`, NEVER for ZST `elem_size == 0`!)
-            // - `ShlUnchecked(x, s & (bits - 1))` / `ShrUnchecked(x, s & (bits - 1))` -> strip mask
             if op == BinaryOp::Offset {
                 if let Some(c2) = const_scalar_of(out, r) {
                     if c2 == 0 {
@@ -2206,13 +2204,14 @@ pub(super) fn reduce_single_inst(
                     && decode_binop(rrec.aux) == BinaryOp::BitAnd
                     && const_scalar_of(out, ValueId(rrec.b)) == Some(u64::from(bits - 1))
                 {
-                    let mut nrec = InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(op),
-                        l.0,
-                        rrec.a,
-                    );
+                    // Removing the count mask is only valid if the replacement
+                    // shift itself wraps. An unchecked shift would require s < bits.
+                    let wrapping = if op == BinaryOp::ShlUnchecked {
+                        BinaryOp::Shl
+                    } else {
+                        BinaryOp::Shr
+                    };
+                    let mut nrec = InstRec::binop(wrapping, rec.is_signed(), l.0, rrec.a);
                     nrec.flags = rec.flags;
                     stats.constants_folded += 1;
                     return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
@@ -3980,6 +3979,7 @@ pub(super) fn reduce_single_inst(
                                                 BinaryOp::Shl | BinaryOp::ShlUnchecked
                                             )
                                             && const_scalar_of(out, ValueId(r.b))
+                                                .and_then(|sh| crate::util::scalar_shift_count(out, ValueId(r.a), sh))
                                                 .is_some_and(|sh| sh >= u64::from(dst_bits))
                                     };
                                     let (oa, ob) = (ValueId(srec.a), ValueId(srec.b));

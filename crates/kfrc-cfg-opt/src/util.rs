@@ -4,6 +4,13 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::TypeOracle;
 use kfrc_cfg_ir::ir::{BlockId, ConstData, DomTree, Function, Opcode, ValueFact, ValueId};
 
+/// Ordinary shifts wrap at the width of the left operand. On the defined
+/// inputs of unchecked shifts the same mask is an identity.
+pub(crate) fn scalar_shift_count(func: &Function, lhs: ValueId, count: u64) -> Option<u64> {
+    let (bits, _) = func.scalar_int_info(func.ty(lhs))?;
+    (bits <= 64 && bits.is_power_of_two()).then(|| count & u64::from(bits - 1))
+}
+
 /// Extract a compile-time `u64` scalar constant from `v` (up to 8 bytes wide).
 pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
     if !v.is_valid() || v.index() >= func.num_insts() {

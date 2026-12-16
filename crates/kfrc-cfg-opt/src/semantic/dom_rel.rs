@@ -869,10 +869,10 @@ impl<'a> SemanticQuery<'a> {
             match rec.op {
                 Opcode::BinOp => {
                     let op = decode_binop(rec.aux);
-                    if op == BinaryOp::Shr
+                    if matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked)
                         && !rec.is_signed()
                         && let Some(sh) = const_u64_with_vals(self.func, self.vals, ValueId(rec.b))
-                        && sh < 64
+                        && let Some(sh) = crate::util::scalar_shift_count(self.func, ValueId(rec.a), sh)
                         && let Some(am) = self.max_u_of(ValueId(rec.a), at_block, depth - 1)
                     {
                         let shifted = am >> (sh as u32);

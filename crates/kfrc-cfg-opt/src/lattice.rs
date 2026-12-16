@@ -1407,34 +1407,19 @@ fn eval_binop_abstract(
                 lmax.min(type_max) >> eff_rmin,
             )
         }
-        BinaryOp::Shl if !signed && rmax < u64::from(bits) => {
-            if rmin == rmax && lmax <= (type_max >> rmin) {
-                SemanticVal::range(lmin << rmin, lmax << rmin)
-            } else {
-                narrow_default()
-            }
-        }
-        BinaryOp::ShlUnchecked if !signed => {
-            let max_shift = u64::from(bits).saturating_sub(1);
-            if rmin == rmax && rmin <= max_shift {
+        BinaryOp::Shl | BinaryOp::ShlUnchecked if !signed => {
+            if rmin == rmax && rmin < u64::from(bits) {
                 let shift = rmin as u32;
-                let low_zero = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
+                // Unchecked constrains the count, not the bits shifted out.
+                // Once any input may wrap, even a nonzero input can yield zero.
+                let low_zero = (1u64 << shift) - 1;
                 let mut f = SemanticFacts::UNCONSTRAINED;
                 f.known_zero = low_zero | (!type_max);
-                let umin = if lmin <= (type_max >> shift) {
-                    lmin << shift
+                if lmax <= (type_max >> shift) {
+                    f.umin = lmin << shift;
+                    f.umax = lmax << shift;
                 } else {
-                    0
-                };
-                let umax = if lmax <= (type_max >> shift) {
-                    (lmax << shift) & type_max
-                } else {
-                    type_max & !low_zero
-                };
-                f.umin = umin.min(umax);
-                f.umax = umax;
-                if f.umin == f.umax {
-                    f.known_one = f.umin;
+                    f.umax = !f.known_zero;
                 }
                 SemanticVal::from_facts(f)
             } else {
@@ -1702,4 +1687,25 @@ fn eval_checked_binop_field_lattice(
         }
     }
     None
+}
+
+#[test]
+fn left_shift_only_preserves_order_until_the_first_wrap() {
+    for op in [BinaryOp::Shl, BinaryOp::ShlUnchecked] {
+        for shift in 1..8 {
+            let limit = 255 >> shift;
+            for max in [limit, limit + 1, 255] {
+                let result = eval_binop_abstract(
+                    op, SemanticVal::range(1, max), SemanticVal::constant(shift), 8, false, true,
+                ).facts();
+                assert_eq!(result.umin, if max == limit { 1 << shift } else { 0 });
+                for x in 1..=max {
+                    let actual = (x << shift) & 255;
+                    assert!((result.umin..=result.umax).contains(&actual));
+                    assert_eq!(actual & result.known_zero, 0);
+                    assert_eq!(actual & result.known_one, result.known_one);
+                }
+            }
+        }
+    }
 }

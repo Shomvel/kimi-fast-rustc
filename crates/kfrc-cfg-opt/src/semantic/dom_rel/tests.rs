@@ -228,3 +228,112 @@ fn strict_bounds_exclude_only_the_correct_endpoints() {
         }
     }
 }
+
+fn bin(f: &mut Function, bb: BlockId, op: BinaryOp, l: ValueId, r: ValueId) -> ValueId {
+    f.append_inst(bb, InstRec::binop(op, false, l.0, r.0), f.ty(l), ValueFact::Unknown)
+}
+
+fn reduced(mut f: Function, bb: BlockId, result: ValueId) -> Function {
+    f.set_term(bb, Terminator::Return(Some(result)));
+    f.analyze_cfg_and_uses();
+    verify_function(&f).unwrap();
+    let (after, _) = fused_forward_reduce(f, None, &NoCallees, false);
+    verify_function(&after).unwrap();
+    after
+}
+
+fn check(f: &Function, x: u64, y: u64, expected: u64) {
+    let args = [x, y].map(EvalValue::Scalar);
+    assert_eq!(
+        eval_function(f, &args, &Default::default()).unwrap().value,
+        EvalValue::Scalar(expected),
+        "x={x} y={y}"
+    );
+}
+
+#[test]
+fn shift_proofs_use_the_operand_width() {
+    for (width, bits) in [
+        (IntegerWidth::W8, 8u64),
+        (IntegerWidth::W16, 16),
+        (IntegerWidth::W32, 32),
+    ] {
+        let max = (1u64 << bits) - 1;
+        for count in [bits - 1, bits, bits + 1, bits * 2 + 1, 255] {
+            let (mut f, bb, x, y) = pair(width, width);
+            let ty = f.ty(x);
+            let k = literal(&mut f, bb, ty, count);
+            let one = literal(&mut f, bb, ty, 1);
+            let shr = bin(&mut f, bb, BinaryOp::Shr, x, k);
+            let cmp = bin(&mut f, bb, BinaryOp::Lt, shr, one);
+            let q = SemanticQuery::new(&f, &[], None);
+            assert_eq!(q.max_u_of(shr, None, 3), Some(max >> (count % bits)));
+            let after = reduced(f.clone(), bb, cmp);
+            let shl = bin(&mut f, bb, BinaryOp::Shl, x, k);
+            let or = bin(&mut f, bb, BinaryOp::BitOr, shl, y);
+            let mask = literal(&mut f, bb, ty, 7);
+            let low = bin(&mut f, bb, BinaryOp::BitAnd, or, mask);
+            f.set_term(bb, Terminator::Return(Some(low)));
+            f.analyze_cfg_and_uses();
+            crate::idioms::run_demanded_bits(&mut f);
+            verify_function(&f).unwrap();
+            for a in [0, 1, 2, 127, 128, max] {
+                check(&after, a, 0, u64::from((a >> (count % bits)) < 1));
+                check(&f, a, 4, ((a << (count % bits)) | 4) & 7);
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_the_shift_mask_must_not_introduce_an_unchecked_count() {
+    for op in [BinaryOp::ShlUnchecked, BinaryOp::ShrUnchecked] {
+        let (mut f, bb, x, y) = pair(IntegerWidth::W8, IntegerWidth::W32);
+        let ty = f.ty(y);
+        let mask = literal(&mut f, bb, ty, 7);
+        let count = bin(&mut f, bb, BinaryOp::BitAnd, y, mask);
+        let result = bin(&mut f, bb, op, x, count);
+        let after = reduced(f, bb, result);
+        assert!(!after.insts().iter().any(|r| !r.is_dead()
+            && r.op == Opcode::BinOp && decode_binop(r.aux) == op));
+        for k in [0, 1, 7, 8, 9, 17, u32::MAX] {
+            let expected = if op == BinaryOp::ShlUnchecked {
+                129u8.wrapping_shl(k)
+            } else {
+                129u8.wrapping_shr(k)
+            };
+            check(&after, 129, k.into(), expected.into());
+        }
+    }
+}
+
+#[test]
+fn wrapping_shift_chains_survive_truncation() {
+    use kfrc_cfg_ir::ir::encode_cast;
+    for count in [15, 16, 17, 33, u64::MAX] {
+        let (mut f, bb, x, y) = pair(IntegerWidth::W8, IntegerWidth::W8);
+        let byte = f.ty(x);
+        let word = int(&mut f.types, IntegerWidth::W16);
+        let wide = int(&mut f.types, IntegerWidth::W64);
+        let cast = |f: &mut Function, v: ValueId, ty| {
+            let rec = InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), v.0, 0);
+            f.append_inst(bb, rec, ty, ValueFact::Unknown)
+        };
+        let a = cast(&mut f, x, word);
+        let b = cast(&mut f, y, word);
+        let k = literal(&mut f, bb, wide, count);
+        let one = literal(&mut f, bb, word, 1);
+        let shifted = bin(&mut f, bb, BinaryOp::Shl, b, k);
+        let merged = bin(&mut f, bb, BinaryOp::BitOr, a, shifted);
+        let low = cast(&mut f, merged, byte);
+        let merged = reduced(f.clone(), bb, low);
+        let doubled = bin(&mut f, bb, BinaryOp::Shl, b, one);
+        let back = bin(&mut f, bb, BinaryOp::Shr, doubled, k);
+        let low = cast(&mut f, back, byte);
+        let chain = reduced(f, bb, low);
+        for y in [1u16, 3, 128, 255] {
+            check(&merged, 4, y.into(), (4 | y.wrapping_shl(count as u32) as u8).into());
+            check(&chain, 4, y.into(), ((y * 2).wrapping_shr(count as u32) as u8).into());
+        }
+    }
+}
