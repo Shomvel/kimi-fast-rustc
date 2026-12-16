@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 
 use kfrc_body::fx_hash::{FxHasher, HashMap};
-use kfrc_body::{EncodedFunction, PassMode, RecordedTypes, SizeAlign, TyId, TypeOracle, TypeShape};
+use kfrc_body::{EncodedFunction, PassMode, RecordedTypes, SizeAlign, TyId, TypeOracle};
 
 use crate::ir::{CallingConv, Function, Opcode, Terminator};
 use super::FunctionSummary;
@@ -13,7 +13,7 @@ use super::FunctionSummary;
 /// Canonical Layout-Shape key for Shape Polymorphism (Issue #24 P1.2: Swift Witness + Go GC-Shape).
 ///
 /// Two distinct monomorphized functions (e.g., `Vec<*const Foo>::len` and `Vec<*const Bar>::len`,
-/// or `slice_get::<u64>` and `slice_get::<i64>`) with identical physical ABI layout, slot sizes,
+/// or `slice_get::<u64>` and `slice_get::<usize>`) with identical physical ABI layout, slot sizes,
 /// and normalized opcode/control structure share the exact same `ShapeKey` and can share one
 /// compiled machine-code body via Safe ICF / alias export!
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -53,6 +53,12 @@ impl ShapeKey {
         func.abi.hash(&mut h2);
         func.target_features.hash(&mut h);
         func.target_features.hash(&mut h2);
+        // Parameters are not block instructions. Size alone loses the
+        // signedness and register bank used by their consumers.
+        for &ty in &func.param_tys {
+            feed!(super::machine_type_tag(func, ty));
+        }
+        feed!(super::machine_type_tag(func, func.return_ty));
         feed!(func.blocks.len());
         feed!(func.slots.len());
         for slot in &func.slots {
@@ -67,19 +73,7 @@ impl ShapeKey {
                 if let Some(sa) = func.types.size_align(func.ty(pv)) {
                     feed!(sa);
                 }
-                if let Some(bits) = func.vec_width_bits(func.ty(pv)) {
-                    feed!(3u8);
-                    feed!(bits);
-                } else if let Some((bits, signed)) = func.scalar_int_info(func.ty(pv)) {
-                    feed!(1u8);
-                    feed!(bits);
-                    feed!(signed);
-                } else if let TypeShape::Float { bits } = func.types.shape(func.ty(pv)) {
-                    feed!(2u8);
-                    feed!(*bits);
-                } else {
-                    feed!(0u8);
-                }
+                feed!(super::machine_type_tag(func, func.ty(pv)));
             }
             for &v in &block.insts {
                 let rec = func.inst(v);
@@ -181,19 +175,7 @@ impl ShapeKey {
                 if let Some(sa) = func.types.size_align(func.ty(v)) {
                     feed!(sa);
                 }
-                if let Some(bits) = func.vec_width_bits(func.ty(v)) {
-                    feed!(3u8);
-                    feed!(bits);
-                } else if let Some((bits, signed)) = func.scalar_int_info(func.ty(v)) {
-                    feed!(1u8);
-                    feed!(bits);
-                    feed!(signed);
-                } else if let TypeShape::Float { bits } = func.types.shape(func.ty(v)) {
-                    feed!(2u8);
-                    feed!(*bits);
-                } else {
-                    feed!(0u8);
-                }
+                feed!(super::machine_type_tag(func, func.ty(v)));
             }
             match &block.term {
                 Terminator::Goto(t) => {

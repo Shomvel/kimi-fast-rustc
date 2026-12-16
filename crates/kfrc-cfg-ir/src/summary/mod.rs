@@ -17,6 +17,29 @@ use kfrc_body::{PassMode, TyId, TypeOracle};
 
 use crate::ir::{ConstData, Function, Opcode, Terminator, ValueFact, ValueId};
 
+/// Distinguish scalar interpretations that affect lowering without using
+/// function-local type IDs or nominal names. Aggregate layout is checked
+/// separately by callers; the low 16 bits also fit the packed cast key.
+fn machine_type_tag(f: &Function, t: TyId) -> u32 {
+    use kfrc_body::TypeShape;
+    if let Some(bits) = f.vec_width_bits(t) {
+        return 0xC000 | u32::from(bits);
+    }
+    match f.types.shape(t) {
+        TypeShape::Float { bits } => 0x8000 | u32::from(*bits),
+        TypeShape::Bool => 0x4001,
+        TypeShape::Char => 0x4002,
+        _ => f.scalar_int_info(t).map_or_else(
+            || {
+                f.types
+                    .size_align(t)
+                    .map_or(0, |sa| 0x2000 | (sa.size.min(255) as u32))
+            },
+            |(b, s)| (u32::from(b) << 1) | u32::from(s),
+        ),
+    }
+}
+
 /// Hot/cold compilation tier (inspired by TPDE & `forge` `FuncFlags`, Issue #24 P0.5).
 ///
 /// 80%–90% of Rust functions have no loops and small bodies; they take the ultra-fast

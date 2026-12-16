@@ -8,6 +8,9 @@ use kfrc_body::{PassMode, TyId, TypeOracle, TypeShape};
 use crate::ir::{CallingConv, Function, Opcode, Terminator, ValueFact};
 use super::mem_access_bytes;
 
+#[cfg(test)]
+mod tests;
+
 /// Output of Parameterized Safe Function Merging (`MergeFunctions`, Issue #24 P1.2).
 pub struct MergedGroup {
     pub helper: Function,
@@ -270,30 +273,24 @@ impl<'a> CanonView<'a> {
                 };
                 (wc, is_32_val(ty), c32)
             }
+            // Checked arithmetic takes its width and signedness from the
+            // input, not the pair result. Intrinsics do the same; a float
+            // conversion additionally depends on its result type.
+            Opcode::CheckedBinOp => {
+                let lhs = f.ty(crate::ir::ValueId(rec.a));
+                (wc, super::machine_type_tag(f, lhs), 0)
+            }
+            Opcode::IntIntrinsic | Opcode::FloatIntrinsic => {
+                let arg = f.extra_slice(rec.a, rec.b).first()
+                    .map_or(ty, |&raw| f.ty(crate::ir::ValueId(raw)));
+                (wc, super::machine_type_tag(f, arg), super::machine_type_tag(f, ty))
+            }
             Opcode::Cast => {
                 // L7: Distinguish CastKind, source/dest signedness, width, and float family so
                 // e.g. `f64 -> i64` and `f64 -> u64` are NEVER merged into one helper!
                 let src_ty = f.ty(crate::ir::ValueId(rec.a));
-                let encode_ty_sig = |t: TyId| -> u32 {
-                    if let Some(bits) = f.vec_width_bits(t) {
-                        return 0xC000 | u32::from(bits);
-                    }
-                    match f.types.shape(t) {
-                        TypeShape::Float { bits } => 0x8000 | u32::from(*bits),
-                        TypeShape::Bool => 0x4001,
-                        TypeShape::Char => 0x4002,
-                        _ => f.scalar_int_info(t).map_or_else(
-                            || {
-                                f.types
-                                    .size_align(t)
-                                    .map_or(0, |sa| 0x2000 | (sa.size.min(255) as u32))
-                            },
-                            |(b, s)| (u32::from(b) << 1) | u32::from(s),
-                        ),
-                    }
-                };
-                let src_sig = encode_ty_sig(src_ty);
-                let dst_sig = encode_ty_sig(ty);
+                let src_sig = super::machine_type_tag(f, src_ty);
+                let dst_sig = super::machine_type_tag(f, ty);
                 let sig_a = ((rec.aux & 0xFF) << 16) | (src_sig & 0xFFFF);
                 (wc, sig_a, dst_sig)
             }
