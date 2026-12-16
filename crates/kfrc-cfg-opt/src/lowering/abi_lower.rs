@@ -21,7 +21,7 @@ use kfrc_cfg_ir::abi::{
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_cast,
 };
 
@@ -185,13 +185,7 @@ fn alloc_temp_slot(
     };
     let slot_idx = func.slots.len() as u32;
     let slot_alias = AliasDomain::local(slot_idx);
-    let slot = func.add_slot(StackSlotDecl {
-        ty,
-        size: slot_size,
-        align: slot_align,
-        alias: slot_alias,
-        is_indirect_ret: false,
-    });
+    let slot = func.add_slot(StackSlotDecl::new(ty, slot_size, slot_align, slot_alias));
     let addr_v = func.alloc_inst(
         InstRec::new(Opcode::SlotAddr, slot_alias, slot.0, 0, 0),
         raw_ptr_u8_ty,
@@ -1746,13 +1740,8 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                             };
                             let slot_idx = func.slots.len() as u32;
                             let slot_alias = AliasDomain::local(slot_idx);
-                            let slot = func.add_slot(StackSlotDecl {
-                                ty: src_ty,
-                                size: bytes,
-                                align: bytes,
-                                alias: slot_alias,
-                                is_indirect_ret: false,
-                            });
+                            let slot =
+                                func.add_slot(StackSlotDecl::new(src_ty, bytes, bytes, slot_alias));
                             let addr_v = func.alloc_inst(
                                 InstRec::new(Opcode::SlotAddr, slot_alias, slot.0, 0, 0),
                                 raw_ptr_u8_ty,
@@ -1982,12 +1971,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     } else {
                         "__rust_alloc".to_owned()
                     };
-                    let callee_id = func.add_callee(CalleeDecl {
-                        symbol,
-                        abi: FunctionAbi::direct(2),
-                        calling_conv: CallingConv::SysV,
-                        atomic_kind: None,
-                    });
+                    let callee_id = func.add_callee(CalleeDecl::sysv(symbol, FunctionAbi::direct(2)));
                     let (start, len) = func.push_extra(&[rec.a, rec.b]);
                     *func.inst_mut(v) = InstRec::new(
                         Opcode::Call,
@@ -2023,12 +2007,9 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     } else {
                         "__rust_dealloc".to_owned()
                     };
-                    let callee_id = func.add_callee(CalleeDecl {
-                        symbol: dealloc_symbol,
-                        abi: FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore),
-                        calling_conv: CallingConv::SysV,
-                        atomic_kind: None,
-                    });
+                    let callee_id = func.add_callee(
+                        CalleeDecl::sysv(dealloc_symbol, FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore)),
+                    );
                     let (start, len) = func.push_extra(&[ptr_raw, size_raw, align_raw]);
                     *func.inst_mut(v) = InstRec::new(
                         Opcode::Call,

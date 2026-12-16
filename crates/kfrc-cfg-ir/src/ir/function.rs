@@ -29,6 +29,12 @@ pub struct StackSlotDecl {
     pub is_indirect_ret: bool,
 }
 
+impl StackSlotDecl {
+    pub fn new(ty: TyId, size: u32, align: u32, alias: AliasDomain) -> Self {
+        Self { ty, size, align, alias, is_indirect_ret: false }
+    }
+}
+
 /// Exact compiler-synthesized atomic intrinsic identity (set only by the frontend
 /// on exact crate-private runtime symbols, never inferred from user symbol names).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +51,12 @@ pub struct CalleeDecl {
     pub abi: FunctionAbi,
     pub calling_conv: CallingConv,
     pub atomic_kind: Option<AtomicCallKind>,
+}
+
+impl CalleeDecl {
+    pub fn sysv(symbol: String, abi: FunctionAbi) -> Self {
+        Self { symbol, abi, calling_conv: CallingConv::SysV, atomic_kind: None }
+    }
 }
 
 /// Physical 3-tier compilation tier (Backend v3 M1: V8 Sparkplug / Maglev / Turboshaft).

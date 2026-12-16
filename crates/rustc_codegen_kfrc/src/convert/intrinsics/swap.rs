@@ -22,11 +22,7 @@ impl<'tcx> Converter<'tcx> {
         let bytes_id = self.ty(bytes);
         let pointer_ty = Ty::new_mut_ptr(self.tcx, bytes);
         let mut scratch = || {
-            let local = self.builder.add_local(LocalDecl {
-                ty: bytes_id,
-                mutability: Mutability::Mut,
-                name: None,
-            });
+            let local = self.builder.add_unnamed(bytes_id, Mutability::Mut);
             self.intrinsic_temp(
                 pointer_ty,
                 Rvalue::RawPointer(Mutability::Mut, Place::local(local)),

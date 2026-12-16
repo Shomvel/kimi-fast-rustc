@@ -2,8 +2,8 @@
 
 use super::Converter;
 use kfrc_body::{
-    AggregateKind, BinaryOp, BlockId, CastKind, Constant, ConstantKind, FieldIndex, LocalDecl,
-    LocalId, Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue, StatementKind,
+    AggregateKind, BinaryOp, BlockId, CastKind, FieldIndex,
+    LocalId, Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue,
     SwitchTargets, Terminator, UnaryOp, UnwindAction,
 };
 use rustc_middle::mir;
@@ -146,10 +146,7 @@ impl<'tcx> Converter<'tcx> {
             Rvalue::Cast(CastKind::PtrToPtr, vtable, pointer_id),
         );
         let index_ty = self.ty(self.tcx.types.usize);
-        let index = Operand::Constant(self.builder.add_constant(Constant {
-            ty: index_ty,
-            kind: ConstantKind::Scalar(slot as u128),
-        }));
+        let index = Operand::Constant(self.builder.add_scalar(index_ty, slot as u128));
         let pointer = self.object_temp(pointer_ty, Rvalue::BinaryOp(BinaryOp::Offset, base, index));
         let Operand::Copy(pointer) = pointer else {
             unreachable!()
@@ -212,14 +209,11 @@ impl<'tcx> Converter<'tcx> {
             let align = self.vtable_slot(vtable, ty::COMMON_VTABLE_ENTRIES_ALIGN)?;
             let usize_ty = self.tcx.types.usize;
             let usize_id = self.ty(usize_ty);
-            let one = Operand::Constant(self.builder.add_constant(Constant {
-                ty: usize_id,
-                kind: ConstantKind::Scalar(1),
-            }));
-            let unaligned = Operand::Constant(self.builder.add_constant(Constant {
-                ty: usize_id,
-                kind: ConstantKind::Scalar(u128::from(unaligned_offset)),
-            }));
+            let one = Operand::Constant(self.builder.add_scalar(usize_id, 1));
+            let unaligned = Operand::Constant(self.builder.add_scalar(
+                usize_id,
+                u128::from(unaligned_offset),
+            ));
             let mask = self.object_temp(usize_ty, Rvalue::BinaryOp(BinaryOp::Sub, align, one));
             let sum = self.object_temp(usize_ty, Rvalue::BinaryOp(BinaryOp::Add, unaligned, mask));
             let inv_mask = self.object_temp(usize_ty, Rvalue::UnaryOp(UnaryOp::Not, mask));
@@ -292,11 +286,7 @@ impl<'tcx> Converter<'tcx> {
             return Err(format!("unexpected dynamic drop ABI {abi:?}"));
         }
         let unit_ty = self.ty(self.tcx.types.unit);
-        let result = self.builder.add_local(LocalDecl {
-            ty: unit_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let result = self.builder.add_unnamed(unit_ty, Mutability::Mut);
         let invoke = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
         self.pending_blocks.push((
             Vec::new(),
@@ -347,13 +337,8 @@ impl<'tcx> Converter<'tcx> {
 
     fn object_temp(&mut self, ty: Ty<'tcx>, value: Rvalue) -> Operand {
         let ty = self.ty(ty);
-        let local = self.builder.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        self.builder
-            .push_statement(StatementKind::Assign(Place::local(local), value));
+        let local = self.builder.add_unnamed(ty, Mutability::Mut);
+        self.builder.assign(Place::local(local), value);
         Operand::Copy(Place::local(local))
     }
 }

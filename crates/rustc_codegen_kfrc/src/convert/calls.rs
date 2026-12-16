@@ -213,9 +213,7 @@ impl<'tcx> Converter<'tcx> {
                 let name = item_name.as_str();
                 if let Some(intrinsic) = self.stdarch_op(instance, name, converted.len(), Site::Call) {
                     let dest = self.place(*destination)?;
-                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
-                        dest, intrinsic.rvalue(converted),
-                    ));
+                    self.builder.assign(dest, intrinsic.rvalue(converted));
                     return Ok(Terminator::Goto(cont_bb));
                 }
                 // The remaining patterns require a call-site signature or
@@ -271,9 +269,7 @@ impl<'tcx> Converter<'tcx> {
                 {
                     let dest = self.place(*destination)?;
                     let mulhi = StdarchOp { bits: mulhi_bits, op: Simd128Op::MulHiU16 };
-                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
-                        dest, mulhi.rvalue(converted),
-                    ));
+                    self.builder.assign(dest, mulhi.rvalue(converted));
                     return Ok(Terminator::Goto(cont_bb));
                 }
 
@@ -287,9 +283,7 @@ impl<'tcx> Converter<'tcx> {
                     let dest = self.place(*destination)?;
                     let ret_ty = self.monomorphize(out);
                     let zext = self.intrinsic_temp(ret_ty, wide(Simd128Op::ZeroExt128To256, vec![lo]));
-                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
-                        dest, wide(Simd128Op::Insert128(1), vec![zext, hi]),
-                    ));
+                    self.builder.assign(dest, wide(Simd128Op::Insert128(1), vec![zext, hi]));
                     return Ok(Terminator::Goto(cont_bb));
                 }
                 if name == "_mm256_andnot_si256" && let &[a, b] = converted.as_slice()
@@ -299,9 +293,7 @@ impl<'tcx> Converter<'tcx> {
                     let ret_ty = self.monomorphize(out);
                     let ones = self.intrinsic_temp(ret_ty, wide(Simd128Op::CmpEq8, vec![a, a]));
                     let inv = self.intrinsic_temp(ret_ty, wide(Simd128Op::BitXor, vec![a, ones]));
-                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
-                        dest, wide(Simd128Op::BitAnd, vec![inv, b]),
-                    ));
+                    self.builder.assign(dest, wide(Simd128Op::BitAnd, vec![inv, b]));
                     return Ok(Terminator::Goto(cont_bb));
                 }
             }

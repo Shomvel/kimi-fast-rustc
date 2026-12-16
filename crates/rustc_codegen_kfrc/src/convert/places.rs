@@ -3,8 +3,8 @@
 use super::Converter;
 use crate::constants::LoweredConstant;
 use kfrc_body::{
-    AggregateKind, Constant, ConstantKind, FieldIndex, LocalDecl, Mutability, Operand, Place,
-    ProjectionElem, Rvalue, StatementKind, VariantIndex,
+    AggregateKind, Constant, ConstantKind, FieldIndex, Mutability, Operand, Place,
+    ProjectionElem, Rvalue, VariantIndex,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Ty, TypingEnv};
@@ -104,10 +104,10 @@ impl<'tcx> Converter<'tcx> {
             }
             mir::Operand::RuntimeChecks(checks) => {
                 let ty = self.ty(self.tcx.types.bool);
-                Ok(Operand::Constant(self.builder.add_constant(Constant {
+                Ok(Operand::Constant(self.builder.add_scalar(
                     ty,
-                    kind: ConstantKind::Scalar(u128::from(checks.value(self.tcx.sess))),
-                })))
+                    u128::from(checks.value(self.tcx.sess)),
+                )))
             }
         }
     }
@@ -146,34 +146,23 @@ impl<'tcx> Converter<'tcx> {
                     ty: fields[1].ty,
                     kind: second,
                 }));
-                let local = self.builder.add_local(LocalDecl {
-                    ty: type_id,
-                    mutability: Mutability::Not,
-                    name: None,
-                });
-                self.builder.push_statement(StatementKind::Assign(
+                let local = self.builder.add_unnamed(type_id, Mutability::Not);
+                self.builder.assign(
                     Place::local(local),
                     Rvalue::Aggregate(AggregateKind::Tuple, vec![first, second]),
-                ));
+                );
                 Ok(Operand::Copy(Place::local(local)))
             }
             LoweredConstant::ByReference { symbol, offset } => {
                 let ptr_ty = self.ty(Ty::new_imm_ptr(self.tcx, ty));
-                let pointer = self.builder.add_local(LocalDecl {
-                    ty: ptr_ty,
-                    mutability: Mutability::Not,
-                    name: None,
-                });
+                let pointer = self.builder.add_unnamed(ptr_ty, Mutability::Not);
                 let addend =
                     i64::try_from(offset).map_err(|_| "constant allocation offset exceeds i64")?;
                 let address = self.builder.add_constant(Constant {
                     ty: ptr_ty,
                     kind: ConstantKind::Address { symbol, addend },
                 });
-                self.builder.push_statement(StatementKind::Assign(
-                    Place::local(pointer),
-                    Rvalue::Use(Operand::Constant(address)),
-                ));
+                self.builder.assign(Place::local(pointer), Rvalue::Use(Operand::Constant(address)));
                 let projection = self.builder.add_projection(vec![ProjectionElem::Deref]);
                 Ok(Operand::Copy(Place {
                     local: pointer,

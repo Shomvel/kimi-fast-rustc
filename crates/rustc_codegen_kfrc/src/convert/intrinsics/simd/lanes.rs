@@ -66,8 +66,7 @@ impl<'tcx> Converter<'tcx> {
         // Every input lane was snapshotted before this first destination write.
         for (lane, value) in values.iter().copied().enumerate() {
             let place = self.simd_lane_place(array, vector.lanes, lane as u64);
-            self.builder
-                .push_statement(StatementKind::Assign(place, Rvalue::Use(value)));
+            self.builder.assign(place, Rvalue::Use(value));
         }
         Ok(())
     }
@@ -120,10 +119,7 @@ impl<'tcx> Converter<'tcx> {
     ) -> Result<(), String> {
         let vec_id = self.ty(vector.ty);
         if chunks.len() == 1 {
-            self.builder.push_statement(StatementKind::Assign(
-                destination,
-                Rvalue::Cast(CastKind::Transmute, chunks[0], vec_id),
-            ));
+            self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, chunks[0], vec_id));
             return Ok(());
         }
         let vec128_id = self.simd_vec128_ty_id();
@@ -132,10 +128,7 @@ impl<'tcx> Converter<'tcx> {
             arr_id,
             Rvalue::Aggregate(kfrc_body::AggregateKind::Array(vec128_id), chunks.to_vec()),
         );
-        self.builder.push_statement(StatementKind::Assign(
-            destination,
-            Rvalue::Cast(CastKind::Transmute, arr, vec_id),
-        ));
+        self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, arr, vec_id));
         Ok(())
     }
 

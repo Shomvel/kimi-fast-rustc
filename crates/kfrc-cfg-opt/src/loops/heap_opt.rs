@@ -775,13 +775,9 @@ pub fn run_loop_carried_perceus(
             );
             let slot_idx = func.slots.len() as u32;
             let slot_alias = AliasDomain::local(slot_idx);
-            let scratch_slot = func.add_slot(StackSlotDecl {
-                ty: scratch_arr_ty,
-                size: LOOP_PERCEUS_SCRATCH_BYTES,
-                align: al.max(16),
-                alias: slot_alias,
-                is_indirect_ret: false,
-            });
+            let scratch_slot = func.add_slot(
+                StackSlotDecl::new(scratch_arr_ty, LOOP_PERCEUS_SCRATCH_BYTES, al.max(16), slot_alias),
+            );
             let slot_ptr = func.emit_slot_addr(preheader, scratch_slot, slot_alias, alloc_ty);
             let cap_val = func.emit_scalar(preheader, u128::from(LOOP_PERCEUS_SCRATCH_BYTES), usize_ty);
             (slot_ptr, cap_val, slot_ptr)

@@ -895,13 +895,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             let ty = func.ty(cand.alloc_v);
             let slot_idx = func.slots.len() as u32;
             let alias = AliasDomain::local(slot_idx);
-            let slot = func.add_slot(StackSlotDecl {
-                ty,
-                size: cand.size,
-                align: cand.align,
-                alias,
-                is_indirect_ret: false,
-            });
+            let slot = func.add_slot(StackSlotDecl::new(ty, cand.size, cand.align, alias));
             *func.inst_mut(cand.alloc_v) = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
             func.set_fact(cand.alloc_v, ValueFact::NonNull);
 

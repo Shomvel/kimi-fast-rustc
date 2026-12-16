@@ -3204,12 +3204,8 @@ pub(super) fn reduce_single_inst(
                     {
                         let call_args: Vec<u32> = mapped[1..].to_vec();
                         let abi = out.indirect_abis[rec.aux as usize].clone();
-                        let cid = out.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
-                            symbol: sym_name.clone(),
-                            abi,
-                            calling_conv: kfrc_cfg_ir::ir::CallingConv::SysV,
-                            atomic_kind: None,
-                        });
+                        let cid =
+                            out.add_callee(kfrc_cfg_ir::ir::CalleeDecl::sysv(sym_name.clone(), abi));
                         let (cstart, clen) = out.push_extra(&call_args);
                         let summary = callees.get_summary(&sym_name);
                         apply_call_effects(

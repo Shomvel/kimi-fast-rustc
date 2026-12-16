@@ -184,12 +184,7 @@ pub fn outline(
             continue;
         }
         let h = helper(&funcs[&order[from]], site, &k, name.clone());
-        let decl = CalleeDecl {
-            symbol: name,
-            abi: h.abi.clone(),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        };
+        let decl = CalleeDecl::sysv(name, h.abi.clone());
         let mut mask = 0u8;
         for (i, (_, a)) in k.args.iter().enumerate() {
             if a.is_some() {

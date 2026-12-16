@@ -624,13 +624,7 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
         let ty = func.ty(alloc_v);
         let slot_idx = func.slots.len() as u32;
         let alias = AliasDomain::local(slot_idx);
-        let slot = func.add_slot(StackSlotDecl {
-            ty,
-            size,
-            align,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = func.add_slot(StackSlotDecl::new(ty, size, align, alias));
         *func.inst_mut(alloc_v) = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
         func.set_fact(alloc_v, ValueFact::NonNull);
         for f in frees {

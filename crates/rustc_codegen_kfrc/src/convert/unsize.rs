@@ -2,7 +2,7 @@
 
 use super::{Converter, casts::pointer_pointee};
 use kfrc_body::{
-    AggregateKind, CastKind, Constant, ConstantKind, FieldIndex, Operand, Place, ProjectionElem,
+    AggregateKind, CastKind, Constant, FieldIndex, Operand, Place, ProjectionElem,
     Rvalue, TypeShape,
 };
 use rustc_middle::ty::{self, Ty, TypingEnv};
@@ -48,10 +48,10 @@ impl<'tcx> Converter<'tcx> {
                 let length = length
                     .try_to_target_usize(self.tcx)
                     .ok_or_else(|| "unsized array length is not monomorphic".to_owned())?;
-                let metadata = Operand::Constant(self.builder.add_constant(Constant {
-                    ty: target_fields[1].ty,
-                    kind: ConstantKind::Scalar(u128::from(length)),
-                }));
+                let metadata = Operand::Constant(self.builder.add_scalar(
+                    target_fields[1].ty,
+                    u128::from(length),
+                ));
                 (value, metadata)
             }
             (ty::Dynamic(source_traits, _), ty::Dynamic(target_traits, _)) => {

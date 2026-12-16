@@ -3,7 +3,7 @@
 use super::Converter;
 use kfrc_body::{
     BinaryOp, BitCountKind, BlockId, Callee, CastKind, Constant, ConstantKind, FloatIntrinsic,
-    FunctionAbi, FunnelDirection, IntegerIntrinsic, LocalDecl, Mutability, Operand, PassMode,
+    FunctionAbi, FunnelDirection, IntegerIntrinsic, Mutability, Operand, PassMode,
     Place, ProjectionElem, Rvalue, StatementKind, SwitchTargets, Terminator, UnaryOp, UnwindAction,
 };
 use rustc_middle::mir;
@@ -83,8 +83,7 @@ impl<'tcx> Converter<'tcx> {
             return continuation(target);
         }
         let assign = |this: &mut Self, value| {
-            this.builder
-                .push_statement(StatementKind::Assign(destination, value));
+            this.builder.assign(destination, value);
         };
         match name {
             "caller_location" => {
@@ -372,8 +371,7 @@ impl<'tcx> Converter<'tcx> {
             "write_via_move" => {
                 intrinsic_arity(name, &args, 2)?;
                 let place = self.intrinsic_deref(args[0], instance.args.type_at(0));
-                self.builder
-                    .push_statement(StatementKind::Assign(place, Rvalue::Use(args[1])));
+                self.builder.assign(place, Rvalue::Use(args[1]));
             }
             "discriminant_value" => {
                 intrinsic_arity(name, &args, 1)?;
@@ -447,11 +445,7 @@ impl<'tcx> Converter<'tcx> {
                 let right = self.intrinsic_deref(right, byte);
                 let int = self.ty(self.tcx.types.i32);
                 let widen = |this: &mut Self, place: Place| {
-                    let local = this.builder.add_local(LocalDecl {
-                        ty: int,
-                        mutability: Mutability::Mut,
-                        name: None,
-                    });
+                    let local = this.builder.add_unnamed(int, Mutability::Mut);
                     (
                         local,
                         StatementKind::Assign(
@@ -684,13 +678,11 @@ impl<'tcx> Converter<'tcx> {
                     vec![f_mode; arity]
                 };
                 let unit_ty = self.ty(self.tcx.types.unit);
-                let callee = self.builder.add_constant(Constant {
-                    ty: unit_ty,
-                    kind: ConstantKind::Function(Callee::Function {
-                        symbol: symbol.to_owned(),
-                        abi: FunctionAbi::fixed(arg_modes, f_mode),
-                    }),
-                });
+                let callee = self.builder.add_function(
+                    unit_ty,
+                    symbol.to_owned(),
+                    FunctionAbi::fixed(arg_modes, f_mode),
+                );
                 return Ok(Terminator::Call {
                     callee: Operand::Constant(callee),
                     args,
@@ -705,11 +697,7 @@ impl<'tcx> Converter<'tcx> {
                     return Err("intrinsic `catch_unwind` requires `-Cpanic=abort`".into());
                 }
                 let unit_ty = self.ty(self.tcx.types.unit);
-                let unit_local = self.builder.add_local(LocalDecl {
-                    ty: unit_ty,
-                    mutability: Mutability::Mut,
-                    name: None,
-                });
+                let unit_local = self.builder.add_unnamed(unit_ty, Mutability::Mut);
                 let zero = self.intrinsic_constant(self.tcx.types.i32, 0);
                 let after = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
                 self.pending_blocks.push((

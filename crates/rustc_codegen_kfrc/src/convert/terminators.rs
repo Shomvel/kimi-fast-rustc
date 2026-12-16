@@ -2,9 +2,8 @@
 
 use super::Converter;
 use kfrc_body::{
-    AsmOperand, AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BlockId, Callee,
-    Constant, ConstantKind, InlineAsmStmt, LocalDecl, Mutability, Operand, Place, Rvalue,
-    StatementKind, SwitchTargets, Terminator, UnwindAction,
+    AsmOperand, AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BlockId,
+    Constant, ConstantKind, InlineAsmStmt, Mutability, Operand, Place, Rvalue, SwitchTargets, Terminator, UnwindAction,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty};
@@ -65,35 +64,25 @@ impl<'tcx> Converter<'tcx> {
                     return Ok(Terminator::Goto(block(target)));
                 }
                 let ptr_ty = self.ty(Ty::new_mut_ptr(self.tcx, dropped_ty));
-                let pointer = self.builder.add_local(LocalDecl {
-                    ty: ptr_ty,
-                    mutability: Mutability::Not,
-                    name: None,
-                });
+                let pointer = self.builder.add_unnamed(ptr_ty, Mutability::Not);
                 let dropped_place = self.place(*place)?;
-                self.builder.push_statement(StatementKind::Assign(
+                self.builder.assign(
                     Place::local(pointer),
                     Rvalue::RawPointer(Mutability::Mut, dropped_place),
-                ));
+                );
                 let abi = crate::abi::instance_abi(self.tcx, instance)?;
                 let mut args = vec![Operand::Copy(Place::local(pointer))];
                 if instance.def.requires_caller_location(self.tcx) {
                     args.push(self.caller_location(terminator.source_info)?);
                 }
                 let fn_ty = self.ty(Ty::new_fn_def(self.tcx, instance.def_id(), instance.args));
-                let callee = Operand::Constant(self.builder.add_constant(Constant {
-                    ty: fn_ty,
-                    kind: ConstantKind::Function(Callee::Function {
-                        symbol: self.tcx.symbol_name(instance).name.to_string(),
-                        abi,
-                    }),
-                }));
+                let callee = Operand::Constant(self.builder.add_function(
+                    fn_ty,
+                    self.tcx.symbol_name(instance).name.to_string(),
+                    abi,
+                ));
                 let unit_ty = self.ty(self.tcx.types.unit);
-                let result = self.builder.add_local(LocalDecl {
-                    ty: unit_ty,
-                    mutability: Mutability::Not,
-                    name: None,
-                });
+                let result = self.builder.add_unnamed(unit_ty, Mutability::Not);
                 Terminator::Call {
                     callee,
                     args,
@@ -151,11 +140,7 @@ impl<'tcx> Converter<'tcx> {
                 }));
                 let failure = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
                 let never_ty = self.ty(self.tcx.types.never);
-                let result = self.builder.add_local(LocalDecl {
-                    ty: never_ty,
-                    mutability: Mutability::Not,
-                    name: None,
-                });
+                let result = self.builder.add_unnamed(never_ty, Mutability::Not);
                 self.pending_blocks.push((
                     Vec::new(),
                     Terminator::Call {
@@ -184,26 +169,12 @@ impl<'tcx> Converter<'tcx> {
             } => {
                 if targets.len() == 1 && operands.is_empty() && is_x86_fence_inline_asm(template) {
                     let unit_ty = self.ty(self.tcx.types.unit);
-                    let sink = self.builder.add_local(LocalDecl {
-                        ty: unit_ty,
-                        mutability: Mutability::Mut,
-                        name: None,
-                    });
-                    let callee = self.builder.add_constant(Constant {
-                        ty: unit_ty,
-                        kind: ConstantKind::Function(Callee::Function {
-                            symbol: crate::atomic::symbol(
-                                self.tcx,
-                                kfrc_cfg::runtime::AtomicOperation::Fence,
-                                64,
-                                false,
-                            ),
-                            abi: kfrc_body::FunctionAbi::fixed(
-                                Vec::new(),
-                                kfrc_body::PassMode::Ignore,
-                            ),
-                        }),
-                    });
+                    let sink = self.builder.add_unnamed(unit_ty, Mutability::Mut);
+                    let callee = self.builder.add_function(
+                        unit_ty,
+                        crate::atomic::symbol(self.tcx, kfrc_cfg::runtime::AtomicOperation::Fence, 64, false),
+                        kfrc_body::FunctionAbi::fixed(Vec::new(), kfrc_body::PassMode::Ignore),
+                    );
                     return Ok(Terminator::Call {
                         callee: Operand::Constant(callee),
                         args: Vec::new(),
@@ -230,15 +201,8 @@ impl<'tcx> Converter<'tcx> {
                                 let mir = self.tcx.instance_mir(self.instance.def);
                                 let val_ty = self.monomorphize(value.ty(&mir.local_decls, self.tcx));
                                 let local_ty = self.ty(val_ty);
-                                let sink = self.builder.add_local(LocalDecl {
-                                    ty: local_ty,
-                                    mutability: Mutability::Not,
-                                    name: None,
-                                });
-                                self.builder.push_statement(StatementKind::Assign(
-                                    Place::local(sink),
-                                    Rvalue::Opaque(val),
-                                ));
+                                let sink = self.builder.add_unnamed(local_ty, Mutability::Not);
+                                self.builder.assign(Place::local(sink), Rvalue::Opaque(val));
                             }
                             mir::InlineAsmOperand::InOut {
                                 in_value,
@@ -248,24 +212,14 @@ impl<'tcx> Converter<'tcx> {
                                 let val = self.operand(in_value)?;
                                 if let Some(place) = out_place {
                                     let dst = self.place(*place)?;
-                                    self.builder.push_statement(StatementKind::Assign(
-                                        dst,
-                                        Rvalue::Opaque(val),
-                                    ));
+                                    self.builder.assign(dst, Rvalue::Opaque(val));
                                 } else {
                                     let mir = self.tcx.instance_mir(self.instance.def);
                                     let val_ty = self
                                         .monomorphize(in_value.ty(&mir.local_decls, self.tcx));
                                     let local_ty = self.ty(val_ty);
-                                    let sink = self.builder.add_local(LocalDecl {
-                                        ty: local_ty,
-                                        mutability: Mutability::Not,
-                                        name: None,
-                                    });
-                                    self.builder.push_statement(StatementKind::Assign(
-                                        Place::local(sink),
-                                        Rvalue::Opaque(val),
-                                    ));
+                                    let sink = self.builder.add_unnamed(local_ty, Mutability::Not);
+                                    self.builder.assign(Place::local(sink), Rvalue::Opaque(val));
                                 }
                             }
                             mir::InlineAsmOperand::Const { .. }

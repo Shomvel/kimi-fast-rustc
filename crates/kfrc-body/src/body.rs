@@ -1110,6 +1110,10 @@ impl BodyBuilder {
         LocalId(self.body.locals.len() as u32 - 1)
     }
 
+    pub fn add_unnamed(&mut self, ty: TyId, mutability: Mutability) -> LocalId {
+        self.add_local(LocalDecl { ty, mutability, name: None })
+    }
+
     pub fn set_arg_count(&mut self, count: usize) {
         self.body.arg_count = count;
     }
@@ -1159,6 +1163,15 @@ impl BodyBuilder {
         }
     }
 
+    pub fn add_scalar(&mut self, ty: TyId, value: u128) -> ConstantId {
+        self.add_constant(Constant { ty, kind: ConstantKind::Scalar(value) })
+    }
+
+    pub fn add_function(&mut self, ty: TyId, symbol: String, abi: FunctionAbi) -> ConstantId {
+        let kind = ConstantKind::Function(Callee::Function { symbol, abi });
+        self.add_constant(Constant { ty, kind })
+    }
+
     pub fn add_constant(&mut self, constant: Constant) -> ConstantId {
         if let Some(index) = self
             .body
@@ -1198,6 +1211,10 @@ impl BodyBuilder {
 
     pub fn push_statement(&mut self, statement: StatementKind) {
         self.open_statements.push(statement);
+    }
+
+    pub fn assign(&mut self, dst: Place, value: Rvalue) {
+        self.push_statement(StatementKind::Assign(dst, value));
     }
 
     pub fn open_statements(&self) -> &[StatementKind] {

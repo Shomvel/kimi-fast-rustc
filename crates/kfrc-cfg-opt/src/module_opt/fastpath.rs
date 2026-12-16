@@ -623,12 +623,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         }
     }
     let func_u8_ty = func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
-    let cid = func.add_callee(CalleeDecl {
-        symbol: slow_sym,
-        calling_conv: CallingConv::SysV,
-        abi: slow_abi,
-        atomic_kind: None,
-    });
+    let cid = func.add_callee(CalleeDecl::sysv(slow_sym, slow_abi));
     let ret_ty = func.return_ty;
 
     for (tidx, &target) in targets.iter().enumerate() {

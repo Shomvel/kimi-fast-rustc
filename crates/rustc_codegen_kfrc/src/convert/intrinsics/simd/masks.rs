@@ -18,8 +18,7 @@ impl<'tcx> Converter<'tcx> {
         for lane in iter {
             acc = self.intrinsic_temp(input.element, Rvalue::BinaryOp(op, acc, lane));
         }
-        self.builder
-            .push_statement(StatementKind::Assign(destination, Rvalue::Use(acc)));
+        self.builder.assign(destination, Rvalue::Use(acc));
         Ok(())
     }
 
@@ -71,10 +70,7 @@ impl<'tcx> Converter<'tcx> {
                             },
                         );
                         let res = self.intrinsic_cast(mask32, result_ty);
-                        self.builder.push_statement(StatementKind::Assign(
-                            destination,
-                            Rvalue::Use(res),
-                        ));
+                        self.builder.assign(destination, Rvalue::Use(res));
                         return Ok(());
                     }
                     let lanes_per_chunk = (128 / input.bits) as u128;
@@ -104,10 +100,7 @@ impl<'tcx> Converter<'tcx> {
                             ),
                         });
                     }
-                    self.builder.push_statement(StatementKind::Assign(
-                        destination,
-                        Rvalue::Use(acc.unwrap()),
-                    ));
+                    self.builder.assign(destination, Rvalue::Use(acc.unwrap()));
                     return Ok(());
                 }
             }
@@ -146,8 +139,7 @@ impl<'tcx> Converter<'tcx> {
         } else {
             Rvalue::Use(outputs[0])
         };
-        self.builder
-            .push_statement(StatementKind::Assign(destination, value));
+        self.builder.assign(destination, value);
         Ok(())
     }
 
@@ -175,8 +167,7 @@ impl<'tcx> Converter<'tcx> {
                 ),
             );
         }
-        self.builder
-            .push_statement(StatementKind::Assign(destination, Rvalue::Use(result)));
+        self.builder.assign(destination, Rvalue::Use(result));
         Ok(())
     }
 
@@ -213,14 +204,14 @@ impl<'tcx> Converter<'tcx> {
                             args: vec![args[0], diff],
                         },
                     );
-                    self.builder.push_statement(StatementKind::Assign(
+                    self.builder.assign(
                         destination,
                         Rvalue::SimdWide {
                             bits: wide_bits,
                             op: kfrc_body::Simd128Op::BitXor,
                             args: vec![args[2], masked],
                         },
-                    ));
+                    );
                     return Ok(());
                 }
                 let vec128_id = self.simd_vec128_ty_id();

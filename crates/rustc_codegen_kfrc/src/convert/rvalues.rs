@@ -2,7 +2,7 @@
 
 use super::Converter;
 use kfrc_body::{
-    AggregateKind, BinaryOp, BorrowKind, Constant, ConstantKind, Mutability, Operand, Place,
+    AggregateKind, BinaryOp, BorrowKind, Mutability, Operand, Place,
     Rvalue, UnaryOp, VariantIndex,
 };
 use rustc_middle::mir;
@@ -156,10 +156,7 @@ impl<'tcx> Converter<'tcx> {
             // this MIR rvalue even when T is not an enum; that case is zero,
             // with T's associated DiscriminantKind type (normally u8).
             let ty = self.ty(ty.discriminant_ty(self.tcx));
-            let zero = self.builder.add_constant(Constant {
-                ty,
-                kind: ConstantKind::Scalar(0),
-            });
+            let zero = self.builder.add_scalar(ty, 0);
             Rvalue::Use(Operand::Constant(zero))
         }
     }

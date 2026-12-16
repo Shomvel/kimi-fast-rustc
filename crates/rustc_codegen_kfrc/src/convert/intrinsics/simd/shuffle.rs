@@ -70,14 +70,14 @@ impl<'tcx> Converter<'tcx> {
                     (lane_sel(&indices[..half]), lane_sel(&indices[half..]))
                 {
                     let imm8 = lo_sel | (hi_sel << 4);
-                    self.builder.push_statement(StatementKind::Assign(
+                    self.builder.assign(
                         destination,
                         Rvalue::SimdWide {
                             bits: 256,
                             op: kfrc_body::Simd128Op::Perm2x128(imm8),
                             args: vec![args[0], args[1]],
                         },
-                    ));
+                    );
                     return Ok(());
                 }
                 // 2. 256-bit per-128-bit-lane byte alignment (`vpalignr` / `_mm256_alignr_epi8`):
@@ -99,14 +99,14 @@ impl<'tcx> Converter<'tcx> {
                                 })
                             };
                             if matches_half(0) && matches_half(16) {
-                                self.builder.push_statement(StatementKind::Assign(
+                                self.builder.assign(
                                     destination,
                                     Rvalue::SimdWide {
                                         bits: 256,
                                         op: kfrc_body::Simd128Op::Palignr(s as u8),
                                         args: vec![hi_arg, lo_arg],
                                     },
-                                ));
+                                );
                                 return Ok(());
                             }
                         }
@@ -124,14 +124,14 @@ impl<'tcx> Converter<'tcx> {
                                 | (((indices[1] - base) as u8) << 2)
                                 | (((indices[2] - base) as u8) << 4)
                                 | (((indices[3] - base) as u8) << 6);
-                            self.builder.push_statement(StatementKind::Assign(
+                            self.builder.assign(
                                 destination,
                                 Rvalue::SimdWide {
                                     bits: 256,
                                     op: kfrc_body::Simd128Op::Pshufd(imm8),
                                     args: vec![src_arg],
                                 },
-                            ));
+                            );
                             return Ok(());
                         }
                     }
@@ -146,14 +146,14 @@ impl<'tcx> Converter<'tcx> {
                         _ => None,
                     };
                     if let Some((op, a, b)) = unpack {
-                        self.builder.push_statement(StatementKind::Assign(
+                        self.builder.assign(
                             destination,
                             Rvalue::SimdWide {
                                 bits: 256,
                                 op,
                                 args: vec![a, b],
                             },
-                        ));
+                        );
                         return Ok(());
                     }
                     for (base, src_arg) in [(0u32, args[0]), (4u32, args[1])] {
@@ -170,14 +170,14 @@ impl<'tcx> Converter<'tcx> {
                                 | ((q0 * 2 + 1) << 2)
                                 | ((q1 * 2) << 4)
                                 | ((q1 * 2 + 1) << 6);
-                            self.builder.push_statement(StatementKind::Assign(
+                            self.builder.assign(
                                 destination,
                                 Rvalue::SimdWide {
                                     bits: 256,
                                     op: kfrc_body::Simd128Op::Pshufd(imm8),
                                     args: vec![src_arg],
                                 },
-                            ));
+                            );
                             return Ok(());
                         }
                     }
@@ -408,14 +408,14 @@ impl<'tcx> Converter<'tcx> {
                         if self.cfg_supports_simd_wide(bits)
                             && !kfrc_cfg::PassEnv::get().is_disabled("simd_lane_view")
                         {
-                            self.builder.push_statement(StatementKind::Assign(
+                            self.builder.assign(
                                 destination,
                                 Rvalue::SimdWide {
                                     bits,
                                     op: kfrc_body::Simd128Op::Extract128(chunk_idx as u8),
                                     args: vec![src_arg],
                                 },
-                            ));
+                            );
                             return Ok(());
                         }
                         let chunks = self.simd_read_chunks_128(src_arg, chunks_in);
@@ -476,8 +476,7 @@ impl<'tcx> Converter<'tcx> {
                         local: dst_u64_ptr_place.local,
                         projection: self.builder.add_projection(vec![ProjectionElem::Deref]),
                     };
-                    self.builder
-                        .push_statement(StatementKind::Assign(dst_word_place, Rvalue::Use(word_val)));
+                    self.builder.assign(dst_word_place, Rvalue::Use(word_val));
                     return Ok(());
                 }
             }
@@ -586,17 +585,10 @@ impl<'tcx> Converter<'tcx> {
         };
         if insert {
             let value = self.intrinsic_temp(vector.element, Rvalue::Use(args[2]));
-            self.builder
-                .push_statement(StatementKind::Assign(lane, Rvalue::Use(value)));
-            self.builder.push_statement(StatementKind::Assign(
-                destination,
-                Rvalue::Use(Operand::Copy(snapshot)),
-            ));
+            self.builder.assign(lane, Rvalue::Use(value));
+            self.builder.assign(destination, Rvalue::Use(Operand::Copy(snapshot)));
         } else {
-            self.builder.push_statement(StatementKind::Assign(
-                destination,
-                Rvalue::Use(Operand::Copy(lane)),
-            ));
+            self.builder.assign(destination, Rvalue::Use(Operand::Copy(lane)));
         }
         Ok(())
     }

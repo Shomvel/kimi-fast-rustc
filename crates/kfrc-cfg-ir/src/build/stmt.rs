@@ -8,7 +8,7 @@ enum CallTarget<'a> {
 impl<'a> BlockLowerCtx<'a> {
     pub(super) fn temporary(&mut self, ty: TyId, size: u32, align: u32) -> (ValueId, AliasDomain) {
         let alias = AliasDomain::local(self.func.slots.len() as u32);
-        let slot = self.func.add_slot(StackSlotDecl { ty, size, align, alias, is_indirect_ret: false });
+        let slot = self.func.add_slot(StackSlotDecl::new(ty, size, align, alias));
         let ptr = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: ty });
         (self.func.emit_slot_addr(self.bb, slot, alias, ptr), alias)
     }
@@ -234,12 +234,10 @@ impl<'a> BlockLowerCtx<'a> {
                                     self.usize_ty,
                                     ValueFact::Const(*count),
                                 );
-                                let callee_id = self.func.add_callee(CalleeDecl {
-                                    symbol: "memset".to_owned(),
-                                    abi: FunctionAbi::direct(3),
-                                    calling_conv: CallingConv::SysV,
-                                    atomic_kind: None,
-                                });
+                                let callee_id = self.func.add_callee(CalleeDecl::sysv(
+                                    "memset".to_owned(),
+                                    FunctionAbi::direct(3),
+                                ));
                                 let (start, len) =
                                     self.func.push_extra(&[dst_addr.0, byte_val.0, cnt.0]);
                                 self.func.emit(
@@ -392,12 +390,7 @@ impl<'a> BlockLowerCtx<'a> {
         let normalized = normalize_abi(abi);
         let (op, index) = match target {
             CallTarget::Direct(symbol) => {
-                let id = self.func.add_callee(CalleeDecl {
-                    symbol: symbol.to_owned(),
-                    abi: normalized,
-                    calling_conv: CallingConv::SysV,
-                    atomic_kind: None,
-                });
+                let id = self.func.add_callee(CalleeDecl::sysv(symbol.to_owned(), normalized));
                 (Opcode::Call, id.0)
             }
             CallTarget::Indirect(_) => {
@@ -442,12 +435,9 @@ impl<'a> BlockLowerCtx<'a> {
                                 self.write_place(*destination, res)?;
                                 return Ok(());
                             }
-                            let callee_id = self.func.add_callee(CalleeDecl {
-                                symbol: name.clone(),
-                                abi: kfrc_body::FunctionAbi::direct(arg_vals.len()),
-                                calling_conv: CallingConv::SysV,
-                                atomic_kind: None,
-                            });
+                            let callee_id = self.func.add_callee(
+                                CalleeDecl::sysv(name.clone(), kfrc_body::FunctionAbi::direct(arg_vals.len())),
+                            );
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
                             let res = self.func.emit(
@@ -545,12 +535,9 @@ impl<'a> BlockLowerCtx<'a> {
                             for a in args {
                                 arg_vals.push(self.lower_operand(a)?);
                             }
-                            let callee_id = self.func.add_callee(CalleeDecl {
-                                symbol: cmp.symbol().to_owned(),
-                                abi: cmp.abi(),
-                                calling_conv: CallingConv::SysV,
-                                atomic_kind: None,
-                            });
+                            let callee_id = self.func.add_callee(
+                                CalleeDecl::sysv(cmp.symbol().to_owned(), cmp.abi()),
+                            );
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
                             let res = self.func.emit(

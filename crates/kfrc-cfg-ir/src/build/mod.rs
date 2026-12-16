@@ -23,7 +23,7 @@ use kfrc_body::{
 
 use crate::alias::AliasDomain;
 use crate::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
     SlotId, StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_binop, encode_cast,
     encode_unop, inst_flags,
 };

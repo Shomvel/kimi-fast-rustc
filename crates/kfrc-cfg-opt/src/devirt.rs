@@ -23,7 +23,7 @@ use kfrc_body::fx_hash::HashMap as FxHashMap;
 use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable};
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, JumpTarget,
+    BlockId, CalleeDecl, CompileTier, ConstData, Function, InstRec, JumpTarget,
     Opcode, RangeU32, Terminator, ValueFact, ValueId, decode_binop, decode_cast,
 };
 
@@ -605,12 +605,7 @@ pub fn run_devirt_with_cha(
         }
         let abi = func.indirect_abis[rec.aux as usize].clone();
         let args: Vec<u32> = func.extra_slice(rec.a, rec.b)[1..].to_vec();
-        let cid = func.add_callee(CalleeDecl {
-            symbol: sym,
-            calling_conv: CallingConv::SysV,
-            abi,
-            atomic_kind: None,
-        });
+        let cid = func.add_callee(CalleeDecl::sysv(sym, abi));
         let (es, el) = if args.is_empty() {
             (0, 0)
         } else {
@@ -742,12 +737,7 @@ pub fn run_devirt_with_cha(
                 func.blocks[cur_check.index()].term =
                     Terminator::branch(eq, JumpTarget::empty(bb_arm), JumpTarget::empty(bb_next));
 
-                let cid = func.add_callee(CalleeDecl {
-                    symbol: method_sym,
-                    calling_conv: CallingConv::SysV,
-                    abi: abi.clone(),
-                    atomic_kind: None,
-                });
+                let cid = func.add_callee(CalleeDecl::sysv(method_sym, abi.clone()));
                 let (es, el) = if args.is_empty() {
                     (0, 0)
                 } else {

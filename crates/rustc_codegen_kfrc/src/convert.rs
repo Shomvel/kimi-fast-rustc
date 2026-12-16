@@ -245,20 +245,12 @@ fn convert_instance_inner<'tcx>(
             .set_container_elem_info(Some((tid, needs_drop)));
     }
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
-    let ret = converter.builder.add_local(LocalDecl {
-        ty: ret_ty,
-        mutability: Mutability::Mut,
-        name: None,
-    });
+    let ret = converter.builder.add_unnamed(ret_ty, Mutability::Mut);
     converter.local_map.insert(mir::RETURN_PLACE, ret);
     let mut spread_parts = Vec::new();
     for part in &definition.parts {
         let ty = converter.ty(part.ty);
-        let local = converter.builder.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let local = converter.builder.add_unnamed(ty, Mutability::Mut);
         match (part.local, part.field) {
             (Some(mir_local), None) => {
                 converter.local_map.insert(mir_local, local);
@@ -321,10 +313,10 @@ fn convert_instance_inner<'tcx>(
             .into_iter()
             .map(|(_, part)| Operand::Copy(Place::local(part)))
             .collect();
-        converter.builder.push_statement(StatementKind::Assign(
+        converter.builder.assign(
             Place::local(converter.local_id(local)),
             Rvalue::Aggregate(AggregateKind::Tuple, operands),
-        ));
+        );
     }
     // Lazy instance-aware reachability: skip expensive `mono_reachable_as_bitset` on
     // single-block functions or CFGs with no `SwitchInt` (where simple DFS is 100% identical).

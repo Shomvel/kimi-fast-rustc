@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    BlockId, Callee, CastKind, CodeRelocationKind, Constant, ConstantKind, FunctionAbi, LocalDecl,
+    BlockId, CastKind, CodeRelocationKind, Constant, ConstantKind, FunctionAbi,
     Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue, ScalarAbi, StatementKind,
     Terminator, TyId, UnwindAction,
 };
@@ -743,11 +743,7 @@ impl<'tcx> Converter<'tcx> {
                     reg: PReg::from_u8(reg.n as u8),
                     is_32: false,
                 });
-                let tmp = self.builder.add_local(LocalDecl {
-                    ty: u64_ty,
-                    mutability: Mutability::Mut,
-                    name: None,
-                });
+                let tmp = self.builder.add_unnamed(u64_ty, Mutability::Mut);
                 (
                     Place::local(tmp),
                     PassMode::DirectScalar(ScalarAbi {
@@ -758,11 +754,7 @@ impl<'tcx> Converter<'tcx> {
                     Some((tmp, dst.clone(), out_ty)),
                 )
             } else {
-                let sink = self.builder.add_local(LocalDecl {
-                    ty: unit_ty,
-                    mutability: Mutability::Mut,
-                    name: None,
-                });
+                let sink = self.builder.add_unnamed(unit_ty, Mutability::Mut);
                 (Place::local(sink), PassMode::Ignore, None)
             };
 
@@ -777,13 +769,8 @@ impl<'tcx> Converter<'tcx> {
                 align,
             };
             let sym_name = format_symbol(&desc);
-            let callee = self.builder.add_constant(Constant {
-                ty: unit_ty,
-                kind: ConstantKind::Function(Callee::Function {
-                    symbol: sym_name,
-                    abi: FunctionAbi::fixed(abi_args, ret_mode),
-                }),
-            });
+            let callee =
+                self.builder.add_function(unit_ty, sym_name, FunctionAbi::fixed(abi_args, ret_mode));
 
             if let Some((tmp_local, dst_place, out_ty)) = post_cast {
                 if noreturn {
@@ -958,11 +945,7 @@ impl<'tcx> Converter<'tcx> {
 
         // Allocate `[u64; total_words]` local buffer in `kfrc-body`.
         let buf_arr_ty = self.ty(Ty::new_array(self.tcx, self.tcx.types.u64, total_words as u64));
-        let buf_local = self.builder.add_local(LocalDecl {
-            ty: buf_arr_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let buf_local = self.builder.add_unnamed(buf_arr_ty, Mutability::Mut);
         // Store inputs into `buf_local[word_offs[i]]`.
         for &(i, r, ref val, val_ty) in &in_indices {
             if !r.is_vector() {
@@ -978,8 +961,7 @@ impl<'tcx> Converter<'tcx> {
                     local: buf_local,
                     projection: proj,
                 };
-                self.builder
-                    .push_statement(StatementKind::Assign(elem_place, Rvalue::Use(casted)));
+                self.builder.assign(elem_place, Rvalue::Use(casted));
             } else {
                 return Err("terminator \"InlineAsm\" (vector operand staging WIP)".to_owned());
             }
@@ -987,15 +969,11 @@ impl<'tcx> Converter<'tcx> {
 
         // Take `&raw mut buf_local` as `*mut u64`.
         let ptr_u64_ty = self.ty(Ty::new_mut_ptr(self.tcx, self.tcx.types.u64));
-        let buf_ptr_local = self.builder.add_local(LocalDecl {
-            ty: ptr_u64_ty,
-            mutability: Mutability::Not,
-            name: None,
-        });
-        self.builder.push_statement(StatementKind::Assign(
+        let buf_ptr_local = self.builder.add_unnamed(ptr_u64_ty, Mutability::Not);
+        self.builder.assign(
             Place::local(buf_ptr_local),
             Rvalue::RawPointer(Mutability::Mut, Place::local(buf_local)),
-        ));
+        );
 
         let mut asm_args = vec![AsmArg::Gpr {
             reg: PReg::from_u8(buf_reg_n as u8),
@@ -1066,18 +1044,12 @@ impl<'tcx> Converter<'tcx> {
             align,
         };
         let sym_name = format_symbol(&desc);
-        let sink = self.builder.add_local(LocalDecl {
-            ty: unit_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let callee = self.builder.add_constant(Constant {
-            ty: unit_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: sym_name,
-                abi: FunctionAbi::fixed(abi_args, PassMode::Ignore),
-            }),
-        });
+        let sink = self.builder.add_unnamed(unit_ty, Mutability::Mut);
+        let callee = self.builder.add_function(
+            unit_ty,
+            sym_name,
+            FunctionAbi::fixed(abi_args, PassMode::Ignore),
+        );
 
         if noreturn {
             return Ok(Terminator::Call {
@@ -1095,11 +1067,7 @@ impl<'tcx> Converter<'tcx> {
             if r.is_vector() {
                 return Err("terminator \"InlineAsm\" (vector output staging WIP)".to_owned());
             }
-            let tmp = self.builder.add_local(LocalDecl {
-                ty: u64_ty,
-                mutability: Mutability::Not,
-                name: None,
-            });
+            let tmp = self.builder.add_unnamed(u64_ty, Mutability::Not);
             let proj = self
                 .builder
                 .add_projection(vec![ProjectionElem::ConstantIndex {
@@ -1145,15 +1113,8 @@ impl<'tcx> Converter<'tcx> {
         } else {
             CastKind::IntToInt
         };
-        let tmp = self.builder.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Not,
-            name: None,
-        });
-        self.builder.push_statement(StatementKind::Assign(
-            Place::local(tmp),
-            Rvalue::Cast(kind, val, u64_ty),
-        ));
+        let tmp = self.builder.add_unnamed(u64_ty, Mutability::Not);
+        self.builder.assign(Place::local(tmp), Rvalue::Cast(kind, val, u64_ty));
         Ok(Operand::Copy(Place::local(tmp)))
     }
 

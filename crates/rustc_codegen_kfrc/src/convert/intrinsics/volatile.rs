@@ -1,6 +1,6 @@
 use super::{Converter, intrinsic_arity};
 use kfrc_body::{
-    BlockId, Callee, CastKind, Constant, ConstantKind, FunctionAbi, LocalDecl, Mutability, Operand,
+    BlockId, Callee, CastKind, Constant, ConstantKind, FunctionAbi, Mutability, Operand,
     PassMode, Place, Rvalue, StatementKind, Terminator, UnwindAction,
 };
 use kfrc_cfg::runtime::VolatileOperation;
@@ -52,8 +52,7 @@ impl<'tcx> Converter<'tcx> {
                 ty: dest_ty,
                 kind: ConstantKind::ZeroSized,
             }));
-            self.builder
-                .push_statement(StatementKind::Assign(destination, Rvalue::Use(zero_sized)));
+            self.builder.assign(destination, Rvalue::Use(zero_sized));
             return target
                 .map(Terminator::Goto)
                 .ok_or_else(|| format!("returning intrinsic `{name}` has no successor"));
@@ -98,24 +97,18 @@ impl<'tcx> Converter<'tcx> {
         // helper so padding is preserved and the semantic optimizer keeps the
         // unknown read/write effect.
         let ty_id = self.ty(ty);
-        let temp = self.builder.add_local(LocalDecl {
-            ty: ty_id,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let temp = self.builder.add_unnamed(ty_id, Mutability::Mut);
         let mut_u8 = Ty::new_mut_ptr(self.tcx, self.tcx.types.u8);
         let imm_u8 = Ty::new_imm_ptr(self.tcx, self.tcx.types.u8);
         let mut_u8_id = self.ty(mut_u8);
         let imm_u8_id = self.ty(imm_u8);
         let len = self.intrinsic_constant(self.tcx.types.usize, u128::from(size));
         let fn_ty = self.ty(self.tcx.types.unit);
-        let copy_callee = Operand::Constant(self.builder.add_constant(Constant {
-            ty: fn_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: crate::volatile::copy_symbol(self.tcx),
-                abi: FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore),
-            }),
-        }));
+        let copy_callee = Operand::Constant(self.builder.add_function(
+            fn_ty,
+            crate::volatile::copy_symbol(self.tcx),
+            FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore),
+        ));
         match operation {
             VolatileOperation::Load => {
                 let target =
@@ -133,11 +126,7 @@ impl<'tcx> Converter<'tcx> {
                     Rvalue::Cast(CastKind::PtrToPtr, args[0], imm_u8_id),
                 );
                 let unit_ty = self.ty(self.tcx.types.unit);
-                let unit_local = self.builder.add_local(LocalDecl {
-                    ty: unit_ty,
-                    mutability: Mutability::Mut,
-                    name: None,
-                });
+                let unit_local = self.builder.add_unnamed(unit_ty, Mutability::Mut);
                 let next = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
                 self.pending_blocks.push((
                     vec![StatementKind::Assign(
@@ -155,8 +144,7 @@ impl<'tcx> Converter<'tcx> {
                 })
             }
             VolatileOperation::Store => {
-                self.builder
-                    .push_statement(StatementKind::Assign(Place::local(temp), Rvalue::Use(args[1])));
+                self.builder.assign(Place::local(temp), Rvalue::Use(args[1]));
                 let src_raw = self.intrinsic_temp(
                     Ty::new_imm_ptr(self.tcx, ty),
                     Rvalue::RawPointer(Mutability::Not, Place::local(temp)),

@@ -18,13 +18,8 @@ impl<'tcx> Converter<'tcx> {
     }
 
     pub(in super::super) fn intrinsic_temp_id(&mut self, ty: kfrc_body::TyId, value: Rvalue) -> Operand {
-        let local = self.builder.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        self.builder
-            .push_statement(StatementKind::Assign(Place::local(local), value));
+        let local = self.builder.add_unnamed(ty, Mutability::Mut);
+        self.builder.assign(Place::local(local), value);
         Operand::Copy(Place::local(local))
     }
 
@@ -69,10 +64,7 @@ impl<'tcx> Converter<'tcx> {
 
     pub(super) fn intrinsic_constant(&mut self, ty: Ty<'tcx>, value: u128) -> Operand {
         let ty = self.ty(ty);
-        Operand::Constant(self.builder.add_constant(Constant {
-            ty,
-            kind: ConstantKind::Scalar(value),
-        }))
+        Operand::Constant(self.builder.add_scalar(ty, value))
     }
 
     pub(super) fn intrinsic_cast(&mut self, value: Operand, ty: Ty<'tcx>) -> Operand {
@@ -132,11 +124,7 @@ impl<'tcx> Converter<'tcx> {
     ) -> Terminator {
         let result = result.unwrap_or(self.tcx.types.unit);
         let result_id = self.ty(result);
-        let destination = self.builder.add_local(LocalDecl {
-            ty: result_id,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let destination = self.builder.add_unnamed(result_id, Mutability::Mut);
         let fn_ty = self.ty(self.tcx.types.unit);
         let callee = self.builder.add_constant(Constant {
             ty: fn_ty,

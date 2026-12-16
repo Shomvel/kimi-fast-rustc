@@ -146,14 +146,14 @@ impl<'tcx> Converter<'tcx> {
                 if native_wide_ok {
                     let wide_bits = (chunks as u16) * 128;
                     if !invert {
-                        self.builder.push_statement(StatementKind::Assign(
+                        self.builder.assign(
                             destination,
                             Rvalue::SimdWide {
                                 bits: wide_bits,
                                 op,
                                 args: vec![args[0], args[1]],
                             },
-                        ));
+                        );
                     } else {
                         let cmp_v = self.intrinsic_temp(
                             result.ty,
@@ -172,14 +172,14 @@ impl<'tcx> Converter<'tcx> {
                                 args: vec![cmp_v, cmp_v],
                             },
                         );
-                        self.builder.push_statement(StatementKind::Assign(
+                        self.builder.assign(
                             destination,
                             Rvalue::SimdWide {
                                 bits: wide_bits,
                                 op: kfrc_body::Simd128Op::BitXor,
                                 args: vec![cmp_v, ones_v],
                             },
-                        ));
+                        );
                     }
                     return Ok(());
                 }
@@ -327,10 +327,7 @@ impl<'tcx> Converter<'tcx> {
                     vec128_id,
                     Rvalue::Simd128(kfrc_body::Simd128Op::VcvtPh2Ps, vec![in_vec]),
                 );
-                self.builder.push_statement(StatementKind::Assign(
-                    destination,
-                    Rvalue::Cast(CastKind::Transmute, out128, dst_id),
-                ));
+                self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, out128, dst_id));
                 return Ok(());
             }
             if is_f16_to_f32 && input.lanes == 8 {
@@ -359,10 +356,7 @@ impl<'tcx> Converter<'tcx> {
                     arr_id,
                     Rvalue::Aggregate(kfrc_body::AggregateKind::Array(vec128_id), vec![lo_out, hi_out]),
                 );
-                self.builder.push_statement(StatementKind::Assign(
-                    destination,
-                    Rvalue::Cast(CastKind::Transmute, arr, dst_id),
-                ));
+                self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, arr, dst_id));
                 return Ok(());
             }
             if is_f32_to_f16 && input.lanes == 4 {
@@ -373,10 +367,7 @@ impl<'tcx> Converter<'tcx> {
                 );
                 let out128 = self.intrinsic_temp(u128_ty, Rvalue::Cast(CastKind::Transmute, out_vec, u128_id));
                 let out64 = self.intrinsic_cast(out128, u64_ty);
-                self.builder.push_statement(StatementKind::Assign(
-                    destination,
-                    Rvalue::Cast(CastKind::Transmute, out64, dst_id),
-                ));
+                self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, out64, dst_id));
                 return Ok(());
             }
             if is_f32_to_f16 && input.lanes == 8 {
@@ -404,10 +395,7 @@ impl<'tcx> Converter<'tcx> {
                     pair_ty,
                     Rvalue::Aggregate(kfrc_body::AggregateKind::Array(u64_id), vec![lo64, hi64]),
                 );
-                self.builder.push_statement(StatementKind::Assign(
-                    destination,
-                    Rvalue::Cast(CastKind::Transmute, pair, dst_id),
-                ));
+                self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, pair, dst_id));
                 return Ok(());
             }
         }
@@ -418,10 +406,7 @@ impl<'tcx> Converter<'tcx> {
             && matches!(result.element.kind(), ty::Int(_) | ty::Uint(_))
         {
             let dst_ty = self.ty(result.ty);
-            self.builder.push_statement(StatementKind::Assign(
-                destination,
-                Rvalue::Cast(CastKind::Transmute, value, dst_ty),
-            ));
+            self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, value, dst_ty));
             return Ok(());
         }
         // L20: Dispatch the proper scalar CastKind when casting float/int SIMD lanes!

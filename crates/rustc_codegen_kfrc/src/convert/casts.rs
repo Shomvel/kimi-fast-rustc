@@ -2,8 +2,8 @@
 
 use super::Converter;
 use kfrc_body::{
-    CastKind, Constant, ConstantKind, FieldIndex, LocalDecl, Mutability, Operand, Place,
-    ProjectionElem, Rvalue, StatementKind, TyId,
+    CastKind, Constant, ConstantKind, FieldIndex, Mutability, Operand, Place,
+    ProjectionElem, Rvalue, TyId,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::adjustment::PointerCoercion;
@@ -141,13 +141,8 @@ impl<'tcx> Converter<'tcx> {
     }
 
     pub(super) fn cast_temporary(&mut self, ty: TyId, value: Rvalue) -> Operand {
-        let local = self.builder.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Not,
-            name: None,
-        });
-        self.builder
-            .push_statement(StatementKind::Assign(Place::local(local), value));
+        let local = self.builder.add_unnamed(ty, Mutability::Not);
+        self.builder.assign(Place::local(local), value);
         Operand::Copy(Place::local(local))
     }
 }
