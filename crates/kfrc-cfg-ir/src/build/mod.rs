@@ -170,11 +170,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         if enable_protectors {
             if let Some(uid) = alias.unique_index() {
                 func.protected_unique_mask |= 1u64 << uid;
-            } else if alias.is_frozen_or_const() && alias != AliasDomain::READONLY_CONST {
-                let fid = alias.0 - 128;
-                if fid < 64 {
-                    func.protected_frozen_mask |= 1u64 << fid;
-                }
+            } else if let Some(fid) = alias.frozen_index() {
+                func.protected_frozen_mask |= 1u64 << fid;
             }
         }
         let val = func.alloc_inst(rec, param_ty, fact);

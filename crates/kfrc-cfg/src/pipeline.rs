@@ -1287,6 +1287,13 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     // Reclaim S-IR memory before Phase 2b/2c.
     drop(shared_irs);
 
+    if optimize && !has_pending_asm && !pass_env.is_disabled("ipa_sra") {
+        crate::opt::module_opt::promote_private_arguments(
+            &mut lowered_map, &internal_symbols, &address_taken,
+            |s| root_symbols.contains(s) || import_only_symbols.contains(s) || adapter_targets.contains(s),
+        ).map_err(|e| format!("kfrc-cfg: argument promotion: {e}"))?;
+    }
+
     if optimize && !pass_env.is_disabled("reuse_returned_calls") {
         crate::opt::module_opt::reuse_returned_calls(&mut lowered_map, &internal_symbols, &address_taken)
             .map_err(|e| format!("kfrc-cfg: repeated call: {e}"))?;

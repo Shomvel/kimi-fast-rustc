@@ -100,6 +100,15 @@ impl AliasDomain {
     }
 
     #[inline]
+    pub const fn frozen_index(self) -> Option<u8> {
+        if self.0 >= Self::FROZEN_BASE && self.0 < Self::READONLY_CONST.0 {
+            Some(self.0 - Self::FROZEN_BASE)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub const fn is_frozen_or_const(self) -> bool {
         self.0 >= Self::FROZEN_BASE && self.0 <= Self::READONLY_CONST.0
     }
