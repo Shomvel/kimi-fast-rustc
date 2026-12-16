@@ -132,26 +132,7 @@ impl<'a> IselCtx<'a> {
             if !xmm_entries.is_empty() {
                 out.push(MInst::ParallelCopyXmm(xmm_entries));
             }
-            for (dst, tmp_x, is_f32) in xmm_to_gpr_entries {
-                out.push(MInst::MovFromXmm {
-                    dst: Reg::Virt(dst),
-                    xmm: XmmOperand::Virt(tmp_x),
-                    is_f32,
-                });
-            }
-            for (lo, hi, tmp_x) in xmm_vec128_to_gpr_entries {
-                let scratch = self.alloc_xmm_vreg(RegClass::Vec128);
-                out.push(MInst::MovFromXmm {
-                    dst: Reg::Virt(lo),
-                    xmm: XmmOperand::Virt(tmp_x),
-                    is_f32: false,
-                });
-                out.push(MInst::MovHiFromXmm {
-                    dst: Reg::Virt(hi),
-                    xmm: XmmOperand::Virt(tmp_x),
-                    tmp: XmmOperand::Virt(scratch),
-                });
-            }
+            self.unpack_xmm_words(xmm_to_gpr_entries, xmm_vec128_to_gpr_entries, &mut out);
             for (dst, disp) in stack_gpr_entries {
                 out.push(MInst::load(dst, MemOp::base_disp(Reg::Phys(PReg::Rbp), disp), 8));
             }
@@ -1697,28 +1678,23 @@ impl<'a> IselCtx<'a> {
 
         if let Some(tv) = tail_call_inst {
             let trec = self.func.inst(tv);
-            let callee_sym = self.func.callees[trec.aux as usize].symbol.clone();
-            let callee_abi = self.func.callees[trec.aux as usize].abi.clone();
+            let callee = &self.func.callees[trec.aux as usize];
             let expanded = self.expand_call_args_abi(
                 self.func.extra_slice(trec.a, trec.b),
-                Some(&callee_abi),
+                &callee.abi.args,
+                callee.abi.c_variadic,
                 &mut out,
             );
             debug_assert!(
                 expanded.stack_args.is_empty(),
                 "sibling TCO must not overflow arguments onto the stack"
             );
-            let has_wide_vec_arg = callee_abi
-                .args
-                .iter()
-                .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
-            let varargs_al = callee_abi.c_variadic.then_some(expanded.xmm_used);
             out.push(MInst::TailCallDirect {
-                symbol: callee_sym,
+                symbol: callee.symbol.clone(),
                 args: expanded.gpr_args,
                 xmm_args: expanded.xmm_args,
-                has_wide_vec_arg,
-                varargs_al,
+                has_wide_vec_arg: expanded.has_wide_vec_arg,
+                varargs_al: expanded.varargs_al,
             });
             return MBlock {
                 label: bb.0,

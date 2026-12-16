@@ -38,7 +38,6 @@ impl ArgCursor {
         ArgLoc::Stack
     }
 
-
     pub(super) fn assign(&mut self, mode: PassMode, wide_integer: bool) -> [Option<ArgLoc>; 2] {
         let mut trial = *self;
         let words = match mode {
@@ -72,6 +71,34 @@ impl ArgCursor {
     }
 }
 
+/// A scalar, cast or pair using at least one XMM return register has at
+/// most one integer lane, in RAX regardless of its position in the value.
+#[derive(Clone, Copy)]
+pub(super) enum ReturnLane {
+    Rax,
+    Xmm(XmmReg, bool),
+}
+
+pub(super) fn float_return(mode: PassMode) -> Option<[Option<ReturnLane>; 2]> {
+    let mut index = 0;
+    let mut lane = |float: bool, is_f32| {
+        if float {
+            let reg = XmmReg(index);
+            index += 1;
+            ReturnLane::Xmm(reg, is_f32)
+        } else {
+            ReturnLane::Rax
+        }
+    };
+    let lanes = match mode {
+        PassMode::DirectScalar(s) => [Some(lane(s.is_float, s.bits == 32)), None],
+        PassMode::ScalarPair(pair) => pair.map(|s| Some(lane(s.is_float, s.bits == 32))),
+        PassMode::Cast(c) => c.lanes.map(|part| part.map(|l| lane(l.is_float, l.bytes <= 4))),
+        _ => return None,
+    };
+    (index != 0).then_some(lanes)
+}
+
 
 /// Result of expanding call arguments according to the target ABI.
 pub(super) struct ExpandedCallArgs {
@@ -82,7 +109,8 @@ pub(super) struct ExpandedCallArgs {
     /// Overflow / stack-only call arguments placed at `[rsp + offset]` in argument order.
     pub(super) stack_args: Vec<CallStackArg>,
     /// Count of XMM registers used (`0..=8`), for SysV C variadic `%al`.
-    pub(super) xmm_used: u8,
+    pub(super) varargs_al: Option<u8>,
+    pub(super) has_wide_vec_arg: bool,
 }
 
 impl<'a> IselCtx<'a> {
@@ -226,6 +254,10 @@ impl<'a> IselCtx<'a> {
             return self.vreg_of(v);
         }
         let g = self.ensure_gpr_vreg(v, out);
+        self.move_to_float(g, is_f32, out)
+    }
+
+    pub(super) fn move_to_float(&mut self, g: VReg, is_f32: bool, out: &mut Vec<MInst>) -> VReg {
         let f_vr = self.alloc_xmm_vreg(RegClass::Float);
         out.push(MInst::MovToXmm {
             xmm: XmmOperand::Virt(f_vr),
@@ -233,6 +265,35 @@ impl<'a> IselCtx<'a> {
             is_f32,
         });
         f_vr
+    }
+
+    /// Delay GPR unpacking until all ABI register copies have finished.
+    pub(super) fn unpack_xmm_words(
+        &mut self,
+        scalars: Vec<(VReg, VReg, bool)>,
+        vectors: Vec<(VReg, VReg, VReg)>,
+        out: &mut Vec<MInst>,
+    ) {
+        for (dst, tmp_x, is_f32) in scalars {
+            out.push(MInst::MovFromXmm {
+                dst: Reg::Virt(dst),
+                xmm: XmmOperand::Virt(tmp_x),
+                is_f32,
+            });
+        }
+        for (lo, hi, tmp_x) in vectors {
+            let scratch = self.alloc_xmm_vreg(RegClass::Vec128);
+            out.push(MInst::MovFromXmm {
+                dst: Reg::Virt(lo),
+                xmm: XmmOperand::Virt(tmp_x),
+                is_f32: false,
+            });
+            out.push(MInst::MovHiFromXmm {
+                dst: Reg::Virt(hi),
+                xmm: XmmOperand::Virt(tmp_x),
+                tmp: XmmOperand::Virt(scratch),
+            });
+        }
     }
 
     /// Ensure `v` is available in a Bank-1 vector VReg of width `bits` (`128 | 256 | 512`),
@@ -529,7 +590,8 @@ impl<'a> IselCtx<'a> {
     pub(super) fn expand_call_args_abi(
         &mut self,
         raw_args: &[u32],
-        abi: Option<&FunctionAbi>,
+        modes: &[PassMode],
+        variadic: bool,
         out: &mut Vec<MInst>,
     ) -> ExpandedCallArgs {
         let mut gpr_args = Vec::with_capacity(SYSV_ARG_REGS.len());
@@ -538,7 +600,7 @@ impl<'a> IselCtx<'a> {
         let mut regs = ArgCursor::default();
         for (i, &raw) in raw_args.iter().enumerate() {
             let av = ValueId(raw);
-            let mode = abi.and_then(|a| a.args.get(i).copied());
+            let mode = modes.get(i).copied();
             let ty = self.func.ty(av);
             if mode == Some(PassMode::Ignore)
                 || (mode.is_none() && self.func.types.size_align(ty).is_some_and(|sa| sa.size == 0))
@@ -597,8 +659,7 @@ impl<'a> IselCtx<'a> {
                     self.ensure_gpr_hi_vreg(av, out)
                 };
                 if let ArgLoc::Xmm(index, is_f32) = loc {
-                    let xmm = XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Float));
-                    out.push(MInst::MovToXmm { xmm, src: Reg::Virt(raw), is_f32 });
+                    let xmm = XmmOperand::Virt(self.move_to_float(raw, is_f32, out));
                     xmm_args.push((index, xmm));
                     continue;
                 }
@@ -621,7 +682,8 @@ impl<'a> IselCtx<'a> {
             gpr_args,
             xmm_args,
             stack_args,
-            xmm_used: regs.xmm,
+            varargs_al: variadic.then_some(regs.xmm),
+            has_wide_vec_arg: modes.iter().any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16)),
         }
     }
 }

@@ -292,8 +292,8 @@ impl<'a> IselCtx<'a> {
                 } else if let Some(rv) = ret_opt {
                     let mut ret_copies: Vec<(Reg, Reg)> = Vec::new();
                     let mut ret_xmm_copies: Vec<(XmmOperand, XmmOperand)> = Vec::new();
-                    match self.func.abi.ret {
-                        PassMode::Vector { bytes } => {
+                    match (self.func.abi.ret, abi::float_return(self.func.abi.ret)) {
+                        (PassMode::Vector { bytes }, _) => {
                             let xv = self.ensure_vec_vreg(*rv, u16::from(bytes) * 8, &mut out);
                             ret_xmm_copies.push((
                                 XmmOperand::Phys(XmmReg(0)),
@@ -301,103 +301,34 @@ impl<'a> IselCtx<'a> {
                             ));
                             ret_xmms.push(XmmReg(0));
                         }
-                        PassMode::Cast(cast)
-                            if cast.lanes[0].is_some_and(|l| l.is_float)
-                                || cast.lanes[1].is_some_and(|l| l.is_float) =>
-                        {
-                            let mut xmm_r = 0u8;
-                            let mut gpr_r = 0usize;
-                            if let Some(l0) = cast.lanes[0] {
-                                if l0.is_float {
-                                    let fv = self.ensure_float_vreg(*rv, l0.bytes <= 4, &mut out);
-                                    ret_xmm_copies.push((
-                                        XmmOperand::Phys(XmmReg(xmm_r)),
-                                        XmmOperand::Virt(fv),
-                                    ));
-                                    ret_xmms.push(XmmReg(xmm_r));
-                                    xmm_r += 1;
-                                } else {
-                                    let lo = self.ensure_gpr_vreg(*rv, &mut out);
-                                    let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
-                                    gpr_r += 1;
-                                    self.reg_hints.insert(lo, r);
-                                    ret_copies.push((Reg::Phys(r), Reg::Virt(lo)));
-                                    ret_regs.push(r);
-                                }
-                            }
-                            if let Some(l1) = cast.lanes[1] {
-                                let hi = self.ensure_gpr_hi_vreg(*rv, &mut out);
-                                if l1.is_float {
-                                    let fx = self.alloc_xmm_vreg(RegClass::Float);
-                                    out.push(MInst::MovToXmm {
-                                        xmm: XmmOperand::Virt(fx),
-                                        src: Reg::Virt(hi),
-                                        is_f32: l1.bytes <= 4,
-                                    });
-                                    ret_xmm_copies.push((
-                                        XmmOperand::Phys(XmmReg(xmm_r)),
-                                        XmmOperand::Virt(fx),
-                                    ));
-                                    ret_xmms.push(XmmReg(xmm_r));
-                                } else {
-                                    let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
-                                    self.reg_hints.insert(hi, r);
-                                    ret_copies.push((Reg::Phys(r), Reg::Virt(hi)));
-                                    ret_regs.push(r);
+                        (_, Some(lanes)) => {
+                            for (i, lane) in lanes.into_iter().enumerate() {
+                                let Some(lane) = lane else { continue };
+                                match lane {
+                                    abi::ReturnLane::Xmm(reg, is_f32) => {
+                                        let value = if i == 0 {
+                                            self.ensure_float_vreg(*rv, is_f32, &mut out)
+                                        } else {
+                                            let hi = self.ensure_gpr_hi_vreg(*rv, &mut out);
+                                            self.move_to_float(hi, is_f32, &mut out)
+                                        };
+                                        ret_xmm_copies.push((XmmOperand::Phys(reg), XmmOperand::Virt(value)));
+                                        ret_xmms.push(reg);
+                                    }
+                                    abi::ReturnLane::Rax => {
+                                        let word = if i == 0 {
+                                            self.ensure_gpr_vreg(*rv, &mut out)
+                                        } else {
+                                            self.ensure_gpr_hi_vreg(*rv, &mut out)
+                                        };
+                                        self.reg_hints.insert(word, PReg::Rax);
+                                        ret_copies.push((Reg::Phys(PReg::Rax), Reg::Virt(word)));
+                                        ret_regs.push(PReg::Rax);
+                                    }
                                 }
                             }
                         }
-                        PassMode::DirectScalar(ScalarAbi {
-                            is_float: true,
-                            bits,
-                            ..
-                        }) => {
-                            let fv = self.ensure_float_vreg(*rv, bits == 32, &mut out);
-                            ret_xmm_copies.push((
-                                XmmOperand::Phys(XmmReg(0)),
-                                XmmOperand::Virt(fv),
-                            ));
-                            ret_xmms.push(XmmReg(0));
-                        }
-                        PassMode::ScalarPair(p) if p[0].is_float || p[1].is_float => {
-                            let mut xmm_r = 0u8;
-                            let mut gpr_r = 0usize;
-                            if p[0].is_float {
-                                let fv = self.ensure_float_vreg(*rv, p[0].bits == 32, &mut out);
-                                ret_xmm_copies.push((
-                                    XmmOperand::Phys(XmmReg(xmm_r)),
-                                    XmmOperand::Virt(fv),
-                                ));
-                                ret_xmms.push(XmmReg(xmm_r));
-                                xmm_r += 1;
-                            } else {
-                                let lo = self.ensure_gpr_vreg(*rv, &mut out);
-                                let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
-                                gpr_r += 1;
-                                self.reg_hints.insert(lo, r);
-                                ret_copies.push((Reg::Phys(r), Reg::Virt(lo)));
-                                ret_regs.push(r);
-                            }
-                            let hi = self.ensure_gpr_hi_vreg(*rv, &mut out);
-                            if p[1].is_float {
-                                let fx = self.alloc_xmm_vreg(RegClass::Float);
-                                out.push(MInst::MovToXmm {
-                                    xmm: XmmOperand::Virt(fx),
-                                    src: Reg::Virt(hi),
-                                    is_f32: p[1].bits == 32,
-                                });
-                                ret_xmm_copies.push((
-                                    XmmOperand::Phys(XmmReg(xmm_r)),
-                                    XmmOperand::Virt(fx),
-                                ));
-                                ret_xmms.push(XmmReg(xmm_r));
-                            } else {
-                                let r = PReg::from_u8(SYSV_RET_REGS[gpr_r]);
-                                self.reg_hints.insert(hi, r);
-                                ret_copies.push((Reg::Phys(r), Reg::Virt(hi)));
-                                ret_regs.push(r);
-                            }
-                        }
+
                         _ => {
                             let lo = self.ensure_gpr_vreg(*rv, &mut out);
                             let r0 = PReg::from_u8(SYSV_RET_REGS[0]);
