@@ -30,7 +30,7 @@ pub(super) enum WideCalleeWord {
     Uninit,
     Mem,
     Val { val: ValueId },
-    CopyWord { src_ptr: ValueId, src_off: i32 },
+    CopyWord { copy_inst: ValueId, src_ptr: ValueId, src_off: i32 },
 }
 
 #[derive(Default)]
@@ -950,7 +950,7 @@ impl IselCtx<'_> {
                     } => {
                         any_opt = true;
                         self.wide_edges.callee_skipped_writes.insert(copy_inst);
-                        plan.push(WideCalleeWord::CopyWord { src_ptr, src_off });
+                        plan.push(WideCalleeWord::CopyWord { copy_inst, src_ptr, src_off });
                     }
                 }
             }

@@ -255,9 +255,20 @@ impl<'a> IselCtx<'a> {
                                     ret_regs.push(pr);
                                 }
                                 super::wide_edges::WideCalleeWord::CopyWord {
-                                    src_ptr,
-                                    src_off,
+                                    copy_inst, src_ptr, src_off,
                                 } => {
+                                    // If the call and return both forward this copy,
+                                    // its source slot was never populated. Use the
+                                    // producer's result lane, including a subrange's
+                                    // source offset, rather than reloading that slot.
+                                    if let Some(copy) = self.wide_edges.copies.get(&copy_inst) {
+                                        let lane = (src_off / 8) as usize;
+                                        debug_assert!(lane < copy.num_words);
+                                        let vr = self.wide_edges.calls[&copy.call][copy.start_word + lane];
+                                        ret_copies.push((Reg::Phys(pr), Reg::Virt(vr)));
+                                        ret_regs.push(pr);
+                                        continue;
+                                    }
                                     let tv = self.alloc_vreg();
                                     self.reg_hints.insert(tv, pr);
                                     let mem = self.select_mem_op(src_ptr, src_off);

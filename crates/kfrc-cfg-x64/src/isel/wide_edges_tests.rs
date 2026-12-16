@@ -394,3 +394,122 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
     };
     assert_eq!(err_ret_regs, 4);
 }
+
+#[test]
+fn forwarded_call_words_feed_the_enclosing_wide_return() {
+    let mut types = RecordedTypes::new();
+    let word = types.intern(
+        TypeShape::Int {
+            width: IntegerWidth::W64,
+            signed: false,
+        },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let body = types.intern(
+        TypeShape::Array {
+            element: word,
+            length: 4,
+        },
+        Some(SizeAlign { size: 32, align: 8 }),
+    );
+    let ptr = types.intern(
+        TypeShape::PlaceAddress { pointee: body },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let unit = types.intern_shape(TypeShape::Unit);
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("relay", abi.clone(), ptr, types);
+    f.calling_conv = CallingConv::WideMultiRegReturn { gprs: 4, xmms: 0 };
+    let dst = f.add_param(ptr, ValueFact::NonNull, 32);
+    let callee = f.add_callee(CalleeDecl {
+        symbol: "source".into(),
+        abi,
+        calling_conv: f.calling_conv,
+        atomic_kind: None,
+    });
+    let b = f.new_block();
+    let alias = AliasDomain::local(0);
+    let slot = f.add_slot(StackSlotDecl {
+        ty: body,
+        size: 32,
+        align: 8,
+        alias,
+        is_indirect_ret: false,
+    });
+    let src = f.append_inst(
+        b,
+        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+        ptr,
+        ValueFact::NonNull,
+    );
+    let (a, n) = f.push_extra(&[src.0]);
+    f.append_inst(
+        b,
+        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, a, n),
+        unit,
+        ValueFact::Unknown,
+    );
+
+    for (start, words) in [(0, 4), (1, 3), (2, 2)] {
+        let mut f = f.clone();
+        let from = if start == 0 {
+            src
+        } else {
+            f.append_inst(
+                b,
+                InstRec::new(Opcode::FieldAddr, alias, start * 8, src.0, 0),
+                ptr,
+                ValueFact::NonNull,
+            )
+        };
+        let count = f.add_const(ConstData::Scalar(words * 8));
+        let k = f.append_inst(
+            b,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, count.0, 0, 0),
+            word,
+            ValueFact::Const((words * 8) as u64),
+        );
+        let (a, n) = f.push_extra(&[dst.0, from.0, k.0]);
+        f.append_inst(
+            b,
+            InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, a, n),
+            unit,
+            ValueFact::Unknown,
+        );
+        f.set_term(b, Terminator::Return(Some(dst)));
+        f.analyze_cfg_and_uses();
+        let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
+        let insts = &mf.blocks[0].insts;
+        let returned = insts
+            .iter()
+            .find_map(|i| match i {
+                MInst::CallDirect { extra_rets, .. } => Some(extra_rets),
+                _ => None,
+            })
+            .unwrap();
+        let moved = insts
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MInst::ParallelCopy(pairs) => Some(pairs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(moved.len(), words as usize);
+        for (i, &(dest, actual)) in moved.iter().enumerate() {
+            assert_eq!(dest, Reg::Phys(PReg::from_u8(WIDE_RET_REGS[i])));
+            assert_eq!(actual, returned[start as usize + i].1);
+        }
+        assert!(!insts.iter().any(|i| matches!(
+            i,
+            MInst::Load { .. }
+                | MInst::Store { .. }
+                | MInst::StoreImm { .. }
+                | MInst::SlotAddr { .. }
+        )));
+    }
+}
