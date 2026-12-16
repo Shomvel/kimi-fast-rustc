@@ -2,13 +2,80 @@
 
 use kfrc_body::{CodeRelocation, CodeRelocationKind};
 
-use crate::mir::{AluOp, CondCode, MInst, MemOp, PReg, Reg, XmmOperand};
+use crate::mir::{AluOp, CondCode, MInst, MemOp, PReg, Reg};
 
 use super::super::encode_float::*;
 use super::super::encode_gpr::*;
 use super::super::encode_simd::*;
 use super::EncodeCtx;
 use super::frame::{EpilogueShareMode, SHARED_EPILOGUE_LABEL};
+
+/// A two-move shuffle with RAX on one side. The cycle is exactly an
+/// XCHG with the other register; otherwise read a threatened source first.
+fn move_rax_pair(bytes: &mut Vec<u8>, (a, x): (PReg, PReg), (b, y): (PReg, PReg)) {
+    if a == y && b == x {
+        debug_assert!(a == PReg::Rax || b == PReg::Rax);
+        let other = if a == PReg::Rax { b } else { a } as u8;
+        emit_rex(bytes, true, 0, 0, other);
+        bytes.push(0x90 + (other & 7));
+    } else {
+        let moves = if a == y { [(b, y), (a, x)] } else { [(a, x), (b, y)] };
+        for (dst, src) in moves {
+            if dst != src {
+                emit_mov_rr(bytes, dst, src);
+            }
+        }
+    }
+}
+
+/// Variable shifts and rotates read CL. Move the value out of RCX before
+/// loading the count, using R11 when the destination aliases either input.
+fn prepare_shift(bytes: &mut Vec<u8>, wide: bool, dst: PReg, value: PReg, count: PReg) -> PReg {
+    use PReg::{R11, Rcx};
+    if value == Rcx && count == R11 {
+        bytes.extend_from_slice(&[0x49, 0x87, 0xcb]); // xchg rcx, r11
+        return R11;
+    }
+    let tmp = if dst == Rcx || (value == Rcx && dst == count) { R11 } else { dst };
+    if value == Rcx {
+        emit_mov_rr_w(bytes, wide, tmp, value);
+    }
+    if count != Rcx {
+        emit_mov_rr_w(bytes, false, Rcx, count);
+    }
+    if value != Rcx && tmp != value {
+        emit_mov_rr_w(bytes, wide, tmp, value);
+    }
+    tmp
+}
+
+fn emit_rotate(bytes: &mut Vec<u8>, reg: PReg, bits: u8, left: bool, imm: Option<u8>) {
+    let r = reg as u8;
+    let byte = !matches!(bits, 16 | 32 | 64);
+    if bits == 16 {
+        bytes.push(0x66);
+    }
+    // A bare REX selects SPL..DIL instead of the legacy high bytes.
+    if byte && (4..8).contains(&r) {
+        bytes.push(0x40);
+    } else {
+        emit_rex(bytes, bits == 64, 0, 0, r);
+    }
+    let opcode = if imm.is_some() { 0xc0 } else { 0xd2 };
+    bytes.extend_from_slice(&[opcode + u8::from(!byte), modrm(3, u8::from(!left), r)]);
+    if let Some(imm) = imm {
+        bytes.push(imm);
+    }
+    if bits == 16 || byte {
+        if byte && (4..8).contains(&r) {
+            bytes.push(0x40);
+        } else {
+            emit_rex(bytes, false, r, 0, r);
+        }
+        bytes.extend_from_slice(&[0x0f, if byte { 0xb6 } else { 0xb7 }, modrm(3, r, r)]);
+    }
+}
+
 
 /// A high-byte MOVZX replaces a shift and a mask only if the mask
 /// overwrites the entire temporary and nobody consumes its flags.
@@ -158,34 +225,7 @@ pub(super) fn emit_minst(
                             AluOp::Shr => 5,
                             _ => 7,
                         };
-                        let shift_dst = if l == PReg::Rcx {
-                            if r == PReg::R11 {
-                                // Swap `rcx` and `r11`: `xchg rcx, r11` (`49 87 cb`).
-                                bytes.extend_from_slice(&[0x49, 0x87, 0xCB]);
-                                PReg::R11
-                            } else if d != PReg::Rcx && d != r {
-                                emit_mov_rr_w(bytes, rex_w, d, PReg::Rcx);
-                                if r != PReg::Rcx {
-                                    emit_mov_rr_w(bytes, false, PReg::Rcx, r);
-                                }
-                                d
-                            } else {
-                                emit_mov_rr_w(bytes, rex_w, PReg::R11, PReg::Rcx);
-                                if r != PReg::Rcx {
-                                    emit_mov_rr_w(bytes, false, PReg::Rcx, r);
-                                }
-                                PReg::R11
-                            }
-                        } else {
-                            if r != PReg::Rcx {
-                                emit_mov_rr_w(bytes, false, PReg::Rcx, r);
-                            }
-                            let sd = if d == PReg::Rcx { PReg::R11 } else { d };
-                            if sd != l {
-                                emit_mov_rr_w(bytes, rex_w, sd, l);
-                            }
-                            sd
-                        };
+                        let shift_dst = prepare_shift(bytes, rex_w, d, l, r);
                         emit_rex(bytes, rex_w, 0, 0, shift_dst as u8);
                         bytes.push(0xD3);
                         bytes.push(modrm(3, sub, shift_dst as u8));
@@ -385,136 +425,42 @@ pub(super) fn emit_minst(
                         }
                     }
                 }
-                MInst::UnaryNeg { dst, src, is_32 } => {
+                MInst::UnaryNeg { dst, src, is_32 } | MInst::UnaryNot { dst, src, is_32 } => {
                     let d = phys(*dst);
                     let s = phys(*src);
-                    let rex_w = !*is_32;
                     if d != s {
-                        emit_mov_rr_w(bytes, rex_w, d, s);
+                        emit_mov_rr_w(bytes, !*is_32, d, s);
                     }
-                    emit_rex(bytes, rex_w, 0, 0, d as u8);
-                    bytes.push(0xF7);
-                    bytes.push(modrm(3, 3, d as u8));
+                    let sub = if matches!(inst, MInst::UnaryNeg { .. }) { 3 } else { 2 };
+                    emit_rex(bytes, !*is_32, 0, 0, d as u8);
+                    bytes.extend_from_slice(&[0xF7, modrm(3, sub, d as u8)]);
                 }
-                MInst::UnaryNot { dst, src, is_32 } => {
-                    let d = phys(*dst);
-                    let s = phys(*src);
-                    let rex_w = !*is_32;
-                    if d != s {
-                        emit_mov_rr_w(bytes, rex_w, d, s);
-                    }
-                    emit_rex(bytes, rex_w, 0, 0, d as u8);
-                    bytes.push(0xF7);
-                    bytes.push(modrm(3, 2, d as u8));
-                }
-                MInst::Div {
-                    dst,
-                    lhs,
-                    rhs,
-                    signed,
-                    is_rem,
-                    is_32,
-                } => {
-                    let d = phys(*dst);
-                    let l = phys(*lhs);
-                    let r = phys(*rhs);
-                    // Move dividend into `rax` and divisor into `r11` safely without clobbering
-                    // even when `l == r11` (spilled lhs) or `r == rax`!
-                    if r == PReg::Rax && l == PReg::R11 {
-                        // `xchg rax, r11` (`49 93`) — swaps without clobbering `r10`!
-                        bytes.extend_from_slice(&[0x49, 0x93]);
-                    } else if r == PReg::Rax {
-                        emit_mov_rr(bytes, PReg::R11, PReg::Rax);
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                    } else {
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
-                        }
-                        if r != PReg::R11 {
-                            emit_mov_rr(bytes, PReg::R11, r);
-                        }
-                    }
-                    let rex_w = !*is_32;
+                MInst::Div { lhs, rhs, signed, is_32, .. }
+                | MInst::DivRem { lhs, rhs, signed, is_32, .. } => {
+                    use PReg::{Rax, Rdx, R11};
+                    move_rax_pair(bytes, (Rax, phys(*lhs)), (R11, phys(*rhs)));
                     if *signed {
-                        if *is_32 {
-                            bytes.push(0x99); // cdq
-                        } else {
-                            bytes.extend_from_slice(&[0x48, 0x99]); // cqo
+                        if !*is_32 {
+                            bytes.push(0x48);
                         }
-                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
-                        bytes.push(0xF7);
-                        bytes.push(modrm(3, 7, PReg::R11 as u8)); // idiv r11d / r11
+                        bytes.push(0x99); // cdq / cqo
                     } else {
-                        emit_xor_r32_zero(bytes, PReg::Rdx);
-                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
-                        bytes.push(0xF7);
-                        bytes.push(modrm(3, 6, PReg::R11 as u8)); // div r11d / r11
+                        emit_xor_r32_zero(bytes, Rdx);
                     }
-                    let res = if *is_rem { PReg::Rdx } else { PReg::Rax };
-                    if d != res {
-                        emit_mov_rr(bytes, d, res);
-                    }
-                }
-                MInst::DivRem {
-                    dst_q,
-                    dst_r,
-                    lhs,
-                    rhs,
-                    signed,
-                    is_32,
-                } => {
-                    let dq = phys(*dst_q);
-                    let dr = phys(*dst_r);
-                    let l = phys(*lhs);
-                    let r = phys(*rhs);
-                    if r == PReg::Rax && l == PReg::R11 {
-                        bytes.extend_from_slice(&[0x49, 0x93]);
-                    } else if r == PReg::Rax {
-                        emit_mov_rr(bytes, PReg::R11, PReg::Rax);
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
+                    emit_rex(bytes, !*is_32, 0, 0, R11 as u8);
+                    let sub = if *signed { 7 } else { 6 };
+                    bytes.extend_from_slice(&[0xF7, modrm(3, sub, R11 as u8)]);
+                    match inst {
+                        MInst::Div { dst, is_rem, .. } => {
+                            let result = if *is_rem { Rdx } else { Rax };
+                            if phys(*dst) != result {
+                                emit_mov_rr(bytes, phys(*dst), result);
+                            }
                         }
-                    } else {
-                        if l != PReg::Rax {
-                            emit_mov_rr(bytes, PReg::Rax, l);
+                        MInst::DivRem { dst_q, dst_r, .. } => {
+                            move_rax_pair(bytes, (phys(*dst_q), Rax), (phys(*dst_r), Rdx));
                         }
-                        if r != PReg::R11 {
-                            emit_mov_rr(bytes, PReg::R11, r);
-                        }
-                    }
-                    let rex_w = !*is_32;
-                    if *signed {
-                        if *is_32 {
-                            bytes.push(0x99); // cdq
-                        } else {
-                            bytes.extend_from_slice(&[0x48, 0x99]); // cqo
-                        }
-                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
-                        bytes.push(0xF7);
-                        bytes.push(modrm(3, 7, PReg::R11 as u8)); // idiv r11d / r11
-                    } else {
-                        emit_xor_r32_zero(bytes, PReg::Rdx);
-                        emit_rex(bytes, rex_w, 0, 0, PReg::R11 as u8);
-                        bytes.push(0xF7);
-                        bytes.push(modrm(3, 6, PReg::R11 as u8)); // div r11d / r11
-                    }
-                    if dq == PReg::Rdx && dr == PReg::Rax {
-                        // `xchg rax, rdx` (`48 92`)
-                        bytes.extend_from_slice(&[0x48, 0x92]);
-                    } else if dq == PReg::Rdx {
-                        if dr != PReg::Rdx {
-                            emit_mov_rr(bytes, dr, PReg::Rdx);
-                        }
-                        emit_mov_rr(bytes, dq, PReg::Rax);
-                    } else {
-                        if dq != PReg::Rax {
-                            emit_mov_rr(bytes, dq, PReg::Rax);
-                        }
-                        if dr != PReg::Rdx {
-                            emit_mov_rr(bytes, dr, PReg::Rdx);
-                        }
+                        _ => unreachable!(),
                     }
                 }
                 MInst::Bt { lhs, rhs, is_32 } => {
@@ -1018,27 +964,7 @@ pub(super) fn emit_minst(
                     let l = phys(*lhs);
                     let r = phys(*rhs);
                     emit_wide_mul(bytes, l, r, *signed);
-                    if dlo == PReg::Rdx && dhi == PReg::Rax {
-                        // `xchg rax, rdx` (`48 92`)
-                        bytes.extend_from_slice(&[0x48, 0x92]);
-                    } else if dlo == PReg::Rdx {
-                        if dhi != PReg::Rdx {
-                            emit_mov_rr(bytes, dhi, PReg::Rdx);
-                        }
-                        emit_mov_rr(bytes, PReg::Rdx, PReg::Rax);
-                    } else if dhi == PReg::Rax {
-                        if dlo != PReg::Rax {
-                            emit_mov_rr(bytes, dlo, PReg::Rax);
-                        }
-                        emit_mov_rr(bytes, PReg::Rax, PReg::Rdx);
-                    } else {
-                        if dlo != PReg::Rax {
-                            emit_mov_rr(bytes, dlo, PReg::Rax);
-                        }
-                        if dhi != PReg::Rdx {
-                            emit_mov_rr(bytes, dhi, PReg::Rdx);
-                        }
-                    }
+                    move_rax_pair(bytes, (dlo, PReg::Rax), (dhi, PReg::Rdx));
                 }
                 MInst::BitOp {
                     kind,
@@ -1065,129 +991,24 @@ pub(super) fn emit_minst(
                         has_lzcnt,
                     );
                 }
-                MInst::RotateImm {
-                    dst,
-                    src,
-                    imm,
-                    left,
-                    bits,
-                } => {
+                MInst::RotateImm { dst, src, left, bits, .. }
+                | MInst::RotateCl { dst, src, left, bits, .. } => {
                     let d = phys(*dst);
                     let s = phys(*src);
-                    let sub = if *left { 0u8 } else { 1u8 };
-                    if d != s {
-                        emit_mov_rr_w(bytes, *bits == 64, d, s);
-                    }
-                    match *bits {
-                        64 => {
-                            emit_rex(bytes, true, 0, 0, d as u8);
-                            bytes.extend_from_slice(&[0xC1, modrm(3, sub, d as u8), *imm]);
-                        }
-                        32 => {
-                            emit_rex(bytes, false, 0, 0, d as u8);
-                            bytes.extend_from_slice(&[0xC1, modrm(3, sub, d as u8), *imm]);
-                        }
-                        16 => {
-                            bytes.push(0x66);
-                            emit_rex(bytes, false, 0, 0, d as u8);
-                            bytes.extend_from_slice(&[0xC1, modrm(3, sub, d as u8), *imm]);
-                            emit_rex(bytes, false, d as u8, 0, d as u8);
-                            bytes.extend_from_slice(&[0x0F, 0xB7, modrm(3, d as u8, d as u8)]);
-                        }
-                        _ => {
-                            if (d as u8) >= 4 {
-                                bytes.push(0x40 | (((d as u8) >> 3) & 1));
+                    let wide = *bits == 64;
+                    let (target, imm) = match inst {
+                        MInst::RotateCl { cnt, .. } => (prepare_shift(bytes, wide, d, s, phys(*cnt)), None),
+                        MInst::RotateImm { imm, .. } => {
+                            if d != s {
+                                emit_mov_rr_w(bytes, wide, d, s);
                             }
-                            bytes.extend_from_slice(&[0xC0, modrm(3, sub, d as u8), *imm]);
-                            if (d as u8) >= 4 {
-                                let rex = 0x40
-                                    | (if (d as u8) >= 8 { 4 } else { 0 })
-                                    | (if (d as u8) >= 8 { 1 } else { 0 });
-                                bytes.push(rex);
-                            }
-                            bytes.extend_from_slice(&[0x0F, 0xB6, modrm(3, d as u8, d as u8)]);
+                            (d, Some(*imm))
                         }
-                    }
-                }
-                MInst::RotateCl {
-                    dst,
-                    src,
-                    cnt,
-                    left,
-                    bits,
-                } => {
-                    let d = phys(*dst);
-                    let l = phys(*src);
-                    let r = phys(*cnt);
-                    let rex_w = *bits == 64;
-                    let sub = if *left { 0u8 } else { 1u8 };
-                    let shift_dst = if l == PReg::Rcx {
-                        if r == PReg::R11 {
-                            bytes.extend_from_slice(&[0x49, 0x87, 0xCB]); // xchg rcx, r11
-                            PReg::R11
-                        } else if d != PReg::Rcx && d != r {
-                            emit_mov_rr_w(bytes, rex_w, d, PReg::Rcx);
-                            if r != PReg::Rcx {
-                                emit_mov_rr_w(bytes, false, PReg::Rcx, r);
-                            }
-                            d
-                        } else {
-                            emit_mov_rr_w(bytes, rex_w, PReg::R11, PReg::Rcx);
-                            if r != PReg::Rcx {
-                                emit_mov_rr_w(bytes, false, PReg::Rcx, r);
-                            }
-                            PReg::R11
-                        }
-                    } else {
-                        if r != PReg::Rcx {
-                            emit_mov_rr_w(bytes, false, PReg::Rcx, r);
-                        }
-                        let sd = if d == PReg::Rcx { PReg::R11 } else { d };
-                        if sd != l {
-                            emit_mov_rr_w(bytes, rex_w, sd, l);
-                        }
-                        sd
+                        _ => unreachable!(),
                     };
-                    match *bits {
-                        64 => {
-                            emit_rex(bytes, true, 0, 0, shift_dst as u8);
-                            bytes.extend_from_slice(&[0xD3, modrm(3, sub, shift_dst as u8)]);
-                        }
-                        32 => {
-                            emit_rex(bytes, false, 0, 0, shift_dst as u8);
-                            bytes.extend_from_slice(&[0xD3, modrm(3, sub, shift_dst as u8)]);
-                        }
-                        16 => {
-                            bytes.push(0x66);
-                            emit_rex(bytes, false, 0, 0, shift_dst as u8);
-                            bytes.extend_from_slice(&[0xD3, modrm(3, sub, shift_dst as u8)]);
-                            emit_rex(bytes, false, shift_dst as u8, 0, shift_dst as u8);
-                            bytes.extend_from_slice(&[
-                                0x0F,
-                                0xB7,
-                                modrm(3, shift_dst as u8, shift_dst as u8),
-                            ]);
-                        }
-                        _ => {
-                            if (shift_dst as u8) >= 4 {
-                                bytes.push(0x40 | (((shift_dst as u8) >> 3) & 1));
-                            }
-                            bytes.extend_from_slice(&[0xD2, modrm(3, sub, shift_dst as u8)]);
-                            if (shift_dst as u8) >= 4 {
-                                let rex = 0x40
-                                    | (if (shift_dst as u8) >= 8 { 4 } else { 0 })
-                                    | (if (shift_dst as u8) >= 8 { 1 } else { 0 });
-                                bytes.push(rex);
-                            }
-                            bytes.extend_from_slice(&[
-                                0x0F,
-                                0xB6,
-                                modrm(3, shift_dst as u8, shift_dst as u8),
-                            ]);
-                        }
-                    }
-                    if shift_dst != d {
-                        emit_mov_rr_w(bytes, rex_w, d, shift_dst);
+                    emit_rotate(bytes, target, *bits, *left, imm);
+                    if target != d {
+                        emit_mov_rr_w(bytes, wide, d, target);
                     }
                 }
                 MInst::AluOverflow {
@@ -1478,91 +1299,35 @@ pub(super) fn emit_minst(
                 MInst::MovXmm { dst, src } => {
                     emit_movdqa_rr(bytes, use_vex_128, dst.to_phys().0, src.to_phys().0);
                 }
-                MInst::LoadFloat { dst, mem, is_f32 } => {
-                    let x = match *dst {
-                        XmmOperand::Phys(r) => r.0,
-                        XmmOperand::Virt(v) => {
-                            panic!("unallocated virtual XMM register {v:?} reached x86-64 encoder")
-                        }
-                    };
-                    if use_vex_128 {
-                        emit_vex_mem(
-                            bytes,
-                            1,
-                            if *is_f32 { 2 } else { 3 },
-                            0,
-                            0,
-                            0x10,
-                            x,
-                            0,
-                            *mem,
-                        );
-                    } else {
-                        bytes.push(if *is_f32 { 0xF3 } else { 0xF2 });
-                        emit_mem_op(bytes, false, &[0x0F, 0x10], x, *mem);
-                    }
-                }
-                MInst::StoreFloat { src, mem, is_f32 } => {
-                    let x = match *src {
-                        XmmOperand::Phys(r) => r.0,
-                        XmmOperand::Virt(v) => {
-                            panic!("unallocated virtual XMM register {v:?} reached x86-64 encoder")
-                        }
-                    };
-                    if use_vex_128 {
-                        emit_vex_mem(
-                            bytes,
-                            1,
-                            if *is_f32 { 2 } else { 3 },
-                            0,
-                            0,
-                            0x11,
-                            x,
-                            0,
-                            *mem,
-                        );
-                    } else {
-                        bytes.push(if *is_f32 { 0xF3 } else { 0xF2 });
-                        emit_mem_op(bytes, false, &[0x0F, 0x11], x, *mem);
-                    }
-                }
-                MInst::LoadXmmInt { xmm, mem, kind } => {
+                MInst::LoadFloat { dst: xmm, mem, .. }
+                | MInst::StoreFloat { src: xmm, mem, .. }
+                | MInst::LoadXmm128 { xmm, mem }
+                | MInst::StoreXmm128 { xmm, mem }
+                | MInst::LoadXmmInt { xmm, mem, .. } => {
                     use crate::mir::XmmIntLoad::*;
                     let x = xmm.to_phys().0;
-                    let (prefix, pp, map, opcode) = match kind {
-                        Dword => (0x66, 1, 1, 0x6e),
-                        Qword => (0xf3, 2, 1, 0x7e),
-                        BytesToDwords => (0x66, 1, 2, 0x31),
+                    // Same prefix and opcode map in SSE and VEX.128 encodings.
+                    let (pp, map, opcode) = match inst {
+                        MInst::LoadFloat { is_f32, .. } => (if *is_f32 { 2 } else { 3 }, 1, 0x10),
+                        MInst::StoreFloat { is_f32, .. } => (if *is_f32 { 2 } else { 3 }, 1, 0x11),
+                        MInst::LoadXmm128 { .. } => (2, 1, 0x6f),
+                        MInst::StoreXmm128 { .. } => (2, 1, 0x7f),
+                        MInst::LoadXmmInt { kind, .. } => match kind {
+                            Dword => (1, 1, 0x6e),
+                            Qword => (2, 1, 0x7e),
+                            BytesToDwords => (1, 2, 0x31),
+                        },
+                        _ => unreachable!(),
                     };
                     if use_vex_128 {
                         emit_vex_mem(bytes, map, pp, 0, 0, opcode, x, 0, *mem);
                     } else {
-                        bytes.push(prefix);
+                        bytes.push(match pp { 1 => 0x66, 2 => 0xf3, _ => 0xf2 });
                         if map == 2 {
                             emit_mem_op(bytes, false, &[0x0f, 0x38, opcode], x, *mem);
                         } else {
                             emit_mem_op(bytes, false, &[0x0f, opcode], x, *mem);
                         }
-                    }
-                }
-                MInst::LoadXmm128 { xmm, mem } => {
-                    let x = xmm.to_phys().0;
-                    if use_vex_128 {
-                        // VEX.128.F3.0F.WIG 6F /r: vmovdqu xmm, [mem] (avoids 70-cycle AVX-SSE stall!)
-                        emit_vex_mem(bytes, 1, 2, 0, 0, 0x6F, x, 0, *mem);
-                    } else {
-                        bytes.push(0xF3);
-                        emit_mem_op(bytes, false, &[0x0F, 0x6F], x, *mem);
-                    }
-                }
-                MInst::StoreXmm128 { mem, xmm } => {
-                    let x = xmm.to_phys().0;
-                    if use_vex_128 {
-                        // VEX.128.F3.0F.WIG 7F /r: vmovdqu [mem], xmm (avoids 70-cycle AVX-SSE stall!)
-                        emit_vex_mem(bytes, 1, 2, 0, 0, 0x7F, x, 0, *mem);
-                    } else {
-                        bytes.push(0xF3);
-                        emit_mem_op(bytes, false, &[0x0F, 0x7F], x, *mem);
                     }
                 }
                 MInst::ZeroVecWide { dst, is_512: _ } => {
@@ -1594,24 +1359,14 @@ pub(super) fn emit_minst(
                         emit_vex_rr(bytes, 2, 1, 0, 1, opcode, d, 0, d);
                     }
                 }
-                MInst::LoadVecWide { reg, mem, is_512 } => {
+                MInst::LoadVecWide { reg, mem, is_512 }
+                | MInst::StoreVecWide { mem, reg, is_512 } => {
                     let r = reg.to_phys().0;
+                    let opcode = if matches!(inst, MInst::LoadVecWide { .. }) { 0x6f } else { 0x7f };
                     if *is_512 {
-                        // EVEX.512.F3.0F.W1 6F /r: vmovdqu64 zmm, [mem]
-                        emit_evex512_mem(bytes, 1, 2, 1, 0x6F, r, 0, *mem);
+                        emit_evex512_mem(bytes, 1, 2, 1, opcode, r, 0, *mem);
                     } else {
-                        // VEX.256.F3.0F.WIG 6F /r: vmovdqu ymm, [mem]
-                        emit_vex_mem(bytes, 1, 2, 0, 1, 0x6F, r, 0, *mem);
-                    }
-                }
-                MInst::StoreVecWide { mem, reg, is_512 } => {
-                    let r = reg.to_phys().0;
-                    if *is_512 {
-                        // EVEX.512.F3.0F.W1 7F /r: vmovdqu64 [mem], zmm
-                        emit_evex512_mem(bytes, 1, 2, 1, 0x7F, r, 0, *mem);
-                    } else {
-                        // VEX.256.F3.0F.WIG 7F /r: vmovdqu [mem], ymm
-                        emit_vex_mem(bytes, 1, 2, 0, 1, 0x7F, r, 0, *mem);
+                        emit_vex_mem(bytes, 1, 2, 0, 1, opcode, r, 0, *mem);
                     }
                 }
                 MInst::MovVecWide { dst, src, is_512 } => {
