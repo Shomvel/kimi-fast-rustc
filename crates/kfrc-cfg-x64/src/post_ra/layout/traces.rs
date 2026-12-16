@@ -2,79 +2,9 @@
 //! the middle of an unrolled scan. Follow the actual cycle from its entry
 //! rather than using instruction numbers to identify the latch.
 use super::{MBlock, MInst};
-use crate::mir::CondCode;
 
 const LIMIT: usize = 12;
 type Next = [Option<usize>; 2];
-
-// The low half of a wide product is compared with a positive imm32.
-// In rejection sampling this excludes at most a 2^-33 fraction of the
-// word space. Prefer accepting the sample to entering the retry loop.
-fn cutoff(b: &MBlock) -> Option<(i32, bool)> {
-    let mut ops = b.insts.as_slice();
-    if let [prefix @ .., MInst::Jmp { .. }] = ops {
-        ops = prefix;
-    }
-    match ops {
-        [
-            ..,
-            MInst::MulWide {
-                dst_lo,
-                signed: false,
-                ..
-            },
-            MInst::CmpRI {
-                lhs,
-                imm,
-                is_32: false,
-            },
-            MInst::Jcc { cc, .. },
-        ] if dst_lo == lhs && *imm > 0 => match cc {
-            CondCode::B => Some((*imm, false)),
-            CondCode::Ae => Some((*imm, true)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(super) fn prefer_product_exit(
-    blocks: &[MBlock],
-    slow: &[bool],
-    next: &impl Fn(usize) -> Next,
-    order: &mut [usize],
-) {
-    for pos in 0..order.len() {
-        let src = order[pos];
-        let depth = blocks[src].loop_depth;
-        if depth == 0 || slow[src] {
-            continue;
-        }
-        let Some((bound, taken)) = cutoff(&blocks[src]) else {
-            continue;
-        };
-        let Some(join) = next(src)[usize::from(taken)] else {
-            continue;
-        };
-        // Only move a closed outer-loop continuation across a nearby
-        // retry that tests the same threshold. Do not split another trace.
-        if slow[join]
-            || blocks[join].loop_depth != depth
-            || !matches!(blocks[join].insts.last(), Some(MInst::Jmp { .. }))
-        {
-            continue;
-        }
-        let tail = &mut order[pos + 1..];
-        let Some(n) = tail.iter().take(LIMIT).position(|&b| b == join) else {
-            continue;
-        };
-        if tail[..n].iter().any(|&b| {
-            blocks[b].loop_depth > depth && cutoff(&blocks[b]).is_some_and(|(k, _)| k == bound)
-        }) {
-            tail[..=n].rotate_right(1);
-        }
-    }
-}
 
 fn trace(
     blocks: &[MBlock],

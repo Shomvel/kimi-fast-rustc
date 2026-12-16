@@ -159,9 +159,6 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
     if !kfrc_cfg_ir::PassEnv::get().is_disabled("scan_trace") {
         traces::compact(blocks, &slow, &next, &mut order);
     }
-    if !kfrc_cfg_ir::PassEnv::get().is_disabled("retry_layout") {
-        traces::prefer_product_exit(blocks, &slow, &next, &mut order);
-    }
     if order.iter().copied().eq(0..n) {
         return;
     }
