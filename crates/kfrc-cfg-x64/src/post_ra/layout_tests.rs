@@ -718,6 +718,64 @@ fn split_latch_runs_directly_unless_its_label_is_shared() {
 }
 
 #[test]
+fn a_split_exit_keeps_its_destination_and_flags() {
+    let n = Reg::Phys(PReg::Rdi);
+    let result = Reg::Phys(PReg::Rax);
+    let orig = machine(vec![
+        bb(0, 0, vec![j(1)]),
+        bb(1, 1, vec![cmp(), je(3)]),
+        bb(9, 1, vec![j(8)]),
+        bb(3, 0, vec![mov(PReg::Rax, 7), ret()]),
+        bb(
+            8,
+            0,
+            vec![
+                MInst::SetCc {
+                    dst: result,
+                    cc: CondCode::Ne,
+                },
+                ret(),
+            ],
+        ),
+    ]);
+    let mut m = orig.clone();
+    super::layout::fold_split_latches(&mut m.blocks);
+    assert_eq!(m.blocks.len(), 4);
+    assert!(matches!(
+        m.blocks[1].insts.last(),
+        Some(MInst::Jcc {
+            cc: CondCode::Ne,
+            target: 8
+        })
+    ));
+    for arg in [0, 1, 999, u64::MAX] {
+        let (value, steps) = crate::eval::eval_machine(&m, &[arg]).unwrap();
+        let (old, before) = crate::eval::eval_machine(&orig, &[arg]).unwrap();
+        assert_eq!(value, old);
+        assert_eq!(value, if arg == 0 { 7 } else { 1 });
+        assert_eq!(before - steps, if arg == 0 { 0 } else { 1 });
+    }
+    for incoming in [
+        j(9),
+        je(9),
+        MInst::JumpTable {
+            idx: n,
+            tmp: Reg::Phys(PReg::R11),
+            targets: vec![1, 9],
+        },
+    ] {
+        let mut blocks = orig.blocks.clone();
+        blocks[0].insts[0] = incoming;
+        super::layout::fold_split_latches(&mut blocks);
+        assert_eq!(blocks.len(), 5);
+    }
+    let mut blocks = orig.blocks;
+    blocks[2].insts[0] = j(9);
+    super::layout::fold_split_latches(&mut blocks);
+    assert_eq!(blocks.len(), 5);
+}
+
+#[test]
 fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
     let n = Reg::Phys(PReg::Rdi);
     let step = || MInst::AluRI {

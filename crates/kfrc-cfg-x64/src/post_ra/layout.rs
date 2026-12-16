@@ -369,19 +369,20 @@ fn place_ext_tsp(
     order
 }
 
-/// Placement can expose a split backedge only after redundant jumps to
-/// the next block have disappeared. Turn "exit if done; jump to this
-/// loop" into one conditional backedge, without losing any label used
-/// elsewhere (including switch targets).
+/// Placement can expose a split loop edge only after redundant jumps
+/// to the next block have disappeared. Invert the condition to jump to
+/// the final destination, preserving labels referenced by other edges.
 pub(super) fn fold_split_latches(blocks: &mut Vec<MBlock>) {
+    let exits = !kfrc_cfg_ir::PassEnv::get().is_disabled("direct_split_exit");
     let mut remove = HashMap::default();
     for (i, w) in blocks.windows(3).enumerate() {
         if w[0].loop_depth != 0
             && !w[0].is_diverging
             && matches!(w[0].insts.last(), Some(MInst::Jcc {target,..}) if *target == w[2].label)
-            && matches!(w[1].insts.as_slice(), [MInst::Jmp {target}] if *target == w[0].label)
+            && let [MInst::Jmp { target }] = w[1].insts[..]
+            && (target == w[0].label || (exits && target != w[2].label))
         {
-            remove.insert(w[1].label, i);
+            remove.insert(w[1].label, (i, target));
         }
     }
     if remove.is_empty() {
@@ -402,11 +403,11 @@ pub(super) fn fold_split_latches(blocks: &mut Vec<MBlock>) {
             }
         }
     }
-    for &i in remove.values() {
+    for &(i, dest) in remove.values() {
         let b = &mut blocks[i];
         if let Some(MInst::Jcc { cc, target }) = b.insts.last_mut() {
             *cc = cc.invert();
-            *target = b.label;
+            *target = dest;
         }
     }
     blocks.retain(|b| !remove.contains_key(&b.label));
