@@ -84,6 +84,16 @@ impl<'a> BlockLowerCtx<'a> {
                 let dst_ty = self.place_ty(*place);
                 if !can_be_pure_ssa(&self.func.types, dst_ty) && self.can_place_address(*place) {
                     match rv {
+                        Rvalue::BinaryOp(op, lhs, rhs) => {
+                            if let Some(value_op) = op.checked_value_op()
+                                && let Some((128, signed)) =
+                                    self.func.scalar_int_info(self.operand_ty(lhs))
+                            {
+                                let a = self.lower_operand(lhs)?;
+                                let b = self.lower_operand(rhs)?;
+                                return self.store_wide_checked(*place, value_op, a, b, signed);
+                            }
+                        }
                         Rvalue::Use(op)
                         | Rvalue::Expect(op, _) | Rvalue::Opaque(op)
                         | Rvalue::Cast(kfrc_body::CastKind::Transmute, op, _) => {

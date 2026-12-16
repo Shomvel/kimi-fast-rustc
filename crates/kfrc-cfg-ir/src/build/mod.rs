@@ -33,6 +33,7 @@ mod place;
 mod rvalue;
 mod slots;
 mod stmt;
+mod wide_checked;
 
 use slots::{can_be_pure_ssa, classify_slot_locals, compute_body_idom, compute_body_rpo, compute_ssa_live_in};
 

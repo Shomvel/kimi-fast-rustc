@@ -26,10 +26,7 @@ impl<'a> BlockLowerCtx<'a> {
             return self.func.emit(self.bb, InstRec::index_addr(alias, lhs, rhs, stride), ty);
         }
         let mut rec = InstRec::new(
-            if matches!(
-                op,
-                BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow
-            ) {
+            if op.checked_value_op().is_some() {
                 Opcode::CheckedBinOp
             } else {
                 Opcode::BinOp

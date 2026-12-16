@@ -258,6 +258,16 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// Wrapping operation producing the value field of a checked result.
+    pub const fn checked_value_op(self) -> Option<Self> {
+        Some(match self {
+            Self::AddWithOverflow => Self::Add,
+            Self::SubWithOverflow => Self::Sub,
+            Self::MulWithOverflow => Self::Mul,
+            _ => return None,
+        })
+    }
+
     /// The total integer operation with the same result wherever this
     /// operation's extra precondition holds. Excludes trapping operations.
     pub const fn without_precondition(self) -> Option<Self> {

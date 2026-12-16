@@ -671,6 +671,16 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
 
             // Invariant 3: Bank / ValueRepr contracts.
             match rec.op {
+                Opcode::CheckedBinOp
+                    if is_lir
+                        && matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _))) =>
+                {
+                    return Err(err(
+                        Some(bb),
+                        Some(v),
+                        "128-bit checked results must be split before instruction selection",
+                    ));
+                }
                 Opcode::Copy => {
                     let src = ValueId(rec.a);
                     check_scalar_value_compat(func, func.ty(v), func.ty(src), "Copy", bb, v)?;
