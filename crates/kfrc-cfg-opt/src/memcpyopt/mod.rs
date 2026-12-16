@@ -63,6 +63,63 @@ impl std::ops::AddAssign for MemcpyOptStats {
     }
 }
 
+#[inline]
+fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    let a_end = a_off.saturating_add(a_len);
+    let b_end = b_off.saturating_add(b_len);
+    a_off < b_end && b_off < a_end
+}
+
+/// A pointer used only as a memory address does not escape. When requested,
+/// also record escapes that can mutate the slot: a direct call taking a
+/// frozen shared reference may still read it but cannot write through it.
+fn slot_escapes(
+    func: &Function,
+    blocks: impl IntoIterator<Item = BlockId>,
+    offsets: &[Option<(SlotId, u64)>],
+    mut writable: Option<&mut [bool]>,
+) -> Vec<bool> {
+    let mut escaped: Vec<_> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
+    if let Some(bits) = writable.as_deref_mut() {
+        bits.copy_from_slice(&escaped);
+    }
+    let mut mark = |op: ValueId, direct_call: bool| {
+        if let Some(Some((slot, _))) = offsets.get(op.index())
+            && let Some(flag) = escaped.get_mut(slot.index())
+        {
+            *flag = true;
+            if let Some(bits) = writable.as_deref_mut()
+                && !(direct_call && func.is_freeze_shared_ref_val(op))
+            {
+                bits[slot.index()] = true;
+            }
+        }
+    };
+    for bb in blocks {
+        let block = &func.blocks[bb.index()];
+        func.for_each_term_operand(&block.term, |v| mark(v, false));
+        for &v in &block.insts {
+            let r = func.inst(v);
+            if r.is_dead() {
+                continue;
+            }
+            match r.op {
+                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Load
+                | Opcode::StorageLive | Opcode::StorageDead => {}
+                Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => {}
+                Opcode::Store => mark(ValueId(r.b), false),
+                Opcode::CopyBytes => {
+                    for &raw in func.extra_slice(r.a, r.b).iter().skip(2) {
+                        mark(ValueId(raw), false);
+                    }
+                }
+                _ => func.for_each_operand(v, |op| mark(op, r.op == Opcode::Call)),
+            }
+        }
+    }
+    escaped
+}
+
 /// Run the `memcpyopt` suite on `func`.
 pub fn run_memcpyopt(func: &mut Function) -> MemcpyOptStats {
     run_memcpyopt_stage(func, true)

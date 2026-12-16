@@ -220,23 +220,6 @@ pub fn cleanup_layout_cfg(func: &mut Function) {
     merge_linear_blocks(func);
 }
 
-/// Count edges, not distinct sources: two switch arms can reach the same
-/// block with different arguments. Callers only distinguish 0, 1 and many.
-fn incoming_counts(func: &Function, sources: impl IntoIterator<Item = usize>) -> Vec<u8> {
-    let mut counts = vec![0u8; func.blocks.len()];
-    for src in sources {
-        func.blocks[src].term.for_each_target(|t| {
-            let count = &mut counts[t.block.index()];
-            *count = count.saturating_add(1);
-        });
-    }
-    counts
-}
-
-fn reachable_incoming_counts(func: &Function, rpo: &[BlockId]) -> Vec<u8> {
-    incoming_counts(func, rpo.iter().map(|bb| bb.index()))
-}
-
 /// Both chain folds bypass a non-entry branch without block parameters.
 fn has_chain_block(func: &Function) -> bool {
     func.blocks
@@ -266,7 +249,7 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
     }
     let rpo = func.compute_rpo();
     func.recompute_uses_in(&rpo);
-    let incoming = reachable_incoming_counts(func, &rpo);
+    let incoming = func.incoming_counts(rpo.iter().copied());
 
     // Match `Branch(Eq/Ne(x, Const(k)))` returning `(x, key, match_target, fallthrough_target, cond_inst)`.
     let match_eq_branch = |f: &Function, bb: BlockId| -> Option<(ValueId, u64, JumpTarget, JumpTarget, ValueId)> {
@@ -1060,7 +1043,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
     }
     let rpo = func.compute_rpo();
     // Trampolines must be private even with respect to unreachable blocks.
-    let incoming = incoming_counts(func, 0..func.blocks.len());
+    let incoming = func.incoming_counts(func.block_ids());
 
     enum ArmInst {
         Const(ValueId, ConstData, TyId),
@@ -1361,7 +1344,7 @@ pub fn merge_linear_blocks(func: &mut Function) {
     // all of its outgoing edges to A. No other target changes its number
     // of reachable incoming edges, even for loops or parallel switch arms.
     let rpo = func.compute_rpo();
-    let pred_count = reachable_incoming_counts(func, &rpo);
+    let pred_count = func.incoming_counts(rpo.iter().copied());
     for bb in rpo {
         loop {
             let target = match func.blocks[bb.index()].term {
@@ -1703,7 +1686,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
     for _iter in 0..8 {
         let rpo = func.compute_rpo();
         func.recompute_uses_in(&rpo);
-        let incoming = reachable_incoming_counts(func, &rpo);
+        let incoming = func.incoming_counts(rpo.iter().copied());
         let mut folded_any = false;
 
         for &bb_a in &rpo {
@@ -1891,41 +1874,8 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
     }
     for _iter in 0..8 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
-        let n_insts = func.num_insts();
-        let mut def_block: Vec<Option<BlockId>> = vec![None; n_insts];
-        for &p in &func.param_values {
-            if p.index() < def_block.len() {
-                def_block[p.index()] = Some(BlockId(0));
-            }
-        }
-        for &bb in &dom.rpo {
-            for &p in &func.blocks[bb.index()].params {
-                if p.index() < def_block.len() {
-                    def_block[p.index()] = Some(bb);
-                }
-            }
-            for &v in &func.blocks[bb.index()].insts {
-                if v.index() < def_block.len() {
-                    def_block[v.index()] = Some(bb);
-                }
-            }
-        }
-        let mut used_outside = vec![false; n_insts];
-        for &bb in &dom.rpo {
-            let mut note = |op: ValueId| {
-                if op.is_valid()
-                    && op.index() < def_block.len()
-                    && def_block[op.index()].is_some_and(|db| db != bb)
-                {
-                    used_outside[op.index()] = true;
-                }
-            };
-            let block = &func.blocks[bb.index()];
-            for &v in &block.insts {
-                func.for_each_live_operand(v, &mut note);
-            }
-            func.for_each_term_operand(&block.term, note);
-        }
+        let def_block = func.definition_blocks(dom.rpo.iter().copied());
+        let used_outside = func.used_outside_def(&dom.rpo, &def_block);
 
         let mut threaded_any = false;
         'join_loop: for &join in &dom.rpo {

@@ -188,14 +188,8 @@ pub(super) fn fold(f: &mut Function) -> bool {
         }
         let counts = incoming.get_or_insert_with(|| {
             f.recompute_uses();
-            let mut n = vec![0u8; f.blocks.len()];
-            n[0] = 1;
-            for block in &f.blocks {
-                block.term.for_each_target(|t| {
-                    let count = &mut n[t.block.index()];
-                    *count = count.saturating_add(1);
-                });
-            }
+            let mut n = f.incoming_counts(f.block_ids());
+            n[0] = n[0].saturating_add(1);
             n
         });
         if rewrite(f, start, counts).is_some() {

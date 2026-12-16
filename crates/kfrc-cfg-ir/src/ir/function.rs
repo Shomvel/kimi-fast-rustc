@@ -223,6 +223,15 @@ impl Terminator {
         cases.iter().map(|&(_, t)| t).chain(first).chain(last)
     }
 
+    /// Count edges, not distinct predecessors: parallel arms may carry different values.
+    #[inline]
+    pub fn count_incoming(&self, counts: &mut [u8]) {
+        for t in self.targets() {
+            let n = &mut counts[t.block.index()];
+            *n = n.saturating_add(1);
+        }
+    }
+
     /// A single edge, not just a single successor: parallel edges may pass different values.
     pub fn unique_target(&self, block: BlockId) -> Option<JumpTarget> {
         let mut edges = self.targets().filter(|t| t.block == block);
@@ -1452,6 +1461,15 @@ impl Function {
         }
     }
 
+    /// Visit live instruction operands followed by the terminator and outgoing arguments.
+    #[inline]
+    pub fn for_each_block_operand(&self, block: &BlockData, mut visit: impl FnMut(ValueId)) {
+        for &v in &block.insts {
+            self.for_each_live_operand(v, &mut visit);
+        }
+        self.for_each_term_operand(&block.term, visit);
+    }
+
     /// Visit the predicate or return value first, then each outgoing argument in edge order.
     #[inline]
     pub fn for_each_term_operand(&self, term: &Terminator, mut f: impl FnMut(ValueId)) {
@@ -1633,16 +1651,12 @@ impl Function {
         let mut counts = vec![0u8; self.num_insts()];
         for &bb in rpo {
             let block = &self.blocks[bb.index()];
-            let mut note = |v: ValueId| {
+            self.for_each_block_operand(block, |v| {
                 if let Some(count) = counts.get_mut(v.index()) {
                     *count = count.saturating_add(1);
                     visit(bb, v);
                 }
-            };
-            for &v in &block.insts {
-                self.for_each_live_operand(v, &mut note);
-            }
-            self.for_each_term_operand(&block.term, note);
+            });
         }
         counts
     }
@@ -1728,6 +1742,53 @@ impl Function {
         }
         order.reverse();
         order
+    }
+
+    /// All blocks, including unreachable ones. Use the RPO instead when
+    /// an analysis must ignore dead predecessors.
+    pub fn block_ids(&self) -> impl Iterator<Item = BlockId> {
+        (0..self.blocks.len() as u32).map(BlockId)
+    }
+
+    pub fn incoming_counts(&self, sources: impl IntoIterator<Item = BlockId>) -> Vec<u8> {
+        let mut counts = vec![0; self.blocks.len()];
+        for bb in sources {
+            self.blocks[bb.index()].term.count_incoming(&mut counts);
+        }
+        counts
+    }
+
+    /// Definitions still in the block lists, even if marked for later removal.
+    pub fn definition_blocks(&self, blocks: impl IntoIterator<Item = BlockId>) -> Vec<Option<BlockId>> {
+        let mut defs = vec![None; self.num_insts()];
+        let mut record = |v: ValueId, bb| {
+            if let Some(slot) = defs.get_mut(v.index()) {
+                *slot = Some(bb);
+            }
+        };
+        for &p in &self.param_values {
+            record(p, BlockId(0));
+        }
+        for bb in blocks {
+            let block = &self.blocks[bb.index()];
+            for &v in block.params.iter().chain(&block.insts) {
+                record(v, bb);
+            }
+        }
+        defs
+    }
+
+    /// Mark values used by live instructions or exits outside their defining block.
+    pub fn used_outside_def(&self, rpo: &[BlockId], defs: &[Option<BlockId>]) -> Vec<bool> {
+        let mut outside = vec![false; defs.len()];
+        for &bb in rpo {
+            self.for_each_block_operand(&self.blocks[bb.index()], |op| {
+                if let Some(Some(db)) = defs.get(op.index()) && *db != bb {
+                    outside[op.index()] = true;
+                }
+            });
+        }
+        outside
     }
 
     /// Compute predecessor lists for all blocks.

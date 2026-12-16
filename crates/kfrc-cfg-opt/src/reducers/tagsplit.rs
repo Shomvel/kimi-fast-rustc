@@ -187,8 +187,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
 
             // Retarget matching edges from `pbis` to `clone_bb` (dropping `p_idx` from edge args).
             for pbi in pbis {
-                let mut term = func.blocks[pbi].term.clone();
-                term.for_each_target_mut(|t| {
+                func.rewrite_targets(BlockId(pbi as u32), |func, t| {
                     if t.block == BlockId(mi as u32) {
                         let args = func.edge_arg_slice(t.args);
                         if args.get(p_idx).and_then(|&a| scalar_const_u64(func, a)) == Some(c_val) {
@@ -207,7 +206,6 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                         }
                     }
                 });
-                func.blocks[pbi].term = term;
             }
             clones += 1;
         }

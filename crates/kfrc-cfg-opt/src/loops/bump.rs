@@ -360,13 +360,11 @@ pub fn run_bump(func: &mut Function) -> u32 {
 
             // Split in-loop exit edges that pass `param` into tiny exit trampolines computing `q = n - c`.
             for ub in term_exit_edges {
-                let mut term = func.blocks[ub.index()].term.clone();
-                let mut split_target = |t: &mut JumpTarget, func: &mut Function| {
+                func.rewrite_targets(ub, |func, t| {
                     if in_loop.contains(&t.block) {
                         return;
                     }
-                    let eargs: Vec<ValueId> = func.edge_arg_slice(t.args).to_vec();
-                    if !eargs.contains(&param) {
+                    if !func.edge_arg_slice(t.args).contains(&param) {
                         return;
                     }
                     let tramp = func.new_block();
@@ -384,17 +382,11 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     );
                     func.blocks[tramp.index()].insts.push(cv);
                     func.blocks[tramp.index()].insts.push(q);
-                    let new_args: Vec<ValueId> = eargs
-                        .into_iter()
-                        .map(|a| if a == param { q } else { a })
-                        .collect();
-                    let r = func.push_edge_args(&new_args);
+                    let r = func.clone_edge_args(t.args, |a| if a == param { q } else { a });
                     func.blocks[tramp.index()].term = Terminator::Goto(JumpTarget::new(t.block, r));
                     *t = JumpTarget::empty(tramp);
                     split_happened = true;
-                };
-                term.for_each_target_mut(|t| split_target(t, func));
-                func.blocks[ub.index()].term = term;
+                });
             }
 
             rewrites += 1;

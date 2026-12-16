@@ -520,10 +520,7 @@ pub(super) fn run(f: &mut Function, callees: &dyn CalleeProvider) -> u32 {
     incoming[0] = 1;
     let mut addresses = vec![0u8; f.slots.len()];
     for b in &f.blocks {
-        b.term.for_each_target(|t| {
-            let n = &mut incoming[t.block.index()];
-            *n = n.saturating_add(1);
-        });
+        b.term.count_incoming(&mut incoming);
         for &v in &b.insts {
             let r = f.inst(v);
             if r.is_dead() {

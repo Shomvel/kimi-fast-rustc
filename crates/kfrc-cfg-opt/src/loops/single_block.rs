@@ -247,7 +247,7 @@ impl Latch {
                 continue;
             }
             let mut escapes = false;
-            let mut record = |v| {
+            func.for_each_block_operand(block, |v| {
                 if defs.contains(&v) {
                     if !sole_pred || !dom.dominates(exit, bb) {
                         escapes = true;
@@ -255,11 +255,7 @@ impl Latch {
                         values.push(v);
                     }
                 }
-            };
-            for &v in &block.insts {
-                func.for_each_live_operand(v, &mut record);
-            }
-            func.for_each_term_operand(&block.term, &mut record);
+            });
             if escapes {
                 return None;
             }

@@ -878,20 +878,9 @@ pub(super) fn run_loop_exit_sink(func: &mut Function, dom: &DomTree) -> u32 {
                 }
             });
         }
-        let mut record_term_use = |op: ValueId| {
-            if op.is_valid() && op.index() < n_insts {
-                users[op.index()].push(UseRef::Term(bb));
-            }
-        };
-        match &func.blocks[bi].term {
-            Terminator::Branch { cond, .. } => record_term_use(*cond),
-            Terminator::Switch { discriminant, .. } => record_term_use(*discriminant),
-            Terminator::Return(Some(rv)) => record_term_use(*rv),
-            _ => {}
-        }
-        func.blocks[bi].term.for_each_target(|t| {
-            for &arg in func.edge_arg_slice(t.args) {
-                record_term_use(arg);
+        func.for_each_term_operand(&func.blocks[bi].term, |op| {
+            if let Some(list) = users.get_mut(op.index()) {
+                list.push(UseRef::Term(bb));
             }
         });
     }

@@ -2,9 +2,46 @@ use super::*;
 use kfrc_body::{FunctionAbi, RecordedTypes};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
-    ir::inst_flags,
+    ir::{JumpTarget, StackSlotDecl, inst_flags},
     verify::verify_function,
 };
+
+#[test]
+fn forwarded_subslice_address_dominates_the_next_blocks_load() {
+    let mut types = RecordedTypes::new();
+    let word = types.intern_int(IntegerWidth::W64, false);
+    let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: word });
+    let unit = types.intern_unit();
+    let mut f = Function::new("subslice", FunctionAbi::direct(0), word, types);
+    let [entry, read] = std::array::from_fn(|_| f.new_block());
+    let local = AliasDomain::local;
+    let [src, mid, dst] = [0, 1, 2].map(|i| {
+        let slot = f.add_slot(StackSlotDecl::new(word, 16, 8, local(i)));
+        f.emit_slot_addr(entry, slot, local(i), ptr)
+    });
+    for (offset, n) in [(0, 13), (8, 47)] {
+        let value = f.emit_scalar(entry, n, word);
+        f.emit_store(entry, local(0), src, offset, value, unit);
+    }
+    let tail = f.emit(entry, InstRec::field_addr(local(1), mid, 8), ptr);
+    for (to, from, size) in [(mid, src, 16), (dst, tail, 8)] {
+        let len = f.emit_scalar(entry, size, word);
+        let (a, b) = f.push_extra(&[to.0, from.0, len.0]);
+        f.emit(entry, InstRec::new(Opcode::CopyBytes, f.ptr_access_alias(to), 1, a, b), unit);
+    }
+    f.set_term(entry, Terminator::Goto(JumpTarget::empty(read)));
+    let value = f.emit_load(read, local(2), dst, 0, word);
+    f.set_term(read, Terminator::Return(Some(value)));
+    let mut stats = MemcpyOptStats::default();
+    run_copy_forwarding(&mut f, &mut stats);
+    f.analyze_cfg_and_uses();
+    verify_function(&f).unwrap();
+    assert_eq!(stats.copies_forwarded, 2);
+    let field = f.inst(ValueId(f.inst(value).a));
+    assert_eq!((field.op, field.a, field.aux), (Opcode::FieldAddr, src.0, 8));
+    let got = eval_function(&f, &[], &Default::default()).unwrap();
+    assert_eq!(got.value, EvalValue::Scalar(47));
+}
 
 // Snapshot src[i], overwrite src[0], then consume the snapshot. Even if
 // the byte offset isn't statically known, the allocation is still local.

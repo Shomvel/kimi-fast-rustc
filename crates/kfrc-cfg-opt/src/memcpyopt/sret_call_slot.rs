@@ -54,7 +54,6 @@ fn run_one_round(
 ) -> bool {
     let n_slots = func.slots.len();
     let n_insts = func.num_insts();
-    let n_blocks = func.blocks.len();
 
     let caller_sret: Option<(ValueId, u64, u64)> =
         kfrc_cfg_ir::abi::sret_return_size(func).and_then(|sz| {
@@ -69,10 +68,10 @@ fn run_one_round(
         });
 
     // 1. Trace every SSA value's `(SlotId, const_off)` and `(caller_sret, const_off)`,
-    //    plus SSA use counts and defining `(BlockId, inst_pos)`.
+    //    plus SSA uses and defining `(BlockId, inst_pos)`.
     let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; n_insts];
     let mut val_sret_off: Vec<Option<u64>> = vec![None; n_insts];
-    let mut use_count: Vec<u32> = vec![0; n_insts];
+    let mut used = vec![false; n_insts];
     if let Some((sp, _, _)) = caller_sret {
         val_sret_off[sp.index()] = Some(0);
     }
@@ -91,45 +90,23 @@ fn run_one_round(
     let mut sret_escaped = false;
 
     // Precompute predecessor counts for single-pred Goto chains.
-    let mut pred_cnt = vec![0u32; n_blocks];
-    for block in &func.blocks {
-        block.term.for_each_target(|t| {
-            pred_cnt[t.block.index()] = pred_cnt[t.block.index()].saturating_add(1);
-        });
-    }
+    let pred_cnt = func.incoming_counts(func.block_ids());
 
-    // Pass 1a: pointer provenance + SSA use counts in definition order.
+    // Pass 1a: pointer provenance + SSA uses in definition order.
     for &bb in rpo {
         let block = &func.blocks[bb.index()];
-        match &block.term {
-            Terminator::Return(Some(v))
-            | Terminator::Branch { cond: v, .. }
-            | Terminator::Switch {
-                discriminant: v, ..
-            } => {
-                if v.is_valid() && v.index() < n_insts {
-                    use_count[v.index()] = use_count[v.index()].saturating_add(1);
-                }
+        let mut note = |op: ValueId| {
+            if let Some(bit) = used.get_mut(op.index()) {
+                *bit = true;
             }
-            _ => {}
-        }
-        block.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                if a.is_valid() && a.index() < n_insts {
-                    use_count[a.index()] = use_count[a.index()].saturating_add(1);
-                }
-            }
-        });
+        };
+        func.for_each_term_operand(&block.term, &mut note);
         for &v in &block.insts {
             let rec = func.inst(v);
             if rec.is_dead() {
                 continue;
             }
-            func.for_each_operand(v, |op| {
-                if op.is_valid() && op.index() < n_insts {
-                    use_count[op.index()] = use_count[op.index()].saturating_add(1);
-                }
-            });
+            func.for_each_operand(v, &mut note);
             match rec.op {
                 Opcode::SlotAddr => {
                     let si = rec.aux as usize;
@@ -378,7 +355,7 @@ fn run_one_round(
         else {
             continue;
         };
-        if use_count[call_v.index()] != 0 {
+        if used[call_v.index()] {
             continue;
         }
         let TypeShape::PlaceAddress { pointee } = func.types.shape(func.ty(call_v)) else {

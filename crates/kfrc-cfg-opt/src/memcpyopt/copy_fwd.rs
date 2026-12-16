@@ -28,104 +28,19 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
     let rpo = &dom.rpo;
 
     // Track defining block of every ValueId so cross-block forwarding strictly preserves dominance.
-    let mut def_block: Vec<Option<BlockId>> = vec![None; func.num_insts()];
-    for &p in &func.param_values {
-        if p.index() < def_block.len() {
-            def_block[p.index()] = Some(BlockId(0));
-        }
-    }
-    for &bb in rpo {
-        for &p in &func.blocks[bb.index()].params {
-            if p.index() < def_block.len() {
-                def_block[p.index()] = Some(bb);
-            }
-        }
-        for &v in &func.blocks[bb.index()].insts {
-            if v.index() < def_block.len() {
-                def_block[v.index()] = Some(bb);
-            }
-        }
-    }
+    let mut def_block = func.definition_blocks(rpo.iter().copied());
 
     // Use the same RPO projections for escapes, invalidation and DSE. A
     // bounded backwards walk can miss the ninth copy of a private pointer.
     let mut val_slot = slot_offsets(func, rpo);
     let enable_ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
-    let mut slot_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
-    let mut slot_mut_escaped: Vec<bool> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
-    let mark_esc = |v: ValueId, val_slot: &[Option<(SlotId, u64)>], esc: &mut [bool]| {
-        if v.is_valid()
-            && v.index() < val_slot.len()
-            && let Some((sid, _)) = val_slot[v.index()]
-            && sid.index() < esc.len()
-        {
-            esc[sid.index()] = true;
-        }
-    };
-    for block in &func.blocks {
-        match &block.term {
-            Terminator::Return(Some(rv)) => {
-                mark_esc(*rv, &val_slot, &mut slot_escaped);
-                mark_esc(*rv, &val_slot, &mut slot_mut_escaped);
-            }
-            Terminator::Branch { cond, .. } => {
-                mark_esc(*cond, &val_slot, &mut slot_escaped);
-                mark_esc(*cond, &val_slot, &mut slot_mut_escaped);
-            }
-            Terminator::Switch { discriminant, .. } => {
-                mark_esc(*discriminant, &val_slot, &mut slot_escaped);
-                mark_esc(*discriminant, &val_slot, &mut slot_mut_escaped);
-            }
-            _ => {}
-        }
-        block.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                mark_esc(a, &val_slot, &mut slot_escaped);
-                mark_esc(a, &val_slot, &mut slot_mut_escaped);
-            }
-        });
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Load => {}
-                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {}
-                Opcode::Store => {
-                    mark_esc(ValueId(rec.b), &val_slot, &mut slot_escaped);
-                    mark_esc(ValueId(rec.b), &val_slot, &mut slot_mut_escaped);
-                }
-                Opcode::CopyBytes => {
-                    let args = func.extra_slice(rec.a, rec.b);
-                    for &raw in args.iter().skip(2) {
-                        mark_esc(ValueId(raw), &val_slot, &mut slot_escaped);
-                        mark_esc(ValueId(raw), &val_slot, &mut slot_mut_escaped);
-                    }
-                }
-                Opcode::Call => {
-                    func.for_each_operand(v, |op| {
-                        mark_esc(op, &val_slot, &mut slot_escaped);
-                        if !enable_ipa_fnattr || !func.is_freeze_shared_ref_val(op) {
-                            mark_esc(op, &val_slot, &mut slot_mut_escaped);
-                        }
-                    });
-                }
-                _ => {
-                    func.for_each_operand(v, |op| {
-                        mark_esc(op, &val_slot, &mut slot_escaped);
-                        mark_esc(op, &val_slot, &mut slot_mut_escaped);
-                    });
-                }
-            }
-        }
-    }
-
-    let ranges_overlap = |a_off: u64, a_len: u64, b_off: u64, b_len: u64| -> bool {
-        let a_end = a_off.saturating_add(a_len);
-        let b_end = b_off.saturating_add(b_len);
-        a_off < b_end && b_off < a_end
-    };
+    let mut slot_mut_escaped = vec![false; n_slots];
+    let slot_escaped = slot_escapes(
+        func,
+        func.block_ids(),
+        &val_slot,
+        enable_ipa_fnattr.then_some(&mut slot_mut_escaped),
+    );
 
     let write_clobbers_slot = |sid: SlotId,
                                slot_range: Option<(u64, u64)>,

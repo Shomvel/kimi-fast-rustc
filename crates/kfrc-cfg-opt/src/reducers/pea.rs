@@ -1067,20 +1067,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         // Verify all field values needed at each sink block are defined in blocks dominating `eb`,
         // and no load inside a sink subtree was missed.
         let mut fields_valid = true;
-        let mut def_block: Vec<Option<BlockId>> = vec![None; func.num_insts()];
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            for &v in &blk.insts {
-                def_block[v.index()] = Some(BlockId(bi as u32));
-            }
-        }
-        for &pv in &func.param_values {
-            def_block[pv.index()] = Some(BlockId(0));
-        }
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            for &bp in &blk.params {
-                def_block[bp.index()] = Some(BlockId(bi as u32));
-            }
-        }
+        let def_block = func.definition_blocks(func.block_ids());
         let orig_sz_val = ValueId(func.inst(cand.alloc_v).a);
         let orig_al_val = ValueId(func.inst(cand.alloc_v).b);
         let orig_aux = func.inst(cand.alloc_v).aux;
@@ -1196,64 +1183,37 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
 
             let mut used_pre_derived: Vec<(ValueId, DerivedPtr)> = Vec::new();
             let mut used_pre_wrappers: HashSet<ValueId> = HashSet::default();
+            let mut note = |op, wrappers: &mut HashSet<ValueId>| {
+                if op != cand.alloc_v
+                    && let Some(&dp) = derived.get(&op)
+                    && !dom.dominates(eb, dp.def_bb)
+                    && !used_pre_derived.iter().any(|&(id, _)| id == op)
+                {
+                    used_pre_derived.push((op, dp));
+                } else if deferred_wrappers.get(&op).is_some_and(|&bb| !dom.dominates(eb, bb)) {
+                    wrappers.insert(op);
+                }
+            };
             for (bi, blk) in func.blocks.iter().enumerate() {
                 if !dom.dominates(eb, BlockId(bi as u32)) {
                     continue;
                 }
+                let mut record = |op| note(op, &mut used_pre_wrappers);
                 for &v in &blk.insts {
-                    func.for_each_operand(v, |op| {
-                        if op != cand.alloc_v
-                            && let Some(&dp) = derived.get(&op)
-                            && !dom.dominates(eb, dp.def_bb)
-                            && !used_pre_derived.iter().any(|&(id, _)| id == op)
-                        {
-                            used_pre_derived.push((op, dp));
-                        } else if deferred_wrappers.get(&op).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                            used_pre_wrappers.insert(op);
-                        }
-                    });
+                    func.for_each_operand(v, &mut record);
                 }
                 if let Terminator::Return(Some(rv)) = blk.term {
-                    if rv != cand.alloc_v
-                        && let Some(&dp) = derived.get(&rv)
-                        && !dom.dominates(eb, dp.def_bb)
-                        && !used_pre_derived.iter().any(|&(id, _)| id == rv)
-                    {
-                        used_pre_derived.push((rv, dp));
-                    } else if deferred_wrappers.get(&rv).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                        used_pre_wrappers.insert(rv);
-                    }
+                    record(rv);
                 }
-                blk.term.for_each_target(|t| {
-                    for &arg in func.edge_arg_slice(t.args) {
-                        if arg != cand.alloc_v
-                            && let Some(&dp) = derived.get(&arg)
-                            && !dom.dominates(eb, dp.def_bb)
-                            && !used_pre_derived.iter().any(|&(id, _)| id == arg)
-                        {
-                            used_pre_derived.push((arg, dp));
-                        } else if deferred_wrappers.get(&arg).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                            used_pre_wrappers.insert(arg);
-                        }
-                    }
-                });
+                for t in blk.term.targets() {
+                    func.edge_arg_slice(t.args).iter().copied().for_each(&mut record);
+                }
             }
             // Pull transitive derived/wrapper operands of any used deferred wrapper.
             for &wv in deferred_order.iter().rev() {
-                if !used_pre_wrappers.contains(&wv) {
-                    continue;
+                if used_pre_wrappers.contains(&wv) {
+                    func.for_each_operand(wv, |op| note(op, &mut used_pre_wrappers));
                 }
-                func.for_each_operand(wv, |op| {
-                    if op != cand.alloc_v
-                        && let Some(&dp) = derived.get(&op)
-                        && !dom.dominates(eb, dp.def_bb)
-                        && !used_pre_derived.iter().any(|&(id, _)| id == op)
-                    {
-                        used_pre_derived.push((op, dp));
-                    } else if deferred_wrappers.get(&op).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                        used_pre_wrappers.insert(op);
-                    }
-                });
             }
             for (old_dv, dp) in used_pre_derived {
                 let is_ptr_ty = matches!(

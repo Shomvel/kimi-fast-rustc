@@ -163,37 +163,9 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             if obi == bi {
                 continue;
             }
-            for &ov in &oblk.insts {
-                if func.inst(ov).is_dead() {
-                    continue;
-                }
-                func.for_each_operand(ov, |op| {
-                    if defined_in_loop.contains(&op) {
-                        live_out = true;
-                    }
-                });
-                if live_out {
-                    break;
-                }
-            }
-            if live_out {
-                break;
-            }
-            match &oblk.term {
-                Terminator::Return(Some(rv)) if defined_in_loop.contains(rv) => live_out = true,
-                Terminator::Branch { cond: c, .. } if defined_in_loop.contains(c) => {
+            func.for_each_block_operand(oblk, |op| {
+                if defined_in_loop.contains(&op) {
                     live_out = true;
-                }
-                Terminator::Switch { discriminant: d, .. } if defined_in_loop.contains(d) => {
-                    live_out = true;
-                }
-                _ => {}
-            }
-            oblk.term.for_each_target(|t| {
-                for &a in func.edge_arg_slice(t.args) {
-                    if defined_in_loop.contains(&a) {
-                        live_out = true;
-                    }
                 }
             });
             if live_out {

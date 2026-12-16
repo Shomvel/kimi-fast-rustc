@@ -291,20 +291,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     let mut live_in: Vec<ValueId> = Vec::new();
     let mut remat_vals: Vec<ValueId> = Vec::new();
     for &b in &rest_order {
-        for &v in &func.blocks[b.index()].insts {
-            func.for_each_live_operand(v, |op| {
-                if !def_in_rest.contains(&op) {
-                    if is_remat_op(func.inst(op).op) {
-                        if !remat_vals.contains(&op) {
-                            remat_vals.push(op);
-                        }
-                    } else if !live_in.contains(&op) {
-                        live_in.push(op);
-                    }
-                }
-            });
-        }
-        func.for_each_term_operand(&func.blocks[b.index()].term, |op| {
+        func.for_each_block_operand(&func.blocks[b.index()], |op| {
             if !def_in_rest.contains(&op) {
                 if is_remat_op(func.inst(op).op) {
                     if !remat_vals.contains(&op) {

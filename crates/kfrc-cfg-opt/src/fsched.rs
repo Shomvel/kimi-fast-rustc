@@ -235,17 +235,7 @@ fn sink_constants(func: &mut Function) -> u32 {
     let mut used_outside = vec![false; nv];
     let mut single_use_bb = vec![BlockId::NONE; nv];
     for &bb in &dom.rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            func.for_each_live_operand(v, |op| {
-                let cur = single_use_bb[op.index()];
-                if !cur.is_valid() {
-                    single_use_bb[op.index()] = bb;
-                } else if cur != bb {
-                    used_outside[op.index()] = true;
-                }
-            });
-        }
-        func.for_each_term_operand(&func.blocks[bb.index()].term, |op| {
+        func.for_each_block_operand(&func.blocks[bb.index()], |op| {
             let cur = single_use_bb[op.index()];
             if !cur.is_valid() {
                 single_use_bb[op.index()] = bb;
