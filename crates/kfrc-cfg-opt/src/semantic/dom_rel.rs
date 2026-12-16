@@ -6,7 +6,7 @@
 //! uniform read-only query interface for `reduce`, `cfg_simplify`, `licm_bce`, `loops`, `scev`,
 //! and `memcpyopt`.
 
-use kfrc_body::{BinaryOp, CastKind, Mutability, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, Mutability, TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::{
     BlockId, DomTree, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId, decode_binop,
     decode_cast,
@@ -264,28 +264,50 @@ impl BlockRelations {
         cond: ValueId,
         is_assume: bool,
     ) {
-        if !cond.is_valid() || cond.index() >= func.num_insts() {
-            return;
-        }
-        let rec = func.inst(cond);
+        self.ingest_condition(func, vals, cond, true, is_assume);
+    }
+
+    pub fn ingest_false_cond(&mut self, func: &Function, cond: ValueId) {
+        self.ingest_false_cond_with_vals(func, &[], cond);
+    }
+
+    pub fn ingest_false_cond_with_vals(
+        &mut self,
+        func: &Function,
+        vals: &[SemanticVal],
+        cond: ValueId,
+    ) {
+        self.ingest_condition(func, vals, cond, false, false);
+    }
+
+    fn ingest_condition(
+        &mut self,
+        func: &Function,
+        vals: &[SemanticVal],
+        cond: ValueId,
+        taken: bool,
+        is_assume: bool,
+    ) {
+        let Some(rec) = func.insts().get(cond.index()) else { return };
         if rec.is_dead() || rec.op != Opcode::BinOp {
             return;
         }
-        let a = ValueId(rec.a);
-        let b = ValueId(rec.b);
-        if func.word_int_info(func.ty(a)).is_none() || func.word_int_info(func.ty(b)).is_none()
-        {
+        let raw = decode_binop(rec.aux);
+        let Some(inverse) = invert_cmp_op(raw) else { return };
+        let op = if taken { raw } else { inverse };
+        let signed = rec.is_signed();
+        let (a, b) = (ValueId(rec.a), ValueId(rec.b));
+        let words = func.word_int_info(func.ty(a)).is_some()
+            && func.word_int_info(func.ty(b)).is_some();
+        if !words && !same_word_representation(func, a, b) {
             return;
         }
-        let op = decode_binop(rec.aux);
-        let signed = rec.is_signed();
-        if matches!(
-            op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        ) && self.known_cmps.len() < 32
-            && !self.known_cmps.contains(&(op, signed, a, b))
-        {
-            self.known_cmps.push((op, signed, a, b));
+        let cmp = (op, signed, a, b);
+        if self.known_cmps.len() < 32 && !self.known_cmps.contains(&cmp) {
+            self.known_cmps.push(cmp);
+        }
+        if !words {
+            return;
         }
         let ac = const_u64_with_vals(func, vals, a);
         let bc = const_u64_with_vals(func, vals, b);
@@ -349,102 +371,6 @@ impl BlockRelations {
                 }
             }
             BinaryOp::Le if !signed => {
-                if let Some(c) = ac {
-                    self.record_u_ge_const(b, c);
-                }
-                if let Some(c) = bc {
-                    self.refine(a, SemanticFacts::unsigned_range(0, c));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub fn ingest_false_cond(&mut self, func: &Function, cond: ValueId) {
-        self.ingest_false_cond_with_vals(func, &[], cond);
-    }
-
-    pub fn ingest_false_cond_with_vals(
-        &mut self,
-        func: &Function,
-        vals: &[SemanticVal],
-        cond: ValueId,
-    ) {
-        if !cond.is_valid() || cond.index() >= func.num_insts() {
-            return;
-        }
-        let rec = func.inst(cond);
-        if rec.is_dead() || rec.op != Opcode::BinOp {
-            return;
-        }
-        let a = ValueId(rec.a);
-        let b = ValueId(rec.b);
-        if func.word_int_info(func.ty(a)).is_none() || func.word_int_info(func.ty(b)).is_none()
-        {
-            return;
-        }
-        let op = decode_binop(rec.aux);
-        let signed = rec.is_signed();
-        if let Some(neg_op) = invert_cmp_op(op)
-            && self.known_cmps.len() < 32
-            && !self.known_cmps.contains(&(neg_op, signed, a, b))
-        {
-            self.known_cmps.push((neg_op, signed, a, b));
-        }
-        let ac = const_u64_with_vals(func, vals, a);
-        let bc = const_u64_with_vals(func, vals, b);
-        match op {
-            BinaryOp::Ne => {
-                if let Some(c) = bc {
-                    self.record_eq_const(a, c);
-                } else if let Some(c) = ac {
-                    self.record_eq_const(b, c);
-                } else {
-                    self.record_eq_var(func, a, b);
-                }
-            }
-            BinaryOp::Eq => {
-                if let Some(c) = bc {
-                    self.record_not_eq_const(a, c);
-                } else if let Some(c) = ac {
-                    self.record_not_eq_const(b, c);
-                }
-            }
-            BinaryOp::Ge if !signed => {
-                self.record_lt_u(a, b);
-                if let Some(c) = ac
-                    && let Some(k) = c.checked_add(1)
-                {
-                    self.record_u_ge_const(b, k);
-                }
-                if let Some(c) = bc
-                    && c > 0
-                {
-                    self.refine(a, SemanticFacts::unsigned_range(0, c - 1));
-                }
-            }
-            BinaryOp::Le if !signed => {
-                self.record_lt_u(b, a);
-                if let Some(c) = bc
-                    && let Some(k) = c.checked_add(1)
-                {
-                    self.record_u_ge_const(a, k);
-                }
-                if let Some(c) = ac
-                    && c > 0
-                {
-                    self.refine(b, SemanticFacts::unsigned_range(0, c - 1));
-                }
-            }
-            BinaryOp::Lt if !signed => {
-                if let Some(c) = bc {
-                    self.record_u_ge_const(a, c);
-                }
-                if let Some(c) = ac {
-                    self.refine(b, SemanticFacts::unsigned_range(0, c));
-                }
-            }
-            BinaryOp::Gt if !signed => {
                 if let Some(c) = ac {
                     self.record_u_ge_const(b, c);
                 }
@@ -941,11 +867,19 @@ impl<'a> SemanticQuery<'a> {
         {
             return None;
         }
-        // Gate *all* comparison proofs, including the early offset and mask bounds.
-        let (bits, _) = self.func.word_int_info(self.func.ty(lhs))?;
-        self.func.word_int_info(self.func.ty(rhs))?;
-        let is_signed = signed;
         let rel = self.rel_at(at_block);
+        let (Some((bits, _)), Some(_)) = (
+            self.func.word_int_info(self.func.ty(lhs)),
+            self.func.word_int_info(self.func.ty(rhs)),
+        ) else {
+            if !same_word_representation(self.func, lhs, rhs) {
+                return None;
+            }
+            return rel?.known_cmps.iter().find_map(|&cmp| {
+                repeated_cmp(cmp, op, signed, lhs, rhs)
+            });
+        };
+        let is_signed = signed;
         let a_const = const_u64_with_vals(self.func, self.vals, lhs);
         let b_const = const_u64_with_vals(self.func, self.vals, rhs);
 
@@ -1083,15 +1017,10 @@ impl<'a> SemanticQuery<'a> {
                 if ks != is_signed {
                     continue;
                 }
-                if ka == lhs && kb == rhs {
-                    if let Some(res) = cmp_implies(kop, op) {
-                        return Some(res);
-                    }
-                } else if ka == rhs && kb == lhs {
-                    if let Some(res) = cmp_implies(swap_cmp_op(kop), op) {
-                        return Some(res);
-                    }
-                } else if !is_signed
+                if let Some(res) = repeated_cmp((kop, ks, ka, kb), op, is_signed, lhs, rhs) {
+                    return Some(res);
+                }
+                if !is_signed
                     && ka == lhs
                     && let (Some(c), Some(d)) =
                         (const_u64_with_vals(self.func, self.vals, kb), b_const)
@@ -1928,6 +1857,46 @@ fn difference_zero_test(
         _ => return None,
     };
     Some((x, y, want_equal))
+}
+
+/// Reuse an edge decision on the same operands, without attaching
+/// arithmetic facts or substituting constants for the enclosing aggregate.
+fn same_word_representation(f: &Function, a: ValueId, b: ValueId) -> bool {
+    let representation = |v| {
+        let t = f.ty(v);
+        if let Some(info) = f.word_int_info(t) {
+            return Some(info);
+        }
+        let layout = f.types.aggregate(t)?;
+        let [field] = layout.fields.as_slice() else { return None };
+        if layout.variants.len() > 1
+            || layout.variants.first().is_some_and(|fields| fields != &layout.fields)
+            || f.types.is_union(t) || field.offset != 0
+            || f.types.size_align(t)?.size != f.types.size_align(field.ty)?.size
+        {
+            return None;
+        }
+        f.word_int_info(field.ty)
+    };
+    representation(a).is_some_and(|info| representation(b) == Some(info))
+}
+
+fn repeated_cmp(
+    (known, sign, a, b): (BinaryOp, bool, ValueId, ValueId),
+    op: BinaryOp,
+    signed: bool,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> Option<bool> {
+    if signed != sign {
+        None
+    } else if a == lhs && b == rhs {
+        cmp_implies(known, op)
+    } else if a == rhs && b == lhs {
+        cmp_implies(swap_cmp_op(known), op)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {

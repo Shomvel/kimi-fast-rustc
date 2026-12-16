@@ -70,6 +70,51 @@ fn wide_literals_never_alias_their_low_word_in_constant_queries() {
 }
 
 #[test]
+fn complementary_comparisons_recognize_only_matching_scalar_wrappers() {
+    use kfrc_body::{AggregateLayout, FieldLayout, SizeAlign};
+    for (fields, width, float, variants) in [
+        (1, 64, false, 0), (1, 64, false, 1), (1, 64, false, 2),
+        (2, 32, false, 1), (1, 32, false, 1), (1, 64, true, 1),
+    ] {
+        let (mut f, bb, _, len) = pair(IntegerWidth::Pointer, IntegerWidth::Pointer);
+        let field = if float {
+            f.types.intern_shape(TypeShape::Float { bits: 64 })
+        } else if width == 64 {
+            f.ty(len)
+        } else {
+            int(&mut f.types, IntegerWidth::W32)
+        };
+        let size = fields * width / 8;
+        let ty = f.types.intern(
+            TypeShape::Adt { name: "wrapper".into() },
+            Some(SizeAlign { size, align: width / 8 }),
+        );
+        let members: Vec<_> = (0..fields)
+            .map(|i| FieldLayout { ty: field, offset: i * width / 8 }).collect();
+        f.types.record_aggregate(ty, AggregateLayout {
+            variants: vec![members.clone(); variants],
+            fields: members,
+        });
+        let x = f.add_param(ty, ValueFact::Unknown, 0);
+        let guard = bin(&mut f, bb, BinaryOp::Ge, x, len);
+        for taken in [true, false] {
+            let mut rel = BlockRelations::default();
+            if taken {
+                rel.ingest_true_cond(&f, guard);
+            } else {
+                rel.ingest_false_cond(&f, guard);
+            }
+            let q = SemanticQuery::with_block_rel(&f, &[], Some(&rel));
+            let expected = (fields == 1 && width == 64 && !float && variants <= 1).then_some(!taken);
+            assert_eq!(q.eval_cmp(BinaryOp::Lt, false, x, len, None), expected);
+            assert_eq!(q.eval_cmp(BinaryOp::Gt, false, len, x, None), expected);
+            assert_eq!(q.eval_cmp(BinaryOp::Lt, true, x, len, None), None);
+            assert_eq!(q.max_u_of(x, None, 2), None);
+        }
+    }
+}
+
+#[test]
 fn high_mask_bits_participate_in_comparisons_before_and_after_reduction() {
     for bit in [64, 100, 127] {
         let high = 1u128 << bit;
