@@ -186,6 +186,60 @@ pub(super) fn unwrap_three_way_cmp(
     Some((ValueId(r.a), ValueId(r.b), r.is_signed(), rep))
 }
 
+/// A real three-arm match needs two tests. Compare the operands directly
+/// instead of building an i8 Ordering, extending it and testing it twice.
+/// Keep the complete edge, including arguments even for a shared destination.
+pub(super) fn split_ordering_switch(
+    f: &mut Function,
+    bb: BlockId,
+    (x, y, signed, rep): (ValueId, ValueId, bool, ThreeWayCmpRep),
+    bits: u8,
+    cases: &[(u64, JumpTarget)],
+    otherwise: JumpTarget,
+) -> Option<Terminator> {
+    if cases.len() != 2 || f.blocks[bb.index()].is_feature_guard
+        || f.ty(x) != f.ty(y)
+        || !matches!(f.types.shape(f.ty(x)), TypeShape::Int { .. } | TypeShape::Char)
+        || !matches!(f.scalar_int_info(f.ty(x))?.0, 8 | 16 | 32 | 64)
+    {
+        return None;
+    }
+    let mut arms = [None; 3];
+    for &(k, target) in cases {
+        let i = match k {
+            0 => 1,
+            1 => 2,
+            _ if three_way_is_neg1(k, rep, bits) => 0,
+            _ => return None,
+        };
+        if arms[i].replace(target).is_some() {
+            return None;
+        }
+    }
+    let [less, equal, greater] = arms.map(|t| t.unwrap_or(otherwise));
+    let rest = f.new_block();
+    let (parents, added) = f.blocks.split_at_mut(rest.index());
+    let parent = &parents[bb.index()];
+    let tail = &mut added[0];
+    tail.loop_depth = parent.loop_depth;
+    tail.is_cold = parent.is_cold;
+    tail.cold_path_hint = parent.cold_path_hint;
+    tail.required_features = parent.required_features;
+    let ty = f.types.intern(TypeShape::Bool, Some(kfrc_body::SizeAlign { size: 1, align: 1 }));
+    let lt = f.append_inst(bb, InstRec::binop(BinaryOp::Lt, signed, x.0, y.0), ty, ValueFact::Unknown);
+    let eq = f.append_inst(rest, InstRec::binop(BinaryOp::Eq, false, x.0, y.0), ty, ValueFact::Unknown);
+    f.set_term(rest, Terminator::Branch {
+        cond: eq,
+        then_target: equal,
+        else_target: greater,
+    });
+    Some(Terminator::Branch {
+        cond: lt,
+        then_target: less,
+        else_target: JumpTarget { block: rest, args: RangeU32::EMPTY },
+    })
+}
+
 /// Unwrap transparent wrappers around `Select(cond, arm_t, arm_e)` where each arm is a three-way
 /// `BinaryOp::Cmp` or an `Ordering` constant (`{-1, 0, 1}`), with at least one arm being a `Cmp`.
 pub(super) fn unwrap_select_three_way_cmp(

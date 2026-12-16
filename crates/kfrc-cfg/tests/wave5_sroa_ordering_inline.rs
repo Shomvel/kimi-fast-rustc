@@ -683,3 +683,98 @@ fn wave5d_inherited_hot_rare_arm_allows_small_helper_and_expanded_budget() {
         "hot-loop-called dispatcher must inline small leaf helper inside match arm; got {decision:?}"
     );
 }
+
+#[test]
+fn three_way_ordering_preserves_signedness_and_each_edges_arguments() {
+    for signed in [false, true] {
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let ord = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W8,
+                signed: true,
+            },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct; 2],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("match_ordering", abi, word, types);
+        let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
+        let entry = f.new_block();
+        let join = f.new_block();
+        let result = f.add_block_param(join, word);
+        let cmp = f.append_inst(
+            entry,
+            InstRec::binop(BinaryOp::Cmp, signed, x.0, y.0),
+            ord,
+            ValueFact::Unknown,
+        );
+        // All three edges have the same block but carry different values.
+        let [less, equal, greater] = [31, 17, 53].map(|n| {
+            let id = f.add_const(ConstData::Scalar(u128::from(n)));
+            let arg = f.append_inst(
+                entry,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+                word,
+                ValueFact::Const(n),
+            );
+            JumpTarget {
+                block: join,
+                args: f.push_edge_args(&[arg]),
+            }
+        });
+        f.set_term(join, Terminator::Return(Some(result)));
+        for (cases, otherwise) in [
+            ([(0, equal), (255, less)], greater),
+            ([(1, greater), (0, equal)], less),
+            ([(255, less), (1, greater)], equal),
+        ] {
+            let mut f = f.clone();
+            f.set_term(
+                entry,
+                Terminator::Switch {
+                    discriminant: cmp,
+                    cases: cases.to_vec(),
+                    otherwise,
+                },
+            );
+            let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+            kfrc_cfg::verify::verify_function_strict(&opt).unwrap();
+            assert!(!opt.insts().iter().any(|r| {
+                !r.is_dead() && r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Cmp
+            }));
+            let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
+            let m = lower_to_x86_64(&lir).mfunc;
+            for x in [0, 1, i64::MIN as u64, i64::MAX as u64, u64::MAX] {
+                for y in [0, 1, i64::MIN as u64, i64::MAX as u64, u64::MAX] {
+                    let lt = if signed {
+                        (x as i64) < (y as i64)
+                    } else {
+                        x < y
+                    };
+                    let want = if lt {
+                        31
+                    } else if x == y {
+                        17
+                    } else {
+                        53
+                    };
+                    assert_eq!(
+                        eval_machine(&m, &[x, y]).unwrap().0,
+                        want,
+                        "{x} {y} {signed}"
+                    );
+                }
+            }
+        }
+    }
+}

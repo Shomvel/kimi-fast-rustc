@@ -1381,6 +1381,13 @@ fn fused_forward_reduce_impl(
                             then_target: then_t,
                             else_target: mo,
                         }
+                    } else if let Some(cmp) = d_cmp
+                        && let Some(term) = reduce::split_ordering_switch(
+                            &mut out, cur_bb, cmp, d_bits, &mapped_cases, mo,
+                        )
+                    {
+                        stats.branches_folded += 1;
+                        term
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {
                         stats.branches_folded += 1;
                         Terminator::Branch {
