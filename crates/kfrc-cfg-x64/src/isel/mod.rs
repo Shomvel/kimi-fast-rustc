@@ -42,6 +42,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         val_to_vreg: vec![None; func.num_insts()],
         val_to_vreg_hi: vec![None; func.num_insts()],
         slot_offsets: Vec::with_capacity(func.slots.len()),
+        shared_stack_bytes: false,
         next_vreg: 0,
         vreg_classes: Vec::new(),
         next_synth_label: func.blocks.len() as u32,
@@ -279,7 +280,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
 
     // Assign frame offsets to live materialized StackSlots using interval coloring so
     // non-overlapping local temporaries share `[rbp - off]` slots (keeping offsets in disp8!).
-    isel.max_local_slot_align = assign_colored_slot_offsets(
+    (isel.max_local_slot_align, isel.shared_stack_bytes) = assign_colored_slot_offsets(
         func,
         &rpo,
         &isel.wide_edges.dead_addrs,
@@ -419,6 +420,7 @@ struct IselCtx<'a> {
     /// Optional second word VReg for `PackWords` / `ScalarPair` / `DualChannelResult` values.
     val_to_vreg_hi: Vec<Option<VReg>>,
     slot_offsets: Vec<i32>,
+    shared_stack_bytes: bool,
     next_vreg: u32,
     vreg_classes: Vec<RegClass>,
     next_synth_label: u32,

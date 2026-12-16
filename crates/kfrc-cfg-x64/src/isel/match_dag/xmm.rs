@@ -157,7 +157,7 @@ mod tests {
         f.blocks[b.index()].term = Terminator::Return(Some(result));
         f.recompute_uses();
         let matched = |f: &Function, root| {
-            match_load(f, root, &BlockEffectMap::build(f, &f.blocks[b.index()])).map(|m| m.0)
+            match_load(f, root, &BlockEffectMap::build(f, &f.blocks[b.index()], &[])).map(|m| m.0)
         };
         f.target_features = TargetFeatureSet::baseline();
         assert_eq!(matched(&f, lanes), None);
@@ -179,7 +179,7 @@ mod tests {
         }
         let mut g = f.clone();
         g.inst_mut(load).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
-        let effects = BlockEffectMap::build(&g, &g.blocks[b.index()]);
+        let effects = BlockEffectMap::build(&g, &g.blocks[b.index()], &[]);
         assert!(!effects.mem_safe_between(&g, 1, 2, g.inst(load)));
         let mut covered = Default::default();
         super::super::cover_absorbed_chain(&g, &effects, &[load], &mut covered);

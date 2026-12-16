@@ -428,7 +428,9 @@ pub(super) fn resolve_mem_addr(
 }
 
 /// Block-local memory effect epoch and 1B `AliasDomain` writer table (Backend v3 S4).
-pub(super) struct BlockEffectMap {
+pub(super) struct BlockEffectMap<'a> {
+    insts: &'a [ValueId],
+    shared_offsets: &'a [i32],
     pub inst_pos: HashMap<ValueId, usize>,
     /// Monotonically non-decreasing effect epoch at each instruction index (length = `block.insts.len() + 1`).
     epoch: Vec<u32>,
@@ -437,8 +439,8 @@ pub(super) struct BlockEffectMap {
     escape_out: EscapeState,
 }
 
-impl BlockEffectMap {
-    pub(super) fn build(func: &Function, block: &BlockData) -> Self {
+impl<'a> BlockEffectMap<'a> {
+    pub(super) fn build(func: &Function, block: &'a BlockData, shared_offsets: &'a [i32]) -> Self {
         let n = block.insts.len();
         let mut inst_pos: HashMap<ValueId, usize> =
             HashMap::with_capacity_and_hasher(n, Default::default());
@@ -468,6 +470,8 @@ impl BlockEffectMap {
         epoch.push(cur_epoch);
 
         Self {
+            insts: &block.insts,
+            shared_offsets,
             inst_pos,
             epoch,
             writers,
@@ -507,12 +511,37 @@ impl BlockEffectMap {
             if hard_barrier {
                 return false;
             }
-            if write_may_clobber_read(w_alias, load_alias, self.escape_out) {
+            if write_may_clobber_read(w_alias, load_alias, self.escape_out)
+                || (!self.shared_offsets.is_empty()
+                    && frame_overlap(func, self.shared_offsets, load.a, func.inst(self.insts[wp]).a))
+            {
                 return false;
             }
         }
         true
     }
+}
+
+/// After coloring, non-aliasing locals may occupy overlapping frame bytes
+/// at different times. The lifetime markers have already been erased. A
+/// folded load must stay on its side of any write to that same storage.
+fn frame_overlap(f: &Function, offsets: &[i32], a: u32, b: u32) -> bool {
+    let region = |raw| {
+        let (root, _) = kfrc_cfg_ir::pointer::trace_base_offset_signed(f, ValueId(raw), 0);
+        let r = f.inst(root);
+        match r.op {
+            Opcode::SlotAddr => {
+                let i = r.aux as usize;
+                let lo = i64::from(offsets[i]);
+                Some(lo..lo + i64::from(f.slots[i].size))
+            }
+            // Cannot denote a local assigned to this frame by the allocator.
+            Opcode::Param | Opcode::SymbolAddr | Opcode::TlsAddr | Opcode::HeapAlloc => None,
+            // A phi, a dynamic index or a long address chain may hide a slot.
+            _ => Some(i64::MIN..i64::MAX),
+        }
+    };
+    matches!((region(a), region(b)), (Some(x), Some(y)) if x.start < y.end && y.start < x.end)
 }
 
 /// Fused DAG pattern selected for a root instruction in a basic block.

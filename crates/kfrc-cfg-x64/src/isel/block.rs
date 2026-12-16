@@ -740,7 +740,8 @@ impl<'a> IselCtx<'a> {
         }
 
         // Backend v3 M2: Build O(N) block-local S4 effect-epoch & 1B AliasDomain writer map.
-        let effects = super::match_dag::BlockEffectMap::build(self.func, block);
+        let offsets = if self.shared_stack_bytes { &self.slot_offsets[..] } else { &[] };
+        let effects = super::match_dag::BlockEffectMap::build(self.func, block, offsets);
         let inst_pos = &effects.inst_pos;
         // Identify 128-bit values whose sole uses in the function extract only the low 64 bits
         // (`Cast(IntToInt)` to `<= 64`-bit or `ExtractWord(0)` from `legalize_i128`), allowing

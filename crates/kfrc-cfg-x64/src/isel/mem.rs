@@ -360,9 +360,9 @@ impl<'a> IselCtx<'a> {
                 }
                 if let Some(cls) = self.vec_class_of_ty(val_ty) {
                     let src_x = self.vreg_of(val_id);
-                    if cls == RegClass::Vec128 && rec.alias.is_local() {
+                    if cls == RegClass::Vec128 && self.func.memory_access_alias(rec).is_local() {
                         let load = self.func.inst(val_id);
-                        if load.op == Opcode::Load && load.uses == 1 && load.alias.is_local()
+                        if load.op == Opcode::Load && load.uses == 1 && self.func.memory_access_alias(load).is_local()
                             && !load.is_pinned()
                             && !kfrc_cfg_ir::PassEnv::get().is_disabled("stlf_pair_copy")
                             && store_loaded_halves(out, src_x, mem)

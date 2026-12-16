@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod late_read;
+
 /// Color non-overlapping local `StackSlot` lifetimes into shared `[rbp - off]` frame intervals!
 /// Shrinks multi-temporary frames (e.g. sequential `?` error slots in parsers) by 4x-8x,
 /// turning 4-byte `disp32` `[rbp-0x1b0]` accesses into 1-byte `disp8` `[rbp-0x18]`.
@@ -10,11 +13,11 @@ pub(super) fn assign_colored_slot_offsets(
     slot_offsets: &mut Vec<i32>,
     local_frame_bytes: &mut u32,
     mut narrow: Option<&mut HashSet<usize>>,
-) -> u32 {
+) -> (u32, bool) {
     let n_slots = func.slots.len();
     slot_offsets.resize(n_slots, 0);
     if n_slots == 0 {
-        return 8;
+        return (8, false);
     }
 
     // Track which slot(s) each SSA value derives from via `SlotAddr`/`Copy`/`PtrToPtr`/`FieldAddr`.
@@ -421,6 +424,7 @@ pub(super) fn assign_colored_slot_offsets(
     });
 
     let mut max_local_slot_align = 8u32;
+    let mut shared_in_block = false;
     for si in order {
         let slot = &func.slots[si];
         let (align, size) = if compact_pack {
@@ -456,6 +460,7 @@ pub(super) fn assign_colored_slot_offsets(
             cand = align_up(cand, align);
             let cand_end = cand + size;
             let mut conflict_end = None;
+            let mut overlaps = false;
             for &(p_si, p_min, p_max, p_intra, p_lo, p_hi) in &placed {
                 let time_overlap =
                     if let Some(conflicts) = func.slots_have_verified_conflict(si, p_si) {
@@ -474,6 +479,9 @@ pub(super) fn assign_colored_slot_offsets(
                         }
                     };
                 let space_overlap = cand < p_hi && p_lo < cand_end;
+                // Distinct lifetimes may still share bytes inside one block.
+                // Only the final placement matters for subsequent load folding.
+                overlaps |= space_overlap && s_min <= p_max && p_min <= s_max;
                 if time_overlap && space_overlap {
                     conflict_end = Some(conflict_end.map_or(p_hi, |prev: u32| prev.max(p_hi)));
                 }
@@ -481,6 +489,7 @@ pub(super) fn assign_colored_slot_offsets(
             if let Some(next) = conflict_end {
                 cand = next;
             } else {
+                shared_in_block |= overlaps;
                 placed.push((si, s_min, s_max, s_intra, cand, cand_end));
                 *local_frame_bytes = (*local_frame_bytes).max(cand_end);
                 slot_offsets[si] = -(cand_end as i32);
@@ -500,7 +509,7 @@ pub(super) fn assign_colored_slot_offsets(
         );
     }
 
-    max_local_slot_align
+    (max_local_slot_align, shared_in_block)
 }
 
 /// Move *groups* of overlapping colored slots together, preserving the
@@ -832,7 +841,7 @@ mod tests {
             assign_colored_slot_offsets(
                 &f, &[entry], &HashSet::default(), &mut offsets, &mut bytes, None,
             ),
-            8
+            (8, false)
         );
         assert_eq!(bytes, 0);
 
@@ -854,7 +863,7 @@ mod tests {
             assign_colored_slot_offsets(
                 &f, &[entry], &HashSet::default(), &mut offsets, &mut bytes, None,
             ),
-            64
+            (64, false)
         );
         assert_eq!(bytes, 64);
         assert_eq!(offsets[1], -64);
