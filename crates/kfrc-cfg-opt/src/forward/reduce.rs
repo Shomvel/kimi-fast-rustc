@@ -2325,6 +2325,20 @@ pub(super) fn reduce_single_inst(
                 cb.0,
             );
             nrec.flags = rec.flags;
+            // On the successful edge of i < len, i + 1 cannot wrap.
+            // Give both ways of spelling that increment the same GVN key
+            // without strengthening any wrapping operation to unchecked.
+            if final_op == BinaryOp::AddUnchecked && !nrec.is_pinned() && !rec.is_signed()
+                && const_scalar_of(out, cb) == Some(1)
+                && let TypeShape::Int { width, signed: false } = out.types.shape(ty)
+                && width.bits(64) <= 64
+                && [ca, cb].iter().all(|&v| matches!(out.types.shape(out.ty(v)),
+                    TypeShape::Int { width: w, signed: false } if w.bits(64) == width.bits(64)))
+                && !crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&path_facts.rel))
+                    .may_equal_const(ca, u64::MAX >> (64 - width.bits(64)), None)
+            {
+                nrec.aux = encode_binop(BinaryOp::Add);
+            }
             let fact = if final_op == BinaryOp::Sub && !rec.is_signed()
                 && fact == ValueFact::Unknown
                 && matches!(out.types.shape(ty), TypeShape::Int { signed: false, .. })

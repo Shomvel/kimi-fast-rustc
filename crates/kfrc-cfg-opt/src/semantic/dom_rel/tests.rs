@@ -77,6 +77,92 @@ fn equality_propagates_through_promoted_words_but_not_truncations() {
 }
 
 #[test]
+fn checked_region_reuses_the_increment_in_either_order() {
+    for invert in [false, true] {
+        let (mut f, entry, x, y) = pair(IntegerWidth::W8, IntegerWidth::W8);
+        let [inside, outside] = [(); 2].map(|_| f.new_block());
+        let t = f.ty(x);
+        let one = literal(&mut f, entry, t, 1);
+        let edge = |block| JumpTarget {
+            block,
+            args: Default::default(),
+        };
+        let (cmp, yes, no, first, last) = if invert {
+            (
+                BinaryOp::Ge,
+                outside,
+                inside,
+                BinaryOp::Add,
+                BinaryOp::AddUnchecked,
+            )
+        } else {
+            (
+                BinaryOp::Lt,
+                inside,
+                outside,
+                BinaryOp::AddUnchecked,
+                BinaryOp::Add,
+            )
+        };
+        let cond = f.append_inst(
+            entry,
+            InstRec::binop(cmp, false, x.0, y.0),
+            t,
+            ValueFact::Unknown,
+        );
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond,
+                then_target: edge(yes),
+                else_target: edge(no),
+            },
+        );
+        let [a, b] = [first, last].map(|op| {
+            f.append_inst(
+                inside,
+                InstRec::binop(op, false, x.0, one.0),
+                t,
+                ValueFact::Unknown,
+            )
+        });
+        let square = f.append_inst(
+            inside,
+            InstRec::binop(BinaryOp::Mul, false, a.0, b.0),
+            t,
+            ValueFact::Unknown,
+        );
+        f.set_term(inside, Terminator::Return(Some(square)));
+        let wrap = f.append_inst(
+            outside,
+            InstRec::binop(BinaryOp::Add, false, x.0, one.0),
+            t,
+            ValueFact::Unknown,
+        );
+        f.set_term(outside, Terminator::Return(Some(wrap)));
+        f.analyze_cfg_and_uses();
+        let (after, _) = fused_forward_reduce(f.clone(), None, &NoCallees, false);
+        assert!(after.insts().iter().any(|r| !r.is_dead()
+            && r.op == Opcode::BinOp
+            && decode_binop(r.aux) == BinaryOp::Mul
+            && r.a == r.b));
+        for g in [&f, &after] {
+            verify_function(g).unwrap();
+            for x in 0u64..=255 {
+                for y in [0, 1, x, 255] {
+                    let args = [x, y].map(EvalValue::Scalar);
+                    let expected = if x < y { (x + 1) * (x + 1) } else { x + 1 };
+                    assert_eq!(
+                        eval_function(g, &args, &Default::default()).unwrap().value,
+                        EvalValue::Scalar(expected & 255)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn strict_bounds_exclude_only_the_correct_endpoints() {
     for (op, inverted) in [(BinaryOp::Lt, false), (BinaryOp::Ge, true)] {
         let (mut f, entry, x, y) = pair(IntegerWidth::W8, IntegerWidth::W8);
