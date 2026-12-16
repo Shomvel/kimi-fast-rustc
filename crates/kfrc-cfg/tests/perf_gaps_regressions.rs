@@ -647,7 +647,21 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
                         else_target: target(on_clear),
                     }
                 };
-                branch.blocks[on_carry.index()].term = Terminator::Return(Some(if shared { ovf } else { pb }));
+                // Materializing a constant between the checked operation
+                // and the branch must preserve CF, even for a zero idiom.
+                let fallback = if shared {
+                    ovf
+                } else if uses_result {
+                    let k = if switch { 0 } else { 0x8000_0000_0000_0003u64 };
+                    let c = branch.add_const(ConstData::Scalar(k.into()));
+                    branch.append_inst(
+                        bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                        u64_ty, ValueFact::Const(k),
+                    )
+                } else {
+                    pb
+                };
+                branch.blocks[on_carry.index()].term = Terminator::Return(Some(fallback));
                 // With no numeric result or boolean materialization, only Jcc
                 // observes the arithmetic. The flag producer must survive DCE.
                 branch.blocks[on_clear.index()].term = Terminator::Return(Some(if uses_result { prod } else { pa }));
@@ -665,7 +679,14 @@ fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
                 }
                 for (a, b) in [(0, 0), (1, u64::MAX), (2, u64::MAX), (1 << 32, 1 << 32), (u64::MAX, u64::MAX), (4, 3)] {
                     let (x, carry) = if op == BinaryOp::MulWithOverflow { u64::overflowing_mul(a, b) } else { u64::overflowing_add(a, b) };
-                    let want = if carry { if shared { 1 } else { b } } else if uses_result { x } else { a };
+                    let want = match (carry, shared, uses_result, switch) {
+                        (true, true, _, _) => 1,
+                        (true, _, false, _) => b,
+                        (true, _, _, true) => 0,
+                        (true, _, _, false) => 0x8000_0000_0000_0003,
+                        (false, _, true, _) => x,
+                        _ => a,
+                    };
                     assert_eq!(eval_machine(&lowered.mfunc, &[a, b]).unwrap().0, want);
                 }
             }

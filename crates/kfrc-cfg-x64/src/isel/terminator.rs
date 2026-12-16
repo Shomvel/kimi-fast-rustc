@@ -526,8 +526,9 @@ impl<'a> IselCtx<'a> {
 
 }
 
-/// Only cross copies: they preserve flags, and may rename the boolean when the
-/// checked pair is unpacked. ISel dead-def elimination keeps any shared value.
+/// Follow renames of a checked arithmetic result through flag-preserving
+/// operations. A live CF also forces constant materialization to use MOV
+/// rather than XOR/OR. ISel dead-def elimination keeps any shared boolean.
 pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
     let mut iter = insts.iter().rev();
     while let Some(inst) = iter.next() {
@@ -535,6 +536,12 @@ pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
             MInst::Mov { dst, src } | MInst::Mov32 { dst, src } => {
                 if dst == value { value = src; }
             }
+            MInst::MovImm { dst, .. }
+            | MInst::Movsx { dst, .. }
+            | MInst::Lea { dst, .. }
+            | MInst::Load { dst, .. }
+            | MInst::LoadSx { dst, .. } if dst != value => {}
+            MInst::Store { .. } | MInst::StoreImm { .. } => {}
             MInst::SetCc { dst, cc: CondCode::B } if dst == value => {
                 return matches!(iter.next(), Some(MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }));
             }
