@@ -305,29 +305,13 @@ pub(crate) fn run(f: &mut Function) -> bool {
     let ptr = intern_ptr_u8(f);
     let word = intern_u64(f);
     let limit = emit_scalar_const(f, entry, KEYS as u64, key_ty);
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(BinaryOp::Lt, false, key.0, limit.0),
-        boolean,
-        ValueFact::Unknown,
-    );
+    let cond = f.emit_binop(entry, BinaryOp::Lt, key, limit, boolean);
     f.blocks[0].term = Terminator::Branch {
         cond,
         then_target: plain_target(fast),
         else_target: plain_target(slow),
     };
-    let index = f.append_inst(
-        fast,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            key.0,
-            0,
-        ),
-        word,
-        ValueFact::Unknown,
-    );
+    let index = f.emit_cast(fast, CastKind::IntToInt, key, word);
     let symbol = format!(".Lkfrc_prefix_{}_{}", f.symbol, f.data_objects.len());
     let id = f.intern_symbol(&symbol);
     f.data_objects.push(DataObject {
@@ -359,32 +343,15 @@ pub(crate) fn run(f: &mut Function) -> bool {
     );
     for (i, (field, _)) in fields.into_iter().enumerate() {
         let narrow = width(f, field.ty).is_some_and(|n| n > 8);
-        let mut v = f.append_inst(
+        let mut v = f.emit(
             fast,
             InstRec::new(Opcode::Load, ro, (KEYS * i) as u32, addr.0, 0),
             if narrow { byte } else { field.ty },
-            ValueFact::Unknown,
         );
         if narrow {
-            v = f.append_inst(
-                fast,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    v.0,
-                    0,
-                ),
-                field.ty,
-                ValueFact::Unknown,
-            );
+            v = f.emit_cast(fast, CastKind::IntToInt, v, field.ty);
         }
-        f.append_inst(
-            fast,
-            InstRec::new(Opcode::Store, field.alias, field.offset, out.0, v.0),
-            field.result_ty,
-            ValueFact::Unknown,
-        );
+        f.emit_store(fast, field.alias, out, field.offset, v, field.result_ty);
     }
     f.blocks[fast.index()].term = Terminator::Return(Some(out));
     f.bump_def_epoch();

@@ -605,12 +605,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
     let ret_val = |out: &mut Function, dst: ValueId, ret_ty: TyId| -> ValueId {
         if out.types.size_align(ret_ty).is_some_and(|sa| sa.size == 0) {
             let cid = out.add_const(ConstData::ZeroSized);
-            out.append_inst(
-                bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                ret_ty,
-                ValueFact::Unknown,
-            )
+            out.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), ret_ty)
         } else if out.ty(dst) == ret_ty {
             dst
         } else {
@@ -697,12 +692,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                 let mut loaded: Vec<(u32, ValueId)> = Vec::with_capacity(chunks.len());
                 for &(co, cw) in &chunks {
                     let cty = intern_uint(out, cw);
-                    let lv = out.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Load, src_dom, co, src.0, 0),
-                        cty,
-                        ValueFact::Unknown,
-                    );
+                    let lv = out.emit_load(bb, src_dom, src, co, cty);
                     loaded.push((co, lv));
                 }
                 // Invalidate clobbered `mem_cache` entries for `dst_dom`.
@@ -711,12 +701,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                 });
                 // Phase 2: emit ALL Stores.
                 for &(co, lv) in &loaded {
-                    out.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Store, dst_dom, co, dst.0, lv.0),
-                        unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    out.emit_store(bb, dst_dom, dst, co, lv, unit_ty);
                 }
                 stats.loads_forwarded += 1;
                 return Some(ret_val(out, dst, ret_ty));
@@ -726,12 +711,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                 mem_cache.retain(|_, cached| {
                     !write_may_clobber_read(dst_dom, cached.domain, cur_escape)
                 });
-                out.append_inst(
-                    bb,
-                    InstRec::new(Opcode::CopyBytes, dst_dom, 1, start, len),
-                    unit_ty,
-                    ValueFact::Unknown,
-                );
+                out.emit(bb, InstRec::new(Opcode::CopyBytes, dst_dom, 1, start, len), unit_ty);
                 stats.loads_forwarded += 1;
                 return Some(ret_val(out, dst, ret_ty));
             }
@@ -779,12 +759,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                         (1u64 << (cw * 8)) - 1
                     };
                     let sv = emit_const_scalar(out, bb, splat64 & mask, cty, gvn);
-                    out.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Store, dst_dom, co, dst.0, sv.0),
-                        unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    out.emit_store(bb, dst_dom, dst, co, sv, unit_ty);
                 }
             } else {
                 // Runtime byte value: compute `splat64 = (val & 0xff) * 0x0101_0101_0101_0101` once.
@@ -792,18 +767,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                 let val64 = if out.ty(arg1) == u64_ty {
                     arg1
                 } else {
-                    out.append_inst(
-                        bb,
-                        InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                            arg1.0,
-                            0,
-                        ),
-                        u64_ty,
-                        ValueFact::Unknown,
-                    )
+                    out.emit_cast(bb, CastKind::IntToInt, arg1, u64_ty)
                 };
                 let c_ff = emit_const_scalar(out, bb, 0xff, u64_ty, gvn);
                 let byte64 = emit_gvn_inst(
@@ -846,25 +810,9 @@ pub(super) fn try_inline_mem_intrinsic_call(
                     let sv = if cw == 8 {
                         splat64
                     } else {
-                        out.append_inst(
-                            bb,
-                            InstRec::new(
-                                Opcode::Cast,
-                                AliasDomain::NONE,
-                                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                                splat64.0,
-                                0,
-                            ),
-                            cty,
-                            ValueFact::Unknown,
-                        )
+                        out.emit_cast(bb, CastKind::IntToInt, splat64, cty)
                     };
-                    out.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Store, dst_dom, co, dst.0, sv.0),
-                        unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    out.emit_store(bb, dst_dom, dst, co, sv, unit_ty);
                 }
             }
             stats.loads_forwarded += 1;
@@ -898,17 +846,15 @@ fn slice_view_observes_the_last_overlapping_store() {
     let len = crate::reducers::emit_scalar_const(&mut f, bb, 2, word);
     let alias = AliasDomain::SHARED_UNKNOWN;
     let store = |offset, v| InstRec::new(Opcode::Store, alias, offset, p.0, v);
-    f.append_inst(bb, store(0, a.0), byte, ValueFact::Unknown);
-    let s = f.append_inst(bb, InstRec::new(Opcode::MakeSlice, alias, 0, p.0, len.0),
-        slice, ValueFact::Unknown);
+    f.emit(bb, store(0, a.0), byte);
+    let s = f.emit(bb, InstRec::new(Opcode::MakeSlice, alias, 0, p.0, len.0), slice);
     let cast = kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute);
-    let v = f.append_inst(bb, InstRec::new(Opcode::Cast, alias, cast, s.0, 0), view, ValueFact::Unknown);
-    let data = f.append_inst(bb, InstRec::new(Opcode::Field, alias, 0, v.0, 0), ptr, ValueFact::Unknown);
+    let v = f.emit(bb, InstRec::new(Opcode::Cast, alias, cast, s.0, 0), view);
+    let data = f.emit(bb, InstRec::new(Opcode::Field, alias, 0, v.0, 0), ptr);
     for (offset, expected) in [(0, 2), (1, 1)] {
         let mut f = f.clone();
-        f.append_inst(bb, store(offset, b.0), byte, ValueFact::Unknown);
-        let value = f.append_inst(bb, InstRec::new(Opcode::Load, alias, 0, data.0, 0),
-            byte, ValueFact::Unknown);
+        f.emit(bb, store(offset, b.0), byte);
+        let value = f.emit_load(bb, alias, data, 0, byte);
         f.set_term(bb, Terminator::Return(Some(value)));
         f.analyze_cfg_and_uses();
         let (out, _) = fused_forward_reduce(f, None, &NoCallees, false);

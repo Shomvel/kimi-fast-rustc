@@ -366,7 +366,7 @@ pub(super) fn reduce_single_inst(
                     src.0,
                     0,
                 );
-                out.append_inst(bb, nrec, ty, ValueFact::Unknown)
+                out.emit(bb, nrec, ty)
             } else {
                 src
             }
@@ -381,12 +381,7 @@ pub(super) fn reduce_single_inst(
                     .is_some_and(|sa| sa.size > 8)
                 {
                     let cid = out.add_const(ConstData::Scalar(c));
-                    out.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
-                        ty,
-                        ValueFact::Unknown,
-                    )
+                    out.emit(bb, InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0), ty)
                 } else {
                     emit_const_scalar(out, bb, c as u64, ty, gvn)
                 }
@@ -405,12 +400,7 @@ pub(super) fn reduce_single_inst(
                     return existing;
                 }
                 let cid = out.add_const(ConstData::VecZero);
-                let v = out.append_inst(
-                    bb,
-                    InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0),
-                    ty,
-                    ValueFact::Unknown,
-                );
+                let v = out.emit(bb, InstRec::new(Opcode::Const, rec.alias, cid.0, 0, 0), ty);
                 gvn.insert(key, v);
                 v
             } else {
@@ -3116,11 +3106,10 @@ pub(super) fn reduce_single_inst(
                 {
                     let zcid = out.add_const(ConstData::VecZero);
                     stats.constants_folded += 1;
-                    return out.append_inst(
+                    return out.emit(
                         bb,
                         InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
                         ty,
-                        ValueFact::Unknown,
                     );
                 }
             }

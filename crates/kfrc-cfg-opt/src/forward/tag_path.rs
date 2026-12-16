@@ -235,7 +235,7 @@ pub(super) fn bypass(
     }
     for &pred in &direct {
         for &v in &ends {
-            f.append_inst(pred, f.inst(v), f.ty(v), ValueFact::Unknown);
+            f.emit(pred, f.inst(v), f.ty(v));
         }
         let args = f.edge_arg_slice(next.args).to_vec();
         let args = f.push_edge_args(&args);

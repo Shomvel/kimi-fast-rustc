@@ -325,18 +325,7 @@ pub(super) fn run_guardless_simd_autovec(
                 if func.scalar_int_info(func.ty(v)) == Some((64, false)) {
                     v
                 } else {
-                    func.append_inst(
-                        dst_bb,
-                        InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                            v.0,
-                            0,
-                        ),
-                        u64_ty,
-                        ValueFact::Unknown,
-                    )
+                    func.emit_cast(dst_bb, kfrc_body::CastKind::Transmute, v, u64_ty)
                 }
             };
 
@@ -437,11 +426,10 @@ pub(super) fn run_guardless_simd_autovec(
 
                     // `vec_pre_bb`: build `zero_v = Const(VecZero)` and jump to `vec_bb(iv0, zero_v)`.
                     let zcid = func.add_const(ConstData::VecZero);
-                    let zero_v = func.append_inst(
+                    let zero_v = func.emit(
                         vec_pre_bb,
                         InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
                         vec16_ty,
-                        ValueFact::Unknown,
                     );
                     let vpre_args = func.push_edge_args(&[iv0, zero_v]);
                     func.blocks[vec_pre_bb.index()].term = Terminator::Goto(JumpTarget {
@@ -454,86 +442,37 @@ pub(super) fn run_guardless_simd_autovec(
                     let v_acc = func.add_block_param(vec_bb, vec16_ty);
                     let load_ptr = match addr_form {
                         AddrForm::PtrStepping => v_iv,
-                        AddrForm::Indexed { base } => func.append_inst(
+                        AddrForm::Indexed { base } => func.emit(
                             vec_bb,
                             InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, base.0, v_iv.0),
                             func.ty(ValueId(ld_rec.a)),
-                            ValueFact::Unknown,
                         ),
                     };
-                    let chunk = func.append_inst(
+                    let chunk = func.emit_load(vec_bb, load_alias, load_ptr, 0, vec16_ty);
+                    let psad = func.emit(
                         vec_bb,
-                        InstRec::new(Opcode::Load, load_alias, 0, load_ptr.0, 0),
+                        InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::PsadBw), chunk.0, zero_v.0),
                         vec16_ty,
-                        ValueFact::Unknown,
                     );
-                    let psad = func.append_inst(
+                    let v_acc_next = func.emit(
                         vec_bb,
-                        InstRec::new(
-                            Opcode::VecBinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::PsadBw),
-                            chunk.0,
-                            zero_v.0,
-                        ),
+                        InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Add64), v_acc.0, psad.0),
                         vec16_ty,
-                        ValueFact::Unknown,
-                    );
-                    let v_acc_next = func.append_inst(
-                        vec_bb,
-                        InstRec::new(
-                            Opcode::VecBinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(kfrc_body::Simd128Op::Add64),
-                            v_acc.0,
-                            psad.0,
-                        ),
-                        vec16_ty,
-                        ValueFact::Unknown,
                     );
                     let v_iv_next = match addr_form {
-                        AddrForm::PtrStepping => func.append_inst(
+                        AddrForm::PtrStepping => func.emit(
                             vec_bb,
                             InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, 16, v_iv.0, 0),
                             iv_ty,
-                            ValueFact::Unknown,
                         ),
                         AddrForm::Indexed { .. } => {
-                            let c16 = func.add_const(ConstData::Scalar(16));
-                            let c16v = func.append_inst(
-                                vec_bb,
-                                InstRec::new(Opcode::Const, AliasDomain::NONE, c16.0, 0, 0),
-                                iv_ty,
-                                ValueFact::Const(16),
-                            );
-                            func.append_inst(
-                                vec_bb,
-                                InstRec::new(
-                                    Opcode::BinOp,
-                                    AliasDomain::NONE,
-                                    kfrc_cfg_ir::ir::encode_binop(BinaryOp::Add),
-                                    v_iv.0,
-                                    c16v.0,
-                                ),
-                                iv_ty,
-                                ValueFact::Unknown,
-                            )
+                            let c16v = func.emit_scalar(vec_bb, 16, iv_ty);
+                            func.emit_binop(vec_bb, BinaryOp::Add, v_iv, c16v, iv_ty)
                         }
                     };
                     let lim_u64_v = as_u64(func, vec_bb, limit);
                     let iv_next_u64_v = as_u64(func, vec_bb, v_iv_next);
-                    let rem_v = func.append_inst(
-                        vec_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Sub),
-                            lim_u64_v.0,
-                            iv_next_u64_v.0,
-                        ),
-                        u64_ty,
-                        ValueFact::Unknown,
-                    );
+                    let rem_v = func.emit_binop(vec_bb, BinaryOp::Sub, lim_u64_v, iv_next_u64_v, u64_ty);
                     let c16_id = func.add_const(ConstData::Scalar(16));
                     let c16_cmp = func.append_inst(
                         vec_bb,
@@ -541,18 +480,7 @@ pub(super) fn run_guardless_simd_autovec(
                         u64_ty,
                         ValueFact::Const(16),
                     );
-                    let again16 = func.append_inst(
-                        vec_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Ge),
-                            rem_v.0,
-                            c16_cmp.0,
-                        ),
-                        bool_ty,
-                        ValueFact::Unknown,
-                    );
+                    let again16 = func.emit_binop(vec_bb, BinaryOp::Ge, rem_v, c16_cmp, bool_ty);
                     let vback_args = func.push_edge_args(&[v_iv_next, v_acc_next]);
                     let vexit_args = func.push_edge_args(&[v_iv_next, v_acc_next]);
                     func.blocks[vec_bb.index()].term = Terminator::Branch {
@@ -570,68 +498,28 @@ pub(super) fn run_guardless_simd_autovec(
                     // `vec_exit_bb(fin_iv, fin_vacc)`: horizontal sum + tail check.
                     let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
                     let fin_vacc = func.add_block_param(vec_exit_bb, vec16_ty);
-                    let fin_pair = func.append_inst(
+                    let fin_pair = func.emit_cast(
                         vec_exit_bb,
-                        InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                            fin_vacc.0,
-                            0,
-                        ),
+                        kfrc_body::CastKind::Transmute,
+                        fin_vacc,
                         pair_u64_ty,
-                        ValueFact::Unknown,
                     );
-                    let lo64 = func.append_inst(
+                    let lo64 = func.emit(
                         vec_exit_bb,
                         InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, fin_pair.0, 0),
                         acc_ty,
-                        ValueFact::Unknown,
                     );
-                    let hi64 = func.append_inst(
+                    let hi64 = func.emit(
                         vec_exit_bb,
                         InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, fin_pair.0, 0),
                         acc_ty,
-                        ValueFact::Unknown,
                     );
-                    let hsum = func.append_inst(
-                        vec_exit_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Add),
-                            lo64.0,
-                            hi64.0,
-                        ),
-                        acc_ty,
-                        ValueFact::Unknown,
-                    );
-                    let acc_after = func.append_inst(
-                        vec_exit_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Add),
-                            acc0.0,
-                            hsum.0,
-                        ),
-                        acc_ty,
-                        ValueFact::Unknown,
-                    );
+                    let hsum = func.emit_binop(vec_exit_bb, BinaryOp::Add, lo64, hi64, acc_ty);
+                    let acc_after = func.emit_binop(vec_exit_bb, BinaryOp::Add, acc0, hsum, acc_ty);
                     let fin_iv_u64 = as_u64(func, vec_exit_bb, fin_iv);
                     let lim_u64_ex = as_u64(func, vec_exit_bb, limit);
-                    let need_tail = func.append_inst(
-                        vec_exit_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Lt),
-                            fin_iv_u64.0,
-                            lim_u64_ex.0,
-                        ),
-                        bool_ty,
-                        ValueFact::Unknown,
-                    );
+                    let need_tail =
+                        func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
                     let mut tail_in = vec![ValueId::NONE; 2];
                     tail_in[iv_idx] = fin_iv;
                     tail_in[acc_idx] = acc_after;
@@ -706,54 +594,10 @@ pub(super) fn run_guardless_simd_autovec(
                         u64_ty,
                         ValueFact::Const(16),
                     );
-                    let lt0 = func.append_inst(
-                        guard_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Lt),
-                            iv0_u64.0,
-                            lim_u64_g.0,
-                        ),
-                        bool_ty,
-                        ValueFact::Unknown,
-                    );
-                    let diff0 = func.append_inst(
-                        guard_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Sub),
-                            lim_u64_g.0,
-                            iv0_u64.0,
-                        ),
-                        u64_ty,
-                        ValueFact::Unknown,
-                    );
-                    let ge16 = func.append_inst(
-                        guard_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::Ge),
-                            diff0.0,
-                            c16_g.0,
-                        ),
-                        bool_ty,
-                        ValueFact::Unknown,
-                    );
-                    let enter_vec = func.append_inst(
-                        guard_bb,
-                        InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_binop(BinaryOp::BitAnd),
-                            lt0.0,
-                            ge16.0,
-                        ),
-                        bool_ty,
-                        ValueFact::Unknown,
-                    );
+                    let lt0 = func.emit_binop(guard_bb, BinaryOp::Lt, iv0_u64, lim_u64_g, bool_ty);
+                    let diff0 = func.emit_binop(guard_bb, BinaryOp::Sub, lim_u64_g, iv0_u64, u64_ty);
+                    let ge16 = func.emit_binop(guard_bb, BinaryOp::Ge, diff0, c16_g, bool_ty);
+                    let enter_vec = func.emit_binop(guard_bb, BinaryOp::BitAnd, lt0, ge16, bool_ty);
                     let scalar_init_args = func.push_edge_args(&pre_init_args);
                     func.blocks[guard_bb.index()].term = Terminator::Branch {
                         cond: enter_vec,
@@ -876,32 +720,18 @@ pub(super) fn run_guardless_simd_autovec(
                 func.blocks[vec_exit_bb.index()].loop_depth = outer_depth;
 
                 let splat_a = match op_a {
-                    MapOperand::InvScalar(sv) => Some(func.append_inst(
+                    MapOperand::InvScalar(sv) => Some(func.emit(
                         vec_pre_bb,
-                        InstRec::new(
-                            Opcode::VecUnary,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(splat_op),
-                            sv.0,
-                            0,
-                        ),
+                        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(splat_op), sv.0, 0),
                         vec16_ty,
-                        ValueFact::Unknown,
                     )),
                     _ => None,
                 };
                 let splat_b = match op_b {
-                    MapOperand::InvScalar(sv) => Some(func.append_inst(
+                    MapOperand::InvScalar(sv) => Some(func.emit(
                         vec_pre_bb,
-                        InstRec::new(
-                            Opcode::VecUnary,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_simd_op(splat_op),
-                            sv.0,
-                            0,
-                        ),
+                        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(splat_op), sv.0, 0),
                         vec16_ty,
-                        ValueFact::Unknown,
                     )),
                     _ => None,
                 };
@@ -914,63 +744,38 @@ pub(super) fn run_guardless_simd_autovec(
                 let v_iv = func.add_block_param(vec_bb, iv_ty);
                 let va = match op_a {
                     MapOperand::Load { base, alias, ptr_ty } => {
-                        let p = func.append_inst(
+                        let p = func.emit(
                             vec_bb,
                             InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, elem_bytes, base.0, v_iv.0),
                             ptr_ty,
-                            ValueFact::Unknown,
                         );
-                        func.append_inst(
-                            vec_bb,
-                            InstRec::new(Opcode::Load, alias, 0, p.0, 0),
-                            vec16_ty,
-                            ValueFact::Unknown,
-                        )
+                        func.emit_load(vec_bb, alias, p, 0, vec16_ty)
                     }
                     MapOperand::InvScalar(_) => splat_a.unwrap(),
                 };
                 let vb = match op_b {
                     MapOperand::Load { base, alias, ptr_ty } => {
-                        let p = func.append_inst(
+                        let p = func.emit(
                             vec_bb,
                             InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, elem_bytes, base.0, v_iv.0),
                             ptr_ty,
-                            ValueFact::Unknown,
                         );
-                        func.append_inst(
-                            vec_bb,
-                            InstRec::new(Opcode::Load, alias, 0, p.0, 0),
-                            vec16_ty,
-                            ValueFact::Unknown,
-                        )
+                        func.emit_load(vec_bb, alias, p, 0, vec16_ty)
                     }
                     MapOperand::InvScalar(_) => splat_b.unwrap(),
                 };
-                let vres = func.append_inst(
+                let vres = func.emit(
                     vec_bb,
-                    InstRec::new(
-                        Opcode::VecBinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_simd_op(simd_op),
-                        va.0,
-                        vb.0,
-                    ),
+                    InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, kfrc_cfg_ir::ir::encode_simd_op(simd_op), va.0, vb.0),
                     vec16_ty,
-                    ValueFact::Unknown,
                 );
-                let dst_p = func.append_inst(
+                let dst_p = func.emit(
                     vec_bb,
                     InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, elem_bytes, dst_base.0, v_iv.0),
                     dst_ptr_ty,
-                    ValueFact::Unknown,
                 );
                 let unit_ty = func.types.intern_unit();
-                func.append_inst(
-                    vec_bb,
-                    InstRec::new(Opcode::Store, dst_alias, 0, dst_p.0, vres.0),
-                    unit_ty,
-                    ValueFact::Unknown,
-                );
+                func.emit_store(vec_bb, dst_alias, dst_p, 0, vres, unit_ty);
                 let cl_id = func.add_const(ConstData::Scalar(u128::from(lanes)));
                 let cl_iv = func.append_inst(
                     vec_bb,
@@ -978,50 +783,17 @@ pub(super) fn run_guardless_simd_autovec(
                     iv_ty,
                     ValueFact::Const(lanes),
                 );
-                let v_iv_next = func.append_inst(
-                    vec_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Add),
-                        v_iv.0,
-                        cl_iv.0,
-                    ),
-                    iv_ty,
-                    ValueFact::Unknown,
-                );
+                let v_iv_next = func.emit_binop(vec_bb, BinaryOp::Add, v_iv, cl_iv, iv_ty);
                 let lim_u64_v = as_u64(func, vec_bb, limit);
                 let iv_next_u64_v = as_u64(func, vec_bb, v_iv_next);
-                let rem_v = func.append_inst(
-                    vec_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Sub),
-                        lim_u64_v.0,
-                        iv_next_u64_v.0,
-                    ),
-                    u64_ty,
-                    ValueFact::Unknown,
-                );
+                let rem_v = func.emit_binop(vec_bb, BinaryOp::Sub, lim_u64_v, iv_next_u64_v, u64_ty);
                 let cl_cmp = func.append_inst(
                     vec_bb,
                     InstRec::new(Opcode::Const, AliasDomain::NONE, cl_id.0, 0, 0),
                     u64_ty,
                     ValueFact::Const(lanes),
                 );
-                let again_v = func.append_inst(
-                    vec_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Ge),
-                        rem_v.0,
-                        cl_cmp.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
+                let again_v = func.emit_binop(vec_bb, BinaryOp::Ge, rem_v, cl_cmp, bool_ty);
                 let vback_args = func.push_edge_args(&[v_iv_next]);
                 let vexit_args = func.push_edge_args(&[v_iv_next]);
                 func.blocks[vec_bb.index()].term = Terminator::Branch {
@@ -1039,18 +811,8 @@ pub(super) fn run_guardless_simd_autovec(
                 let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
                 let fin_iv_u64 = as_u64(func, vec_exit_bb, fin_iv);
                 let lim_u64_ex = as_u64(func, vec_exit_bb, limit);
-                let need_tail = func.append_inst(
-                    vec_exit_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Lt),
-                        fin_iv_u64.0,
-                        lim_u64_ex.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
+                let need_tail =
+                    func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
                 let tail_args = func.push_edge_args(&[fin_iv]);
                 func.blocks[vec_exit_bb.index()].term = Terminator::Branch {
                     cond: need_tail,
@@ -1100,54 +862,10 @@ pub(super) fn run_guardless_simd_autovec(
                     u64_ty,
                     ValueFact::Const(lanes),
                 );
-                let lt0 = func.append_inst(
-                    guard_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Lt),
-                        iv0_u64.0,
-                        lim_u64_g.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
-                let diff0 = func.append_inst(
-                    guard_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Sub),
-                        lim_u64_g.0,
-                        iv0_u64.0,
-                    ),
-                    u64_ty,
-                    ValueFact::Unknown,
-                );
-                let ge_l = func.append_inst(
-                    guard_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Ge),
-                        diff0.0,
-                        cl_g.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
-                let enter_vec = func.append_inst(
-                    guard_bb,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::BitAnd),
-                        lt0.0,
-                        ge_l.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
+                let lt0 = func.emit_binop(guard_bb, BinaryOp::Lt, iv0_u64, lim_u64_g, bool_ty);
+                let diff0 = func.emit_binop(guard_bb, BinaryOp::Sub, lim_u64_g, iv0_u64, u64_ty);
+                let ge_l = func.emit_binop(guard_bb, BinaryOp::Ge, diff0, cl_g, bool_ty);
+                let enter_vec = func.emit_binop(guard_bb, BinaryOp::BitAnd, lt0, ge_l, bool_ty);
                 let scalar_init_args = func.push_edge_args(&pre_init_args);
                 func.blocks[guard_bb.index()].term = Terminator::Branch {
                     cond: enter_vec,

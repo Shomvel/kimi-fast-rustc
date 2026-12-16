@@ -1112,7 +1112,7 @@ fn fused_forward_reduce_impl(
                             nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
                         }
                         stats.constants_folded += 1;
-                        out.append_inst(cur_bb, nrec, bool_ty, ValueFact::Unknown)
+                        out.emit(cur_bb, nrec, bool_ty)
                     } else {
                         c_unwrapped
                     };
@@ -1364,7 +1364,7 @@ fn fused_forward_reduce_impl(
                         if csigned {
                             nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
                         }
-                        let cond_v = out.append_inst(cur_bb, nrec, bool_ty, ValueFact::Unknown);
+                        let cond_v = out.emit(cur_bb, nrec, bool_ty);
                         stats.branches_folded += 1;
                         Terminator::Branch {
                             cond: cond_v,

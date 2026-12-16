@@ -13,7 +13,7 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode,
-    Terminator, ValueFact, ValueId, encode_binop, encode_cast,
+    Terminator, ValueFact, ValueId, encode_cast,
 };
 
 use crate::reducers::{intern_bool, intern_u8, intern_u32, intern_u64, plain_target, switch_lut};
@@ -132,13 +132,7 @@ impl<'a> CopyCtx<'a> {
 
     #[inline]
     pub fn emit_scalar_const(&mut self, blk: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
-        let cid = self.output.add_const(ConstData::Scalar(u128::from(val)));
-        self.output.append_inst(
-            blk,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            ty,
-            ValueFact::Const(val),
-        )
+        self.output.emit_scalar(blk, u128::from(val), ty)
     }
 }
 
@@ -470,33 +464,11 @@ impl Reducer for SliceCmpReducer {
         {
             len
         } else {
-            ctx.output.append_inst(
-                cur,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    len.0,
-                    0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            )
+            ctx.output.emit_cast(cur, CastKind::IntToInt, len, u64_ty)
         };
         let zero64 = ctx.emit_scalar_const(cur, 0, u64_ty);
         let zero32 = ctx.emit_scalar_const(cur, 0, i32_ty);
-        let nonempty = ctx.output.append_inst(
-            cur,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                len64.0,
-                zero64.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let nonempty = ctx.output.emit_binop(cur, BinaryOp::Ne, len64, zero64, bool_ty);
         let e_empty = ctx.output.push_edge_args(&[zero32]);
         ctx.output.blocks[cur.index()].term = Terminator::Branch {
             cond: nonempty,
@@ -508,92 +480,16 @@ impl Reducer for SliceCmpReducer {
         };
 
         // `bb_first`: compare first unsigned byte; return `diff` if `diff != 0 || len == 1`.
-        let xa = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, a.0, 0),
-            u8_ty,
-            ValueFact::Unknown,
-        );
-        let xb = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, b.0, 0),
-            u8_ty,
-            ValueFact::Unknown,
-        );
-        let xa32 = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                xa.0,
-                0,
-            ),
-            i32_ty,
-            ValueFact::Unknown,
-        );
-        let xb32 = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                xb.0,
-                0,
-            ),
-            i32_ty,
-            ValueFact::Unknown,
-        );
-        let diff = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Sub),
-                xa32.0,
-                xb32.0,
-            ),
-            i32_ty,
-            ValueFact::Unknown,
-        );
+        let xa = ctx.output.emit_load(bb_first, AliasDomain::SHARED_UNKNOWN, a, 0, u8_ty);
+        let xb = ctx.output.emit_load(bb_first, AliasDomain::SHARED_UNKNOWN, b, 0, u8_ty);
+        let xa32 = ctx.output.emit_cast(bb_first, CastKind::IntToInt, xa, i32_ty);
+        let xb32 = ctx.output.emit_cast(bb_first, CastKind::IntToInt, xb, i32_ty);
+        let diff = ctx.output.emit_binop(bb_first, BinaryOp::Sub, xa32, xb32, i32_ty);
         let zero32_f = ctx.emit_scalar_const(bb_first, 0, i32_ty);
-        let is_ne = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                diff.0,
-                zero32_f.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let is_ne = ctx.output.emit_binop(bb_first, BinaryOp::Ne, diff, zero32_f, bool_ty);
         let one64 = ctx.emit_scalar_const(bb_first, 1, u64_ty);
-        let is_len1 = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Eq),
-                len64.0,
-                one64.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        let done = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::BitOr),
-                is_ne.0,
-                is_len1.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let is_len1 = ctx.output.emit_binop(bb_first, BinaryOp::Eq, len64, one64, bool_ty);
+        let done = ctx.output.emit_binop(bb_first, BinaryOp::BitOr, is_ne, is_len1, bool_ty);
         let e_diff = ctx.output.push_edge_args(&[diff]);
         ctx.output.blocks[bb_first.index()].term = Terminator::Branch {
             cond: done,
@@ -745,34 +641,12 @@ impl Reducer for SmallCopyReducer {
         {
             len
         } else {
-            ctx.output.append_inst(
-                cur,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    len.0,
-                    0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            )
+            ctx.output.emit_cast(cur, CastKind::IntToInt, len, u64_ty)
         };
 
         // `cur`: if len > 16 -> bb_call else bb_le16
         let c16 = ctx.emit_scalar_const(cur, 16, u64_ty);
-        let gt16 = ctx.output.append_inst(
-            cur,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Gt),
-                len64.0,
-                c16.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let gt16 = ctx.output.emit_binop(cur, BinaryOp::Gt, len64, c16, bool_ty);
         ctx.output.blocks[cur.index()].term = Terminator::Branch {
             cond: gt16,
             then_target: plain_target(bb_call),
@@ -790,316 +664,46 @@ impl Reducer for SmallCopyReducer {
         ctx.set_val(in_v, copy_out);
         ctx.output.blocks[bb_call.index()].term = Terminator::Goto(plain_target(bb_cont));
 
-        // `bb_le16`: if len >= 8 -> bb_8_16 else bb_lt8
-        let c8 = ctx.emit_scalar_const(bb_le16, 8, u64_ty);
-        let ge8 = ctx.output.append_inst(
-            bb_le16,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                len64.0,
-                c8.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        ctx.output.blocks[bb_le16.index()].term = Terminator::Branch {
-            cond: ge8,
-            then_target: plain_target(bb_8_16),
-            else_target: plain_target(bb_lt8),
-        };
+        // A short copy reads the first and last word (or byte). For three
+        // bytes also sample the middle. Fetch *everything* before the first
+        // store: source and destination may overlap in either direction.
+        let alias = AliasDomain::SHARED_UNKNOWN;
+        for (test, body, next, width, ty) in [
+            (bb_le16, bb_8_16, bb_lt8, 8, u64_ty),
+            (bb_lt8, bb_4_7, bb_lt4, 4, u32_ty),
+            (bb_lt4, bb_1_3, bb_cont, 1, u8_ty),
+        ] {
+            let bytes = width == 1;
+            let (op, limit) = if bytes { (BinaryOp::Ne, 0) } else { (BinaryOp::Ge, width) };
+            let bound = ctx.emit_scalar_const(test, limit, u64_ty);
+            let cond = ctx.output.emit_binop(test, op, len64, bound, bool_ty);
+            ctx.output.blocks[test.index()].term = Terminator::Branch {
+                cond,
+                then_target: plain_target(body),
+                else_target: plain_target(next),
+            };
 
-        // `bb_8_16`: overlapping 2×8B (load both before storing -> memmove safe!)
-        {
-            let c8_b = ctx.emit_scalar_const(bb_8_16, 8, u64_ty);
-            let off_hi = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Sub),
-                    len64.0,
-                    c8_b.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let s_hi_ptr = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    src.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_hi_ptr = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    dst.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let v_lo = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, src.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let v_hi = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_hi_ptr.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, v_lo.0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::Store,
-                    AliasDomain::SHARED_UNKNOWN,
-                    0,
-                    d_hi_ptr.0,
-                    v_hi.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.blocks[bb_8_16.index()].term = Terminator::Goto(plain_target(bb_cont));
-        }
-
-        // `bb_lt8`: if len >= 4 -> bb_4_7 else bb_lt4
-        let c4 = ctx.emit_scalar_const(bb_lt8, 4, u64_ty);
-        let ge4 = ctx.output.append_inst(
-            bb_lt8,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                len64.0,
-                c4.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        ctx.output.blocks[bb_lt8.index()].term = Terminator::Branch {
-            cond: ge4,
-            then_target: plain_target(bb_4_7),
-            else_target: plain_target(bb_lt4),
-        };
-
-        // `bb_4_7`: overlapping 2×4B (load both first)
-        {
-            let c4_b = ctx.emit_scalar_const(bb_4_7, 4, u64_ty);
-            let off_hi = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Sub),
-                    len64.0,
-                    c4_b.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let s_hi_ptr = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    src.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_hi_ptr = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    dst.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let v_lo = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, src.0, 0),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            let v_hi = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_hi_ptr.0, 0),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, v_lo.0),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::Store,
-                    AliasDomain::SHARED_UNKNOWN,
-                    0,
-                    d_hi_ptr.0,
-                    v_hi.0,
-                ),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.blocks[bb_4_7.index()].term = Terminator::Goto(plain_target(bb_cont));
-        }
-
-        // `bb_lt4`: if len != 0 -> bb_1_3 else bb_cont
-        let c0 = ctx.emit_scalar_const(bb_lt4, 0, u64_ty);
-        let ne0 = ctx.output.append_inst(
-            bb_lt4,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                len64.0,
-                c0.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        ctx.output.blocks[bb_lt4.index()].term = Terminator::Branch {
-            cond: ne0,
-            then_target: plain_target(bb_1_3),
-            else_target: plain_target(bb_cont),
-        };
-
-        // `bb_1_3`: bytes 0, len >> 1, and len - 1 (load all three before storing!)
-        {
-            let c1 = ctx.emit_scalar_const(bb_1_3, 1, u64_ty);
-            let mid = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Shr),
-                    len64.0,
-                    c1.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let last = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Sub),
-                    len64.0,
-                    c1.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let s_mid = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::IndexAddr, AliasDomain::SHARED_UNKNOWN, 1, src.0, mid.0),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let s_last = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    src.0,
-                    last.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_mid = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::IndexAddr, AliasDomain::SHARED_UNKNOWN, 1, dst.0, mid.0),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_last = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    dst.0,
-                    last.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let b0 = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, src.0, 0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            let bm = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_mid.0, 0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            let bl = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_last.0, 0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, b0.0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, d_mid.0, bm.0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::Store,
-                    AliasDomain::SHARED_UNKNOWN,
-                    0,
-                    d_last.0,
-                    bl.0,
-                ),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.blocks[bb_1_3.index()].term = Terminator::Goto(plain_target(bb_cont));
+            let size = ctx.emit_scalar_const(body, width, u64_ty);
+            let f = &mut ctx.output;
+            let middle = bytes.then(|| f.emit_binop(body, BinaryOp::Shr, len64, size, u64_ty));
+            let last = f.emit_binop(body, BinaryOp::Sub, len64, size, u64_ty);
+            let mut addresses = |base: ValueId| {
+                let mut at = |i: ValueId| {
+                    f.emit(body, InstRec::new(Opcode::IndexAddr, alias, 1, base.0, i.0), ptr_ty)
+                };
+                (middle.map(&mut at), at(last))
+            };
+            let (src_mid, src_end) = addresses(src);
+            let (dst_mid, dst_end) = addresses(dst);
+            let lo = f.emit_load(body, alias, src, 0, ty);
+            let mid = src_mid.map(|addr| f.emit_load(body, alias, addr, 0, ty));
+            let hi = f.emit_load(body, alias, src_end, 0, ty);
+            f.emit_store(body, alias, dst, 0, lo, ty);
+            if let Some((addr, value)) = dst_mid.zip(mid) {
+                f.emit_store(body, alias, addr, 0, value, ty);
+            }
+            f.emit_store(body, alias, dst_end, 0, hi, ty);
+            f.blocks[body.index()].term = Terminator::Goto(plain_target(bb_cont));
         }
 
         ctx.cur_out_blk = bb_cont;

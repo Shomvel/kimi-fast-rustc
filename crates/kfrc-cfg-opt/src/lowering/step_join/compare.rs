@@ -84,10 +84,10 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     let required = b.required_features;
     let mut convert = cast;
     convert.a = item.0;
-    let local = f.append_inst(pred, convert, f.ty(key), ValueFact::Unknown);
+    let local = f.emit(pred, convert, f.ty(key));
     let mut cmp = f.inst(cond);
     cmp.b = local.0;
-    let match_item = f.append_inst(pred, cmp, f.ty(cond), ValueFact::Unknown);
+    let match_item = f.emit(pred, cmp, f.ty(cond));
     let step = f.new_block();
     f.blocks[step.index()].required_features = required;
     f.blocks[pred.index()].insts.retain(|&v| v != advance);

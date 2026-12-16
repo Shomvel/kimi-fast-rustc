@@ -51,26 +51,11 @@ pub(crate) fn branch_on_avx2(f: &mut Function, b: BlockId, yes: JumpTarget, no: 
         ptr,
         ValueFact::NonNull,
     );
-    let caps = f.append_inst(
-        b,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
-        byte,
-        ValueFact::Unknown,
-    );
+    let caps = f.emit_load(b, AliasDomain::SHARED_UNKNOWN, addr, 0, byte);
     let mask = emit_scalar_const(f, b, CPU_CAP_AVX2_BIT, byte);
-    let test = f.append_inst(
-        b,
-        InstRec::binop(BinaryOp::BitAnd, false, caps.0, mask.0),
-        byte,
-        ValueFact::Unknown,
-    );
+    let test = f.emit_binop(b, BinaryOp::BitAnd, caps, mask, byte);
     let zero = emit_scalar_const(f, b, 0, byte);
-    let cond = f.append_inst(
-        b,
-        InstRec::binop(BinaryOp::Ne, false, test.0, zero.0),
-        flag,
-        ValueFact::Unknown,
-    );
+    let cond = f.emit_binop(b, BinaryOp::Ne, test, zero, flag);
     f.blocks[b.index()].is_feature_guard = true;
     f.set_term(
         b,
@@ -502,18 +487,7 @@ fn try_vectorize_loop(
             usize_ty,
             ValueFact::Const(u64::from(lanes256)),
         );
-        let enough = func.append_inst(
-            bb_dispatch,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                bound_v.0,
-                l_v.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
         func.blocks[bb_dispatch.index()].term = Terminator::Branch {
             cond: enough,
@@ -581,18 +555,7 @@ fn try_vectorize_loop(
             usize_ty,
             ValueFact::Const(u64::from(lanes256)),
         );
-        let ge256 = func.append_inst(
-            bb_dispatch,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                bound_v.0,
-                l256_v.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let ge256 = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l256_v, bool_ty);
         func.blocks[bb_dispatch.index()].term = Terminator::Branch {
             cond: ge256,
             then_target: JumpTarget {
@@ -621,18 +584,7 @@ fn try_vectorize_loop(
             usize_ty,
             ValueFact::Const(u64::from(lanes128)),
         );
-        let ge128 = func.append_inst(
-            bb_chk128,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                bound_v.0,
-                l128_v.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let ge128 = func.emit_binop(bb_chk128, BinaryOp::Ge, bound_v, l128_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
         func.blocks[bb_chk128.index()].term = Terminator::Branch {
             cond: ge128,
@@ -673,18 +625,7 @@ fn try_vectorize_loop(
             usize_ty,
             ValueFact::Const(u64::from(lanes128)),
         );
-        let enough = func.append_inst(
-            bb_dispatch,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                bound_v.0,
-                l128_v.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let enough = func.emit_binop(bb_dispatch, BinaryOp::Ge, bound_v, l128_v, bool_ty);
         let tail_args = func.push_edge_args(&pre_init_args);
         func.blocks[bb_dispatch.index()].term = Terminator::Branch {
             cond: enough,
@@ -748,32 +689,9 @@ fn emit_vplan_loop(
 
     // Preheader constants: `vec_end = bound_v & !(lanes - 1)`, `zero = 0`, `step = lanes`.
     let mask_val = !u64::from(lanes - 1);
-    let c_mask = func.add_const(ConstData::Scalar(u128::from(mask_val)));
-    let mask_v = func.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c_mask.0, 0, 0),
-        usize_ty,
-        ValueFact::Const(mask_val),
-    );
-    let vec_end = func.append_inst(
-        bb_pre,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::BitAnd),
-            bound_v.0,
-            mask_v.0,
-        ),
-        usize_ty,
-        ValueFact::Unknown,
-    );
-    let c_zero = func.add_const(ConstData::Scalar(0));
-    let zero_iv = func.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c_zero.0, 0, 0),
-        usize_ty,
-        ValueFact::Const(0),
-    );
+    let mask_v = func.emit_scalar(bb_pre, u128::from(mask_val), usize_ty);
+    let vec_end = func.emit_binop(bb_pre, BinaryOp::BitAnd, bound_v, mask_v, usize_ty);
+    let zero_iv = func.emit_scalar(bb_pre, 0, usize_ty);
     let c_step = func.add_const(ConstData::Scalar(u128::from(lanes)));
     let step_v = func.append_inst(
         bb_pre,
@@ -806,63 +724,25 @@ fn emit_vplan_loop(
 
             // Load src0 vector
             let p0 = emit_vec_elem_ptr(func, bb_hdr, src0.base_ptr, viv, elem_bytes, src0.alias, vec_ptr_const);
-            let v0 = func.append_inst(
-                bb_hdr,
-                InstRec::new(Opcode::Load, src0.alias, 0, p0.0, 0),
-                vec_ty,
-                ValueFact::Unknown,
-            );
+            let v0 = func.emit_load(bb_hdr, src0.alias, p0, 0, vec_ty);
             let v1 = match rhs {
                 MapRhs::Load(src1) => {
                     let p1 = emit_vec_elem_ptr(func, bb_hdr, src1.base_ptr, viv, elem_bytes, src1.alias, vec_ptr_const);
-                    func.append_inst(
-                        bb_hdr,
-                        InstRec::new(Opcode::Load, src1.alias, 0, p1.0, 0),
-                        vec_ty,
-                        ValueFact::Unknown,
-                    )
+                    func.emit_load(bb_hdr, src1.alias, p1, 0, vec_ty)
                 }
                 MapRhs::Invariant(_) => splat_rhs.unwrap(),
             };
-            let vres = func.append_inst(
+            let vres = func.emit(
                 bb_hdr,
                 InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), v0.0, v1.0),
                 vec_ty,
-                ValueFact::Unknown,
             );
             let pd = emit_vec_elem_ptr(func, bb_hdr, dst.base_ptr, viv, elem_bytes, dst.alias, vec_ptr_mut);
             let unit_ty = func.types.intern_unit();
-            func.append_inst(
-                bb_hdr,
-                InstRec::new(Opcode::Store, dst.alias, 0, pd.0, vres.0),
-                unit_ty,
-                ValueFact::Unknown,
-            );
+            func.emit_store(bb_hdr, dst.alias, pd, 0, vres, unit_ty);
 
-            let viv_next = func.append_inst(
-                bb_hdr,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Add),
-                    viv.0,
-                    step_v.0,
-                ),
-                usize_ty,
-                ValueFact::Unknown,
-            );
-            let cont = func.append_inst(
-                bb_hdr,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Lt),
-                    viv_next.0,
-                    vec_end.0,
-                ),
-                bool_ty,
-                ValueFact::Unknown,
-            );
+            let viv_next = func.emit_binop(bb_hdr, BinaryOp::Add, viv, step_v, usize_ty);
+            let cont = func.emit_binop(bb_hdr, BinaryOp::Lt, viv_next, vec_end, bool_ty);
             let back_args = func.push_edge_args(&[viv_next]);
             func.blocks[bb_hdr.index()].term = Terminator::Branch {
                 cond: cont,
@@ -877,18 +757,7 @@ fn emit_vplan_loop(
             };
 
             // Epilogue: if viv_next < bound_v -> scalar tail, else -> exit_bb!
-            let has_tail = func.append_inst(
-                bb_epi,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Lt),
-                    viv_next.0,
-                    bound_v.0,
-                ),
-                bool_ty,
-                ValueFact::Unknown,
-            );
+            let has_tail = func.emit_binop(bb_epi, BinaryOp::Lt, viv_next, bound_v, bool_ty);
             let mut tail_args_v = pre_init_args.to_vec();
             tail_args_v[iv_param_idx] = viv_next;
             let tail_args = func.push_edge_args(&tail_args_v);
@@ -925,12 +794,7 @@ fn emit_vplan_loop(
                 emit_splat_vec(func, bb_pre, ones_sc, elem_ty, elem_bytes, width_bits, vec_ty)
             } else {
                 let cz = func.add_const(ConstData::VecZero);
-                func.append_inst(
-                    bb_pre,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cz.0, 0, 0),
-                    vec_ty,
-                    ValueFact::Unknown,
-                )
+                func.emit(bb_pre, InstRec::new(Opcode::Const, AliasDomain::NONE, cz.0, 0, 0), vec_ty)
             };
 
             let viv = func.add_block_param(bb_hdr, usize_ty);
@@ -942,48 +806,14 @@ fn emit_vplan_loop(
             });
 
             let p0 = emit_vec_elem_ptr(func, bb_hdr, src.base_ptr, viv, elem_bytes, src.alias, vec_ptr_const);
-            let vload = func.append_inst(
+            let vload = func.emit_load(bb_hdr, src.alias, p0, 0, vec_ty);
+            let vacc_next = func.emit(
                 bb_hdr,
-                InstRec::new(Opcode::Load, src.alias, 0, p0.0, 0),
+                InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), vacc.0, vload.0),
                 vec_ty,
-                ValueFact::Unknown,
             );
-            let vacc_next = func.append_inst(
-                bb_hdr,
-                InstRec::new(
-                    Opcode::VecBinOp,
-                    AliasDomain::NONE,
-                    encode_simd(simd_op),
-                    vacc.0,
-                    vload.0,
-                ),
-                vec_ty,
-                ValueFact::Unknown,
-            );
-            let viv_next = func.append_inst(
-                bb_hdr,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Add),
-                    viv.0,
-                    step_v.0,
-                ),
-                usize_ty,
-                ValueFact::Unknown,
-            );
-            let cont = func.append_inst(
-                bb_hdr,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Lt),
-                    viv_next.0,
-                    vec_end.0,
-                ),
-                bool_ty,
-                ValueFact::Unknown,
-            );
+            let viv_next = func.emit_binop(bb_hdr, BinaryOp::Add, viv, step_v, usize_ty);
+            let cont = func.emit_binop(bb_hdr, BinaryOp::Lt, viv_next, vec_end, bool_ty);
             let back_args = func.push_edge_args(&[viv_next, vacc_next]);
             func.blocks[bb_hdr.index()].term = Terminator::Branch {
                 cond: cont,
@@ -1000,134 +830,60 @@ fn emit_vplan_loop(
             // Horizontal reduction of `vacc_next` in `bb_epi` -> `acc_after = acc_init op reduced`.
             let vec128_ty = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
             let v128 = if width_bits == 256 {
-                let lo = func.append_inst(
+                let lo = func.emit(
                     bb_epi,
-                    InstRec::new(
-                        Opcode::VecUnary,
-                        AliasDomain::NONE,
-                        encode_simd(Simd128Op::Extract128(0)),
-                        vacc_next.0,
-                        0,
-                    ),
+                    InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Extract128(0)), vacc_next.0, 0),
                     vec128_ty,
-                    ValueFact::Unknown,
                 );
-                let hi = func.append_inst(
+                let hi = func.emit(
                     bb_epi,
-                    InstRec::new(
-                        Opcode::VecUnary,
-                        AliasDomain::NONE,
-                        encode_simd(Simd128Op::Extract128(1)),
-                        vacc_next.0,
-                        0,
-                    ),
+                    InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Extract128(1)), vacc_next.0, 0),
                     vec128_ty,
-                    ValueFact::Unknown,
                 );
-                func.append_inst(
+                func.emit(
                     bb_epi,
-                    InstRec::new(
-                        Opcode::VecBinOp,
-                        AliasDomain::NONE,
-                        encode_simd(simd_op),
-                        lo.0,
-                        hi.0,
-                    ),
+                    InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), lo.0, hi.0),
                     vec128_ty,
-                    ValueFact::Unknown,
                 )
             } else {
                 vacc_next
             };
 
             // Fold high 64 bits into low 64 bits (`Psrldq(8)`).
-            let hi64 = func.append_inst(
+            let hi64 = func.emit(
                 bb_epi,
-                InstRec::new(
-                    Opcode::VecUnary,
-                    AliasDomain::NONE,
-                    encode_simd(Simd128Op::Psrldq(8)),
-                    v128.0,
-                    0,
-                ),
+                InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Psrldq(8)), v128.0, 0),
                 vec128_ty,
-                ValueFact::Unknown,
             );
-            let mut folded = func.append_inst(
+            let mut folded = func.emit(
                 bb_epi,
-                InstRec::new(
-                    Opcode::VecBinOp,
-                    AliasDomain::NONE,
-                    encode_simd(simd_op),
-                    v128.0,
-                    hi64.0,
-                ),
+                InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), v128.0, hi64.0),
                 vec128_ty,
-                ValueFact::Unknown,
             );
             if elem_bytes == 4 {
-                let hi32 = func.append_inst(
+                let hi32 = func.emit(
                     bb_epi,
-                    InstRec::new(
-                        Opcode::VecUnary,
-                        AliasDomain::NONE,
-                        encode_simd(Simd128Op::Psrldq(4)),
-                        folded.0,
-                        0,
-                    ),
+                    InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::Psrldq(4)), folded.0, 0),
                     vec128_ty,
-                    ValueFact::Unknown,
                 );
-                folded = func.append_inst(
+                folded = func.emit(
                     bb_epi,
-                    InstRec::new(
-                        Opcode::VecBinOp,
-                        AliasDomain::NONE,
-                        encode_simd(simd_op),
-                        folded.0,
-                        hi32.0,
-                    ),
+                    InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(simd_op), folded.0, hi32.0),
                     vec128_ty,
-                    ValueFact::Unknown,
                 );
             }
-            let lane0 = func.append_inst(
+            let lane0 = func.emit(
                 bb_epi,
-                InstRec::new(
-                    Opcode::VecUnary,
-                    AliasDomain::NONE,
-                    encode_simd(Simd128Op::ExtractLane0),
-                    folded.0,
-                    0,
-                ),
+                InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::ExtractLane0), folded.0, 0),
                 elem_ty,
-                ValueFact::Unknown,
             );
-            let acc_after = func.append_inst(
+            let acc_after = func.emit(
                 bb_epi,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(op),
-                    acc_init.0,
-                    lane0.0,
-                ),
+                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), acc_init.0, lane0.0),
                 elem_ty,
-                ValueFact::Unknown,
             );
 
-            let has_tail = func.append_inst(
-                bb_epi,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Lt),
-                    viv_next.0,
-                    bound_v.0,
-                ),
-                bool_ty,
-                ValueFact::Unknown,
-            );
+            let has_tail = func.emit_binop(bb_epi, BinaryOp::Lt, viv_next, bound_v, bool_ty);
             let mut tail_args_v = pre_init_args.to_vec();
             tail_args_v[iv_param_idx] = viv_next;
             tail_args_v[acc_param_idx] = acc_after;
@@ -1201,56 +957,28 @@ fn emit_splat_vec(
         _ => unreachable!(),
     };
     if width_bits == 128 || splat_op == Simd128Op::Splat8 {
-        return func.append_inst(
+        return func.emit(
             bb,
-            InstRec::new(
-                Opcode::VecUnary,
-                AliasDomain::NONE,
-                encode_simd(splat_op),
-                scalar_val.0,
-                0,
-            ),
+            InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(splat_op), scalar_val.0, 0),
             vec_ty,
-            ValueFact::Unknown,
         );
     }
     // 256-bit AVX2 for 16/32/64-bit splats: `v128 = Splat(scalar)` + `ZeroExt128To256` + `Insert128(1)`.
     let vec128_ty = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
-    let v128 = func.append_inst(
+    let v128 = func.emit(
         bb,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd(splat_op),
-            scalar_val.0,
-            0,
-        ),
+        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(splat_op), scalar_val.0, 0),
         vec128_ty,
-        ValueFact::Unknown,
     );
-    let zext = func.append_inst(
+    let zext = func.emit(
         bb,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd(Simd128Op::ZeroExt128To256),
-            v128.0,
-            0,
-        ),
+        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::ZeroExt128To256), v128.0, 0),
         vec_ty,
-        ValueFact::Unknown,
     );
-    func.append_inst(
+    func.emit(
         bb,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd(Simd128Op::Insert128(1)),
-            zext.0,
-            v128.0,
-        ),
+        InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(Simd128Op::Insert128(1)), zext.0, v128.0),
         vec_ty,
-        ValueFact::Unknown,
     )
 }
 

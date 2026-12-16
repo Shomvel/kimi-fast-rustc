@@ -25,7 +25,7 @@ use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable};
 use kfrc_cfg_ir::ir::{
     BlockId, CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, JumpTarget,
-    Opcode, RangeU32, Terminator, ValueFact, ValueId, decode_binop, decode_cast, encode_binop,
+    Opcode, RangeU32, Terminator, ValueFact, ValueId, decode_binop, decode_cast,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -777,18 +777,7 @@ pub fn run_devirt_with_cha(
 
                 let sym_v = func.alloc_symbol_address(&cmp_sym, 0, cmp_ty);
                 func.blocks[cur_check.index()].insts.push(sym_v);
-                let eq = func.append_inst(
-                    cur_check,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(BinaryOp::Eq),
-                        cmp_val.0,
-                        sym_v.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
+                let eq = func.emit_binop(cur_check, BinaryOp::Eq, cmp_val, sym_v, bool_ty);
                 func.blocks[cur_check.index()].term = Terminator::Branch {
                     cond: eq,
                     then_target: JumpTarget {
@@ -812,12 +801,8 @@ pub fn run_devirt_with_cha(
                 } else {
                     func.push_extra(&args)
                 };
-                let direct_v = func.append_inst(
-                    bb_arm,
-                    InstRec::new(Opcode::Call, rec.alias, cid.0, es, el),
-                    ret_ty,
-                    ValueFact::Unknown,
-                );
+                let direct_v =
+                    func.emit(bb_arm, InstRec::new(Opcode::Call, rec.alias, cid.0, es, el), ret_ty);
                 let arm_args = if res_param.is_some() {
                     func.push_edge_args(&[direct_v])
                 } else {

@@ -136,23 +136,13 @@ fn helper(src: &Function, call: ValueId, key: &Key, symbol: String) -> Function 
         };
         let id = f.add_const(k);
         args.push(
-            f.append_inst(
-                b,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-                argty,
-                ValueFact::Unknown,
-            )
+            f.emit(b, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), argty)
             .0,
         );
     }
     let cid = f.add_callee(key.callee.clone());
     let (a, n) = f.push_extra(&args);
-    let result = f.append_inst(
-        b,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, a, n),
-        ty,
-        ValueFact::Unknown,
-    );
+    let result = f.emit(b, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, a, n), ty);
     // Forward the result or fall through to the caller's original trap.
     f.blocks[b.index()].term = Terminator::Return(key.ret.map(|_| result));
     f.recompute_uses();

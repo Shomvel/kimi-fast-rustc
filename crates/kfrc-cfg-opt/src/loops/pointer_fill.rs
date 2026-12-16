@@ -173,12 +173,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     for v in old {
         f.inst_mut(v).mark_dead();
     }
-    let count = f.append_inst(
-        bb,
-        InstRec::binop(BinaryOp::Sub, false, limit.0, iv.0),
-        f.ty(limit),
-        ValueFact::Unknown,
-    );
+    let count = f.emit_binop(bb, BinaryOp::Sub, limit, iv, f.ty(limit));
     super::idiom::emit_fill(f, bb, dst, byte, count, st.alias);
     let mut args = Vec::new();
     for (base, ty) in exit_values {
@@ -187,7 +182,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
         } else {
             InstRec::binop(BinaryOp::Add, false, base.0, count.0)
         };
-        args.push(f.append_inst(bb, r, ty, ValueFact::Unknown));
+        args.push(f.emit(bb, r, ty));
     }
     let args = f.push_edge_args(&args);
     f.set_term(bb, Terminator::Goto(JumpTarget { args, ..exit }));

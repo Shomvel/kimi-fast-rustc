@@ -669,11 +669,10 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
         } else {
             func.push_extra(&call_args)
         };
-        let call_v = func.append_inst(
+        let call_v = func.emit(
             target,
             InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el),
             ret_ty,
-            ValueFact::Unknown,
         );
         func.blocks[target.index()].term = if !rest_returns_any {
             Terminator::Trap {

@@ -725,12 +725,7 @@ pub(super) fn reduce_inlined_inst(
         Opcode::StorageLive | Opcode::StorageDead => {
             let new_slot = slot_base + rec.aux;
             let alias = AliasDomain::local(new_slot);
-            return out.append_inst(
-                bb,
-                InstRec::new(rec.op, alias, new_slot, 0, 0),
-                mapped_ty,
-                ValueFact::Unknown,
-            );
+            return out.emit(bb, InstRec::new(rec.op, alias, new_slot, 0, 0), mapped_ty);
         }
         Opcode::Const => {
             let mut is_wide_scalar = false;

@@ -5,7 +5,7 @@ use super::matchers::{literal, op};
 use crate::reducers::plain_target;
 use kfrc_body::{BinaryOp, CastKind, TypeShape};
 use kfrc_cfg_ir::ir::{
-    BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueId, decode_binop,
     decode_cast,
 };
 
@@ -297,7 +297,7 @@ fn peel(f: &mut Function) -> Option<()> {
         let mut r = f.inst(old);
         r.a = a.0;
         r.uses = 0;
-        f.append_inst(first, r, f.ty(old), ValueFact::Unknown)
+        f.emit(first, r, f.ty(old))
     };
     let byte = clone(f, load, ValueId(ptr.a));
     let item = clone(f, digit, byte);

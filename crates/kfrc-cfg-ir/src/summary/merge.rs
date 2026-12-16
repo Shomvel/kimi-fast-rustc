@@ -1276,17 +1276,10 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 atomic_kind: None,
             });
             let (args_start, args_len) = w.push_extra(&call_args);
-            let call_v = w.append_inst(
+            let call_v = w.emit(
                 entry,
-                crate::ir::InstRec::new(
-                    Opcode::Call,
-                    crate::alias::AliasDomain::NONE,
-                    callee_id.0,
-                    args_start,
-                    args_len,
-                ),
+                crate::ir::InstRec::new(Opcode::Call, crate::alias::AliasDomain::NONE, callee_id.0, args_start, args_len),
                 orig.return_ty,
-                ValueFact::Unknown,
             );
             let is_unit_ret = orig.abi.ret == PassMode::Ignore
                 || matches!(

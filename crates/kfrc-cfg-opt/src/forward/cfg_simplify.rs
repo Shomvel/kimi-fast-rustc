@@ -1407,11 +1407,10 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 merged_args.push(cond);
                 continue;
             }
-            let sel = func.append_inst(
+            let sel = func.emit(
                 bb,
                 InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, ta.0, ea.0),
                 pty,
-                ValueFact::Unknown,
             );
             merged_args.push(sel);
         }
@@ -1989,18 +1988,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
                     x_ty,
                     ValueFact::Const(lo),
                 );
-                func.append_inst(
-                    bb_a,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(BinaryOp::Sub),
-                        x1.0,
-                        c_lo.0,
-                    ),
-                    x_ty,
-                    ValueFact::Unknown,
-                )
+                func.emit_binop(bb_a, BinaryOp::Sub, x1, c_lo, x_ty)
             };
             let span = hi - lo;
             let cid = func.consts.len() as u32;
@@ -2011,18 +1999,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
                 x_ty,
                 ValueFact::Const(span),
             );
-            let new_cond = func.append_inst(
-                bb_a,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Le),
-                    diff.0,
-                    c_span.0,
-                ),
-                bool_ty,
-                ValueFact::Unknown,
-            );
+            let new_cond = func.emit_binop(bb_a, BinaryOp::Le, diff, c_span, bool_ty);
             func.blocks[bb_a.index()].term = Terminator::Branch {
                 cond: new_cond,
                 then_target: final_pass_t,

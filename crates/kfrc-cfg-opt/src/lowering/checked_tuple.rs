@@ -281,24 +281,12 @@ fn checked_sub_reuses_only_the_matching_success_word() {
     );
     let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
     let [entry, ok, err] = [(); 3].map(|_| f.new_block());
-    let sub = f.append_inst(
+    let sub = f.emit(
         entry,
-        InstRec::new(
-            Opcode::CheckedBinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::SubWithOverflow),
-            x.0,
-            y.0,
-        ),
+        InstRec::new(Opcode::CheckedBinOp, AliasDomain::NONE, encode_binop(BinaryOp::SubWithOverflow), x.0, y.0),
         pair,
-        ValueFact::Unknown,
     );
-    let cond = f.append_inst(
-        entry,
-        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, sub.0, 0),
-        flag,
-        ValueFact::Unknown,
-    );
+    let cond = f.emit(entry, InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, sub.0, 0), flag);
     let edge = |block| JumpTarget {
         block,
         args: RangeU32::EMPTY,
@@ -311,12 +299,7 @@ fn checked_sub_reuses_only_the_matching_success_word() {
             else_target: edge(ok),
         },
     );
-    let value = f.append_inst(
-        ok,
-        InstRec::binop(BinaryOp::SubUnchecked, false, x.0, y.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let value = f.emit_binop(ok, BinaryOp::SubUnchecked, x, y, word);
     f.set_term(ok, Terminator::Return(Some(value)));
     f.set_term(err, Terminator::Return(Some(y)));
 

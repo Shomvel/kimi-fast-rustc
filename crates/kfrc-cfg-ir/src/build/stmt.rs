@@ -27,12 +27,7 @@ impl<'a> BlockLowerCtx<'a> {
                     .func
                     .types
                     .intern_shape(TypeShape::PlaceAddress { pointee: ty });
-                let tmp_addr = self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                    addr_ty,
-                    ValueFact::NonNull,
-                );
+                let tmp_addr = self.func.emit_slot_addr(self.bb, slot, alias, addr_ty);
                 self.store_operand_to_addr(op, tmp_addr, ty, alias)?;
                 Ok(tmp_addr)
             }
@@ -45,24 +40,13 @@ impl<'a> BlockLowerCtx<'a> {
                 {
                     let (addr, alias) = self.place_address(*p)?;
                     let a0 = self.field_addr(addr, alias, f0.offset, f0.ty);
-                    let w0 = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Load, alias, 0, a0.0, 0),
-                        f0.ty,
-                        ValueFact::Unknown,
-                    );
+                    let w0 = self.func.emit_load(self.bb, alias, a0, 0, f0.ty);
                     let a1 = self.field_addr(addr, alias, f1.offset, f1.ty);
-                    let w1 = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Load, alias, 0, a1.0, 0),
-                        f1.ty,
-                        ValueFact::Unknown,
-                    );
-                    return Ok(self.func.append_inst(
+                    let w1 = self.func.emit_load(self.bb, alias, a1, 0, f1.ty);
+                    return Ok(self.func.emit(
                         self.bb,
                         InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0),
                         ty,
-                        ValueFact::Unknown,
                     ));
                 }
                 self.lower_operand(op)
@@ -87,32 +71,20 @@ impl<'a> BlockLowerCtx<'a> {
             && let Some([f0, f1]) = self.func.types.abi_pair(dst_ty)
         {
             let (addr, alias) = self.place_address(destination)?;
-            let w0 = self.func.append_inst(
+            let w0 = self.func.emit(
                 self.bb,
                 InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, res.0, 0),
                 f0.ty,
-                ValueFact::Unknown,
             );
             let a0 = self.field_addr(addr, alias, f0.offset, f0.ty);
-            self.func.append_inst(
-                self.bb,
-                InstRec::new(Opcode::Store, alias, 0, a0.0, w0.0),
-                self.unit_ty,
-                ValueFact::Unknown,
-            );
-            let w1 = self.func.append_inst(
+            self.func.emit_store(self.bb, alias, a0, 0, w0, self.unit_ty);
+            let w1 = self.func.emit(
                 self.bb,
                 InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, res.0, 0),
                 f1.ty,
-                ValueFact::Unknown,
             );
             let a1 = self.field_addr(addr, alias, f1.offset, f1.ty);
-            self.func.append_inst(
-                self.bb,
-                InstRec::new(Opcode::Store, alias, 0, a1.0, w1.0),
-                self.unit_ty,
-                ValueFact::Unknown,
-            );
+            self.func.emit_store(self.bb, alias, a1, 0, w1, self.unit_ty);
             return Ok(());
         }
         self.write_place(destination, res)
@@ -273,17 +245,10 @@ impl<'a> BlockLowerCtx<'a> {
                                 });
                                 let (start, len) =
                                     self.func.push_extra(&[dst_addr.0, byte_val.0, cnt.0]);
-                                self.func.append_inst(
+                                self.func.emit(
                                     self.bb,
-                                    InstRec::new(
-                                        Opcode::Call,
-                                        dst_alias,
-                                        callee_id.0,
-                                        start,
-                                        len,
-                                    ),
+                                    InstRec::new(Opcode::Call, dst_alias, callee_id.0, start, len),
                                     self.usize_ty,
-                                    ValueFact::Unknown,
                                 );
                             } else if *count <= 64 {
                                 for i in 0..*count {
@@ -327,11 +292,10 @@ impl<'a> BlockLowerCtx<'a> {
             }
             StatementKind::Assume(op) => {
                 let cond = self.lower_operand(op)?;
-                self.func.append_inst(
+                self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, cond.0, 0),
                     self.unit_ty,
-                    ValueFact::Unknown,
                 );
             }
             StatementKind::CopyNonOverlapping {
@@ -345,11 +309,10 @@ impl<'a> BlockLowerCtx<'a> {
                 let n = self.lower_operand(count)?;
                 let (start, len) = self.func.push_extra(&[d.0, s.0, n.0]);
                 let dom = self.func.ptr_access_alias(d);
-                self.func.append_inst(
+                self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::CopyBytes, dom, *element_size as u32, start, len),
                     self.unit_ty,
-                    ValueFact::Unknown,
                 );
             }
             StatementKind::SetDiscriminant(place, variant) => {
@@ -372,33 +335,19 @@ impl<'a> BlockLowerCtx<'a> {
             StatementKind::StorageLive(local) => {
                 // A5 (`rust-semantics.md`): preserve local slot lifetime markers in S-IR.
                 if let Some(slot) = self.local_slots[local.index()] {
-                    self.func.append_inst(
+                    self.func.emit(
                         self.bb,
-                        InstRec::new(
-                            Opcode::StorageLive,
-                            AliasDomain::local(slot.0),
-                            slot.0,
-                            0,
-                            0,
-                        ),
+                        InstRec::new(Opcode::StorageLive, AliasDomain::local(slot.0), slot.0, 0, 0),
                         self.unit_ty,
-                        ValueFact::Unknown,
                     );
                 }
             }
             StatementKind::StorageDead(local) => {
                 if let Some(slot) = self.local_slots[local.index()] {
-                    self.func.append_inst(
+                    self.func.emit(
                         self.bb,
-                        InstRec::new(
-                            Opcode::StorageDead,
-                            AliasDomain::local(slot.0),
-                            slot.0,
-                            0,
-                            0,
-                        ),
+                        InstRec::new(Opcode::StorageDead, AliasDomain::local(slot.0), slot.0, 0, 0),
                         self.unit_ty,
-                        ValueFact::Unknown,
                     );
                 }
             }
@@ -440,17 +389,10 @@ impl<'a> BlockLowerCtx<'a> {
                             });
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
-                            let res = self.func.append_inst(
+                            let res = self.func.emit(
                                 self.bb,
-                                InstRec::new(
-                                    Opcode::Call,
-                                    AliasDomain::SHARED_UNKNOWN,
-                                    callee_id.0,
-                                    start,
-                                    len,
-                                ),
+                                InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, start, len),
                                 dst_ty,
-                                ValueFact::Unknown,
                             );
                             self.write_place(*destination, res)?;
                             return Ok(());
@@ -497,11 +439,10 @@ impl<'a> BlockLowerCtx<'a> {
                                     }
                                 };
                                 let hid = self.func.add_heap_alloc(decl);
-                                let res = self.func.append_inst(
+                                let res = self.func.emit(
                                     self.bb,
                                     InstRec::new(Opcode::HeapAlloc, dom, hid, sz.0, al.0),
                                     dst_ty,
-                                    ValueFact::Unknown,
                                 );
                                 self.write_place(*destination, res)?;
                                 return Ok(());
@@ -527,11 +468,10 @@ impl<'a> BlockLowerCtx<'a> {
                                 } else {
                                     self.func.intern_symbol(symbol).0 + 1
                                 };
-                                self.func.append_inst(
+                                self.func.emit(
                                     self.bb,
                                     InstRec::new(Opcode::HeapFree, dom, dealloc_aux, s, l),
                                     self.unit_ty,
-                                    ValueFact::Unknown,
                                 );
                                 return Ok(());
                             }
@@ -562,12 +502,7 @@ impl<'a> BlockLowerCtx<'a> {
                                     let pty = self.func.types.intern_shape(
                                         TypeShape::PlaceAddress { pointee: dst_ty },
                                     );
-                                    let a = self.func.append_inst(
-                                        self.bb,
-                                        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                                        pty,
-                                        ValueFact::NonNull,
-                                    );
+                                    let a = self.func.emit_slot_addr(self.bb, slot, alias, pty);
                                     temp_sret = Some((a, alias));
                                     a
                                 };
@@ -594,25 +529,13 @@ impl<'a> BlockLowerCtx<'a> {
                             });
                             let raw: Vec<u32> = call_args.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
-                            let res = self.func.append_inst(
+                            let res = self.func.emit(
                                 self.bb,
-                                InstRec::new(
-                                    Opcode::Call,
-                                    AliasDomain::SHARED_UNKNOWN,
-                                    callee_id.0,
-                                    start,
-                                    len,
-                                ),
+                                InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, start, len),
                                 call_ret_ty,
-                                ValueFact::Unknown,
                             );
                             if let Some((addr, alias)) = temp_sret {
-                                let loaded = self.func.append_inst(
-                                    self.bb,
-                                    InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-                                    dst_ty,
-                                    ValueFact::Unknown,
-                                );
+                                let loaded = self.func.emit_load(self.bb, alias, addr, 0, dst_ty);
                                 self.write_place(*destination, loaded)?;
                             } else {
                                 self.store_abi_call_result(res, *destination, orig_abi.ret)?;
@@ -632,17 +555,10 @@ impl<'a> BlockLowerCtx<'a> {
                             });
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
-                            let res = self.func.append_inst(
+                            let res = self.func.emit(
                                 self.bb,
-                                InstRec::new(
-                                    Opcode::Call,
-                                    AliasDomain::READONLY_CONST,
-                                    callee_id.0,
-                                    start,
-                                    len,
-                                ),
+                                InstRec::new(Opcode::Call, AliasDomain::READONLY_CONST, callee_id.0, start, len),
                                 dst_ty,
-                                ValueFact::Unknown,
                             );
                             self.write_place(*destination, res)?;
                             return Ok(());
@@ -663,17 +579,10 @@ impl<'a> BlockLowerCtx<'a> {
                 let (start, len) = self.func.push_extra(&raw);
                 let abi_idx = self.func.indirect_abis.len() as u32;
                 self.func.indirect_abis.push(kfrc_body::FunctionAbi::direct(arg_vals.len()));
-                let res = self.func.append_inst(
+                let res = self.func.emit(
                     self.bb,
-                    InstRec::new(
-                        Opcode::CallIndirect,
-                        AliasDomain::SHARED_UNKNOWN,
-                        abi_idx,
-                        start,
-                        len,
-                    ),
+                    InstRec::new(Opcode::CallIndirect, AliasDomain::SHARED_UNKNOWN, abi_idx, start, len),
                     dst_ty,
-                    ValueFact::Unknown,
                 );
                 self.write_place(*destination, res)?;
             }
@@ -714,12 +623,7 @@ impl<'a> BlockLowerCtx<'a> {
                             .func
                             .types
                             .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty });
-                        let a = self.func.append_inst(
-                            self.bb,
-                            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                            pty,
-                            ValueFact::NonNull,
-                        );
+                        let a = self.func.emit_slot_addr(self.bb, slot, alias, pty);
                         temp_sret = Some((a, alias));
                         a
                     };
@@ -740,25 +644,13 @@ impl<'a> BlockLowerCtx<'a> {
                 let (start, len) = self.func.push_extra(&raw);
                 let abi_idx = self.func.indirect_abis.len() as u32;
                 self.func.indirect_abis.push(norm_abi);
-                let res = self.func.append_inst(
+                let res = self.func.emit(
                     self.bb,
-                    InstRec::new(
-                        Opcode::CallIndirect,
-                        AliasDomain::SHARED_UNKNOWN,
-                        abi_idx,
-                        start,
-                        len,
-                    ),
+                    InstRec::new(Opcode::CallIndirect, AliasDomain::SHARED_UNKNOWN, abi_idx, start, len),
                     call_ret_ty,
-                    ValueFact::Unknown,
                 );
                 if let Some((addr, alias)) = temp_sret {
-                    let loaded = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-                        dst_ty,
-                        ValueFact::Unknown,
-                    );
+                    let loaded = self.func.emit_load(self.bb, alias, addr, 0, dst_ty);
                     self.write_place(*destination, loaded)?;
                 } else {
                     self.store_abi_call_result(res, *destination, orig_abi.ret)?;
@@ -827,12 +719,7 @@ impl<'a> BlockLowerCtx<'a> {
                 );
                 if is_ssa_wide {
                     let v = this.lower_operand(val)?;
-                    this.func.append_inst(
-                        this.bb,
-                        InstRec::new(Opcode::Store, alias, 0, slot_addr.0, v.0),
-                        this.unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    this.func.emit_store(this.bb, alias, slot_addr, 0, v, this.unit_ty);
                 } else if let Operand::Copy(p) | Operand::Move(p) = val {
                     let (src_addr, _) = this.place_address(*p)?;
                     let c_sz = this.func.add_const(ConstData::Scalar(u128::from(bytes)));
@@ -843,20 +730,14 @@ impl<'a> BlockLowerCtx<'a> {
                         ValueFact::Const(u64::from(bytes)),
                     );
                     let (es, el) = this.func.push_extra(&[slot_addr.0, src_addr.0, sz_v.0]);
-                    this.func.append_inst(
+                    this.func.emit(
                         this.bb,
                         InstRec::new(Opcode::CopyBytes, alias, 1, es, el),
                         this.unit_ty,
-                        ValueFact::Unknown,
                     );
                 } else {
                     let v = this.lower_operand(val)?;
-                    this.func.append_inst(
-                        this.bb,
-                        InstRec::new(Opcode::Store, alias, 0, slot_addr.0, v.0),
-                        this.unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    this.func.emit_store(this.bb, alias, slot_addr, 0, v, this.unit_ty);
                 }
                 extra_vals.push(slot_addr.0);
                 Ok((idx, bytes, is_float, true))
@@ -977,21 +858,15 @@ impl<'a> BlockLowerCtx<'a> {
         } else {
             AliasDomain::SHARED_UNKNOWN
         };
-        self.func.append_inst(
+        self.func.emit(
             self.bb,
             InstRec::new(Opcode::InlineAsm, alias, asm_idx, start, len),
             self.unit_ty,
-            ValueFact::Unknown,
         );
 
         for (out_place, out_ty, slot_addr, slot_alias, bytes, is_128_int) in pending_outs {
             if bytes <= 8 || is_128_int {
-                let loaded = self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Load, slot_alias, 0, slot_addr.0, 0),
-                    out_ty,
-                    ValueFact::Unknown,
-                );
+                let loaded = self.func.emit_load(self.bb, slot_alias, slot_addr, 0, out_ty);
                 self.write_place(out_place, loaded)?;
             } else {
                 let (dst_addr, dst_alias) = self.place_address(out_place)?;
@@ -1003,11 +878,10 @@ impl<'a> BlockLowerCtx<'a> {
                     ValueFact::Const(u64::from(bytes)),
                 );
                 let (es, el) = self.func.push_extra(&[dst_addr.0, slot_addr.0, sz_v.0]);
-                self.func.append_inst(
+                self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::CopyBytes, dst_alias, 1, es, el),
                     self.unit_ty,
-                    ValueFact::Unknown,
                 );
             }
         }
@@ -1048,19 +922,17 @@ impl<'a> BlockLowerCtx<'a> {
             }
             "likely" | "unlikely" if args.len() == 1 => Ok(Some(self.expect_bool(args[0], short == "likely"))),
             "assume" if args.len() == 1 => {
-                self.func.append_inst(
+                self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, args[0].0, 0),
                     self.unit_ty,
-                    ValueFact::Unknown,
                 );
                 Ok(Some(emit_undef_or_zero(self.func, self.bb, self.unit_ty)))
             }
-            "black_box" if args.len() == 1 => Ok(Some(self.func.append_inst(
+            "black_box" if args.len() == 1 => Ok(Some(self.func.emit(
                 self.bb,
                 InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, args[0].0, 0),
                 dst_ty,
-                ValueFact::Unknown,
             ))),
             "__rust_alloc" | "kfrc_heap_alloc" | "__rust_alloc_zeroed" | "exchange_malloc"
                 if args.len() == 2 =>
@@ -1084,11 +956,10 @@ impl<'a> BlockLowerCtx<'a> {
                     elidable_std_alloc: true,
                     alloc_sym: None,
                 });
-                Ok(Some(self.func.append_inst(
+                Ok(Some(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::HeapAlloc, dom, hid, args[0].0, args[1].0),
                     dst_ty,
-                    ValueFact::Unknown,
                 )))
             }
             "__rust_dealloc" | "kfrc_heap_free" if args.len() >= 2 => {
@@ -1096,21 +967,10 @@ impl<'a> BlockLowerCtx<'a> {
                 let align_v = if args.len() >= 3 {
                     args[2]
                 } else {
-                    let cid = self.func.add_const(ConstData::Scalar(1));
-                    self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        self.usize_ty,
-                        ValueFact::Const(1),
-                    )
+                    self.func.emit_scalar(self.bb, 1, self.usize_ty)
                 };
                 let (s, l) = self.func.push_extra(&[args[0].0, args[1].0, align_v.0]);
-                self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::HeapFree, dom, 0, s, l),
-                    self.unit_ty,
-                    ValueFact::Unknown,
-                );
+                self.func.emit(self.bb, InstRec::new(Opcode::HeapFree, dom, 0, s, l), self.unit_ty);
                 Ok(Some(emit_undef_or_zero(self.func, self.bb, self.unit_ty)))
             }
             _ => Ok(None),

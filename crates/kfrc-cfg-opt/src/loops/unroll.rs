@@ -1622,18 +1622,7 @@ pub(super) fn run_runtime_unroll_4x(
             if func.scalar_int_info(func.ty(v)) == Some((64, false)) {
                 v
             } else {
-                func.append_inst(
-                    dst_bb,
-                    InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                        v.0,
-                        0,
-                    ),
-                    u64_ty,
-                    ValueFact::Unknown,
-                )
+                func.emit_cast(dst_bb, kfrc_body::CastKind::Transmute, v, u64_ty)
             }
         };
 
@@ -1673,79 +1662,18 @@ pub(super) fn run_runtime_unroll_4x(
         let iv0 = pre_init_args[iv_idx];
         let iv0_u64 = as_u64(func, guard_bb, iv0);
         let lim_u64_pre = as_u64(func, guard_bb, limit);
-        let ck_id = func.add_const(ConstData::Scalar(u128::from(step_k)));
-        let ck_pre = func.append_inst(
-            guard_bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, ck_id.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(step_k),
-        );
-        let lt0 = func.append_inst(
-            guard_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Lt),
-                iv0_u64.0,
-                lim_u64_pre.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        let rem0 = func.append_inst(
-            guard_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Sub),
-                lim_u64_pre.0,
-                iv0_u64.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
-        let ge_k = func.append_inst(
-            guard_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Ge),
-                rem0.0,
-                ck_pre.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        let enter_fast = func.append_inst(
-            guard_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_binop(BinaryOp::BitAnd),
-                lt0.0,
-                ge_k.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let ck_pre = func.emit_scalar(guard_bb, u128::from(step_k), u64_ty);
+        let lt0 = func.emit_binop(guard_bb, BinaryOp::Lt, iv0_u64, lim_u64_pre, bool_ty);
+        let rem0 = func.emit_binop(guard_bb, BinaryOp::Sub, lim_u64_pre, iv0_u64, u64_ty);
+        let ge_k = func.emit_binop(guard_bb, BinaryOp::Ge, rem0, ck_pre, bool_ty);
+        let enter_fast = func.emit_binop(guard_bb, BinaryOp::BitAnd, lt0, ge_k, bool_ty);
 
         // Dedicated `fast_pre_bb` (`Goto(fast_bb)`) when `has_simd128` so `LoopXmmPlan` pins XMMs,
         // AND hosts `limit_fast = lim_u64_pre - step_k` (proven non-underflowing on the fast path!).
         let fast_pre_bb = func.new_block();
         func.blocks[fast_pre_bb.index()].loop_depth = func.blocks[guard_bb.index()].loop_depth;
         func.blocks[fast_pre_bb.index()].is_cold = false;
-        let limit_fast = func.append_inst(
-            fast_pre_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Sub),
-                lim_u64_pre.0,
-                ck_pre.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let limit_fast = func.emit_binop(fast_pre_bb, BinaryOp::Sub, lim_u64_pre, ck_pre, u64_ty);
 
         // Build `fast_bb` (`unroll_factor`x branchless unrolled loop) and `check_tail_bb`!
         let fast_bb = func.new_block();
@@ -1848,29 +1776,25 @@ pub(super) fn run_runtime_unroll_4x(
                     if chain_only {
                         let acc_ty = func.ty(acc_bp);
                         let add_aux = kfrc_cfg_ir::ir::encode_binop(BinaryOp::Add);
-                        let s01 = func.append_inst(
+                        let s01 = func.emit(
                             fast_bb,
                             InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x0.0, x1.0),
                             acc_ty,
-                            ValueFact::Unknown,
                         );
-                        let s23 = func.append_inst(
+                        let s23 = func.emit(
                             fast_bb,
                             InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x2.0, x3.0),
                             acc_ty,
-                            ValueFact::Unknown,
                         );
-                        let s0123 = func.append_inst(
+                        let s0123 = func.emit(
                             fast_bb,
                             InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, s01.0, s23.0),
                             acc_ty,
-                            ValueFact::Unknown,
                         );
-                        let a4_new = func.append_inst(
+                        let a4_new = func.emit(
                             fast_bb,
                             InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, acc_bp.0, s0123.0),
                             acc_ty,
-                            ValueFact::Unknown,
                         );
                         func.insts_mut()[a1.index()].mark_dead();
                         func.insts_mut()[a2.index()].mark_dead();
@@ -1890,18 +1814,7 @@ pub(super) fn run_runtime_unroll_4x(
         // At end of `fast_bb`: check `(u64)iv_k <= limit_fast` (single `cmp + jbe`, zero `sub`!).
         let iv4 = cur_in[iv_idx];
         let iv4_u64_fast = as_u64(func, fast_bb, iv4);
-        let again4 = func.append_inst(
-            fast_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Le),
-                iv4_u64_fast.0,
-                limit_fast.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let again4 = func.emit_binop(fast_bb, BinaryOp::Le, iv4_u64_fast, limit_fast, bool_ty);
 
         // `check_tail_bb` (sole pred = `fast_bb`): pass `cur_in` via `BlockParam`s on `check_tail_bb`
         // so `fast_bb`'s exit edge carries all 16B SIMD accumulators as explicit exit-edge args,
@@ -1920,18 +1833,8 @@ pub(super) fn run_runtime_unroll_4x(
         let iv4_tail_param = check_tail_params[iv_idx];
         let iv4_u64_tail = as_u64(func, check_tail_bb, iv4_tail_param);
         let lim_u64_tail = as_u64(func, check_tail_bb, limit);
-        let need_tail = func.append_inst(
-            check_tail_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_binop(BinaryOp::Lt),
-                iv4_u64_tail.0,
-                lim_u64_tail.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let need_tail =
+            func.emit_binop(check_tail_bb, BinaryOp::Lt, iv4_u64_tail, lim_u64_tail, bool_ty);
         let tail_args = func.push_edge_args(&check_tail_params);
         let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
         let exit_args3 = if exit_args_orig.is_empty() {

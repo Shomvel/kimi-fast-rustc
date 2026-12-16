@@ -48,18 +48,13 @@ fn late_loads_observe_the_original_frame_occupant() {
                         alias,
                         is_indirect_ret: false,
                     });
-                    f.append_inst(
-                        bb,
-                        InstRec::new(Opcode::SlotAddr, alias, s.0, 0, 0),
-                        ptr,
-                        ValueFact::NonNull,
-                    )
+                    f.emit_slot_addr(bb, s, alias, ptr)
                 };
                 let p = slot(&mut f, 8, 0);
                 let write = InstRec::new(Opcode::Store, AliasDomain::local(0), 0, p.0, a.0);
-                f.append_inst(bb, write, unit, ValueFact::Unknown);
+                f.emit(bb, write, unit);
                 let read = InstRec::new(Opcode::Load, AliasDomain::local(0), 0, p.0, 0);
-                let saved = f.append_inst(bb, read, word, ValueFact::Unknown);
+                let saved = f.emit(bb, read, word);
                 let q = slot(&mut f, second_size, 1);
                 let overwrite = InstRec::new(
                     Opcode::Store,
@@ -68,13 +63,8 @@ fn late_loads_observe_the_original_frame_occupant() {
                     q.0,
                     b.0,
                 );
-                f.append_inst(bb, overwrite, unit, ValueFact::Unknown);
-                let sum = f.append_inst(
-                    bb,
-                    InstRec::binop(BinaryOp::Add, false, b.0, saved.0),
-                    word,
-                    ValueFact::Unknown,
-                );
+                f.emit(bb, overwrite, unit);
+                let sum = f.emit_binop(bb, BinaryOp::Add, b, saved, word);
                 f.set_term(bb, Terminator::Return(Some(sum)));
                 f.analyze_cfg_and_uses();
                 if cross_block_info {

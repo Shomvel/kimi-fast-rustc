@@ -242,25 +242,13 @@ pub(super) fn emit(
             if let Some(k) = literal_word(&ctx.output, ptr, off, bytes) {
                 return ctx.emit_scalar_const(bb, k, ty);
             }
-            ctx.output.append_inst(
+            ctx.output.emit(
                 bb,
-                InstRec::new(
-                    Opcode::Load,
-                    AliasDomain::SHARED_UNKNOWN,
-                    off.into(),
-                    ptr.0,
-                    0,
-                ),
+                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, off.into(), ptr.0, 0),
                 ty,
-                ValueFact::Unknown,
             )
         });
-        ctx.output.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::BitXor, false, x.0, y.0),
-            ty,
-            ValueFact::Unknown,
-        )
+        ctx.output.emit_binop(bb, BinaryOp::BitXor, x, y, ty)
     };
     // At most two scalar loads per side. An overlapping tail stays entirely
     // within [0,n), even if the last byte comes immediately before a guard page.
@@ -269,29 +257,13 @@ pub(super) fn emit(
         first
     } else {
         let last = mismatch(n - bytes);
-        ctx.output.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::BitOr, false, first.0, last.0),
-            ty,
-            ValueFact::Unknown,
-        )
+        ctx.output.emit_binop(bb, BinaryOp::BitOr, first, last, ty)
     };
     // The signed comparison result is only tested against zero. A mismatch
     // word of at most 32 bits survives conversion to i32 without losing any
     // set bit; leave the sole zero-test to the caller.
     if bytes <= 4 {
-        return ctx.output.append_inst(
-            bb,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                diff.0,
-                0,
-            ),
-            ret_ty,
-            ValueFact::Unknown,
-        );
+        return ctx.output.emit_cast(bb, CastKind::IntToInt, diff, ret_ty);
     }
     let zero = ctx.emit_scalar_const(bb, 0, ty);
     let boolean = intern_bool(&mut ctx.output);

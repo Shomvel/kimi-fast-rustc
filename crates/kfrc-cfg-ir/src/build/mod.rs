@@ -240,38 +240,21 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 pointee: arg_ty,
             });
             let alias = func.slots[slot.index()].alias;
-            let addr = func.append_inst(
-                entry_bb,
-                InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                addr_ty,
-                ValueFact::NonNull,
-            );
+            let addr = func.emit_slot_addr(entry_bb, slot, alias, addr_ty);
             if matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
                 let sz = func.types.size_align(arg_ty).map_or(0, |sa| sa.size);
                 if sz > 0 {
-                    let cid = func.add_const(ConstData::Scalar(u128::from(sz)));
-                    let cnt = func.append_inst(
-                        entry_bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        usize_ty,
-                        ValueFact::Const(sz),
-                    );
+                    let cnt = func.emit_scalar(entry_bb, u128::from(sz), usize_ty);
                     let (start, len) = func.push_extra(&[addr.0, pval.0, cnt.0]);
-                    func.append_inst(
-                        entry_bb,
-                        InstRec::new(Opcode::CopyBytes, alias, 1, start, len),
-                        unit_ty,
-                        ValueFact::Unknown,
-                    );
+                    func.emit(entry_bb, InstRec::new(Opcode::CopyBytes, alias, 1, start, len), unit_ty);
                 }
             } else if matches!(orig_mode, PassMode::ScalarPair(_) | PassMode::Pair)
                 && let Some([f0, f1]) = func.types.abi_pair(arg_ty)
             {
-                let w0 = func.append_inst(
+                let w0 = func.emit(
                     entry_bb,
                     InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, pval.0, 0),
                     f0.ty,
-                    ValueFact::Unknown,
                 );
                 let a0 = if f0.offset == 0 {
                     addr
@@ -284,17 +267,11 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         ValueFact::NonNull,
                     )
                 };
-                func.append_inst(
-                    entry_bb,
-                    InstRec::new(Opcode::Store, alias, 0, a0.0, w0.0),
-                    unit_ty,
-                    ValueFact::Unknown,
-                );
-                let w1 = func.append_inst(
+                func.emit_store(entry_bb, alias, a0, 0, w0, unit_ty);
+                let w1 = func.emit(
                     entry_bb,
                     InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, pval.0, 0),
                     f1.ty,
-                    ValueFact::Unknown,
                 );
                 let a1 = if f1.offset == 0 {
                     addr
@@ -307,31 +284,16 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         ValueFact::NonNull,
                     )
                 };
-                func.append_inst(
-                    entry_bb,
-                    InstRec::new(Opcode::Store, alias, 0, a1.0, w1.0),
-                    unit_ty,
-                    ValueFact::Unknown,
-                );
+                func.emit_store(entry_bb, alias, a1, 0, w1, unit_ty);
             } else {
-                func.append_inst(
-                    entry_bb,
-                    InstRec::new(Opcode::Store, alias, 0, addr.0, pval.0),
-                    unit_ty,
-                    ValueFact::Unknown,
-                );
+                func.emit_store(entry_bb, alias, addr, 0, pval, unit_ty);
             }
         } else if matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
             // Pure-SSA `TypeShape::Simd` passed by hidden pointer (`Indirect` / `IndirectOnStack`):
             // load directly into a Bank-1 SSA value without an intermediate stack slot!
             let arg_ty = body.locals[local_idx].ty;
             let src_alias = func.ptr_access_alias(pval);
-            let loaded = func.append_inst(
-                entry_bb,
-                InstRec::new(Opcode::Load, src_alias, 0, pval.0, 0),
-                arg_ty,
-                ValueFact::Unknown,
-            );
+            let loaded = func.emit_load(entry_bb, src_alias, pval, 0, arg_ty);
             initial_ssa_env[local_idx] = Some(loaded);
         }
     }
@@ -453,26 +415,14 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                             let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
                                 pointee: return_ty,
                             });
-                            let src_addr = func.append_inst(
-                                pt.src_cfg,
-                                InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                                addr_ty,
-                                ValueFact::NonNull,
-                            );
-                            let cid = func.add_const(ConstData::Scalar(u128::from(sz)));
-                            let cnt = func.append_inst(
-                                pt.src_cfg,
-                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                                usize_ty,
-                                ValueFact::Const(sz),
-                            );
+                            let src_addr = func.emit_slot_addr(pt.src_cfg, slot, alias, addr_ty);
+                            let cnt = func.emit_scalar(pt.src_cfg, u128::from(sz), usize_ty);
                             let (start, len) = func.push_extra(&[sret_ptr.0, src_addr.0, cnt.0]);
                             let dst_alias = func.ptr_access_alias(sret_ptr);
-                            func.append_inst(
+                            func.emit(
                                 pt.src_cfg,
                                 InstRec::new(Opcode::CopyBytes, dst_alias, 1, start, len),
                                 unit_ty,
-                                ValueFact::Unknown,
                             );
                         }
                     } else {
@@ -480,12 +430,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         let val = env[0]
                             .unwrap_or_else(|| emit_undef_or_zero(&mut func, pt.src_cfg, return_ty));
                         let dst_alias = func.ptr_access_alias(sret_ptr);
-                        func.append_inst(
-                            pt.src_cfg,
-                            InstRec::new(Opcode::Store, dst_alias, 0, sret_ptr.0, val.0),
-                            unit_ty,
-                            ValueFact::Unknown,
-                        );
+                        func.emit_store(pt.src_cfg, dst_alias, sret_ptr, 0, val, unit_ty);
                     }
                     Some(sret_ptr)
                 } else if let Some(slot) = local_slots[0] {
@@ -493,12 +438,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
                         pointee: return_ty,
                     });
-                    let addr = func.append_inst(
-                        pt.src_cfg,
-                        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                        addr_ty,
-                        ValueFact::NonNull,
-                    );
+                    let addr = func.emit_slot_addr(pt.src_cfg, slot, alias, addr_ty);
                     if matches!(orig_abi.ret, PassMode::ScalarPair(_) | PassMode::Pair)
                         && let Some([f0, f1]) = func.types.abi_pair(return_ty)
                     {
@@ -513,12 +453,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                                 ValueFact::NonNull,
                             )
                         };
-                        let w0 = func.append_inst(
-                            pt.src_cfg,
-                            InstRec::new(Opcode::Load, alias, 0, a0.0, 0),
-                            f0.ty,
-                            ValueFact::Unknown,
-                        );
+                        let w0 = func.emit_load(pt.src_cfg, alias, a0, 0, f0.ty);
                         let a1 = if f1.offset == 0 {
                             addr
                         } else {
@@ -530,26 +465,15 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                                 ValueFact::NonNull,
                             )
                         };
-                        let w1 = func.append_inst(
-                            pt.src_cfg,
-                            InstRec::new(Opcode::Load, alias, 0, a1.0, 0),
-                            f1.ty,
-                            ValueFact::Unknown,
-                        );
-                        let packed = func.append_inst(
+                        let w1 = func.emit_load(pt.src_cfg, alias, a1, 0, f1.ty);
+                        let packed = func.emit(
                             pt.src_cfg,
                             InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, w0.0, w1.0),
                             return_ty,
-                            ValueFact::Unknown,
                         );
                         Some(packed)
                     } else {
-                        let load = func.append_inst(
-                            pt.src_cfg,
-                            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-                            return_ty,
-                            ValueFact::Unknown,
-                        );
+                        let load = func.emit_load(pt.src_cfg, alias, addr, 0, return_ty);
                         Some(load)
                     }
                 } else {
@@ -717,11 +641,10 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     let crec = func.inst(cond_val);
                     if crec.op == Opcode::BinOp && crate::ir::decode_binop(crec.aux) == BinaryOp::Lt
                     {
-                        func.append_inst(
+                        func.emit(
                             pt.src_cfg,
                             InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, crec.a, crec.b),
                             unit_ty,
-                            ValueFact::Unknown,
                         );
                         true
                     } else {
@@ -875,12 +798,7 @@ fn wide_switch(
         return Terminator::Goto(edge(f, targets.otherwise));
     }
     let [lo, hi] = [0, 1].map(|lane| {
-        f.append_inst(
-            src,
-            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, lane, disc.0, 0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit(src, InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, lane, disc.0, 0), word)
     });
     let mut groups = std::collections::BTreeMap::new();
     for &(key, dst) in &targets.cases {
@@ -1042,12 +960,7 @@ fn normalize_abi(orig: &FunctionAbi) -> FunctionAbi {
 fn emit_undef_or_zero(func: &mut Function, bb: BlockId, ty: TyId) -> ValueId {
     if func.vec_width_bits(ty).is_some() {
         let c = func.add_const(ConstData::VecZero);
-        return func.append_inst(
-            bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        return func.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty);
     }
     let c = match func.types.shape(ty) {
         TypeShape::Unit | TypeShape::Never => func.add_const(ConstData::ZeroSized),

@@ -157,19 +157,12 @@ pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: 
                 };
                 let orig = *arg_slot;
                 let new_val = if let Some(disc) = known_discriminant_of(func, orig, disc_ty) {
-                    let cid = func.add_const(ConstData::Scalar(disc as u128));
-                    func.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        disc_ty,
-                        ValueFact::Const(disc),
-                    )
+                    func.emit_scalar(bb, disc as u128, disc_ty)
                 } else {
-                    func.append_inst(
+                    func.emit(
                         bb,
                         InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, orig.0, 0),
                         disc_ty,
-                        ValueFact::Unknown,
                     )
                 };
                 *arg_slot = new_val;
@@ -414,13 +407,7 @@ fn fold_integer_edges(
                     (fp.const_k, c)
                 };
                 let res = eval_const_int_cmp(fp.op, fp.signed, fp.bits, lhs, rhs).unwrap() as u64;
-                let cid = func.add_const(ConstData::Scalar(res as u128));
-                *arg_slot = func.append_inst(
-                    bb,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                    fp.cmp_ty,
-                    ValueFact::Const(res),
-                );
+                *arg_slot = func.emit_scalar(bb, res as u128, fp.cmp_ty);
             }
             t.args = func.push_edge_args(&new_args);
         };

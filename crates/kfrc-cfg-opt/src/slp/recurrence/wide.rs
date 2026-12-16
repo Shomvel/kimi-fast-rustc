@@ -96,18 +96,7 @@ impl Countdown {
         if f.ty(ptr) == self.ptr_ty {
             ptr
         } else {
-            f.append_inst(
-                block,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
-                    ptr.0,
-                    0,
-                ),
-                self.ptr_ty,
-                ValueFact::Unknown,
-            )
+            f.emit_cast(block, CastKind::PtrToPtr, ptr, self.ptr_ty)
         }
     }
 
@@ -119,18 +108,12 @@ impl Countdown {
         n: ValueId,
         step: ValueId,
     ) -> [ValueId; 2] {
-        let p = f.append_inst(
+        let p = f.emit(
             block,
             InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, STEP, ptr.0, 0),
             self.ptr_ty,
-            ValueFact::Unknown,
         );
-        let rem = f.append_inst(
-            block,
-            InstRec::binop(BinaryOp::Sub, false, n.0, step.0),
-            f.ty(n),
-            ValueFact::Unknown,
-        );
+        let rem = f.emit_binop(block, BinaryOp::Sub, n, step, f.ty(n));
         if self.ptr == 0 { [p, rem] } else { [rem, p] }
     }
 
@@ -170,12 +153,7 @@ impl Countdown {
         let advance = self.advance(f, wide, ptr, n, step);
         next[..2].copy_from_slice(&advance);
         for (src, args) in [(pre, seeds), (wide, next.as_slice())] {
-            let cond = f.append_inst(
-                src,
-                InstRec::binop(BinaryOp::Ge, false, args[self.len].0, limit.0),
-                self.flag,
-                ValueFact::Unknown,
-            );
+            let cond = f.emit_binop(src, BinaryOp::Ge, args[self.len], limit, self.flag);
             let wide_args = f.push_edge_args(args);
             let tail_args = f.push_edge_args(args);
             f.set_term(
@@ -208,12 +186,7 @@ fn deltas16(
     alias: AliasDomain,
     zero: ValueId,
 ) -> (ValueId, ValueId) {
-    let bytes = f.append_inst(
-        b,
-        InstRec::new(Opcode::Load, alias, off, ptr.0, 0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let bytes = f.emit_load(b, alias, ptr, off, ty);
     let lo = simd(f, b, ty, S::UnpackLo8, bytes, Some(zero));
     let hi = simd(f, b, ty, S::UnpackHi8, bytes, Some(zero));
     let pair = simd(f, b, ty, S::Add16, lo, Some(hi));

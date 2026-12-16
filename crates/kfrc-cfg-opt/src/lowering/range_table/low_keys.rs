@@ -183,12 +183,7 @@ fn bypass(
         f.ty(plan.key),
         ValueFact::Const(min),
     );
-    let small = f.append_inst(
-        pred,
-        InstRec::binop(BinaryOp::Lt, false, plan.key.0, limit.0),
-        f.ty(cmp),
-        ValueFact::Unknown,
-    );
+    let small = f.emit_binop(pred, BinaryOp::Lt, plan.key, limit, f.ty(cmp));
     let result = f.add_block_param(exit, f.ty(selected));
     f.remap_all_operands(|v| if v == selected { result } else { v });
     // The only in-loop use of selected was the backedge; it still needs
@@ -279,27 +274,15 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
     let size_ty = f.ty(n);
     for (pred, _) in entries {
         let mut lit = |x: u64, ty| {
-            let c = f.add_const(ConstData::Scalar(x.into()));
-            f.append_inst(
-                pred,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-                ty,
-                ValueFact::Const(x),
-            )
+            f.emit_scalar(pred, x.into(), ty)
         };
         let limit = lit(min, key_ty);
         let one = lit(1, size_ty);
-        let small = f.append_inst(
-            pred,
-            InstRec::binop(BinaryOp::Lt, false, plan.key.0, limit.0),
-            bit,
-            ValueFact::Unknown,
-        );
-        let len = f.append_inst(
+        let small = f.emit_binop(pred, BinaryOp::Lt, plan.key, limit, bit);
+        let len = f.emit(
             pred,
             InstRec::new(Opcode::Select, AliasDomain::NONE, small.0, one.0, n.0),
             size_ty,
-            ValueFact::Unknown,
         );
         let args = f.push_edge_args(&[len, z]);
         f.blocks[pred.index()].term.for_each_target_mut(|t| {

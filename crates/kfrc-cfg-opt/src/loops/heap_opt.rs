@@ -6,7 +6,7 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeSha
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CompileTier, ConstData, DomTree, Function, HeapAllocKind, InstRec, JumpTarget, Opcode,
-    RangeU32, StackSlotDecl, Terminator, ValueFact, ValueId, decode_cast, encode_binop,
+    RangeU32, StackSlotDecl, Terminator, ValueFact, ValueId, decode_cast,
     encode_cast,
 };
 
@@ -771,13 +771,7 @@ pub fn run_loop_carried_perceus(
                     ValueFact::NonNull,
                 )
             };
-            let null_cid = func.add_const(ConstData::Scalar(0));
-            let null_sentinel = func.append_inst(
-                preheader,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, null_cid.0, 0, 0),
-                alloc_ty,
-                ValueFact::Const(0),
-            );
+            let null_sentinel = func.emit_scalar(preheader, 0, alloc_ty);
             (seeded_ptr, owned_sz, null_sentinel)
         } else {
             let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
@@ -800,12 +794,7 @@ pub fn run_loop_carried_perceus(
                 alias: slot_alias,
                 is_indirect_ret: false,
             });
-            let slot_ptr = func.append_inst(
-                preheader,
-                InstRec::new(Opcode::SlotAddr, slot_alias, scratch_slot.0, 0, 0),
-                alloc_ty,
-                ValueFact::NonNull,
-            );
+            let slot_ptr = func.emit_slot_addr(preheader, scratch_slot, slot_alias, alloc_ty);
             let cap_cid = func.add_const(ConstData::Scalar(u128::from(LOOP_PERCEUS_SCRATCH_BYTES)));
             let cap_val = func.append_inst(
                 preheader,
@@ -858,18 +847,7 @@ pub fn run_loop_carried_perceus(
         let cur_ptr = func.add_block_param(bb_cont, alloc_ty);
         let cur_cap = func.add_block_param(bb_cont, usize_ty);
 
-        let fits = func.append_inst(
-            alloc_bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Le),
-                sz_v.0,
-                bp_cap.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let fits = func.emit_binop(alloc_bb, BinaryOp::Le, sz_v, bp_cap, bool_ty);
         func.blocks[alloc_bb.index()].term = Terminator::Branch {
             cond: fits,
             then_target: JumpTarget {
@@ -888,18 +866,7 @@ pub fn run_loop_carried_perceus(
             args: reuse_args,
         });
 
-        let is_heap = func.append_inst(
-            bb_grow,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                bp_ptr.0,
-                raw_slot_ptr.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let is_heap = func.emit_binop(bb_grow, BinaryOp::Ne, bp_ptr, raw_slot_ptr, bool_ty);
         func.blocks[bb_grow.index()].term = Terminator::Branch {
             cond: is_heap,
             then_target: JumpTarget {
@@ -914,34 +881,20 @@ pub fn run_loop_carried_perceus(
 
         let (fo_s, fo_l) = func.push_extra(&[bp_ptr.0, bp_cap.0, al_const.0]);
         let unit_ty_pre = func.types.intern_unit();
-        func.append_inst(
+        func.emit(
             bb_free_old,
-            InstRec::new(
-                Opcode::HeapFree,
-                AliasDomain::SHARED_UNKNOWN,
-                dealloc_aux,
-                fo_s,
-                fo_l,
-            ),
+            InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, dealloc_aux, fo_s, fo_l),
             unit_ty_pre,
-            ValueFact::Unknown,
         );
         func.blocks[bb_free_old.index()].term = Terminator::Goto(JumpTarget {
             block: bb_do_alloc,
             args: RangeU32::EMPTY,
         });
 
-        let new_ptr = func.append_inst(
+        let new_ptr = func.emit(
             bb_do_alloc,
-            InstRec::new(
-                Opcode::HeapAlloc,
-                AliasDomain::SHARED_UNKNOWN,
-                alloc_rec.aux,
-                sz_v.0,
-                al_v.0,
-            ),
+            InstRec::new(Opcode::HeapAlloc, AliasDomain::SHARED_UNKNOWN, alloc_rec.aux, sz_v.0, al_v.0),
             alloc_ty,
-            ValueFact::Unknown,
         );
         let grow_args = func.push_edge_args(&[new_ptr, sz_v]);
         func.blocks[bb_do_alloc.index()].term = Terminator::Goto(JumpTarget {
@@ -1014,18 +967,7 @@ pub fn run_loop_carried_perceus(
                 let bb_clean_free = func.new_block();
                 func.blocks[bb_clean_free.index()].is_cold = true;
 
-                let need_free = func.append_inst(
-                    bb_clean,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(BinaryOp::Ne),
-                        exit_ptr.0,
-                        raw_slot_ptr.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
+                let need_free = func.emit_binop(bb_clean, BinaryOp::Ne, exit_ptr, raw_slot_ptr, bool_ty);
                 let else_args = func.push_edge_args(&orig_args);
                 func.blocks[bb_clean.index()].term = Terminator::Branch {
                     cond: need_free,
@@ -1040,17 +982,10 @@ pub fn run_loop_carried_perceus(
                 };
 
                 let (ef_s, ef_l) = func.push_extra(&[exit_ptr.0, exit_cap.0, al_const.0]);
-                func.append_inst(
+                func.emit(
                     bb_clean_free,
-                    InstRec::new(
-                        Opcode::HeapFree,
-                        AliasDomain::SHARED_UNKNOWN,
-                        dealloc_aux,
-                        ef_s,
-                        ef_l,
-                    ),
+                    InstRec::new(Opcode::HeapFree, AliasDomain::SHARED_UNKNOWN, dealloc_aux, ef_s, ef_l),
                     unit_ty,
-                    ValueFact::Unknown,
                 );
                 let free_goto_args = func.push_edge_args(&orig_args);
                 func.blocks[bb_clean_free.index()].term = Terminator::Goto(JumpTarget {

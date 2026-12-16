@@ -2,9 +2,8 @@
 //! membership test. The bit must be constant throughout either interval.
 use crate::util::const_scalar_of;
 use kfrc_body::{BinaryOp, TypeShape};
-use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
+    BlockId, Function, JumpTarget, Opcode, Terminator, ValueId,
     decode_binop,
 };
 
@@ -123,34 +122,13 @@ pub(super) fn fold(f: &mut Function) {
         let base = if lo < hi { a.low } else { b.low };
         // A constant from the second block may not dominate the first.
         let literal = |f: &mut Function, x: u64| {
-            let c = f.add_const(ConstData::Scalar(u128::from(x)));
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-                ty,
-                ValueFact::Const(x),
-            )
+            f.emit_scalar(bb, u128::from(x), ty)
         };
         let base = if base == a.low { base } else { literal(f, hi) };
         let key = literal(f, mask);
-        let x = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::BitAnd, false, a.x.0, key.0),
-            ty,
-            ValueFact::Unknown,
-        );
-        let off = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Sub, false, x.0, base.0),
-            ty,
-            ValueFact::Unknown,
-        );
-        let cond = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Le, false, off.0, a.length.0),
-            f.ty(a.test),
-            ValueFact::Unknown,
-        );
+        let x = f.emit_binop(bb, BinaryOp::BitAnd, a.x, key, ty);
+        let off = f.emit_binop(bb, BinaryOp::Sub, x, base, ty);
+        let cond = f.emit_binop(bb, BinaryOp::Le, off, a.length, f.ty(a.test));
         f.set_term(
             bb,
             Terminator::Branch {

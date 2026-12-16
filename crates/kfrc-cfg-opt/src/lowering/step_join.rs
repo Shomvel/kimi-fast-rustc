@@ -139,12 +139,7 @@ fn apply(f: &mut Function, bb: BlockId, s: Step) -> Option<()> {
         let d = emit_scalar_const(f, p, u64::from(n), ty);
         // This add may execute before a conditional branch. Never copy
         // unchecked flags to an expression on a speculative path.
-        let sum = f.append_inst(
-            p,
-            InstRec::binop(BinaryOp::Add, false, s.index.0, d.0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let sum = f.emit_binop(p, BinaryOp::Add, s.index, d, ty);
         let mut term = f.blocks[p.index()].term.clone();
         term.for_each_target_mut(|t| {
             if t.block == bb {

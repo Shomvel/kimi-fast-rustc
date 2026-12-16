@@ -4,7 +4,7 @@
 use kfrc_body::{BinaryOp, CastKind, Simd128Op as S, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
+    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueId,
     decode_binop, decode_cast, encode_simd_op,
 };
 
@@ -245,12 +245,7 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
     let groups = [lanes.map(|l| l.accum), lanes.map(|l| l.sum)];
     let seeds = groups.map(|indices| pack_initial(f, pre, vector, indices.map(|i| initial[i])));
     let zero_id = f.add_const(ConstData::VecZero);
-    let zero = f.append_inst(
-        pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, zero_id.0, 0, 0),
-        vector,
-        ValueFact::Unknown,
-    );
+    let zero = f.emit(pre, InstRec::new(Opcode::Const, AliasDomain::NONE, zero_id.0, 0, 0), vector);
 
     // Rebuild both incoming edges in lockstep with the parameter list.
     let mut entry_args = Vec::new();
@@ -271,12 +266,7 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
     let a = f.add_block_param(head, vector);
     let b = f.add_block_param(head, vector);
     let lr = f.inst(lanes[0].load);
-    let four = f.append_inst(
-        head,
-        InstRec::new(Opcode::Load, lr.alias, lr.aux, lr.a, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let four = f.emit(head, InstRec::new(Opcode::Load, lr.alias, lr.aux, lr.a, 0), word);
     let bytes = simd(f, head, vector, S::ScalarToVecZero, four, None);
     let halves = simd(f, head, vector, S::UnpackLo8, bytes, Some(zero));
     let words = simd(f, head, vector, S::UnpackLo16, halves, Some(zero));

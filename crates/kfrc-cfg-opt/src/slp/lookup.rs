@@ -317,12 +317,7 @@ fn emit(f: &mut Function, b: BlockId, pack: &Pack) {
         } else {
             AliasDomain::SHARED_UNKNOWN
         };
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::Load, alias, off, base.0, 0),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit_load(b, alias, base, off, ty)
     };
     let mask = |f: &mut Function, i: u32| read(f, constants, i * 32, ymm);
     let op = |f: &mut Function, s, a, c| simd(f, b, ymm, s, a, Some(c));
@@ -366,18 +361,7 @@ fn emit(f: &mut Function, b: BlockId, pack: &Pack) {
     });
     let result = op(f, S::BitOr, parts[0], parts[1]);
     let unit = f.types.intern_shape(TypeShape::Unit);
-    f.append_inst(
-        b,
-        InstRec::new(
-            Opcode::Store,
-            AliasDomain::SHARED_UNKNOWN,
-            0,
-            pack.output.0,
-            result.0,
-        ),
-        unit,
-        ValueFact::Unknown,
-    );
+    f.emit_store(b, AliasDomain::SHARED_UNKNOWN, pack.output, 0, result, unit);
 }
 
 pub(crate) fn run(f: &mut Function) -> bool {

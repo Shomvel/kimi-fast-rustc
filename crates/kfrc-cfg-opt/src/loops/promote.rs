@@ -925,17 +925,13 @@ pub(super) fn run_loop_scalar_promote(
                             func.blocks[wb_bb.index()].loop_depth =
                                 func.blocks[orig.block.index()].loop_depth;
                             for ((cand, _), &cv) in cold_fields.iter().zip(&edge_vals) {
-                                func.append_inst(
+                                func.emit_store(
                                     wb_bb,
-                                    InstRec::new(
-                                        Opcode::Store,
-                                        cand.domain,
-                                        cand.offset as u32,
-                                        cand.root.0,
-                                        cv.0,
-                                    ),
+                                    cand.domain,
+                                    cand.root,
+                                    cand.offset as u32,
+                                    cv,
                                     unit_ty,
-                                    ValueFact::Unknown,
                                 );
                             }
                             func.blocks[wb_bb.index()].term = Terminator::Goto(orig);
@@ -1214,18 +1210,7 @@ pub(super) fn run_loop_scalar_promote(
             if matches!(func.blocks[lb.index()].term, Terminator::Return(_)) {
                 for ((cand, _), &cv) in to_promote.iter().zip(&edge_vals) {
                     if !cand.domain.is_local() {
-                        func.append_inst(
-                            lb,
-                            InstRec::new(
-                                Opcode::Store,
-                                cand.domain,
-                                cand.offset as u32,
-                                cand.root.0,
-                                cv.0,
-                            ),
-                            unit_ty,
-                            ValueFact::Unknown,
-                        );
+                        func.emit_store(lb, cand.domain, cand.root, cand.offset as u32, cv, unit_ty);
                     }
                 }
             }
@@ -1244,18 +1229,7 @@ pub(super) fn run_loop_scalar_promote(
                     func.blocks[wb_bb.index()].loop_depth =
                         func.blocks[orig.block.index()].loop_depth;
                     for ((cand, _), &cv) in to_promote.iter().zip(&edge_vals) {
-                        func.append_inst(
-                            wb_bb,
-                            InstRec::new(
-                                Opcode::Store,
-                                cand.domain,
-                                cand.offset as u32,
-                                cand.root.0,
-                                cv.0,
-                            ),
-                            unit_ty,
-                            ValueFact::Unknown,
-                        );
+                        func.emit_store(wb_bb, cand.domain, cand.root, cand.offset as u32, cv, unit_ty);
                     }
                     func.blocks[wb_bb.index()].term = Terminator::Goto(orig);
                     *t = JumpTarget {

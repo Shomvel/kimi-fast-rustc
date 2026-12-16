@@ -23,11 +23,10 @@ impl<'a> BlockLowerCtx<'a> {
                     self.func.fact(lhs),
                 );
             }
-            return self.func.append_inst(
+            return self.func.emit(
                 self.bb,
                 InstRec::new(Opcode::IndexAddr, alias, stride, lhs.0, rhs.0),
                 ty,
-                ValueFact::Unknown,
             );
         }
         let mut rec = InstRec::new(
@@ -51,7 +50,7 @@ impl<'a> BlockLowerCtx<'a> {
         if !is_float && matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
             rec.flags |= inst_flags::PINNED;
         }
-        self.func.append_inst(self.bb, rec, ty, ValueFact::Unknown)
+        self.func.emit(self.bb, rec, ty)
     }
 
     pub(super) fn lower_rvalue(&mut self, rv: &Rvalue, dst_ty: TyId) -> Result<ValueId, BuildError> {
@@ -63,11 +62,10 @@ impl<'a> BlockLowerCtx<'a> {
             }
             Rvalue::Opaque(op) => {
                 let v = self.lower_operand(op)?;
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, v.0, 0),
                     dst_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::ThreadLocalRef { symbol } => {
@@ -128,27 +126,24 @@ impl<'a> BlockLowerCtx<'a> {
                     let fat = self.read_local_value(place.local)?;
                     let alias = self.func.value_ptr_alias(fat);
                     if alias.is_local() || alias.unique_index().is_some() {
-                        self.func.append_inst(
+                        self.func.emit(
                             self.bb,
                             InstRec::new(Opcode::Escape, alias, 0, fat.0, 0),
                             self.unit_ty,
-                            ValueFact::Unknown,
                         );
                     }
-                    return Ok(self.func.append_inst(
+                    return Ok(self.func.emit(
                         self.bb,
                         InstRec::new(Opcode::Copy, AliasDomain::SHARED_UNKNOWN, 0, fat.0, 0),
                         dst_ty,
-                        ValueFact::Unknown,
                     ));
                 }
                 let (addr, meta, alias) = self.place_address_with_meta(*place)?;
                 if alias.is_local() || alias.unique_index().is_some() {
-                    self.func.append_inst(
+                    self.func.emit(
                         self.bb,
                         InstRec::new(Opcode::Escape, alias, 0, addr.0, 0),
                         self.unit_ty,
-                        ValueFact::Unknown,
                     );
                 }
                 if is_fat_dst {
@@ -157,24 +152,16 @@ impl<'a> BlockLowerCtx<'a> {
                             "L48: fat RawPointer to {dst_ty:?} missing pointer metadata"
                         ))
                     })?;
-                    return Ok(self.func.append_inst(
+                    return Ok(self.func.emit(
                         self.bb,
-                        InstRec::new(
-                            Opcode::MakeSlice,
-                            AliasDomain::SHARED_UNKNOWN,
-                            0,
-                            addr.0,
-                            meta_val.0,
-                        ),
+                        InstRec::new(Opcode::MakeSlice, AliasDomain::SHARED_UNKNOWN, 0, addr.0, meta_val.0),
                         dst_ty,
-                        ValueFact::Unknown,
                     ));
                 }
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::Copy, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
                     dst_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::BinaryOp(op, lhs, rhs) => {
@@ -196,18 +183,16 @@ impl<'a> BlockLowerCtx<'a> {
             Rvalue::UnaryOp(op, operand) => {
                 let v = self.lower_operand(operand)?;
                 if *op == UnaryOp::PtrMetadata {
-                    return Ok(self.func.append_inst(
+                    return Ok(self.func.emit(
                         self.bb,
                         InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, v.0, 0),
                         dst_ty,
-                        ValueFact::Unknown,
                     ));
                 }
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::UnaryOp, AliasDomain::NONE, encode_unop(*op), v.0, 0),
                     dst_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::IntegerIntrinsic(intr, ops) => {
@@ -217,11 +202,10 @@ impl<'a> BlockLowerCtx<'a> {
                 }
                 let idx = self.func.add_intrinsic(intr.clone());
                 let (start, len) = self.func.push_extra(&raw);
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::IntIntrinsic, AliasDomain::NONE, idx, start, len),
                     dst_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::Cast(kind, op, target_ty) => {
@@ -234,12 +218,7 @@ impl<'a> BlockLowerCtx<'a> {
                     && self.can_place_address(*p)
                 {
                     let (src_addr, src_alias) = self.place_address(*p)?;
-                    return Ok(self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Load, src_alias, 0, src_addr.0, 0),
-                        *target_ty,
-                        ValueFact::Unknown,
-                    ));
+                    return Ok(self.func.emit_load(self.bb, src_alias, src_addr, 0, *target_ty));
                 }
                 let v = self.lower_operand(op)?;
                 // L30: `Opcode::Cast` signedness is determined solely by source/target `TyId`;
@@ -264,11 +243,10 @@ impl<'a> BlockLowerCtx<'a> {
                             && matches!(self.body.constant(*cid).kind, ConstantKind::Scalar(0))
                         {
                             let c = self.func.add_const(ConstData::VecZero);
-                            return Ok(self.func.append_inst(
+                            return Ok(self.func.emit(
                                 self.bb,
                                 InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
                                 dst_ty,
-                                ValueFact::Unknown,
                             ));
                         }
                         let elem_ty = self.operand_ty(&ops[0]);
@@ -286,17 +264,10 @@ impl<'a> BlockLowerCtx<'a> {
                         };
                         if let Some(sop) = splat_op {
                             let elem_val = self.lower_operand(&ops[0])?;
-                            return Ok(self.func.append_inst(
+                            return Ok(self.func.emit(
                                 self.bb,
-                                InstRec::new(
-                                    Opcode::VecUnary,
-                                    AliasDomain::NONE,
-                                    crate::ir::encode_simd_op(sop),
-                                    elem_val.0,
-                                    0,
-                                ),
+                                InstRec::new(Opcode::VecUnary, AliasDomain::NONE, crate::ir::encode_simd_op(sop), elem_val.0, 0),
                                 dst_ty,
-                                ValueFact::Unknown,
                             ));
                         }
                     }
@@ -316,12 +287,7 @@ impl<'a> BlockLowerCtx<'a> {
                         .func
                         .types
                         .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty });
-                    let dst_addr = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                        pty,
-                        ValueFact::NonNull,
-                    );
+                    let dst_addr = self.func.emit_slot_addr(self.bb, slot, alias, pty);
                     let lane_stride = ops
                         .first()
                         .and_then(|o| self.func.types.size_align(self.operand_ty(o)))
@@ -331,12 +297,7 @@ impl<'a> BlockLowerCtx<'a> {
                         let faddr = self.field_addr(dst_addr, alias, (i as u64) * lane_stride, fty);
                         self.store_operand_to_addr(op, faddr, fty, alias)?;
                     }
-                    return Ok(self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Load, alias, 0, dst_addr.0, 0),
-                        dst_ty,
-                        ValueFact::Unknown,
-                    ));
+                    return Ok(self.func.emit_load(self.bb, alias, dst_addr, 0, dst_ty));
                 }
                 let mut vals = Vec::with_capacity(ops.len());
                 for o in ops {
@@ -371,18 +332,16 @@ impl<'a> BlockLowerCtx<'a> {
                                 .is_some_and(|sa| sa.size > 8) =>
                     {
                         let ptr_alias = self.func.value_ptr_alias(ValueId(vals[0]));
-                        Ok(self.func.append_inst(
+                        Ok(self.func.emit(
                             self.bb,
                             InstRec::new(Opcode::MakeSlice, ptr_alias, 0, vals[0], vals[1]),
                             dst_ty,
-                            ValueFact::Unknown,
                         ))
                     }
-                    _ => Ok(self.func.append_inst(
+                    _ => Ok(self.func.emit(
                         self.bb,
                         InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len),
                         dst_ty,
-                        ValueFact::Unknown,
                     )),
                 }
             }
@@ -392,11 +351,10 @@ impl<'a> BlockLowerCtx<'a> {
                         && matches!(self.body.constant(*cid).kind, ConstantKind::Scalar(0))
                     {
                         let c = self.func.add_const(ConstData::VecZero);
-                        return Ok(self.func.append_inst(
+                        return Ok(self.func.emit(
                             self.bb,
                             InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
                             dst_ty,
-                            ValueFact::Unknown,
                         ));
                     }
                     let elem_ty = self.operand_ty(op);
@@ -409,28 +367,20 @@ impl<'a> BlockLowerCtx<'a> {
                         _ => None,
                     } {
                         let elem = self.lower_operand(op)?;
-                        return Ok(self.func.append_inst(
+                        return Ok(self.func.emit(
                             self.bb,
-                            InstRec::new(
-                                Opcode::VecUnary,
-                                AliasDomain::NONE,
-                                crate::ir::encode_simd_op(sop),
-                                elem.0,
-                                0,
-                            ),
+                            InstRec::new(Opcode::VecUnary, AliasDomain::NONE, crate::ir::encode_simd_op(sop), elem.0, 0),
                             dst_ty,
-                            ValueFact::Unknown,
                         ));
                     }
                 }
                 let elem = self.lower_operand(op)?;
                 let vals = vec![elem.0; *count as usize];
                 let (start, len) = self.func.push_extra(&vals);
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len),
                     dst_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::Discriminant(place) => {
@@ -440,24 +390,17 @@ impl<'a> BlockLowerCtx<'a> {
                     return Ok(self.read_discriminant_from_addr(addr, pty, dst_ty, alias));
                 }
                 let v = self.read_place(*place)?;
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, v.0, 0),
                     dst_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::Len(place) => {
                 let pty = self.place_ty(*place);
                 if let TypeShape::Array { length, .. } = self.func.types.shape(pty) {
                     let len_val = *length;
-                    let cid = self.func.add_const(ConstData::Scalar(u128::from(len_val)));
-                    return Ok(self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        self.usize_ty,
-                        ValueFact::Const(len_val),
-                    ));
+                    return Ok(self.func.emit_scalar(self.bb, u128::from(len_val), self.usize_ty));
                 }
                 // Slice length: walk the full projection chain to extract exact metadata
                 // (handles `*slice`, `*(*self).slice`, `(*slice)[from..to]`, etc.)!
@@ -468,11 +411,10 @@ impl<'a> BlockLowerCtx<'a> {
                     }
                 }
                 let v = self.read_place(*place)?;
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
                     InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, v.0, 0),
                     self.usize_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::FloatIntrinsic(op, ops) => {
@@ -481,17 +423,10 @@ impl<'a> BlockLowerCtx<'a> {
                     vals.push(self.lower_operand(o)?.0);
                 }
                 let (start, len) = self.func.push_extra(&vals);
-                Ok(self.func.append_inst(
+                Ok(self.func.emit(
                     self.bb,
-                    InstRec::new(
-                        Opcode::FloatIntrinsic,
-                        AliasDomain::NONE,
-                        crate::ir::encode_float_intrinsic(*op),
-                        start,
-                        len,
-                    ),
+                    InstRec::new(Opcode::FloatIntrinsic, AliasDomain::NONE, crate::ir::encode_float_intrinsic(*op), start, len),
                     dst_ty,
-                    ValueFact::Unknown,
                 ))
             }
             Rvalue::Simd128(op, ops) => self.lower_simd_value_op(*op, 128, ops, dst_ty),
@@ -539,12 +474,7 @@ impl<'a> BlockLowerCtx<'a> {
                 let (addr, alias) = self.place_address(*p)?;
                 let u8_ty = self.func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
                 let vec_ty = self.func.intern_simd_ty(u8_ty, op_bits / 8);
-                self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-                    vec_ty,
-                    ValueFact::Unknown,
-                )
+                self.func.emit_load(self.bb, alias, addr, 0, vec_ty)
             } else {
                 self.lower_operand(o)?
             };

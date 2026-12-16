@@ -302,12 +302,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             func.blocks[bi].params.clear();
             func.blocks[bi].insts.clear();
             let (es, el) = func.push_extra(&[dst_base.0, src_base.0, limit.0]);
-            func.append_inst(
-                bb,
-                InstRec::new(Opcode::CopyBytes, dst_alias, elem_sz as u32, es, el),
-                unit_ty,
-                ValueFact::Unknown,
-            );
+            func.emit(bb, InstRec::new(Opcode::CopyBytes, dst_alias, elem_sz as u32, es, el), unit_ty);
             func.blocks[bi].term = Terminator::Goto(exit_target);
             func.blocks[pre_bb.index()].term.for_each_target_mut(|t| {
                 if t.block == bb {
@@ -380,10 +375,5 @@ pub(super) fn emit_fill(
         atomic_kind: None,
     });
     let (es, el) = func.push_extra(&[dst_base.0, val_u32.0, limit.0]);
-    func.append_inst(
-        bb,
-        InstRec::new(Opcode::Call, alias, callee_id.0, es, el),
-        dst_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb, InstRec::new(Opcode::Call, alias, callee_id.0, es, el), dst_ty);
 }

@@ -4,7 +4,7 @@ use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     eval::{EvalValue, Memory, eval_function_with_memory},
-    ir::{InstRec, encode_binop, encode_cast, inst_flags},
+    ir::{InstRec, ValueFact, encode_binop, encode_cast, inst_flags},
     verify::verify_function,
 };
 

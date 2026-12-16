@@ -3,7 +3,7 @@
 use super::*;
 use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
-use kfrc_cfg_ir::ir::{RangeU32, encode_cast};
+use kfrc_cfg_ir::ir::{RangeU32, ValueFact, encode_cast};
 use kfrc_cfg_ir::verify::verify_function;
 
 #[derive(Clone, Copy, PartialEq)]

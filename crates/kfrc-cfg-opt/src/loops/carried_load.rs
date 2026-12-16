@@ -110,18 +110,7 @@ pub(super) fn run(
             if !r.is_dead() && r.op == Opcode::Store {
                 cur = ValueId(r.b);
                 if f.ty(cur) != ty {
-                    cur = f.append_inst(
-                        b,
-                        InstRec::new(
-                            Opcode::Cast,
-                            AliasDomain::NONE,
-                            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::Transmute),
-                            cur.0,
-                            0,
-                        ),
-                        ty,
-                        ValueFact::Unknown,
-                    );
+                    cur = f.emit_cast(b, kfrc_body::CastKind::Transmute, cur, ty);
                 }
             }
         }

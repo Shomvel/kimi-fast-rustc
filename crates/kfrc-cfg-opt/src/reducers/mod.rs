@@ -17,7 +17,7 @@ use kfrc_body::{
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
-    ValueFact, ValueId, decode_binop, decode_cast, encode_binop, encode_cast,
+    ValueFact, ValueId, decode_binop, decode_cast,
 };
 
 
@@ -58,13 +58,7 @@ pub(crate) fn plain_target(block: BlockId) -> JumpTarget {
 }
 
 pub(crate) fn emit_scalar_const(func: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
-    let cid = func.add_const(ConstData::Scalar(val as u128));
-    func.append_inst(
-        bb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-        ty,
-        ValueFact::Const(val),
-    )
+    func.emit_scalar(bb, val as u128, ty)
 }
 
 pub(crate) fn intern_u8(func: &mut Function) -> kfrc_body::TyId {
@@ -94,7 +88,7 @@ mod tests {
     use super::*;
     use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-    use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv, StackSlotDecl};
+    use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv, StackSlotDecl, encode_binop};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
@@ -218,6 +212,40 @@ mod tests {
             let r1 = eval_function(&orig, &[EvalValue::Scalar(len)], &empty).unwrap();
             let r2 = eval_function(&f, &[EvalValue::Scalar(len)], &empty).unwrap();
             assert_eq!(r1.value, r2.value, "smallcopy mismatch for len={len}");
+        }
+    }
+
+    #[test]
+    fn smallcopy_samples_before_any_overlapping_write() {
+        use kfrc_cfg_ir::eval::{Memory, eval_function_with_memory};
+
+        let mut types = RecordedTypes::new();
+        let byte = types.intern_int(IntegerWidth::W8, false);
+        let word = types.intern_int(IntegerWidth::W64, false);
+        let ptr = types.intern_thin_ptr(byte, Mutability::Mut);
+        let unit = types.intern_unit();
+        let abi = FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore);
+        let mut f = Function::new("overlap", abi, unit, types);
+        let entry = f.new_block();
+        let args = [ptr, ptr, word].map(|ty| f.add_param(ty, ValueFact::Unknown, 0).0);
+        let (start, count) = f.push_extra(&args);
+        let rec = InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, start, count);
+        f.emit(entry, rec, unit);
+        f.set_term(entry, Terminator::Return(None));
+        f.analyze_cfg_and_uses();
+        assert_eq!(run_smallcopy(&mut f), 1);
+        verify_function(&f).unwrap();
+        for n in 0..=17 {
+            for dst in 0..=34 {
+                let mut expected = std::array::from_fn::<_, 51, _>(|i| i as u8);
+                let mut mem = Memory::new();
+                let base = mem.alloc(expected.len(), 8);
+                mem.write_bytes(base, &expected).unwrap();
+                expected.copy_within(17..17 + n, dst);
+                let args = [base + dst as u64, base + 17, n as u64].map(EvalValue::Scalar);
+                eval_function_with_memory(&f, &args, &HashMap::default(), &mut mem).unwrap();
+                assert_eq!(mem.read_bytes(base, 51).unwrap(), expected, "n={n} dst={dst}");
+            }
         }
     }
 

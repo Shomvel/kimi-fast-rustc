@@ -119,12 +119,7 @@ fn separate_alternatives_from_shared_work_and_reject_backedges() {
         block,
         args: Default::default(),
     };
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(BinaryOp::Lt, false, x.0, y.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let cond = f.emit_binop(entry, BinaryOp::Lt, x, y, bit);
     f.set_term(
         entry,
         Terminator::Branch {
@@ -135,21 +130,11 @@ fn separate_alternatives_from_shared_work_and_reject_backedges() {
     );
     let val = f.add_block_param(tail, ty);
     for (bb, op) in [(left, BinaryOp::Add), (right, BinaryOp::Div)] {
-        let result = f.append_inst(
-            bb,
-            InstRec::binop(op, false, x.0, y.0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let result = f.emit_binop(bb, op, x, y, ty);
         let args = f.push_edge_args(&[result]);
         f.set_term(bb, Terminator::Goto(JumpTarget { block: tail, args }));
     }
-    let ret = f.append_inst(
-        tail,
-        InstRec::binop(BinaryOp::Sub, false, val.0, x.0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let ret = f.emit_binop(tail, BinaryOp::Sub, val, x, ty);
     f.set_term(tail, Terminator::Return(Some(ret)));
     assert_eq!(mean_hot_path(&f), Some(4.0)); // cmp + (add or divide) + sub
     f.blocks[right.index()].cold_path_hint = true;

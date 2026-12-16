@@ -2,7 +2,8 @@ use super::*;
 use crate::lowering::post_lir::lir_cleanup;
 use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, TyId};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-use kfrc_cfg_ir::ir::inst_flags;
+use kfrc_cfg_ir::alias::AliasDomain;
+use kfrc_cfg_ir::ir::{ConstData, InstRec, ValueFact, inst_flags};
 use kfrc_cfg_ir::verify::verify_function;
 
 fn fixture() -> (Function, ValueId, TyId) {

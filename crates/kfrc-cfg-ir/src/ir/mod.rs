@@ -14,6 +14,7 @@
 
 use std::fmt;
 
+mod builder;
 mod function;
 mod inst_table;
 mod opcode;
