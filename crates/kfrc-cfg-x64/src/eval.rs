@@ -7,6 +7,46 @@ use crate::isel::SYSV_ARG_REGS;
 use crate::encode::phys;
 use crate::mir::{AluOp, CondCode, MFunc, MInst, MemOp, PReg};
 
+fn alu(op: AluOp, l: u64, r: u64, is_32: bool) -> u64 {
+    let count = (r as u32) & if is_32 { 31 } else { 63 };
+    let result = match op {
+        AluOp::Add => l.wrapping_add(r),
+        AluOp::Sub => l.wrapping_sub(r),
+        AluOp::Imul => l.wrapping_mul(r),
+        AluOp::And => l & r,
+        AluOp::Or => l | r,
+        AluOp::Xor => l ^ r,
+        AluOp::Shl => l << count,
+        AluOp::Shr if is_32 => u64::from((l as u32) >> count),
+        AluOp::Shr => l >> count,
+        AluOp::Sar if is_32 => ((l as i32) >> count) as u64,
+        AluOp::Sar => ((l as i64) >> count) as u64,
+    };
+    if is_32 { u64::from(result as u32) } else { result }
+}
+
+fn div_rem(l: u64, r: u64, signed: bool, is_32: bool) -> Result<(u64, u64), String> {
+    if r == 0 || (is_32 && r as u32 == 0) {
+        return Err("division by zero".into());
+    }
+    Ok(match (is_32, signed) {
+        (true, true) => {
+            let (l, r) = (l as i32, r as i32);
+            (u64::from(l.wrapping_div(r) as u32), u64::from(l.wrapping_rem(r) as u32))
+        }
+        (true, false) => {
+            let (l, r) = (l as u32, r as u32);
+            (u64::from(l / r), u64::from(l % r))
+        }
+        (false, true) => {
+            let (l, r) = (l as i64, r as i64);
+            (l.wrapping_div(r) as u64, l.wrapping_rem(r) as u64)
+        }
+        (false, false) => (l / r, l % r),
+    })
+}
+
+
 /// Machine-level reference evaluator for register-allocated `MFunc` (differential testing!).
 /// Executes the exact physical x86-64 register/memory semantics including flags, SIB addressing,
 /// spills, and calls, returning `(rax, executed_inst_count)`.
@@ -128,91 +168,21 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         _ => (sv as i32 as i64) as u64,
                     };
                 }
-                MInst::AluRR {
-                    op,
-                    dst,
-                    lhs,
-                    rhs,
-                    is_32,
-                } => {
+                MInst::AluRR { op, dst, lhs, rhs, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
-                    let res = if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = r as u32;
-                        let res32 = match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::Imul => l32.wrapping_mul(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            AluOp::Shl => l32.wrapping_shl(r32),
-                            AluOp::Shr => l32.wrapping_shr(r32),
-                            AluOp::Sar => (l32 as i32).wrapping_shr(r32) as u32,
-                        };
-                        u64::from(res32)
-                    } else {
-                        match op {
-                            AluOp::Add => l.wrapping_add(r),
-                            AluOp::Sub => l.wrapping_sub(r),
-                            AluOp::Imul => l.wrapping_mul(r),
-                            AluOp::And => l & r,
-                            AluOp::Or => l | r,
-                            AluOp::Xor => l ^ r,
-                            AluOp::Shl => l.wrapping_shl(r as u32),
-                            AluOp::Shr => l.wrapping_shr(r as u32),
-                            AluOp::Sar => (l as i64).wrapping_shr(r as u32) as u64,
-                        }
-                    };
+                    let res = alu(*op, l, r, *is_32);
                     regs[phys(*dst) as usize] = res;
                     if matches!(op, AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor) {
                         last_cmp = (res, 0);
                     }
                 }
-                MInst::AluRI {
-                    op,
-                    dst,
-                    lhs,
-                    imm,
-                    is_32,
-                } => {
+                MInst::AluRI { op, dst, lhs, imm, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
-                    let res = if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = *imm as u32;
-                        let res32 = match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::Imul => l32.wrapping_mul(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            AluOp::Shl => l32.wrapping_shl(r32),
-                            AluOp::Shr => l32.wrapping_shr(r32),
-                            AluOp::Sar => (l32 as i32).wrapping_shr(r32) as u32,
-                        };
-                        u64::from(res32)
-                    } else {
-                        let r = *imm as i64 as u64;
-                        match op {
-                            AluOp::Add => l.wrapping_add(r),
-                            AluOp::Sub => l.wrapping_sub(r),
-                            AluOp::Imul => l.wrapping_mul(r),
-                            AluOp::And => l & r,
-                            AluOp::Or => l | r,
-                            AluOp::Xor => l ^ r,
-                            AluOp::Shl => l.wrapping_shl(*imm as u32),
-                            AluOp::Shr => l.wrapping_shr(*imm as u32),
-                            AluOp::Sar => (l as i64).wrapping_shr(*imm as u32) as u64,
-                        }
-                    };
+                    let res = alu(*op, l, *imm as i64 as u64, *is_32);
                     regs[phys(*dst) as usize] = res;
                     if *dst == *lhs
-                        && matches!(
-                            op,
-                            AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                        )
+                        && matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
                     {
                         last_cmp = (res, 0);
                     }
@@ -233,161 +203,53 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         !v
                     };
                 }
-                MInst::Div {
-                    dst,
-                    lhs,
-                    rhs,
-                    signed,
-                    is_rem,
-                    is_32,
-                } => {
+                MInst::Div { dst, lhs, rhs, signed, is_rem, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
-                    if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = r as u32;
-                        if r32 == 0 {
-                            return Err("division by zero".into());
-                        }
-                        regs[phys(*dst) as usize] = match (*signed, *is_rem) {
-                            (true, false) => u64::from((l32 as i32).wrapping_div(r32 as i32) as u32),
-                            (true, true) => u64::from((l32 as i32).wrapping_rem(r32 as i32) as u32),
-                            (false, false) => u64::from(l32 / r32),
-                            (false, true) => u64::from(l32 % r32),
-                        };
-                    } else {
-                        if r == 0 {
-                            return Err("division by zero".into());
-                        }
-                        regs[phys(*dst) as usize] = match (*signed, *is_rem) {
-                            (true, false) => (l as i64).wrapping_div(r as i64) as u64,
-                            (true, true) => (l as i64).wrapping_rem(r as i64) as u64,
-                            (false, false) => l / r,
-                            (false, true) => l % r,
-                        };
-                    }
+                    let (q, rem) = div_rem(l, r, *signed, *is_32)?;
+                    regs[phys(*dst) as usize] = if *is_rem { rem } else { q };
                 }
-                MInst::DivRem {
-                    dst_q,
-                    dst_r,
-                    lhs,
-                    rhs,
-                    signed,
-                    is_32,
-                } => {
+                MInst::DivRem { dst_q, dst_r, lhs, rhs, signed, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
-                    if *is_32 {
-                        let l32 = l as u32;
-                        let r32 = r as u32;
-                        if r32 == 0 {
-                            return Err("division by zero".into());
-                        }
-                        let (q, rem) = if *signed {
-                            (
-                                u64::from((l32 as i32).wrapping_div(r32 as i32) as u32),
-                                u64::from((l32 as i32).wrapping_rem(r32 as i32) as u32),
-                            )
-                        } else {
-                            (u64::from(l32 / r32), u64::from(l32 % r32))
-                        };
-                        regs[phys(*dst_q) as usize] = q;
-                        regs[phys(*dst_r) as usize] = rem;
-                    } else {
-                        if r == 0 {
-                            return Err("division by zero".into());
-                        }
-                        let (q, rem) = if *signed {
-                            (
-                                (l as i64).wrapping_div(r as i64) as u64,
-                                (l as i64).wrapping_rem(r as i64) as u64,
-                            )
-                        } else {
-                            (l / r, l % r)
-                        };
-                        regs[phys(*dst_q) as usize] = q;
-                        regs[phys(*dst_r) as usize] = rem;
-                    }
+                    let (q, rem) = div_rem(l, r, *signed, *is_32)?;
+                    regs[phys(*dst_q) as usize] = q;
+                    regs[phys(*dst_r) as usize] = rem;
                 }
-                MInst::MulHi {
-                    dst,
-                    lhs,
-                    rhs,
-                    signed,
-                } => {
+                MInst::MulHi { dst: dst_hi, lhs, rhs, signed }
+                | MInst::MulWide { dst_hi, lhs, rhs, signed, .. } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
-                    let hi = if *signed {
-                        ((i128::from(l as i64) * i128::from(r as i64)) >> 64) as u64
+                    let product = if *signed {
+                        (i128::from(l as i64) * i128::from(r as i64)) as u128
                     } else {
-                        ((u128::from(l) * u128::from(r)) >> 64) as u64
+                        u128::from(l) * u128::from(r)
                     };
-                    regs[phys(*dst) as usize] = hi;
-                }
-                MInst::MulWide {
-                    dst_lo,
-                    dst_hi,
-                    lhs,
-                    rhs,
-                    signed,
-                } => {
-                    let l = regs[phys(*lhs) as usize];
-                    let r = regs[phys(*rhs) as usize];
-                    let (lo, hi) = if *signed {
-                        let p = i128::from(l as i64) * i128::from(r as i64);
-                        (p as u64, (p >> 64) as u64)
-                    } else {
-                        let p = u128::from(l) * u128::from(r);
-                        (p as u64, (p >> 64) as u64)
-                    };
-                    if !signed {
-                        last_cf = hi != 0;
-                        last_cmp = (0, u64::from(last_cf));
+                    let hi = (product >> 64) as u64;
+                    if let MInst::MulWide { dst_lo, .. } = inst {
+                        if !signed {
+                            last_cf = hi != 0;
+                            last_cmp = (0, u64::from(last_cf));
+                        }
+                        regs[phys(*dst_lo) as usize] = product as u64;
                     }
-                    regs[phys(*dst_lo) as usize] = lo;
                     regs[phys(*dst_hi) as usize] = hi;
                 }
-                MInst::RotateImm {
-                    dst,
-                    src,
-                    imm,
-                    left,
-                    bits,
-                } => {
+                MInst::RotateImm { dst, src, left, bits, .. }
+                | MInst::RotateCl { dst, src, left, bits, .. } => {
                     let s = regs[phys(*src) as usize];
-                    let amt = u32::from(*imm);
-                    let res = match (*bits, *left) {
-                        (64, true) => s.rotate_left(amt),
-                        (64, false) => s.rotate_right(amt),
-                        (32, true) => u64::from((s as u32).rotate_left(amt)),
-                        (32, false) => u64::from((s as u32).rotate_right(amt)),
-                        (16, true) => u64::from((s as u16).rotate_left(amt)),
-                        (16, false) => u64::from((s as u16).rotate_right(amt)),
-                        (_, true) => u64::from((s as u8).rotate_left(amt)),
-                        (_, false) => u64::from((s as u8).rotate_right(amt)),
+                    let amt = match inst {
+                        MInst::RotateImm { imm, .. } => u32::from(*imm),
+                        MInst::RotateCl { cnt, .. } => (regs[phys(*cnt) as usize] as u32) & (u32::from(*bits) - 1),
+                        _ => unreachable!(),
                     };
-                    regs[phys(*dst) as usize] = res;
-                }
-                MInst::RotateCl {
-                    dst,
-                    src,
-                    cnt,
-                    left,
-                    bits,
-                } => {
-                    let s = regs[phys(*src) as usize];
-                    let amt = (regs[phys(*cnt) as usize] as u32) & (u32::from(*bits) - 1);
-                    let res = match (*bits, *left) {
-                        (64, true) => s.rotate_left(amt),
-                        (64, false) => s.rotate_right(amt),
-                        (32, true) => u64::from((s as u32).rotate_left(amt)),
-                        (32, false) => u64::from((s as u32).rotate_right(amt)),
-                        (16, true) => u64::from((s as u16).rotate_left(amt)),
-                        (16, false) => u64::from((s as u16).rotate_right(amt)),
-                        (_, true) => u64::from((s as u8).rotate_left(amt)),
-                        (_, false) => u64::from((s as u8).rotate_right(amt)),
+                    let shift = if *left { amt } else { amt.wrapping_neg() };
+                    regs[phys(*dst) as usize] = match *bits {
+                        64 => s.rotate_left(shift),
+                        32 => u64::from((s as u32).rotate_left(shift)),
+                        16 => u64::from((s as u16).rotate_left(shift)),
+                        _ => u64::from((s as u8).rotate_left(shift)),
                     };
-                    regs[phys(*dst) as usize] = res;
                 }
                 MInst::AluOverflow {
                     is_sub,
@@ -1378,67 +1240,19 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         _ => unreachable!(),
                     }
                 }
-                MInst::AluMI {
-                    op,
-                    mem,
-                    imm,
-                    bytes,
-                } => {
+                MInst::AluMI { op, mem, bytes, .. } | MInst::AluMR { op, mem, bytes, .. } => {
                     let addr = calc_addr(&regs, *mem);
                     let cur = read_mem(&stack, addr, *bytes)?;
-                    let imm_u = *imm as i64 as u64;
-                    let res = if *bytes == 4 {
-                        let l32 = cur as u32;
-                        let r32 = imm_u as u32;
-                        u64::from(match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            _ => l32,
-                        })
-                    } else {
-                        match op {
-                            AluOp::Add => cur.wrapping_add(imm_u),
-                            AluOp::Sub => cur.wrapping_sub(imm_u),
-                            AluOp::And => cur & imm_u,
-                            AluOp::Or => cur | imm_u,
-                            AluOp::Xor => cur ^ imm_u,
-                            _ => cur,
-                        }
+                    let r = match inst {
+                        MInst::AluMI { imm, .. } => *imm as i64 as u64,
+                        MInst::AluMR { src, .. } => regs[phys(*src) as usize],
+                        _ => unreachable!(),
                     };
-                    write_mem(&mut stack, addr, res, *bytes)?;
-                }
-                MInst::AluMR {
-                    op,
-                    mem,
-                    src,
-                    bytes,
-                } => {
-                    let addr = calc_addr(&regs, *mem);
-                    let cur = read_mem(&stack, addr, *bytes)?;
-                    let r = regs[phys(*src) as usize];
-                    let res = if *bytes == 4 {
-                        let l32 = cur as u32;
-                        let r32 = r as u32;
-                        u64::from(match op {
-                            AluOp::Add => l32.wrapping_add(r32),
-                            AluOp::Sub => l32.wrapping_sub(r32),
-                            AluOp::And => l32 & r32,
-                            AluOp::Or => l32 | r32,
-                            AluOp::Xor => l32 ^ r32,
-                            _ => l32,
-                        })
-                    } else {
-                        match op {
-                            AluOp::Add => cur.wrapping_add(r),
-                            AluOp::Sub => cur.wrapping_sub(r),
-                            AluOp::And => cur & r,
-                            AluOp::Or => cur | r,
-                            AluOp::Xor => cur ^ r,
-                            _ => cur,
+                    let res = match op {
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor => {
+                            alu(*op, cur, r, *bytes == 4)
                         }
+                        _ => cur,
                     };
                     write_mem(&mut stack, addr, res, *bytes)?;
                 }
