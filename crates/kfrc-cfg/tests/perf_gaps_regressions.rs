@@ -501,6 +501,61 @@ fn test_gap4_const_bounds_check_coalescing_and_len_guard() {
 }
 
 #[test]
+fn a_shared_comparison_branches_on_its_own_flags() {
+    let mut types = RecordedTypes::new();
+    let boolean = types.intern_shape(TypeShape::Bool);
+    for signed in [false, true] {
+        let word = types.intern_shape(TypeShape::Int { width: IntegerWidth::W64, signed });
+        for switch in [false, true] {
+            for clobber in [false, true] {
+                let abi = FunctionAbi {
+                    args: vec![PassMode::Direct; 2],
+                    ret: PassMode::Direct,
+                    c_variadic: false,
+                };
+                let mut f = Function::new("shared", abi, boolean, types.clone());
+                let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
+                let [entry, yes, no] = [(); 3].map(|_| f.new_block());
+                let cond = f.append_inst(
+                    entry, InstRec::binop(BinaryOp::Lt, signed, x.0, y.0),
+                    boolean, ValueFact::Unknown,
+                );
+                let fallback = if clobber {
+                    f.append_inst(
+                        entry, InstRec::binop(BinaryOp::Eq, signed, x.0, y.0),
+                        boolean, ValueFact::Unknown,
+                    )
+                } else {
+                    let c = f.add_const(ConstData::Scalar(0));
+                    f.append_inst(
+                        entry, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+                        boolean, ValueFact::Const(0),
+                    )
+                };
+                let edge = |block| JumpTarget { block, args: RangeU32::EMPTY };
+                f.set_term(entry, if switch {
+                    Terminator::Switch {
+                        discriminant: cond, cases: vec![(0, edge(no))], otherwise: edge(yes),
+                    }
+                } else {
+                    Terminator::Branch { cond, then_target: edge(yes), else_target: edge(no) }
+                });
+                f.set_term(yes, Terminator::Return(Some(cond)));
+                f.set_term(no, Terminator::Return(Some(fallback)));
+                f.analyze_cfg_and_uses();
+                let lir = kfrc_cfg_ir::LirFunction::try_seal(f).unwrap();
+                let m = lower_to_x86_64(&lir).mfunc;
+                for (a, b) in [(0, 0), (1, 2), (2, 1), (u64::MAX, 1), (0, 1 << 63)] {
+                    let less = if signed { (a as i64) < (b as i64) } else { a < b };
+                    let expected = less || (clobber && a == b);
+                    assert_eq!(eval_machine(&m, &[a, b]).unwrap().0, u64::from(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_gap5_6_mul_overflow_single_mulwide_and_movsx_sign_extend() {
     let mut types = RecordedTypes::default();
     let i32_ty = types.intern(

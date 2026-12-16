@@ -110,8 +110,6 @@ impl<'a> IselCtx<'a> {
                     binop_to_cc(decode_binop(crec.aux), crec.is_signed()).unwrap()
                 } else {
                     let cv = self.vreg_of(*cond);
-                    let carry = self.val_to_vreg_hi[cond.index()].is_none()
-                        && checked_carry_is_live(&out, Reg::Virt(cv));
                     if let Some(hi) = self.val_to_vreg_hi[cond.index()] {
                         let tmp = self.alloc_vreg();
                         out.push(MInst::AluRR {
@@ -126,15 +124,18 @@ impl<'a> IselCtx<'a> {
                             imm: 0,
                             is_32: false,
                         });
-                    } else if !carry {
+                        CondCode::Ne
+                    } else if let Some(cc) = live_condition(&out, Reg::Virt(cv)) {
+                        cc
+                    } else {
                         let is_32 = self.is_32_cmp(self.func.ty(*cond), false);
                         out.push(MInst::CmpRI {
                             lhs: Reg::Virt(cv),
                             imm: 0,
                             is_32,
                         });
+                        CondCode::Ne
                     }
-                    if carry { CondCode::B } else { CondCode::Ne }
                 };
 
                 let then_has_args = !then_target.args.is_empty();
@@ -526,10 +527,10 @@ impl<'a> IselCtx<'a> {
 
 }
 
-/// Follow renames of a checked arithmetic result through flag-preserving
-/// operations. A live CF also forces constant materialization to use MOV
+/// Follow renames of a materialized condition through flag-preserving
+/// operations. Live flags also force constant materialization to use MOV
 /// rather than XOR/OR. ISel dead-def elimination keeps any shared boolean.
-pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
+pub(super) fn live_condition(insts: &[MInst], mut value: Reg) -> Option<CondCode> {
     let mut iter = insts.iter().rev();
     while let Some(inst) = iter.next() {
         match *inst {
@@ -542,11 +543,20 @@ pub(super) fn checked_carry_is_live(insts: &[MInst], mut value: Reg) -> bool {
             | MInst::Load { dst, .. }
             | MInst::LoadSx { dst, .. } if dst != value => {}
             MInst::Store { .. } | MInst::StoreImm { .. } => {}
-            MInst::SetCc { dst, cc: CondCode::B } if dst == value => {
-                return matches!(iter.next(), Some(MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }));
+            MInst::SetCc { dst, cc } if dst == value => {
+                // Only use producers that survive dead-vreg elimination
+                // even if the boolean itself no longer needs a register.
+                return match iter.next()? {
+                    MInst::CmpRR { .. } | MInst::CmpRI { .. } | MInst::CmpRM { .. }
+                    | MInst::CmpMI { .. } | MInst::TestRI { .. } | MInst::TestRM { .. }
+                    | MInst::TestMI { .. } => Some(cc),
+                    MInst::AddCarry { .. } | MInst::AddCarryImm { .. }
+                    | MInst::MulWide { signed: false, .. } if cc == CondCode::B => Some(cc),
+                    _ => None,
+                };
             }
             _ => break,
         }
     }
-    false
+    None
 }

@@ -290,8 +290,8 @@ impl IselCtx<'_> {
 
     fn switch_range(&mut self, dv: Reg, is_32: bool, r: Range, out: &mut Vec<MInst>) {
         if r.lo == r.hi {
-            let cc = if r.lo <= 1 && super::terminator::checked_carry_is_live(out, dv) {
-                if r.lo == 0 { CondCode::Ae } else { CondCode::B }
+            let cc = if r.lo <= 1 && let Some(cc) = super::terminator::live_condition(out, dv) {
+                if r.lo == 0 { cc.invert() } else { cc }
             } else {
                 self.switch_cmp(dv, is_32, r.lo, out);
                 CondCode::E
