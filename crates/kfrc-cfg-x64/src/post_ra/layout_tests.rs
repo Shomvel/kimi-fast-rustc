@@ -776,6 +776,42 @@ fn a_split_exit_keeps_its_destination_and_flags() {
 }
 
 #[test]
+fn low_product_retry_keeps_the_common_exit_contiguous() {
+    let [lo, hi, arg, factor] = [PReg::Rax, PReg::Rdx, PReg::Rdi, PReg::R8].map(Reg::Phys);
+    let product = || MInst::MulWide {
+        dst_lo: lo,
+        dst_hi: hi,
+        lhs: lo,
+        rhs: factor,
+        signed: false,
+    };
+    let limit = || MInst::CmpRI { lhs: lo, imm: 19, is_32: false };
+    let mut m = machine(vec![
+        bb(0, 0, vec![mov(PReg::R8, 5), MInst::Mov { dst: lo, src: arg }, j(10)]),
+        bb(10, 1, vec![product(), limit(), MInst::Jcc { cc: CondCode::Ae, target: 30 }]),
+        bb(20, 2, vec![
+            MInst::AluRI { op: AluOp::Add, dst: lo, lhs: lo, imm: 1, is_32: false },
+            product(), limit(), MInst::Jcc { cc: CondCode::B, target: 20 },
+        ]),
+        bb(30, 1, vec![j(40)]),
+        bb(40, 0, vec![ret()]),
+    ]);
+    let original = m.clone();
+    super::layout::place(&mut m.blocks);
+    let order: Vec<_> = m.blocks.iter().map(|b| b.label).collect();
+    assert!(order.windows(2).any(|w| w == [10, 30]), "{order:?}");
+    for input in (0..=32).chain([1 << 63, u64::MAX / 5 + 1, u64::MAX]) {
+        let mut expected = input.wrapping_mul(5u64);
+        while expected < 19 {
+            expected = (expected + 1) * 5;
+        }
+        for func in [&original, &m] {
+            assert_eq!(crate::eval::eval_machine(func, &[input]).unwrap().0, expected);
+        }
+    }
+}
+
+#[test]
 fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
     let n = Reg::Phys(PReg::Rdi);
     let step = || MInst::AluRI {
