@@ -27,9 +27,7 @@ impl<'a> IselCtx<'a> {
                                     dst: XmmOperand::Virt(dst),
                                 });
                             } else {
-                                let g = self.alloc_vreg();
-                                self.remat_consts.insert(g, bits as i64);
-                                out.push(MInst::mov_imm(g, bits as i64));
+                                let g = self.constant_reg(bits as i64, out);
                                 out.push(MInst::MovToXmm {
                                     xmm: XmmOperand::Virt(dst),
                                     src: Reg::Virt(g),
@@ -950,9 +948,7 @@ impl<'a> IselCtx<'a> {
                             });
                         }
                         UnaryOp::Neg => {
-                            let z = self.alloc_vreg();
-                            self.remat_consts.insert(z, 0);
-                            out.push(MInst::mov_imm(z, 0));
+                            let z = self.constant_reg(0, out);
                             out.push(MInst::alu64(AluOp::Sub, dst, z, s_lo));
                             let borrow = self.alloc_vreg();
                             out.push(MInst::cmp_imm64(s_lo, 0));
@@ -1276,12 +1272,8 @@ impl<'a> IselCtx<'a> {
                             0x8000_0000_0000_0000u64 as i64
                         };
                         let mag_mask = !sign_mask;
-                        let sm_v = self.alloc_vreg();
-                        self.remat_consts.insert(sm_v, sign_mask);
-                        out.push(MInst::mov_imm(sm_v, sign_mask));
-                        let mm_v = self.alloc_vreg();
-                        self.remat_consts.insert(mm_v, mag_mask);
-                        out.push(MInst::mov_imm(mm_v, mag_mask));
+                        let sm_v = self.constant_reg(sign_mask, out);
+                        let mm_v = self.constant_reg(mag_mask, out);
                         let mag = self.alloc_vreg();
                         let sgn = self.alloc_vreg();
                         let res_g = self.alloc_vreg();

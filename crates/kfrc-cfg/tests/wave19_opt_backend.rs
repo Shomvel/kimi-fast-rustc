@@ -30,7 +30,7 @@ fn direct_abi(n_args: usize) -> FunctionAbi {
     }
 }
 
-fn build_u128_shr_fn(signed: bool, trunc_to_u64: bool) -> Function {
+fn build_u128_shift(op: BinaryOp, signed: bool, trunc_to_u64: bool) -> Function {
     let mut types = RecordedTypes::new();
     let ty128 = types.intern(
         TypeShape::Int {
@@ -57,7 +57,7 @@ fn build_u128_shr_fn(signed: bool, trunc_to_u64: bool) -> Function {
     let bb0 = f.new_block();
     let shr = f.append_inst(
         bb0,
-        InstRec::binop(BinaryOp::Shr, signed, x.0, s.0),
+        InstRec::binop(op, signed, x.0, s.0),
         ty128,
         ValueFact::Unknown,
     );
@@ -130,10 +130,31 @@ fn build_u128_shr_fn(signed: bool, trunc_to_u64: bool) -> Function {
 }
 
 #[test]
+fn dynamic_shift_across_both_words() {
+    for (op, signed) in [(BinaryOp::Shl, false), (BinaryOp::Shr, false), (BinaryOp::Shr, true)] {
+        let f = build_u128_shift(op, signed, false);
+        let mut mf = select_instructions(&LirFunction::try_seal(f).unwrap());
+        allocate_registers(&mut mf);
+        for x in [0, 1, 1 << 127, u128::MAX, 0xbd21_0436_5fed_7ac8_0246_8ace_1357_9bdf] {
+            for n in 0..256 {
+                let (got, _) = eval_machine(&mf, &[x as u64, (x >> 64) as u64, n]).unwrap();
+                let expected = match op {
+                    BinaryOp::Shl => x.wrapping_shl(n as u32),
+                    _ if signed => (x as i128).wrapping_shr(n as u32) as u128,
+                    _ => x.wrapping_shr(n as u32),
+                };
+                let mix = expected as u64 ^ ((expected >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                assert_eq!(got, mix, "{op:?} signed={signed}, x={x:x}, n={n}");
+            }
+        }
+    }
+}
+
+#[test]
 fn u128_dynamic_shr_uses_shrd_cl_and_elides_dead_hi() {
     for &signed in &[false, true] {
         // 1. Full 128-bit result
-        let f_full = build_u128_shr_fn(signed, false);
+        let f_full = build_u128_shift(BinaryOp::Shr, signed, false);
         let mut mf = select_instructions(&LirFunction::try_seal(f_full).unwrap());
         let shrd_count = mf
             .blocks
@@ -171,7 +192,7 @@ fn u128_dynamic_shr_uses_shrd_cl_and_elides_dead_hi() {
         }
 
         // 2. Truncated to u64 -> upper limb completely elided (1 TestRI, 1 CMov).
-        let f_trunc = build_u128_shr_fn(signed, true);
+        let f_trunc = build_u128_shift(BinaryOp::Shr, signed, true);
         let mut mf_t = select_instructions(&LirFunction::try_seal(f_trunc).unwrap());
         let shrd_t = mf_t
             .blocks

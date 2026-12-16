@@ -341,6 +341,21 @@ impl<'a> IselCtx<'a> {
         self.ensure_gpr_hi_vreg(v, out)
     }
 
+    pub(super) fn constant_reg(&mut self, imm: i64, out: &mut Vec<MInst>) -> VReg {
+        let dst = self.alloc_vreg();
+        self.remat_consts.insert(dst, imm);
+        out.push(MInst::mov_imm(dst, imm));
+        dst
+    }
+
+    pub(super) fn extend_int(&mut self, src: VReg, bits: u8, signed: bool, out: &mut Vec<MInst>) -> VReg {
+        if signed {
+            self.emit_sext_from_bits(src, bits, out)
+        } else {
+            self.emit_mask_bits(src, bits, out)
+        }
+    }
+
     pub(super) fn emit_sext_from_bits(&mut self, src: VReg, src_bits: u8, out: &mut Vec<MInst>) -> VReg {
         if src_bits >= 64 {
             return src;

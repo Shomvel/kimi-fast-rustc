@@ -256,14 +256,14 @@ impl<'a> IselCtx<'a> {
                     if k == 0 {
                         out.push(MInst::mov(dst, a_lo));
                         out.push(MInst::mov(dst_hi, a_hi));
-                    } else if k == 64 {
+                    } else if k >= 64 {
                         self.remat_consts.insert(dst, 0);
                         out.push(MInst::mov_imm(dst, 0));
-                        out.push(MInst::mov(dst_hi, a_lo));
-                    } else if k > 64 {
-                        self.remat_consts.insert(dst, 0);
-                        out.push(MInst::mov_imm(dst, 0));
-                        out.push(MInst::alu_imm64(AluOp::Shl, dst_hi, a_lo, k - 64));
+                        if k == 64 {
+                            out.push(MInst::mov(dst_hi, a_lo));
+                        } else {
+                            out.push(MInst::alu_imm64(AluOp::Shl, dst_hi, a_lo, k - 64));
+                        }
                     } else {
                         out.push(MInst::alu_imm64(AluOp::Shl, dst, a_lo, k));
                         // `(a_hi << k) | (a_lo >> (64 - k))` in ONE `shrdq $(64-k), a_hi, a_lo`!
@@ -280,9 +280,7 @@ impl<'a> IselCtx<'a> {
                     // Upper 64 bits are dead: `dst = (b_lo & 64 != 0) ? 0 : (a_lo << (b_lo & 63))`.
                     let lo_sm = self.alloc_vreg();
                     out.push(MInst::alu64(AluOp::Shl, lo_sm, a_lo, b_lo));
-                    let zero = self.alloc_vreg();
-                    self.remat_consts.insert(zero, 0);
-                    out.push(MInst::mov_imm(zero, 0));
+                    let zero = self.constant_reg(0, out);
                     out.push(MInst::TestRI {
                         lhs: Reg::Virt(b_lo),
                         imm: 64,
@@ -291,47 +289,7 @@ impl<'a> IselCtx<'a> {
                     out.push(MInst::cmov64(dst, CondCode::Ne, zero, lo_sm));
                     return;
                 }
-                let amt = self.alloc_vreg();
-                out.push(MInst::alu_imm32(AluOp::And, amt, b_lo, 127));
-                let s = self.alloc_vreg();
-                out.push(MInst::alu_imm32(AluOp::And, s, amt, 63));
-                // Small shift (< 64): lo_sm = a_lo << s, hi_sm = (a_hi << s) | (s == 0 ? 0 : a_lo >> (64 - s))
-                let lo_sm = self.alloc_vreg();
-                out.push(MInst::alu64(AluOp::Shl, lo_sm, a_lo, s));
-                let hi_part = self.alloc_vreg();
-                out.push(MInst::alu64(AluOp::Shl, hi_part, a_hi, s));
-                let c64 = self.alloc_vreg();
-                self.remat_consts.insert(c64, 64);
-                out.push(MInst::mov_imm(c64, 64));
-                let rshift = self.alloc_vreg();
-                out.push(MInst::alu32(AluOp::Sub, rshift, c64, s));
-                let carry_raw = self.alloc_vreg();
-                out.push(MInst::alu64(AluOp::Shr, carry_raw, a_lo, rshift));
-                let zero = self.alloc_vreg();
-                self.remat_consts.insert(zero, 0);
-                out.push(MInst::mov_imm(zero, 0));
-                let carry = self.alloc_vreg();
-                out.push(MInst::CmpRI {
-                    lhs: Reg::Virt(s),
-                    imm: 0,
-                    is_32: true,
-                });
-                out.push(MInst::cmov64(carry, CondCode::E, zero, carry_raw));
-                let hi_sm = self.alloc_vreg();
-                out.push(MInst::alu64(AluOp::Or, hi_sm, hi_part, carry));
-                // If amt >= 64: dst = 0, dst_hi = lo_sm; else dst = lo_sm, dst_hi = hi_sm
-                out.push(MInst::TestRI {
-                    lhs: Reg::Virt(amt),
-                    imm: 64,
-                    is_32: true,
-                });
-                out.push(MInst::cmov64(dst, CondCode::Ne, zero, lo_sm));
-                out.push(MInst::TestRI {
-                    lhs: Reg::Virt(amt),
-                    imm: 64,
-                    is_32: true,
-                });
-                out.push(MInst::cmov64(dst_hi, CondCode::Ne, lo_sm, hi_sm));
+                self.shift_pair(out, [dst, dst_hi], [a_lo, a_hi], b_lo, AluOp::Shl);
             }
             BinaryOp::Shr | BinaryOp::ShrUnchecked => {
                 let r_op = if signed { AluOp::Sar } else { AluOp::Shr };
@@ -342,19 +300,12 @@ impl<'a> IselCtx<'a> {
                         if !hi_dead {
                             out.push(MInst::mov(dst_hi, a_hi));
                         }
-                    } else if k == 64 {
-                        // Ultra-hot `u128 >> 64` (`fastrand`, `itoa`, `ryu`): 1 move!
-                        out.push(MInst::mov(dst, a_hi));
-                        if !hi_dead {
-                            if signed {
-                                out.push(MInst::alu_imm64(AluOp::Sar, dst_hi, a_hi, 63));
-                            } else {
-                                self.remat_consts.insert(dst_hi, 0);
-                                out.push(MInst::mov_imm(dst_hi, 0));
-                            }
+                    } else if k >= 64 {
+                        if k == 64 {
+                            out.push(MInst::mov(dst, a_hi));
+                        } else {
+                            out.push(MInst::alu_imm64(r_op, dst, a_hi, k - 64));
                         }
-                    } else if k > 64 {
-                        out.push(MInst::alu_imm64(r_op, dst, a_hi, k - 64));
                         if !hi_dead {
                             if signed {
                                 out.push(MInst::alu_imm64(AluOp::Sar, dst_hi, a_hi, 63));
@@ -401,10 +352,7 @@ impl<'a> IselCtx<'a> {
                             out.push(MInst::alu_imm64(AluOp::Sar, sg, a_hi, 63));
                             sg
                         } else {
-                            let z = self.alloc_vreg();
-                            self.remat_consts.insert(z, 0);
-                            out.push(MInst::mov_imm(z, 0));
-                            z
+                            self.constant_reg(0, out)
                         };
                         out.push(MInst::TestRI {
                             lhs: Reg::Virt(b_lo),
@@ -415,54 +363,64 @@ impl<'a> IselCtx<'a> {
                     }
                     return;
                 }
-                let amt = self.alloc_vreg();
-                out.push(MInst::alu_imm32(AluOp::And, amt, b_lo, 127));
-                let s = self.alloc_vreg();
-                out.push(MInst::alu_imm32(AluOp::And, s, amt, 63));
-                let hi_sm = self.alloc_vreg();
-                out.push(MInst::alu64(r_op, hi_sm, a_hi, s));
-                let lo_part = self.alloc_vreg();
-                out.push(MInst::alu64(AluOp::Shr, lo_part, a_lo, s));
-                let c64 = self.alloc_vreg();
-                self.remat_consts.insert(c64, 64);
-                out.push(MInst::mov_imm(c64, 64));
-                let lshift = self.alloc_vreg();
-                out.push(MInst::alu32(AluOp::Sub, lshift, c64, s));
-                let carry_raw = self.alloc_vreg();
-                out.push(MInst::alu64(AluOp::Shl, carry_raw, a_hi, lshift));
-                let zero = self.alloc_vreg();
-                self.remat_consts.insert(zero, 0);
-                out.push(MInst::mov_imm(zero, 0));
-                let carry = self.alloc_vreg();
-                out.push(MInst::CmpRI {
-                    lhs: Reg::Virt(s),
-                    imm: 0,
-                    is_32: true,
-                });
-                out.push(MInst::cmov64(carry, CondCode::E, zero, carry_raw));
-                let lo_sm = self.alloc_vreg();
-                out.push(MInst::alu64(AluOp::Or, lo_sm, lo_part, carry));
-                let hi_lg = if signed {
-                    let sg = self.alloc_vreg();
-                    out.push(MInst::alu_imm64(AluOp::Sar, sg, a_hi, 63));
-                    sg
-                } else {
-                    zero
-                };
-                out.push(MInst::TestRI {
-                    lhs: Reg::Virt(amt),
-                    imm: 64,
-                    is_32: true,
-                });
-                out.push(MInst::cmov64(dst, CondCode::Ne, hi_sm, lo_sm));
-                out.push(MInst::TestRI {
-                    lhs: Reg::Virt(amt),
-                    imm: 64,
-                    is_32: true,
-                });
-                out.push(MInst::cmov64(dst_hi, CondCode::Ne, hi_lg, hi_sm));
+                self.shift_pair(out, [dst, dst_hi], [a_lo, a_hi], b_lo, r_op);
             }
             _ => {}
+        }
+    }
+
+    // With a variable shift count, the low six bits shift within a word
+    // and bit 6 selects which word receives the shifted value. The carry
+    // always uses a logical shift, even for an arithmetic right shift.
+    fn shift_pair(
+        &mut self,
+        out: &mut Vec<MInst>,
+        [dst, dst_hi]: [VReg; 2],
+        [lo, hi]: [VReg; 2],
+        count: VReg,
+        op: AluOp,
+    ) {
+        let left = op == AluOp::Shl;
+        let (first, second, logical, inverse) = if left {
+            (lo, hi, AluOp::Shl, AluOp::Shr)
+        } else {
+            (hi, lo, AluOp::Shr, AluOp::Shl)
+        };
+        let amt = self.alloc_vreg();
+        out.push(MInst::alu_imm32(AluOp::And, amt, count, 127));
+        let s = self.alloc_vreg();
+        out.push(MInst::alu_imm32(AluOp::And, s, amt, 63));
+        let shifted = self.alloc_vreg();
+        out.push(MInst::alu64(op, shifted, first, s));
+        let part = self.alloc_vreg();
+        out.push(MInst::alu64(logical, part, second, s));
+        let c64 = self.constant_reg(64, out);
+        let complement = self.alloc_vreg();
+        out.push(MInst::alu32(AluOp::Sub, complement, c64, s));
+        let raw = self.alloc_vreg();
+        out.push(MInst::alu64(inverse, raw, first, complement));
+        let zero = self.constant_reg(0, out);
+        let carry = self.alloc_vreg();
+        // x86 masks a shift by 64 to zero. Suppress that spurious carry.
+        out.push(MInst::CmpRI { lhs: s.into(), imm: 0, is_32: true });
+        out.push(MInst::cmov64(carry, CondCode::E, zero, raw));
+        let merged = self.alloc_vreg();
+        out.push(MInst::alu64(AluOp::Or, merged, part, carry));
+        let fill = if op == AluOp::Sar {
+            let sign = self.alloc_vreg();
+            out.push(MInst::alu_imm64(AluOp::Sar, sign, hi, 63));
+            sign
+        } else {
+            zero
+        };
+        let (small, large) = if left {
+            ([shifted, merged], [fill, shifted])
+        } else {
+            ([merged, shifted], [shifted, fill])
+        };
+        for (i, dst) in [dst, dst_hi].into_iter().enumerate() {
+            out.push(MInst::TestRI { lhs: amt.into(), imm: 64, is_32: true });
+            out.push(MInst::cmov64(dst, CondCode::Ne, large[i], small[i]));
         }
     }
 
@@ -483,24 +441,12 @@ impl<'a> IselCtx<'a> {
             self.val_to_vreg_hi[v.index()] = Some(h);
             h
         });
-        let a = if signed && bits < 64 {
-            self.emit_sext_from_bits(lhs, bits, out)
-        } else if !signed && bits < 64 {
-            self.emit_mask_bits(lhs, bits, out)
-        } else {
-            lhs
-        };
-        let b = if signed && bits < 64 {
-            self.emit_sext_from_bits(rhs, bits, out)
-        } else if !signed && bits < 64 {
-            self.emit_mask_bits(rhs, bits, out)
-        } else {
-            rhs
-        };
+        let a = self.extend_int(lhs, bits, signed, out);
+        let b = self.extend_int(rhs, bits, signed, out);
         match op {
-            BinaryOp::AddWithOverflow | BinaryOp::Add => {
-                // Idiom #12: Hardware `CF`/`OF` flag fusion (`add + setc/seto`) for 32/64-bit!
-                if !signed && bits == 64 {
+            BinaryOp::AddWithOverflow | BinaryOp::Add | BinaryOp::SubWithOverflow | BinaryOp::Sub => {
+                let is_sub = matches!(op, BinaryOp::SubWithOverflow | BinaryOp::Sub);
+                if !is_sub && !signed && bits == 64 {
                     // ADD r64, imm32 sign-extends. Keep shared large constants
                     // in registers rather than duplicating four literal bytes.
                     let immediate = |v| self.const_i32(v).filter(|&n| {
@@ -524,104 +470,39 @@ impl<'a> IselCtx<'a> {
                         });
                     }
                     out.push(MInst::setcc(ovf, CondCode::B));
-                } else if !signed && bits == 32 {
+                } else if matches!(bits, 32 | 64) {
+                    // Use the hardware overflow/carry flag. A signed dword
+                    // needs sign extension after its zero-extending write.
+                    let extend = signed && bits == 32;
+                    let raw = if extend { self.alloc_vreg() } else { dst };
                     out.push(MInst::AluOverflow {
-                        is_sub: false,
-                        signed: false,
+                        is_sub,
+                        signed,
                         is_32: bits == 32,
-                        dst: Reg::Virt(dst),
-                        ovf: Reg::Virt(ovf),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                    });
-                } else if signed && bits == 64 {
-                    out.push(MInst::AluOverflow {
-                        is_sub: false,
-                        signed: true,
-                        is_32: false,
-                        dst: Reg::Virt(dst),
-                        ovf: Reg::Virt(ovf),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                    });
-                } else if signed && bits == 32 {
-                    let raw = self.alloc_vreg();
-                    out.push(MInst::AluOverflow {
-                        is_sub: false,
-                        signed: true,
-                        is_32: true,
                         dst: Reg::Virt(raw),
                         ovf: Reg::Virt(ovf),
                         lhs: Reg::Virt(a),
                         rhs: Reg::Virt(b),
                     });
-                    let res = self.emit_sext_from_bits(raw, 32, out);
-                    out.push(MInst::mov(dst, res));
-                } else {
-                    let raw = self.alloc_vreg();
-                    out.push(MInst::alu64(AluOp::Add, raw, a, b));
-                    if !signed {
-                        let res = self.emit_mask_bits(raw, bits, out);
-                        out.push(MInst::mov(dst, res));
-                        out.push(MInst::cmp64(res, a));
-                        out.push(MInst::setcc(ovf, CondCode::B));
-                    } else {
+                    if extend {
                         let res = self.emit_sext_from_bits(raw, bits, out);
                         out.push(MInst::mov(dst, res));
-                        out.push(MInst::cmp64(res, raw));
-                        out.push(MInst::setcc(ovf, CondCode::Ne));
                     }
-                }
-            }
-            BinaryOp::SubWithOverflow | BinaryOp::Sub => {
-                // Idiom #12: Hardware `CF`/`OF` flag fusion (`sub + setc/seto`) for 32/64-bit!
-                if !signed && matches!(bits, 32 | 64) {
-                    out.push(MInst::AluOverflow {
-                        is_sub: true,
-                        signed: false,
-                        is_32: bits == 32,
-                        dst: Reg::Virt(dst),
-                        ovf: Reg::Virt(ovf),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                    });
-                } else if signed && bits == 64 {
-                    out.push(MInst::AluOverflow {
-                        is_sub: true,
-                        signed: true,
-                        is_32: false,
-                        dst: Reg::Virt(dst),
-                        ovf: Reg::Virt(ovf),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                    });
-                } else if signed && bits == 32 {
-                    let raw = self.alloc_vreg();
-                    out.push(MInst::AluOverflow {
-                        is_sub: true,
-                        signed: true,
-                        is_32: true,
-                        dst: Reg::Virt(raw),
-                        ovf: Reg::Virt(ovf),
-                        lhs: Reg::Virt(a),
-                        rhs: Reg::Virt(b),
-                    });
-                    let res = self.emit_sext_from_bits(raw, 32, out);
-                    out.push(MInst::mov(dst, res));
                 } else {
                     let raw = self.alloc_vreg();
-                    out.push(MInst::alu64(AluOp::Sub, raw, a, b));
-                    if !signed {
-                        let res = self.emit_mask_bits(raw, bits, out);
-                        out.push(MInst::mov(dst, res));
-                        out.push(MInst::cmp64(a, b));
-                        out.push(MInst::setcc(ovf, CondCode::B));
+                    let alu = if is_sub { AluOp::Sub } else { AluOp::Add };
+                    out.push(MInst::alu64(alu, raw, a, b));
+                    let res = self.extend_int(raw, bits, signed, out);
+                    out.push(MInst::mov(dst, res));
+                    let (lhs, rhs, cc) = if signed {
+                        (res, raw, CondCode::Ne)
+                    } else if is_sub {
+                        (a, b, CondCode::B)
                     } else {
-                        let res = self.emit_sext_from_bits(raw, bits, out);
-                        out.push(MInst::mov(dst, res));
-                        out.push(MInst::cmp64(res, raw));
-                        out.push(MInst::setcc(ovf, CondCode::Ne));
-                    }
+                        (res, a, CondCode::B)
+                    };
+                    out.push(MInst::cmp64(lhs, rhs));
+                    out.push(MInst::setcc(ovf, cc));
                 }
             }
             _ => {
@@ -629,11 +510,7 @@ impl<'a> IselCtx<'a> {
                 if bits < 64 {
                     let raw = self.alloc_vreg();
                     out.push(MInst::alu64(AluOp::Imul, raw, a, b));
-                    let res = if signed {
-                        self.emit_sext_from_bits(raw, bits, out)
-                    } else {
-                        self.emit_mask_bits(raw, bits, out)
-                    };
+                    let res = self.extend_int(raw, bits, signed, out);
                     out.push(MInst::mov(dst, res));
                     out.push(MInst::cmp64(res, raw));
                     out.push(MInst::setcc(ovf, CondCode::Ne));
@@ -679,70 +556,30 @@ impl<'a> IselCtx<'a> {
                 if is_128 {
                     let lo = self.vreg_of(op0);
                     let hi = self.vreg_hi_or_zero(op0, out);
-                    match kind {
-                        BitCountKind::Ones => {
-                            let c0 = self.alloc_vreg();
-                            let c1 = self.alloc_vreg();
-                            out.push(MInst::BitOp {
-                                kind: BitCountKind::Ones,
-                                bits: 64,
-                                dst: Reg::Virt(c0),
-                                src: Reg::Virt(lo),
-                                nonzero: false,
-                            });
-                            out.push(MInst::BitOp {
-                                kind: BitCountKind::Ones,
-                                bits: 64,
-                                dst: Reg::Virt(c1),
-                                src: Reg::Virt(hi),
-                                nonzero: false,
-                            });
-                            out.push(MInst::alu32(AluOp::Add, dst, c0, c1));
-                        }
-                        BitCountKind::LeadingZeros => {
-                            let lz_hi = self.alloc_vreg();
-                            let lz_lo = self.alloc_vreg();
-                            let lz_lo_plus = self.alloc_vreg();
-                            out.push(MInst::BitOp {
-                                kind: BitCountKind::LeadingZeros,
-                                bits: 64,
-                                dst: Reg::Virt(lz_hi),
-                                src: Reg::Virt(hi),
-                                nonzero: false,
-                            });
-                            out.push(MInst::BitOp {
-                                kind: BitCountKind::LeadingZeros,
-                                bits: 64,
-                                dst: Reg::Virt(lz_lo),
-                                src: Reg::Virt(lo),
-                                nonzero: false,
-                            });
-                            out.push(MInst::alu_imm32(AluOp::Add, lz_lo_plus, lz_lo, 64));
-                            out.push(MInst::cmp_imm64(hi, 0));
-                            out.push(MInst::cmov32(dst, CondCode::E, lz_lo_plus, lz_hi));
-                        }
-                        BitCountKind::TrailingZeros => {
-                            let tz_lo = self.alloc_vreg();
-                            let tz_hi = self.alloc_vreg();
-                            let tz_hi_plus = self.alloc_vreg();
-                            out.push(MInst::BitOp {
-                                kind: BitCountKind::TrailingZeros,
-                                bits: 64,
-                                dst: Reg::Virt(tz_lo),
-                                src: Reg::Virt(lo),
-                                nonzero: false,
-                            });
-                            out.push(MInst::BitOp {
-                                kind: BitCountKind::TrailingZeros,
-                                bits: 64,
-                                dst: Reg::Virt(tz_hi),
-                                src: Reg::Virt(hi),
-                                nonzero: false,
-                            });
-                            out.push(MInst::alu_imm32(AluOp::Add, tz_hi_plus, tz_hi, 64));
-                            out.push(MInst::cmp_imm64(lo, 0));
-                            out.push(MInst::cmov32(dst, CondCode::E, tz_hi_plus, tz_lo));
-                        }
+                    // Count the most significant word first for leading zeros,
+                    // the least significant word first for trailing zeros.
+                    let (first, second) = match kind {
+                        BitCountKind::LeadingZeros => (hi, lo),
+                        BitCountKind::TrailingZeros | BitCountKind::Ones => (lo, hi),
+                    };
+                    let x = self.alloc_vreg();
+                    let y = self.alloc_vreg();
+                    for (count, word) in [(x, first), (y, second)] {
+                        out.push(MInst::BitOp {
+                            kind,
+                            bits: 64,
+                            dst: Reg::Virt(count),
+                            src: Reg::Virt(word),
+                            nonzero: false,
+                        });
+                    }
+                    if kind == BitCountKind::Ones {
+                        out.push(MInst::alu32(AluOp::Add, dst, x, y));
+                    } else {
+                        let combined = self.alloc_vreg();
+                        out.push(MInst::alu_imm32(AluOp::Add, combined, y, 64));
+                        out.push(MInst::cmp_imm64(first, 0));
+                        out.push(MInst::cmov32(dst, CondCode::E, combined, x));
                     }
                 } else {
                     let s = self.vreg_of(op0);
@@ -805,9 +642,7 @@ impl<'a> IselCtx<'a> {
                         (2, 0x3333_3333_3333_3333u64 as i64),
                         (1, 0x5555_5555_5555_5555u64 as i64),
                     ] {
-                        let m = this.alloc_vreg();
-                        this.remat_consts.insert(m, mask);
-                        out.push(MInst::mov_imm(m, mask));
+                        let m = this.constant_reg(mask, out);
                         let p1 = this.alloc_vreg();
                         let p1s = this.alloc_vreg();
                         let p2 = this.alloc_vreg();
@@ -904,9 +739,7 @@ impl<'a> IselCtx<'a> {
                 let raw_amt = self.vreg_of(ValueId(ops[2]));
                 let s = self.alloc_vreg();
                 out.push(MInst::alu_imm32(AluOp::And, s, raw_amt, (bits as i32) - 1));
-                let cw = self.alloc_vreg();
-                self.remat_consts.insert(cw, bits as i64);
-                out.push(MInst::mov_imm(cw, bits as i64));
+                let cw = self.constant_reg(bits as i64, out);
                 let inv_s = self.alloc_vreg();
                 out.push(MInst::alu32(AluOp::Sub, inv_s, cw, s));
                 let (p1, p2, zero_case) = match direction {
