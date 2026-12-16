@@ -255,8 +255,8 @@ fn forward_private_fields(f: &mut Function, defs: &HashMap<ValueId, [ValueId; 3]
 
 #[test]
 fn checked_sub_reuses_only_the_matching_success_word() {
-    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
-    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32, encode_binop};
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
+    use kfrc_cfg_ir::ir::{JumpTarget, encode_binop};
 
     let mut types = RecordedTypes::new();
     let word = types.intern_shape(TypeShape::Int {
@@ -267,11 +267,7 @@ fn checked_sub_reuses_only_the_matching_success_word() {
     let pair = types.intern_shape(TypeShape::Tuple(vec![word, flag]));
     let mut f = Function::new(
         "sub",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         word,
         types,
     );
@@ -282,19 +278,9 @@ fn checked_sub_reuses_only_the_matching_success_word() {
         InstRec::new(Opcode::CheckedBinOp, AliasDomain::NONE, encode_binop(BinaryOp::SubWithOverflow), x.0, y.0),
         pair,
     );
-    let cond = f.emit(entry, InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, sub.0, 0), flag);
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: edge(err),
-            else_target: edge(ok),
-        },
-    );
+    let cond = f.emit(entry, InstRec::extract_word(sub, 1), flag);
+    let edge = |block| JumpTarget::empty(block);
+    f.set_term(entry, Terminator::branch(cond, edge(err), edge(ok)));
     let value = f.emit_binop(ok, BinaryOp::SubUnchecked, x, y, word);
     f.set_term(ok, Terminator::Return(Some(value)));
     f.set_term(err, Terminator::Return(Some(y)));

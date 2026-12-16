@@ -95,7 +95,7 @@ pub fn mean_hot_path(func: &Function) -> Option<f64> {
 #[test]
 fn separate_alternatives_from_shared_work_and_reject_backedges() {
     use crate::ir::{JumpTarget, Terminator, ValueFact};
-    use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, TypeShape};
+    use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, TypeShape};
     let mut types = RecordedTypes::new();
     let ty = types.intern_shape(TypeShape::Int {
         width: IntegerWidth::W64,
@@ -104,35 +104,21 @@ fn separate_alternatives_from_shared_work_and_reject_backedges() {
     let bit = types.intern_shape(TypeShape::Bool);
     let mut f = Function::new(
         "dispatch",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         ty,
         types,
     );
     let x = f.add_param(ty, ValueFact::Unknown, 0);
     let y = f.add_param(ty, ValueFact::Unknown, 0);
     let [entry, left, right, tail] = std::array::from_fn(|_| f.new_block());
-    let edge = |block| JumpTarget {
-        block,
-        args: Default::default(),
-    };
+    let edge = |block| JumpTarget::new(block, Default::default());
     let cond = f.emit_binop(entry, BinaryOp::Lt, x, y, bit);
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: edge(left),
-            else_target: edge(right),
-        },
-    );
+    f.set_term(entry, Terminator::branch(cond, edge(left), edge(right)));
     let val = f.add_block_param(tail, ty);
     for (bb, op) in [(left, BinaryOp::Add), (right, BinaryOp::Div)] {
         let result = f.emit_binop(bb, op, x, y, ty);
         let args = f.push_edge_args(&[result]);
-        f.set_term(bb, Terminator::Goto(JumpTarget { block: tail, args }));
+        f.set_term(bb, Terminator::Goto(JumpTarget::new(tail, args)));
     }
     let ret = f.emit_binop(tail, BinaryOp::Sub, val, x, ty);
     f.set_term(tail, Terminator::Return(Some(ret)));

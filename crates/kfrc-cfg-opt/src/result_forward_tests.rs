@@ -2,7 +2,7 @@ use super::*;
 use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TyId};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, InstRec, JumpTarget, RangeU32, StackSlotDecl,
+    BlockId, CalleeDecl, CallingConv, ConstData, InstRec, JumpTarget, StackSlotDecl,
     ValueFact,
 };
 use kfrc_cfg_ir::summary::FunctionSummary;
@@ -23,12 +23,7 @@ fn emit(f: &mut Function, b: BlockId, ty: TyId, op: Opcode, aux: u32, a: u32, c:
         Opcode::Load | Opcode::Store | Opcode::FieldAddr => f.ptr_access_alias(ValueId(a)),
         _ => AliasDomain::NONE,
     };
-    f.append_inst(
-        b,
-        InstRec::new(op, alias, aux, a, c),
-        ty,
-        ValueFact::Unknown,
-    )
+    f.emit(b, InstRec::new(op, alias, aux, a, c), ty)
 }
 
 // Use a different width and tag from humantime, and unrelated symbol names.
@@ -55,12 +50,7 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
     });
     let narrow_ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: narrow });
     let data_ty = if staged || split_words {
-        types.intern(
-            TypeShape::Adt {
-                name: "nested".into(),
-            },
-            Some(SizeAlign { size: 16, align: 8 }),
-        )
+        types.intern_adt("nested", 16, 8)
     } else {
         word
     };
@@ -85,27 +75,16 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
     );
     let input = types.intern_shape(TypeShape::PlaceAddress { pointee: result });
     let output = types.intern_shape(TypeShape::PlaceAddress { pointee: flow });
-    let abi = FunctionAbi {
-        args: vec![PassMode::Indirect],
-        ret: PassMode::Indirect,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::fixed(vec![PassMode::Indirect], PassMode::Indirect);
     let mut helper = Function::new("adapt", abi.clone(), output, types.clone());
     let mut caller = Function::new(
         "caller",
-        FunctionAbi {
-            args: vec![],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(0),
         word,
         types,
     );
     let [entry, ok, err, join] = [(); 4].map(|_| helper.new_block());
-    let to = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
+    let to = |block| JumpTarget::empty(block);
     let addr = |f: &mut Function, block, ty, ptr| {
         let id = f.add_slot(StackSlotDecl {
             ty,
@@ -166,14 +145,7 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
             word,
             ValueFact::Unknown,
         );
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond,
-                then_target: to(err),
-                else_target: to(ok),
-            },
-        );
+        f.set_term(entry, Terminator::branch(cond, to(err), to(ok)));
         k
     };
     let read = |f: &mut Function, base: ValueId, caller: bool| {
@@ -541,13 +513,7 @@ fn forwards_only_initialized_words_and_keeps_the_residual_copy() {
 fn shared_success_requires_no_payload_read() {
     for payload in [false, true] {
         let (mut f, provider) = fixture(payload);
-        f.set_term(
-            BlockId(2),
-            Terminator::Goto(JumpTarget {
-                block: BlockId(1),
-                args: RangeU32::EMPTY,
-            }),
-        );
+        f.set_term(BlockId(2), Terminator::Goto(JumpTarget::empty(BlockId(1))));
         assert_eq!(run(&mut f, &provider), u32::from(!payload));
     }
 }
@@ -574,12 +540,7 @@ fn rejects_changed_bytes_effects_or_observers() {
     h.inst_mut(err[0]).flags |= inst_flags::PINNED;
     assert!(summarize(&h).is_none());
     let mut h = helper.clone();
-    h.append_inst(
-        BlockId(1),
-        helper.inst(ok[3]),
-        helper.ty(ok[3]),
-        ValueFact::Unknown,
-    );
+    h.emit(BlockId(1), helper.inst(ok[3]), helper.ty(ok[3]));
     assert!(summarize(&h).is_none());
 
     let mut f = caller.clone();
@@ -587,16 +548,10 @@ fn rejects_changed_bytes_effects_or_observers() {
     assert_eq!(run(&mut f, &provider), 0);
     for &v in &[entry[0], entry[8]] {
         let mut f = caller.clone();
-        f.append_inst(BlockId(1), caller.inst(v), caller.ty(v), ValueFact::Unknown);
+        f.emit(BlockId(1), caller.inst(v), caller.ty(v));
         assert_eq!(run(&mut f, &provider), 0);
     }
     let mut f = caller.clone();
-    f.set_term(
-        BlockId(1),
-        Terminator::Goto(JumpTarget {
-            block: BlockId(2),
-            args: RangeU32::EMPTY,
-        }),
-    );
+    f.set_term(BlockId(1), Terminator::Goto(JumpTarget::empty(BlockId(2))));
     assert_eq!(run(&mut f, &provider), 0);
 }

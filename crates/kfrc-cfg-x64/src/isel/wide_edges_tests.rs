@@ -2,7 +2,7 @@ use super::*;
 use kfrc_body::{IntegerWidth, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
-    ir::{CalleeDecl, InstRec, RangeU32, StackSlotDecl},
+    ir::{CalleeDecl, InstRec, StackSlotDecl},
 };
 
 #[test]
@@ -12,19 +12,10 @@ fn wide_return_writes_only_on_the_observing_edge() {
         width: IntegerWidth::W64,
         signed: false,
     });
-    let body = types.intern(
-        TypeShape::Adt {
-            name: "wide".into(),
-        },
-        Some(SizeAlign { size: 32, align: 8 }),
-    );
+    let body = types.intern_adt("wide", 32, 8);
     let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: body });
     let unit = types.intern_shape(TypeShape::Unit);
-    let abi = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(0);
     let mut f = Function::new("project", abi.clone(), word, types);
     let [entry, yes, no] = [(); 3].map(|_| f.new_block());
     let callee = f.add_callee(CalleeDecl {
@@ -45,52 +36,16 @@ fn wide_return_writes_only_on_the_observing_edge() {
             alias: dom,
             is_indirect_ret: false,
         });
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::SlotAddr, dom, slot.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        )
+        f.emit_slot_addr(b, slot, dom, ptr)
     };
     let src = slot(&mut f, entry, 0);
     let (a, b) = f.push_extra(&[src.0]);
-    f.append_inst(
-        entry,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, a, b),
-        ptr,
-        ValueFact::Unknown,
-    );
-    let tag = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 16, src.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
-    let n = f.add_const(ConstData::Scalar(32));
-    let k = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, n.0, 0, 0),
-        word,
-        ValueFact::Const(32),
-    );
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(BinaryOp::Eq, false, tag.0, k.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: edge(yes),
-            else_target: edge(no),
-        },
-    );
+    f.emit(entry, InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, a, b), ptr);
+    let tag = f.emit_load(entry, AliasDomain::local(0), src, 16, word);
+    let k = f.emit_scalar(entry, 32, word);
+    let cond = f.emit_binop(entry, BinaryOp::Eq, tag, k, word);
+    let edge = |block| JumpTarget::empty(block);
+    f.set_term(entry, Terminator::branch(cond, edge(yes), edge(no)));
     for output in [false, true] {
         let mut f = f.clone();
         let dest = if output {
@@ -102,35 +57,20 @@ fn wide_return_writes_only_on_the_observing_edge() {
         };
         let alias = f.ptr_access_alias(dest);
         let (a, b) = f.push_extra(&[dest.0, src.0, k.0]);
-        f.append_inst(
-            yes,
-            InstRec::new(Opcode::CopyBytes, alias, 1, a, b),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit(yes, InstRec::new(Opcode::CopyBytes, alias, 1, a, b), unit);
         if output {
             for b in [yes, no] {
                 f.set_term(b, Terminator::Return(Some(dest)));
             }
         } else {
-            let observed = f.append_inst(
-                yes,
-                InstRec::new(Opcode::Load, AliasDomain::local(1), 24, dest.0, 0),
-                word,
-                ValueFact::Unknown,
-            );
+            let observed = f.emit_load(yes, AliasDomain::local(1), dest, 24, word);
             f.set_term(yes, Terminator::Return(Some(observed)));
             f.set_term(no, Terminator::Return(Some(k)));
         }
         for extra in [false, true] {
             let mut f = f.clone();
             if extra {
-                let x = f.append_inst(
-                    no,
-                    InstRec::new(Opcode::Load, AliasDomain::local(0), 0, src.0, 0),
-                    word,
-                    ValueFact::Unknown,
-                );
+                let x = f.emit_load(no, AliasDomain::local(0), src, 0, word);
                 if !output {
                     f.set_term(no, Terminator::Return(Some(x)));
                 }
@@ -157,12 +97,7 @@ fn wide_return_writes_only_on_the_observing_edge() {
         // Negative soundness check: an aliasing `Store` to `src` must inhibit forwarding.
         {
             let mut f = f.clone();
-            f.append_inst(
-                no,
-                InstRec::new(Opcode::Store, AliasDomain::local(0), 0, src.0, k.0),
-                word,
-                ValueFact::Unknown,
-            );
+            f.emit_store(no, AliasDomain::local(0), src, 0, k, word);
             f.analyze_cfg_and_escapes();
             f.recompute_uses();
             let mf = select_instructions(&LirFunction::try_seal(f).unwrap());
@@ -184,32 +119,11 @@ fn wide_return_writes_only_on_the_observing_edge() {
 #[test]
 fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
     let mut types = RecordedTypes::new();
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let body = types.intern(
-        TypeShape::Adt {
-            name: "wide32".into(),
-        },
-        Some(SizeAlign { size: 32, align: 8 }),
-    );
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let body = types.intern_adt("wide32", 32, 8);
     let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: body });
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("wide_callee", abi, ptr, types);
     f.calling_conv = CallingConv::WideMultiRegReturn { gprs: 4, xmms: 0 };
     let sret = f.add_param(ptr, ValueFact::NonNull, 32);
@@ -228,31 +142,11 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
         u64_ty,
         ValueFact::Const(0),
     );
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(BinaryOp::Eq, false, flag.0, zero64.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: edge(ok_bb),
-            else_target: edge(err_bb),
-        },
-    );
+    let cond = f.emit_binop(entry, BinaryOp::Eq, flag, zero64, u64_ty);
+    let edge = |block| JumpTarget::empty(block);
+    f.set_term(entry, Terminator::branch(cond, edge(ok_bb), edge(err_bb)));
     // `ok_bb`: tag-only 1B store of 0 at offset 0 -> upper 3 words uninit, 0 stack stores/loads!
-    f.append_inst(
-        ok_bb,
-        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, sret.0, zero8.0),
-        u8_ty,
-        ValueFact::Unknown,
-    );
+    f.emit_store(ok_bb, AliasDomain::SHARED_UNKNOWN, sret, 0, zero8, u8_ty);
     f.set_term(ok_bb, Terminator::Return(Some(sret)));
 
     // `err_bb`: writes all 4 8B words -> forwarded via ParallelCopy, 0 stack stores/loads!
@@ -264,12 +158,7 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
             u64_ty,
             ValueFact::Const(u64::from(w + 10)),
         );
-        f.append_inst(
-            err_bb,
-            InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, w * 8, sret.0, cv.0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        f.emit_store(err_bb, AliasDomain::SHARED_UNKNOWN, sret, w * 8, cv, u64_ty);
     }
     f.set_term(err_bb, Terminator::Return(Some(sret)));
 
@@ -278,12 +167,7 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
     let mut mixed = f.clone();
     // A value initialized before the branch is still needed in memory
     // on the tag-only exit. Do not shrink the frame for this function.
-    mixed.append_inst(
-        entry,
-        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 16, sret.0, flag.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    mixed.emit_store(entry, AliasDomain::SHARED_UNKNOWN, sret, 16, flag, u64_ty);
     mixed.analyze_cfg_and_escapes();
     mixed.recompute_uses();
     let fallback = select_instructions(&LirFunction::try_seal(mixed).unwrap());
@@ -295,13 +179,13 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
     let mut fields = f.clone();
     let first = fields.append_inst(
         entry,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::unique(0), 8, sret.0, 0),
+        InstRec::field_addr(AliasDomain::unique(0), sret, 8),
         ptr,
         ValueFact::NonNull,
     );
     let second = fields.append_inst(
         entry,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::unique(0), 8, first.0, 0),
+        InstRec::field_addr(AliasDomain::unique(0), first, 8),
         ptr,
         ValueFact::NonNull,
     );
@@ -329,26 +213,15 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
         let mut observed = fields.clone();
         match mode {
             0 => {
-                observed.append_inst(
-                    err_bb,
-                    InstRec::new(Opcode::Load, AliasDomain::unique(0), 0, second.0, 0),
-                    u64_ty,
-                    ValueFact::Unknown,
-                );
+                observed.emit_load(err_bb, AliasDomain::unique(0), second, 0, u64_ty);
             }
             1 => {
-                let hidden = observed.append_inst(
+                let hidden = observed.emit(
                     err_bb,
                     InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, first.0, 0),
                     ptr,
-                    ValueFact::Unknown,
                 );
-                observed.append_inst(
-                    err_bb,
-                    InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, hidden.0, 0),
-                    u64_ty,
-                    ValueFact::Unknown,
-                );
+                observed.emit_load(err_bb, AliasDomain::SHARED_UNKNOWN, hidden, 0, u64_ty);
             }
             _ => observed.inst_mut(first).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED,
         }
@@ -400,13 +273,7 @@ fn wide_callee_ret_forwards_stores_and_skips_uninit_words() {
 #[test]
 fn forwarded_call_words_feed_the_enclosing_wide_return() {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let word = types.intern_int(IntegerWidth::W64, false);
     let body = types.intern(
         TypeShape::Array {
             element: word,
@@ -419,11 +286,7 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
         Some(SizeAlign { size: 8, align: 8 }),
     );
     let unit = types.intern_shape(TypeShape::Unit);
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new("relay", abi.clone(), ptr, types);
     f.calling_conv = CallingConv::WideMultiRegReturn { gprs: 4, xmms: 0 };
     let dst = f.add_param(ptr, ValueFact::NonNull, 32);
@@ -442,35 +305,20 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
         alias,
         is_indirect_ret: false,
     });
-    let src = f.append_inst(
-        b,
-        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-        ptr,
-        ValueFact::NonNull,
-    );
+    let src = f.emit_slot_addr(b, slot, alias, ptr);
     // Eliminating this oversized temporary must not impose stack
     // realignment. The fallback still needs both its size and alignment.
     f.slots[slot.0 as usize].size = 512;
     f.slots[slot.0 as usize].align = 64;
     let (a, n) = f.push_extra(&[src.0]);
-    f.append_inst(
-        b,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, a, n),
-        unit,
-        ValueFact::Unknown,
-    );
+    f.emit(b, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, a, n), unit);
 
     for (start, words) in [(0, 4), (1, 3), (2, 2)] {
         let mut f = f.clone();
         let from = if start == 0 {
             src
         } else {
-            f.append_inst(
-                b,
-                InstRec::new(Opcode::FieldAddr, alias, start * 8, src.0, 0),
-                ptr,
-                ValueFact::NonNull,
-            )
+            f.append_inst(b, InstRec::field_addr(alias, src, start * 8), ptr, ValueFact::NonNull)
         };
         let count = f.add_const(ConstData::Scalar(words * 8));
         let k = f.append_inst(
@@ -480,23 +328,13 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
             ValueFact::Const((words * 8) as u64),
         );
         let (a, n) = f.push_extra(&[dst.0, from.0, k.0]);
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, a, n),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit(b, InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, a, n), unit);
         f.set_term(b, Terminator::Return(Some(dst)));
         // A real source load must not be deferred past an ordered operation.
         // Pin the address to disable caller-side forwarding.
         let mut ordered = f.clone();
         ordered.inst_mut(from).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
-        ordered.append_inst(
-            b,
-            InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, k.0, 0),
-            word,
-            ValueFact::Unknown,
-        );
+        ordered.emit(b, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, k.0, 0), word);
         ordered.analyze_cfg_and_uses();
         let mf = select_instructions(&LirFunction::try_seal(ordered).unwrap());
         assert!(mf.local_frame_bytes >= 512 + 32);
@@ -505,12 +343,7 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
             if pin {
                 kept.inst_mut(from).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
             } else {
-                kept.append_inst(
-                    b,
-                    InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                    ptr,
-                    ValueFact::NonNull,
-                );
+                kept.emit_slot_addr(b, slot, alias, ptr);
             }
             kept.analyze_cfg_and_uses();
             let mf = select_instructions(&LirFunction::try_seal(kept).unwrap());
@@ -566,9 +399,7 @@ fn wide_return_preserves_pair_lanes_and_partial_overwrites() {
         Some(SizeAlign { size: 32, align: 8 }),
     );
     let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: body });
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut base = Function::new("pair", abi, ptr, types);
     base.calling_conv = CallingConv::WideMultiRegReturn { gprs: 4, xmms: 0 };
     let dst = base.add_param(ptr, ValueFact::NonNull, 32);
@@ -578,10 +409,8 @@ fn wide_return_preserves_pair_lanes_and_partial_overwrites() {
         let mut f = base.clone();
         let mut store = |ty, offset, value| {
             let c = f.add_const(ConstData::Scalar(value));
-            let v = f.append_inst(b, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-                ty, ValueFact::Unknown);
-            f.append_inst(b, InstRec::new(Opcode::Store, AliasDomain::unique(0), offset, dst.0, v.0),
-                ty, ValueFact::Unknown);
+            let v = f.emit(b, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty);
+            f.emit_store(b, AliasDomain::unique(0), dst, offset, v, ty);
         };
         store(pair, 0, bits);
         let mut expected = bits.to_le_bytes();

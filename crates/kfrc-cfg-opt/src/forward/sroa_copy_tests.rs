@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg_ir::ir::{ConstData, StackSlotDecl};
 use kfrc_cfg_ir::verify::verify_function;
@@ -8,29 +8,11 @@ use kfrc_cfg_ir::verify::verify_function;
 /// is observable including bytes that have no separate field access.
 fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (Function, ValueId) {
     let mut tys = RecordedTypes::new();
-    let byte = tys.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let word = tys.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let byte = tys.intern_int(IntegerWidth::W8, false);
+    let word = tys.intern_int(IntegerWidth::W64, false);
     let tag = if byte_tag { byte } else { word };
-    let unit = tys.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let ptr = tys.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: byte,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit = tys.intern_unit();
+    let ptr = tys.intern_thin_ptr(byte, Mutability::Mut);
     let record = tys.intern(
         TypeShape::Array {
             element: byte,
@@ -43,11 +25,7 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (
     );
     let mut f = Function::new(
         "copy_through_tagged_slot",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         tag,
         tys,
     );
@@ -62,12 +40,7 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (
         alias,
         is_indirect_ret: false,
     });
-    let tmp = f.append_inst(
-        bb,
-        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-        ptr,
-        ValueFact::Unknown,
-    );
+    let tmp = f.emit(bb, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
     let c = f.add_const(ConstData::Scalar(bytes.into()));
     let n = f.append_inst(
         bb,
@@ -77,32 +50,17 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (
     );
     let copy = |f: &mut Function, d: ValueId, s: ValueId| {
         let (start, len) = f.push_extra(&[d.0, s.0, n.0]);
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::CopyBytes, AliasDomain::NONE, 1, start, len),
-            unit,
-            ValueFact::Unknown,
-        )
+        f.emit(bb, InstRec::new(Opcode::CopyBytes, AliasDomain::NONE, 1, start, len), unit)
     };
     let first = copy(&mut f, tmp, src);
     if write_fields {
         // Two live word fields plus a byte tag leave less than half the
         // copy unobserved, even though its word fields start at odd offsets.
         for off in [1, 9] {
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, alias, off, tmp.0, n.0),
-                word,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb, alias, tmp, off, n, word);
         }
     }
-    let value = f.append_inst(
-        bb,
-        InstRec::new(Opcode::Load, alias, 0, tmp.0, 0),
-        tag,
-        ValueFact::Unknown,
-    );
+    let value = f.emit_load(bb, alias, tmp, 0, tag);
     copy(&mut f, dst, tmp);
     f.set_term(bb, Terminator::Return(Some(value)));
     f.recompute_uses();
@@ -172,20 +130,8 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
         for read_high in [false, true] {
             let mut tys = RecordedTypes::new();
             let size = 16;
-            let lane = tys.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W64,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 8, align: 8 }),
-            );
-            let reference = tys.intern(
-                TypeShape::Reference {
-                    mutability: Mutability::Not,
-                    pointee: lane,
-                },
-                Some(SizeAlign { size: 8, align: 8 }),
-            );
+            let lane = tys.intern_int(IntegerWidth::W64, false);
+            let reference = tys.intern_thin_ref(lane, Mutability::Not);
             let aggregate = tys.intern(
                 TypeShape::Tuple(vec![reference, lane]),
                 Some(SizeAlign {
@@ -213,14 +159,10 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
                 TypeShape::PlaceAddress { pointee: aggregate },
                 Some(SizeAlign { size: 8, align: 8 }),
             );
-            let unit = tys.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+            let unit = tys.intern_unit();
             let mut f = Function::new(
                 "mixed_width",
-                FunctionAbi {
-                    args: vec![PassMode::Direct; 2],
-                    ret: PassMode::Direct,
-                    c_variadic: false,
-                },
+                FunctionAbi::direct(2),
                 lane,
                 tys,
             );
@@ -235,38 +177,17 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
                 alias,
                 is_indirect_ret: false,
             });
-            let addr = f.append_inst(
-                bb,
-                InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                ptr,
-                ValueFact::Unknown,
-            );
+            let addr = f.emit(bb, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
             let (start, len) = f.push_extra(&[a.0, b.0]);
-            let init = f.append_inst(
+            let init = f.emit(
                 bb,
                 InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len),
                 aggregate,
-                ValueFact::Unknown,
             );
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, alias, 0, addr.0, init.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb, alias, addr, 0, init, unit);
             let offset = if read_high { size as u32 / 2 } else { 0 };
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, alias, size as u32 / 2 - offset, addr.0, a.0),
-                unit,
-                ValueFact::Unknown,
-            );
-            let r = f.append_inst(
-                bb,
-                InstRec::new(Opcode::Load, alias, offset, addr.0, 0),
-                lane,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb, alias, addr, size as u32 / 2 - offset, a, unit);
+            let r = f.emit_load(bb, alias, addr, offset, lane);
             f.set_term(bb, Terminator::Return(Some(r)));
             f.recompute_uses();
             promote_local_slots(&mut f, &mut ForwardStats::default());
@@ -339,7 +260,7 @@ fn a_move_reader_stops_at_source_reinitialization() {
         let mut slot=f.slots[0].clone();slot.alias=AliasDomain::local(1);
         let id=f.add_slot(slot);
         let addr=f.alloc_inst(InstRec::new(Opcode::SlotAddr,AliasDomain::local(1),id.0,0,0),f.ty(tmp),ValueFact::NonNull);
-        let write=|f:&mut Function| f.alloc_inst(InstRec::new(Opcode::Store,AliasDomain::local(1),0,addr.0,size.0),f.ty(site),ValueFact::Unknown);
+        let write=|f:&mut Function| f.alloc_value(InstRec::store(AliasDomain::local(1), addr, 0, size), f.ty(site));
         let put=write(&mut f);
         let i=f.blocks[0].insts.iter().position(|v|*v==site).unwrap();
         f.blocks[0].insts.splice(i..i,[addr,put]);
@@ -350,7 +271,7 @@ fn a_move_reader_stops_at_source_reinitialization() {
             let val=if boundary==1 {write(&mut f)} else {
                 let op=if boundary%2==0 {Opcode::StorageDead} else {Opcode::StorageLive};
                 let slot=if boundary<4 {id.0} else {0};
-                f.alloc_inst(InstRec::new(op,AliasDomain::local(slot),slot,0,0),f.ty(site),ValueFact::Unknown)
+                f.alloc_value(InstRec::new(op,AliasDomain::local(slot),slot,0,0), f.ty(site))
             };
             f.blocks[0].insts.insert(i+3,val);
         }
@@ -367,7 +288,7 @@ fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
         f.slots[0].size=off+32;
         let r=f.inst(site);
         let root=ValueId(f.extra_slice(r.a,r.b)[0]);
-        let field=f.alloc_inst(InstRec::new(Opcode::FieldAddr,AliasDomain::local(0),off,root.0,0),f.ty(root),ValueFact::Unknown);
+        let field=f.alloc_value(InstRec::field_addr(AliasDomain::local(0), root, off), f.ty(root));
         let pos=f.blocks[0].insts.iter().position(|&v| v==site).unwrap();
         f.blocks[0].insts.insert(pos,field);
         f.extra[r.a as usize]=field.0;
@@ -382,29 +303,16 @@ fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
 fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
     for signed in [false, true] {
         let mut types = RecordedTypes::new();
-        let ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W128,
-                signed,
-            },
-            Some(SizeAlign {
-                size: 16,
-                align: 16,
-            }),
-        );
-        let flag = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let ty = types.intern_int(IntegerWidth::W128, signed);
+        let flag = types.intern_bool();
         let ptr = types.intern(
             TypeShape::PlaceAddress { pointee: ty },
             Some(SizeAlign { size: 8, align: 8 }),
         );
-        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let unit = types.intern_unit();
         let mut f = Function::new(
             "wide_payload",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 2],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(2),
             ty,
             types,
         );
@@ -419,53 +327,16 @@ fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
             alias,
             is_indirect_ret: false,
         });
-        let addr = f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            ptr,
-            ValueFact::Unknown,
-        );
-        let edge = |block| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond,
-                then_target: edge(initialize),
-                else_target: edge(join),
-            },
-        );
-        f.append_inst(
-            initialize,
-            InstRec::new(Opcode::Store, alias, 0, addr.0, payload.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
+        let edge = |block| JumpTarget::empty(block);
+        f.set_term(entry, Terminator::branch(cond, edge(initialize), edge(join)));
+        f.emit_store(initialize, alias, addr, 0, payload, unit);
         f.set_term(initialize, Terminator::Goto(edge(join)));
-        f.set_term(
-            join,
-            Terminator::Branch {
-                cond,
-                then_target: edge(read),
-                else_target: edge(empty),
-            },
-        );
-        let loaded = f.append_inst(
-            read,
-            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        f.set_term(join, Terminator::branch(cond, edge(read), edge(empty)));
+        let loaded = f.emit_load(read, alias, addr, 0, ty);
         f.set_term(read, Terminator::Return(Some(loaded)));
         let zero = f.add_const(ConstData::Scalar(0));
-        let zero = f.append_inst(
-            empty,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let zero = f.emit(empty, InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0), ty);
         f.set_term(empty, Terminator::Return(Some(zero)));
         f.analyze_cfg_and_escapes();
         verify_function(&f).unwrap();
@@ -515,7 +386,7 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
             },
             sa,
         );
-        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let unit = types.intern_unit();
         let signed = types.intern(
             TypeShape::Int {
                 width,
@@ -567,11 +438,7 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
         );
         let mut f = Function::new(
             "enum_join",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             outer,
             types,
         );
@@ -585,12 +452,7 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
             alias,
             is_indirect_ret: false,
         });
-        let addr = f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            ptr,
-            ValueFact::Unknown,
-        );
+        let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
         f.set_term(
             entry,
             Terminator::Switch {
@@ -615,20 +477,10 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
                     ValueFact::KnownVariant(idx as u32),
                 )
             };
-            f.append_inst(
-                b,
-                InstRec::new(Opcode::Store, alias, 0, addr.0, v.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit_store(b, alias, addr, 0, v, unit);
             f.set_term(b, Terminator::Goto(edge(join)));
         }
-        let read = f.append_inst(
-            join,
-            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-            outer,
-            ValueFact::Unknown,
-        );
+        let read = f.emit_load(join, alias, addr, 0, outer);
         f.set_term(join, Terminator::Return(Some(read)));
         f.analyze_cfg_and_escapes();
         verify_function(&f).unwrap();
@@ -659,12 +511,7 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
         pinned.inst_mut(read).flags |= inst_flags::PINNED;
         refuse(pinned);
         let mut reset = f.clone();
-        reset.append_inst(
-            other,
-            InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0),
-            unit,
-            ValueFact::Unknown,
-        );
+        reset.emit(other, InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0), unit);
         refuse(reset);
         let mut missing = f;
         let store = missing.blocks[other.index()].insts.pop().unwrap();

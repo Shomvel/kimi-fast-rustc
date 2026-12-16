@@ -1,10 +1,10 @@
 use super::*;
 use crate::memcpyopt::run_straight_line_overwrite_dse;
 use crate::reducers::emit_scalar_const;
-use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes};
+use kfrc_body::{FunctionAbi, Mutability, RecordedTypes};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
-    ir::{StackSlotDecl, Terminator, encode_cast},
+    ir::{StackSlotDecl, Terminator},
     verify::verify_function,
 };
 
@@ -19,21 +19,11 @@ fn sample(reader: AliasDomain, writer: AliasDomain, same_slot: bool) -> Function
             Some(SizeAlign { size, align: size }),
         )
     });
-    let ptr = types.intern(
-        TypeShape::RawPointer {
-            pointee: byte,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ptr = types.intern_thin_ptr(byte, Mutability::Mut);
     let unit = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "between_reads",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         word,
         types,
     );
@@ -48,49 +38,28 @@ fn sample(reader: AliasDomain, writer: AliasDomain, same_slot: bool) -> Function
             alias,
             is_indirect_ret: false,
         });
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::SlotAddr, alias, s.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        )
+        f.emit_slot_addr(bb, s, alias, ptr)
     });
     let two = emit_scalar_const(&mut f, bb, 2, byte);
     let nine = emit_scalar_const(&mut f, bb, 9, byte);
     let shift = emit_scalar_const(&mut f, bb, 8, word);
     let store = |f: &mut Function, ptr: ValueId, off, val: ValueId| {
-        let r = InstRec::new(Opcode::Store, writer, off, ptr.0, val.0);
-        f.append_inst(bb, r, unit, ValueFact::Unknown);
+        let r = InstRec::store(writer, ptr, off, val);
+        f.emit(bb, r, unit);
     };
     let read = |f: &mut Function, off| {
-        let r = InstRec::new(Opcode::Load, reader, off, src.0, 0);
-        let v = f.append_inst(bb, r, byte, ValueFact::Unknown);
-        let r = InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            v.0,
-            0,
-        );
-        f.append_inst(bb, r, word, ValueFact::Unknown)
+        let r = InstRec::load(reader, src, off);
+        let v = f.emit(bb, r, byte);
+        let r = InstRec::cast(CastKind::IntToInt, v);
+        f.emit(bb, r, word)
     };
     store(&mut f, src, 0, input);
     store(&mut f, src, 1, two);
     let low = read(&mut f, 0);
     store(&mut f, if same_slot { src } else { other }, 0, nine);
     let high = read(&mut f, 1);
-    let top = f.append_inst(
-        bb,
-        InstRec::binop(BinaryOp::Shl, false, high.0, shift.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let result = f.append_inst(
-        bb,
-        InstRec::binop(BinaryOp::BitOr, false, low.0, top.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let top = f.emit_binop(bb, BinaryOp::Shl, high, shift, word);
+    let result = f.emit_binop(bb, BinaryOp::BitOr, low, top, word);
     f.set_term(bb, Terminator::Return(Some(result)));
     f.analyze_cfg_and_uses();
     f

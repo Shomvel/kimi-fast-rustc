@@ -2362,7 +2362,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
 #[cfg(test)]
 mod thread_tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 
     #[test]
@@ -2381,20 +2381,15 @@ mod thread_tests {
                 untagged_variant: 1, niche_variants: 0..=0, niche_start: 0,
             },
         });
-        let mut f = Function::new("read", FunctionAbi {
-            args: vec![], ret: PassMode::Direct, c_variadic: false,
-        }, word, types);
+        let mut f = Function::new("read", FunctionAbi::direct(0), word, types);
         let src = f.new_block();
         let join = f.new_block();
-        let c = f.add_const(ConstData::Scalar(0));
-        let zero = f.append_inst(src, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-            option, ValueFact::Const(0));
+        let zero = f.emit_scalar(src, 0, option);
         let p = f.add_block_param(join, option);
         let addr = f.append_inst(join, InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 1, p.0, 0),
             reference, ValueFact::NonNull);
-        let read = f.append_inst(join, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
-            word, ValueFact::Unknown);
-        let target = JumpTarget { block: join, args: f.push_edge_args(&[zero]) };
+        let read = f.emit_load(join, AliasDomain::SHARED_UNKNOWN, addr, 0, word);
+        let target = f.edge(join, &[zero]);
         assert!(reads_absent_reference(&f, target));
         assert!(excludes_zero_word(&f, option, 1));
         assert!(!excludes_zero_word(&f, option, 0));
@@ -2414,62 +2409,30 @@ mod thread_tests {
     #[test]
     fn a_location_used_only_on_failure_follows_the_failure_edge() {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             "location",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             word,
             types,
         );
         let input = f.add_param(word, ValueFact::Unknown, 0);
         let [entry, left, right, join, pass, fail] = std::array::from_fn(|_| f.new_block());
         let flag = f.add_block_param(join, word);
-        let edge = |block| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond: input,
-                then_target: edge(left),
-                else_target: edge(right),
-            },
-        );
+        let edge = |block| JumpTarget::empty(block);
+        f.set_term(entry, Terminator::branch(input, edge(left), edge(right)));
         let emit = |f: &mut Function, bb, data| {
             let c = f.add_const(data);
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-                word,
-                ValueFact::Unknown,
-            )
+            f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), word)
         };
         for (bb, n) in [(left, 1), (right, 0)] {
             let value = emit(&mut f, bb, ConstData::Scalar(n));
             let args = f.push_edge_args(&[value]);
-            f.set_term(bb, Terminator::Goto(JumpTarget { block: join, args }));
+            f.set_term(bb, Terminator::Goto(JumpTarget::new(join, args)));
         }
         let symbol = f.intern_symbol("location_data");
         let addr = emit(&mut f, join, ConstData::SymbolAddress { symbol, addend: 8 });
-        f.set_term(
-            join,
-            Terminator::Branch {
-                cond: flag,
-                then_target: edge(pass),
-                else_target: edge(fail),
-            },
-        );
+        f.set_term(join, Terminator::branch(flag, edge(pass), edge(fail)));
         f.set_term(pass, Terminator::Return(Some(input)));
         f.set_term(fail, Terminator::Return(Some(addr)));
         thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());
@@ -2482,14 +2445,10 @@ mod thread_tests {
     #[test]
     fn threading_preserves_literals_on_parallel_edges_and_in_successors() {
         let mut types = RecordedTypes::new();
-        let word = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }));
-        let err = types.intern(TypeShape::Adt { name: "Error".into() },
-            Some(SizeAlign { size: 8, align: 8 }));
+        let word = types.intern_int(IntegerWidth::W64, false);
+        let err = types.intern_adt("Error", 8, 8);
         types.record_semantic_enum(err, vec![0, 17]);
-        let mut f = Function::new("two_edges", FunctionAbi {
-            args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
-        }, word, types);
+        let mut f = Function::new("two_edges", FunctionAbi::direct(1), word, types);
         let input = f.add_param(word, ValueFact::Unknown, 0);
         let [entry, left, right, join, end] = std::array::from_fn(|_| f.new_block());
         let flag = f.add_block_param(join, word);
@@ -2499,12 +2458,10 @@ mod thread_tests {
             f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
                 word, ValueFact::Const(n))
         };
-        let edge = |f: &mut Function, block, args: &[ValueId]| JumpTarget {
-            block, args: f.push_edge_args(args),
-        };
+        let edge = |f: &mut Function, block, args: &[ValueId]| f.edge(block, args);
         let l = edge(&mut f, left, &[]);
         let r = edge(&mut f, right, &[]);
-        f.set_term(entry, Terminator::Branch { cond: input, then_target: l, else_target: r });
+        f.set_term(entry, Terminator::branch(input, l, r));
         for (bb, n) in [(left, 1), (right, 0)] {
             let value = literal(&mut f, bb, n);
             let dest = edge(&mut f, join, &[value]);
@@ -2512,17 +2469,14 @@ mod thread_tests {
         }
         let a = literal(&mut f, join, 1097);
         let b = literal(&mut f, join, 1100);
-        let error = f.append_inst(join, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0),
-            err, ValueFact::Unknown);
+        let error = f.emit(join, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0), err);
         let first = edge(&mut f, end, &[a]);
         let second = edge(&mut f, end, &[b]);
-        f.set_term(join, Terminator::Branch { cond: flag, then_target: first, else_target: second });
-        let total = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, phi.0, a.0),
-            word, ValueFact::Unknown);
-        let tag = f.append_inst(end, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, error.0, 0),
-            word, ValueFact::Unknown);
-        let result = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, total.0, tag.0),
-            word, ValueFact::Unknown);
+        f.set_term(join, Terminator::branch(flag, first, second));
+        let total = f.emit_binop(end, BinaryOp::Add, phi, a, word);
+        let tag =
+            f.emit(end, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, error.0, 0), word);
+        let result = f.emit_binop(end, BinaryOp::Add, total, tag, word);
         f.set_term(end, Terminator::Return(Some(result)));
 
         thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());

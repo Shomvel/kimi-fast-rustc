@@ -1,17 +1,14 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     eval::{EvalValue, eval_function},
-    ir::{ConstData, InstRec, Opcode, RangeU32, inst_flags},
+    ir::{ConstData, InstRec, Opcode, inst_flags},
     verify::verify_function,
 };
 
 fn to(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    }
+    JumpTarget::empty(block)
 }
 
 fn fixture(shape: TypeShape) -> Function {
@@ -24,14 +21,10 @@ fn fixture(shape: TypeShape) -> Function {
             align: size as _,
         }),
     );
-    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let bit = types.intern_bool();
     let mut f = Function::new(
         "scan",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         ty,
         types,
     );
@@ -48,29 +41,15 @@ fn fixture(shape: TypeShape) -> Function {
     });
     let key = f.add_block_param(h, ty);
     let args = f.push_edge_args(&[input]);
-    f.set_term(entry, Terminator::Goto(JumpTarget { block: h, args }));
-    let branch = |cond, y, z| Terminator::Branch {
-        cond,
-        then_target: to(y),
-        else_target: to(z),
-    };
+    f.set_term(entry, Terminator::Goto(JumpTarget::new(h, args)));
+    let branch = |cond, y, z| Terminator::branch(cond, to(y), to(z));
     for (bb, k, w, yes, no) in [
         (h, base, width, a, eq),
         (other, second, width, b, high),
         (last, lo, n, incr, c),
     ] {
-        let sub = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Sub, false, key.0, k.0),
-            ty,
-            ValueFact::Unknown,
-        );
-        let cmp = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Le, false, sub.0, w.0),
-            bit,
-            ValueFact::Unknown,
-        );
+        let sub = f.emit_binop(bb, BinaryOp::Sub, key, k, ty);
+        let cmp = f.emit_binop(bb, BinaryOp::Le, sub, w, bit);
         f.set_term(bb, branch(cmp, yes, no));
     }
     f.set_term(
@@ -81,22 +60,12 @@ fn fixture(shape: TypeShape) -> Function {
             otherwise: to(other),
         },
     );
-    let gt = f.append_inst(
-        high,
-        InstRec::binop(BinaryOp::Gt, false, key.0, limit.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let gt = f.emit_binop(high, BinaryOp::Gt, key, limit, bit);
     f.set_term(high, branch(gt, extra, last));
     f.set_term(extra, Terminator::Goto(to(last)));
-    let succ = f.append_inst(
-        incr,
-        InstRec::binop(BinaryOp::Add, false, key.0, one.0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let succ = f.emit_binop(incr, BinaryOp::Add, key, one, ty);
     let args = f.push_edge_args(&[succ]);
-    f.set_term(incr, Terminator::Goto(JumpTarget { block: h, args }));
+    f.set_term(incr, Terminator::Goto(JumpTarget::new(h, args)));
     for (block, ret) in [(a, one), (b, two), (c, key)] {
         f.set_term(block, Terminator::Return(Some(ret)));
     }
@@ -174,11 +143,10 @@ fn reject_unsafe_or_non_private_guards() {
             13 => f.set_term(a.hit.block, Terminator::Goto(to(b.block))),
             14 => f.set_term(b.miss.block, Terminator::Goto(to(b.block))),
             15 => {
-                f.append_inst(
+                f.emit(
                     BlockId(2),
                     InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, a.key.0, 0),
                     f.ty(a.key),
-                    ValueFact::Unknown,
                 );
             }
             _ => unreachable!(),

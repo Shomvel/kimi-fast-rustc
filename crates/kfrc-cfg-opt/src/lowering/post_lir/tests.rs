@@ -1,6 +1,5 @@
 use super::*;
-use kfrc_cfg_ir::ir::encode_unop;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::verify::verify_function;
 
@@ -15,11 +14,7 @@ fn select_on_a_copied_boolean_keeps_both_polarities() {
         let bit = types.intern_shape(TypeShape::Bool);
         let mut f = Function::new(
             "copied_bool",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 2],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(2),
             word,
             types,
         );
@@ -35,10 +30,10 @@ fn select_on_a_copied_boolean_keeps_both_polarities() {
                 ValueFact::Const(n),
             )
         });
-        let mut add = |r, ty| f.append_inst(bb, r, ty, ValueFact::Unknown);
+        let mut add = |r, ty| f.emit(bb, r, ty);
         let cond = add(InstRec::binop(BinaryOp::Le, false, x.0, y.0), bit);
         let nested = add(
-            InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, a.0, b.0),
+            InstRec::select(cond, a, b),
             bit,
         );
         let copy = add(
@@ -46,7 +41,7 @@ fn select_on_a_copied_boolean_keeps_both_polarities() {
             bit,
         );
         let value = add(
-            InstRec::new(Opcode::Select, AliasDomain::NONE, copy.0, x.0, y.0),
+            InstRec::select(copy, x, y),
             word,
         );
         f.set_term(bb, Terminator::Return(Some(value)));
@@ -77,7 +72,6 @@ fn select_on_a_copied_boolean_keeps_both_polarities() {
 #[test]
 fn bounded_tag_tests_preserve_wrapping_bias_and_the_default_arm() {
     use crate::reducers::{emit_scalar_const, intern_u64};
-    use kfrc_cfg_ir::ir::encode_cast;
     for (base, limit, key, fallback) in [
         (2u64, 4, 2, 5),
         (254, 4, 3, 5),
@@ -94,11 +88,7 @@ fn bounded_tag_tests_preserve_wrapping_bias_and_the_default_arm() {
             let bit = types.intern_shape(TypeShape::Bool);
             let mut f = Function::new(
                 "decode",
-                FunctionAbi {
-                    args: vec![PassMode::Direct],
-                    ret: PassMode::Direct,
-                    c_variadic: false,
-                },
+                FunctionAbi::direct(1),
                 byte,
                 types,
             );
@@ -109,64 +99,30 @@ fn bounded_tag_tests_preserve_wrapping_bias_and_the_default_arm() {
             let hi = emit_scalar_const(&mut f, entry, limit, byte);
             let other = emit_scalar_const(&mut f, entry, fallback, wide);
             let expected = emit_scalar_const(&mut f, entry, key, wide);
-            let mut add = |r, ty| f.append_inst(entry, r, ty, ValueFact::Unknown);
+            let mut add = |r, ty| f.emit(entry, r, ty);
             let low = add(InstRec::binop(BinaryOp::Sub, false, x.0, bias.0), byte);
             let op = if flipped { BinaryOp::Gt } else { BinaryOp::Le };
             let in_range = add(InstRec::binop(op, false, low.0, hi.0), bit);
             let val = add(
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    low.0,
-                    0,
-                ),
+                InstRec::cast(CastKind::IntToInt, low),
                 wide,
             );
             let (left, right) = if flipped { (other, val) } else { (val, other) };
             let tag = add(
-                InstRec::new(
-                    Opcode::Select,
-                    AliasDomain::NONE,
-                    in_range.0,
-                    left.0,
-                    right.0,
-                ),
+                InstRec::select(in_range, left, right),
                 wide,
             );
             let ne = add(InstRec::binop(BinaryOp::Ne, false, tag.0, expected.0), wide);
             let truth = add(
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    ne.0,
-                    0,
-                ),
+                InstRec::cast(CastKind::IntToInt, ne),
                 bit,
             );
             let cond = add(
-                InstRec::new(
-                    Opcode::UnaryOp,
-                    AliasDomain::NONE,
-                    encode_unop(UnaryOp::Not),
-                    truth.0,
-                    0,
-                ),
+                InstRec::unary(UnaryOp::Not, truth),
                 bit,
             );
-            let edge = |block| JumpTarget {
-                block,
-                args: Default::default(),
-            };
-            f.set_term(
-                entry,
-                Terminator::Branch {
-                    cond,
-                    then_target: edge(a),
-                    else_target: edge(b),
-                },
-            );
+            let edge = |block| JumpTarget::new(block, Default::default());
+            f.set_term(entry, Terminator::branch(cond, edge(a), edge(b)));
             f.set_term(a, Terminator::Return(Some(bias)));
             f.set_term(b, Terminator::Return(Some(hi)));
             let original = f.clone();
@@ -203,67 +159,39 @@ fn bounded_tag_tests_preserve_wrapping_bias_and_the_default_arm() {
 #[test]
 fn reconstruct_the_end_of_a_packed_subslice() {
     use kfrc_body::SizeAlign;
-    use kfrc_cfg_ir::ir::{encode_cast, inst_flags};
+    use kfrc_cfg_ir::ir::inst_flags;
     for case in 0..7 {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W64, false);
         let pair = types.intern(
             TypeShape::Tuple(vec![word, word]),
             Some(SizeAlign { size: 16, align: 8 }),
         );
         let mut f = Function::new(
             "slice_end",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 3],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(3),
             word,
             types,
         );
         let [base, len, offset] = [(); 3].map(|_| f.add_param(word, ValueFact::Unknown, 0));
         let entry = f.new_block();
-        let mut add = |r, ty| f.append_inst(entry, r, ty, ValueFact::Unknown);
+        let mut add = |r, ty| f.emit(entry, r, ty);
         let sub = add(InstRec::binop(BinaryOp::Sub, false, len.0, offset.0), word);
         let index = if case == 1 { len } else { offset };
         let start = add(
-            InstRec::new(
-                Opcode::IndexAddr,
-                AliasDomain::NONE,
-                if case == 2 { 2 } else { 1 },
-                base.0,
-                index.0,
-            ),
+            InstRec::index_addr(AliasDomain::NONE, base, index, if case == 2 { 2 } else { 1 }),
             word,
         );
         let pair_v = add(
-            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, start.0, sub.0),
+            InstRec::pack_words(start, sub),
             pair,
         );
         let cast = add(
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::Transmute),
-                pair_v.0,
-                0,
-            ),
+            InstRec::cast(CastKind::Transmute, pair_v),
             pair,
         );
         let unpack = add(
-            InstRec::new(
-                Opcode::ExtractWord,
-                AliasDomain::NONE,
-                u32::from(case == 3),
-                cast.0,
-                0,
-            ),
+            InstRec::extract_word(cast, u32::from(case == 3)),
             word,
         );
         let end = add(
@@ -336,11 +264,7 @@ fn forward_word_through_neighbor_stores_but_not_partial_overwrites() {
     let unit = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "cursor",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         word,
         types,
     );
@@ -355,38 +279,18 @@ fn forward_word_through_neighbor_stores_but_not_partial_overwrites() {
         alias: local,
         is_indirect_ret: false,
     });
-    let addr = f.append_inst(
-        b,
-        InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let addr = f.emit(b, InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0), word);
     let [_, middle, _] = [(8, x), (0, y), (16, y)].map(|(off, val)| {
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::Store, local, off, addr.0, val.0),
-            unit,
-            ValueFact::Unknown,
-        )
+        f.emit_store(b, local, addr, off, val, unit)
     });
-    let load = f.append_inst(
-        b,
-        InstRec::new(Opcode::Load, local, 8, addr.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let load = f.emit_load(b, local, addr, 8, word);
     f.set_term(b, Terminator::Return(Some(load)));
     f.analyze_cfg_and_uses();
     let mut single = f.clone();
     lir_cleanup(&mut single);
     assert!(!single.inst(load).is_dead());
 
-    let twice = f.append_inst(
-        b,
-        InstRec::binop(BinaryOp::Add, false, load.0, load.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let twice = f.emit_binop(b, BinaryOp::Add, load, load, word);
     f.set_term(b, Terminator::Return(Some(twice)));
     f.analyze_cfg_and_uses();
 
@@ -439,11 +343,7 @@ fn uniform_switch_preserves_argument_values_and_observable_trampolines() {
         });
         let mut f = Function::new(
             "dispatch",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             w,
             types,
         );
@@ -451,28 +351,13 @@ fn uniform_switch_preserves_argument_values_and_observable_trampolines() {
         let [entry, mid, join] = std::array::from_fn(|_| f.new_block());
         let a = emit_scalar_const(&mut f, entry, 23, w);
         let b = emit_scalar_const(&mut f, entry, 44, w);
-        let edge = |f: &mut Function, v| JumpTarget {
-            block: join,
-            args: f.push_edge_args(&[v]),
-        };
+        let edge = |f: &mut Function, v| f.edge(join, &[v]);
         let direct = edge(&mut f, a);
         let fallback = edge(&mut f, a);
         let choice = edge(&mut f, if mode == 1 { b } else { a });
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond: x,
-                then_target: direct,
-                else_target: plain_target(mid),
-            },
-        );
+        f.set_term(entry, Terminator::branch(x, direct, plain_target(mid)));
         if mode == 2 {
-            f.append_inst(
-                mid,
-                InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, x.0, 0),
-                w,
-                ValueFact::Unknown,
-            );
+            f.emit(mid, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, x.0, 0), w);
         }
         f.blocks[mid.index()].is_feature_guard = mode == 3;
         f.set_term(

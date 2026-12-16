@@ -806,24 +806,20 @@ pub(super) fn mark_read_vregs(inst: &MInst, used: &mut [bool]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{RecordedTypes, SizeAlign};
+    use kfrc_body::RecordedTypes;
 
     #[test]
     fn forwarded_return_needs_no_local_frame_but_addressable_zst_does() {
         use kfrc_cfg_ir::{
             alias::AliasDomain,
-            ir::{InstRec, StackSlotDecl},
+            ir::StackSlotDecl,
         };
         let mut types = RecordedTypes::new();
         let unit = types.intern_shape(TypeShape::Unit);
         let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: unit });
         let mut f = Function::new(
             "forwarded",
-            FunctionAbi {
-                args: vec![],
-                ret: PassMode::Ignore,
-                c_variadic: false,
-            },
+            FunctionAbi::fixed(vec![], PassMode::Ignore),
             unit,
             types,
         );
@@ -853,12 +849,7 @@ mod tests {
             alias: dom,
             is_indirect_ret: false,
         });
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, dom, slot.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        );
+        f.emit_slot_addr(entry, slot, dom, ptr);
         assert_eq!(
             assign_colored_slot_offsets(
                 &f, &[entry], &HashSet::default(), &mut offsets, &mut bytes, None,
@@ -871,12 +862,12 @@ mod tests {
 
     #[test]
     fn word_scans_start_aligned_and_small_locals_fill_the_gap() {
-        use kfrc_cfg_ir::{alias::AliasDomain, ir::{InstRec, StackSlotDecl}};
+        use kfrc_cfg_ir::{alias::AliasDomain, ir::StackSlotDecl};
         for size in [17, 23, 30, 63, 129, 255] {
             let mut types = RecordedTypes::new();
             let unit = types.intern_shape(TypeShape::Unit);
             let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: unit });
-            let abi = FunctionAbi { args: vec![], ret: PassMode::Ignore, c_variadic: false };
+            let abi = FunctionAbi::fixed(vec![], PassMode::Ignore);
             let mut f = Function::new("scan", abi, unit, types);
             let b = f.new_block();
             for n in [size, 8 - size % 8] {
@@ -884,10 +875,7 @@ mod tests {
                 let slot = f.add_slot(StackSlotDecl {
                     size: n, align: 1, ty: unit, alias, is_indirect_ret: false,
                 });
-                f.append_inst(
-                    b, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                    ptr, ValueFact::NonNull,
-                );
+                f.emit_slot_addr(b, slot, alias, ptr);
             }
             let mut offsets = Vec::new();
             let mut frame = 0;
@@ -903,10 +891,8 @@ mod tests {
     #[test]
     fn density_packing_keeps_overlapping_colored_slots_together() {
         let mut types = RecordedTypes::new();
-        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-        let mut f = Function::new("packed", FunctionAbi {
-            args: vec![], ret: PassMode::Ignore, c_variadic: false,
-        }, unit, types);
+        let unit = types.intern_unit();
+        let mut f = Function::new("packed", FunctionAbi::fixed(vec![], PassMode::Ignore), unit, types);
         let mut add = |size, align| f.add_slot(kfrc_cfg_ir::ir::StackSlotDecl {
             size, align, ty: unit, alias: kfrc_cfg_ir::alias::AliasDomain::NONE,
             is_indirect_ret: false,

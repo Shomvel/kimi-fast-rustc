@@ -495,20 +495,19 @@ pub fn run_peel(func: &mut Function) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{IntegerWidth, SizeAlign, TypeShape};
+    use kfrc_body::IntegerWidth;
     use kfrc_cfg_ir::alias::AliasDomain;
-    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, RangeU32, Terminator, ValueFact, encode_binop};
+    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, Terminator, ValueFact};
     use kfrc_body::{DataBinding, DataObject, FunctionAbi, Mutability, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
     use kfrc_cfg_ir::ir::StackSlotDecl;
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; n_args],
-            ret: if has_ret { PassMode::Direct } else { PassMode::Ignore },
-            c_variadic: false,
-        }
+        FunctionAbi::fixed(
+            vec![PassMode::Direct; n_args],
+            if has_ret { PassMode::Direct } else { PassMode::Ignore },
+        )
     }
 
     fn emit_const(f: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
@@ -524,15 +523,9 @@ mod tests {
     #[test]
     fn bump_rewrites_post_increment_load_to_negative_offset() {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-        let ptr_ty = types.intern(
-            TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u64_ty },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let bool_ty = types.intern_bool();
+        let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Mut);
         let mut f = Function::new("bump_test", test_abi(0, true), u64_ty, types);
         let bb0 = f.new_block();
         let bb_h = f.new_block();
@@ -545,66 +538,33 @@ mod tests {
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
         });
-        let base = f.append_inst(
-            bb0,
-            InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0),
-            ptr_ty,
-            ValueFact::NonNull,
-        );
+        let base = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_ty);
         for (i, val) in [10u64, 20, 30, 40].iter().enumerate() {
             let cv = emit_const(&mut f, bb0, *val, u64_ty);
-            f.append_inst(
-                bb0,
-                InstRec::new(Opcode::Store, AliasDomain::local(0), (i * 8) as u32, base.0, cv.0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            f.emit(bb0, InstRec::store(AliasDomain::local(0), base, (i * 8) as u32, cv), u64_ty);
         }
         let end = f.append_inst(
             bb0,
-            InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 32, base.0, 0),
+            InstRec::field_addr(AliasDomain::local(0), base, 32),
             ptr_ty,
             ValueFact::NonNull,
         );
         let z0 = emit_const(&mut f, bb0, 0, u64_ty);
         let e0 = f.push_edge_args(&[base, z0]);
-        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget { block: bb_h, args: e0 });
+        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget::new(bb_h, e0));
 
         // Loop header: `n = p + 8`, THEN `v = load p` (post-increment!), `acc2 = acc + v`, `if n < end goto bb_h(n, acc2) else exit(acc2)`
         let p = f.add_block_param(bb_h, ptr_ty);
         let acc = f.add_block_param(bb_h, u64_ty);
         let c8 = emit_const(&mut f, bb_h, 8, u64_ty);
-        let n = f.append_inst(
-            bb_h,
-            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p.0, c8.0),
-            ptr_ty,
-            ValueFact::Unknown,
-        );
-        let v = f.append_inst(
-            bb_h,
-            InstRec::new(Opcode::Load, AliasDomain::local(0), 0, p.0, 0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
-        let acc2 = f.append_inst(
-            bb_h,
-            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), acc.0, v.0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
-        let cond = f.append_inst(
-            bb_h,
-            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), n.0, end.0),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let n = f.emit_binop(bb_h, BinaryOp::Add, p, c8, ptr_ty);
+        let v = f.emit_load(bb_h, AliasDomain::local(0), p, 0, u64_ty);
+        let acc2 = f.emit_binop(bb_h, BinaryOp::Add, acc, v, u64_ty);
+        let cond = f.emit_binop(bb_h, BinaryOp::Lt, n, end, bool_ty);
         let e_back = f.push_edge_args(&[n, acc2]);
         let e_out = f.push_edge_args(&[acc2]);
-        f.blocks[bb_h.index()].term = Terminator::Branch {
-            cond,
-            then_target: JumpTarget { block: bb_h, args: e_back },
-            else_target: JumpTarget { block: bb_exit, args: e_out },
-        };
+        f.blocks[bb_h.index()].term =
+            Terminator::branch(cond, JumpTarget::new(bb_h, e_back), JumpTarget::new(bb_exit, e_out));
 
         let out_p = f.add_block_param(bb_exit, u64_ty);
         f.blocks[bb_exit.index()].term = Terminator::Return(Some(out_p));
@@ -637,19 +597,10 @@ mod tests {
     #[test]
     fn peel_unrolls_and_folds_rodata_byte_sum_loop() {
         let mut types = RecordedTypes::new();
-        let u8_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W8, signed: false },
-            Some(SizeAlign { size: 1, align: 1 }),
-        );
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-        let ptr_ty = types.intern(
-            TypeShape::RawPointer { mutability: Mutability::Not, pointee: u8_ty },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u8_ty = types.intern_int(IntegerWidth::W8, false);
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let bool_ty = types.intern_bool();
+        let ptr_ty = types.intern_thin_ptr(u8_ty, Mutability::Not);
 
         let mut f = Function::new("peel_rodata", test_abi(0, true), u64_ty, types);
         f.data_objects.push(DataObject {
@@ -677,56 +628,27 @@ mod tests {
         );
         let z0 = emit_const(&mut f, bb0, 0, u64_ty);
         let e0 = f.push_edge_args(&[base, z0]);
-        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget { block: bb_h, args: e0 });
+        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget::new(bb_h, e0));
 
         let p = f.add_block_param(bb_h, ptr_ty);
         let acc = f.add_block_param(bb_h, u64_ty);
-        let ch = f.append_inst(
-            bb_h,
-            InstRec::new(Opcode::Load, AliasDomain::READONLY_CONST, 0, p.0, 0),
-            u8_ty,
-            ValueFact::Unknown,
-        );
-        let ch64 = f.append_inst(
-            bb_h,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_cast(CastKind::IntToInt),
-                ch.0,
-                0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let ch = f.emit_load(bb_h, AliasDomain::READONLY_CONST, p, 0, u8_ty);
+        let ch64 = f.emit_cast(bb_h, CastKind::IntToInt, ch, u64_ty);
         let z_h = emit_const(&mut f, bb_h, 0, u64_ty);
-        let nz = f.append_inst(
-            bb_h,
-            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Ne), ch64.0, z_h.0),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let nz = f.emit_binop(bb_h, BinaryOp::Ne, ch64, z_h, bool_ty);
         let e_exit = f.push_edge_args(&[acc]);
-        f.blocks[bb_h.index()].term = Terminator::Branch {
-            cond: nz,
-            then_target: JumpTarget { block: bb_body, args: RangeU32::EMPTY },
-            else_target: JumpTarget { block: bb_exit, args: e_exit },
-        };
+        f.blocks[bb_h.index()].term =
+            Terminator::branch(nz, JumpTarget::empty(bb_body), JumpTarget::new(bb_exit, e_exit));
 
-        let acc2 = f.append_inst(
-            bb_body,
-            InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), acc.0, ch64.0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let acc2 = f.emit_binop(bb_body, BinaryOp::Add, acc, ch64, u64_ty);
         let next_p = f.append_inst(
             bb_body,
-            InstRec::new(Opcode::FieldAddr, AliasDomain::READONLY_CONST, 1, p.0, 0),
+            InstRec::field_addr(AliasDomain::READONLY_CONST, p, 1),
             ptr_ty,
             ValueFact::NonNull,
         );
         let e_back = f.push_edge_args(&[next_p, acc2]);
-        f.blocks[bb_body.index()].term = Terminator::Goto(JumpTarget { block: bb_h, args: e_back });
+        f.blocks[bb_body.index()].term = Terminator::Goto(JumpTarget::new(bb_h, e_back));
 
         let res = f.add_block_param(bb_exit, u64_ty);
         f.blocks[bb_exit.index()].term = Terminator::Return(Some(res));

@@ -67,7 +67,7 @@ pub(super) fn match_load(
 mod tests {
     use super::*;
     use kfrc_body::{
-        FunctionAbi, IntegerWidth, PassMode, RecordedTypes, Simd128Op as S, SizeAlign, TypeShape,
+        FunctionAbi, IntegerWidth, RecordedTypes, Simd128Op as S,
     };
     use kfrc_cfg_ir::{
         TargetFeatureSet,
@@ -78,28 +78,12 @@ mod tests {
     #[test]
     fn widening_load_requires_sse41_and_no_intervening_write() {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W32,
-                signed: false,
-            },
-            Some(SizeAlign { size: 4, align: 4 }),
-        );
-        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-        let ptr = types.intern(
-            TypeShape::RawPointer {
-                pointee: word,
-                mutability: kfrc_body::Mutability::Mut,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W32, false);
+        let unit = types.intern_unit();
+        let ptr = types.intern_thin_ptr(word, kfrc_body::Mutability::Mut);
         let mut f = Function::new(
             "widen",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             word,
             types,
         );
@@ -108,20 +92,10 @@ mod tests {
         let b = f.new_block();
         let z = f.add_const(ConstData::VecZero);
         let v = |f: &mut Function, op, aux, a, rhs, ty| {
-            f.append_inst(
-                b,
-                InstRec::new(op, AliasDomain::NONE, aux, a, rhs),
-                ty,
-                ValueFact::Unknown,
-            )
+            f.emit(b, InstRec::new(op, AliasDomain::NONE, aux, a, rhs), ty)
         };
         let zero = v(&mut f, Opcode::Const, z.0, 0, 0, vec_ty);
-        let load = f.append_inst(
-            b,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, arg.0, 0),
-            word,
-            ValueFact::Unknown,
-        );
+        let load = f.emit_load(b, AliasDomain::SHARED_UNKNOWN, arg, 0, word);
         let insert = v(
             &mut f,
             Opcode::VecUnary,
@@ -186,12 +160,7 @@ mod tests {
         assert!(covered.is_empty());
         let c = f.add_const(ConstData::Scalar(7));
         let val = v(&mut f, Opcode::Const, c.0, 0, 0, word);
-        let st = f.append_inst(
-            b,
-            InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, arg.0, val.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        let st = f.emit_store(b, AliasDomain::SHARED_UNKNOWN, arg, 0, val, unit);
         let insts = &mut f.blocks[b.index()].insts;
         insts.truncate(insts.len() - 2);
         insts.splice(2..2, [val, st]);

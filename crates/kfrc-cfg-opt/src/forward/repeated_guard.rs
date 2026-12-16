@@ -120,72 +120,29 @@ pub(super) fn thread(f: &mut Function, stats: &mut ForwardStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 
     #[test]
     fn distinguishes_guard_failure_from_a_later_miss() {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             "retry",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 2],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(2),
             word,
             types,
         );
         let [a, b] = std::array::from_fn(|_| f.add_param(word, ValueFact::Unknown, 0));
         let [start, body, retry, end] = std::array::from_fn(|_| f.new_block());
         let result = f.add_block_param(end, word);
-        let edge = |block| JumpTarget {
-            block,
-            args: RangeU32::default(),
-        };
-        let hit = JumpTarget {
-            block: end,
-            args: f.push_edge_args(&[a]),
-        };
-        let miss = JumpTarget {
-            block: end,
-            args: f.push_edge_args(&[b]),
-        };
-        f.set_term(
-            start,
-            Terminator::Branch {
-                cond: a,
-                then_target: edge(body),
-                else_target: edge(retry),
-            },
-        );
-        f.set_term(
-            body,
-            Terminator::Branch {
-                cond: b,
-                then_target: hit,
-                else_target: edge(retry),
-            },
-        );
-        let again = JumpTarget {
-            block: end,
-            args: f.push_edge_args(&[a]),
-        };
-        f.set_term(
-            retry,
-            Terminator::Branch {
-                cond: a,
-                then_target: again,
-                else_target: miss,
-            },
-        );
+        let edge = |block| JumpTarget::new(block, RangeU32::default());
+        let hit = f.edge(end, &[a]);
+        let miss = f.edge(end, &[b]);
+        f.set_term(start, Terminator::branch(a, edge(body), edge(retry)));
+        f.set_term(body, Terminator::branch(b, hit, edge(retry)));
+        let again = f.edge(end, &[a]);
+        f.set_term(retry, Terminator::branch(a, again, miss));
         f.set_term(end, Terminator::Return(Some(result)));
         let mut blocked = f.clone();
         blocked.blocks[retry.index()].is_feature_guard = true;

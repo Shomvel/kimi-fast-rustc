@@ -1,12 +1,12 @@
 use crate::memcpyopt::sink_discarded_copies;
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, StackSlotDecl, Terminator,
+    ConstData, Function, InstRec, JumpTarget, Opcode, StackSlotDecl, Terminator,
     ValueFact,
 };
 use kfrc_cfg_ir::verify::verify_function;
@@ -26,32 +26,17 @@ enum Case {
 
 fn check(case: Case, eq: bool) {
     let mut tys = RecordedTypes::new();
-    let word = tys.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let record = tys.intern(
-        TypeShape::Adt {
-            name: "Packet".into(),
-        },
-        Some(SizeAlign { size: 16, align: 8 }),
-    );
+    let word = tys.intern_int(IntegerWidth::W64, false);
+    let record = tys.intern_adt("Packet", 16, 8);
     let ptr = tys.intern(
         TypeShape::PlaceAddress { pointee: record },
         Some(SizeAlign { size: 8, align: 8 }),
     );
-    let bit = tys.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let bit = tys.intern_bool();
     let unit = tys.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "consume_snapshot",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 3],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         word,
         tys,
     );
@@ -69,12 +54,7 @@ fn check(case: Case, eq: bool) {
             alias: local,
             is_indirect_ret: false,
         });
-        let addr = f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, local, id.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        );
+        let addr = f.emit_slot_addr(entry, id, local, ptr);
         (local, id, addr)
     };
     let (a, _, src) = slot(0);
@@ -87,12 +67,7 @@ fn check(case: Case, eq: bool) {
     let use_alt = f.add_param(bit, ValueFact::Unknown, 0);
     let mut lit = |x: u64| {
         let c = f.add_const(ConstData::Scalar(x.into()));
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::Const, none, c.0, 0, 0),
-            word,
-            ValueFact::Const(x),
-        )
+        f.append_inst(entry, InstRec::new(Opcode::Const, none, c.0, 0, 0), word, ValueFact::Const(x))
     };
     let zero = lit(0);
     let sentinel = lit(67);
@@ -107,128 +82,54 @@ fn check(case: Case, eq: bool) {
         if forward && addr == dst {
             continue;
         }
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::Store, alias, off, addr.0, val.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit_store(entry, alias, addr, off, val, unit);
     }
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
+    let edge = |block| JumpTarget::empty(block);
     f.set_term(
         entry,
         if case == Case::SharedConsumer {
-            Terminator::Branch {
-                cond: use_alt,
-                then_target: edge(consumer),
-                else_target: edge(dispatch),
-            }
+            Terminator::branch(use_alt, edge(consumer), edge(dispatch))
         } else {
             Terminator::Goto(edge(dispatch))
         },
     );
     let (args, n) = f.push_extra(&[dst.0, src.0, count.0]);
-    f.append_inst(
-        dispatch,
-        InstRec::new(Opcode::CopyBytes, b, 1, args, n),
-        unit,
-        ValueFact::Unknown,
-    );
+    f.emit(dispatch, InstRec::new(Opcode::CopyBytes, b, 1, args, n), unit);
     if case == Case::InterveningStore {
-        f.append_inst(
-            dispatch,
-            InstRec::new(Opcode::Store, b, 8, dst.0, zero.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit_store(dispatch, b, dst, 8, zero, unit);
     }
     let (base, domain) = if forward { (src, a) } else { (dst, b) };
-    let tag_read = f.append_inst(
-        if fork { entry } else { dispatch },
-        InstRec::new(Opcode::Load, domain, 8, base.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let tag_read = f.emit_load(if fork { entry } else { dispatch }, domain, base, 8, word);
     let op = if eq { BinaryOp::Eq } else { BinaryOp::Ne };
-    let cond = f.append_inst(
-        dispatch,
-        InstRec::binop(op, false, tag_read.0, zero.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let cond = f.emit_binop(dispatch, op, tag_read, zero, bit);
     let (t, e) = if eq {
         (discarded, consumer)
     } else {
         (consumer, discarded)
     };
-    f.set_term(
-        dispatch,
-        Terminator::Branch {
-            cond,
-            then_target: edge(t),
-            else_target: edge(e),
-        },
-    );
+    f.set_term(dispatch, Terminator::branch(cond, edge(t), edge(e)));
     let result = if forward {
         let (args, n) = f.push_extra(&[output.0, dst.0, count.0]);
-        f.append_inst(
-            discarded,
-            InstRec::new(Opcode::CopyBytes, c, 1, args, n),
-            unit,
-            ValueFact::Unknown,
-        );
-        f.append_inst(
-            discarded,
-            InstRec::new(Opcode::Load, c, 0, output.0, 0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit(discarded, InstRec::new(Opcode::CopyBytes, c, 1, args, n), unit);
+        f.emit_load(discarded, c, output, 0, word)
     } else if case == Case::ReadBeforeDead {
-        f.append_inst(
-            discarded,
-            InstRec::new(Opcode::Load, b, 0, dst.0, 0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit_load(discarded, b, dst, 0, word)
     } else {
         zero
     };
-    f.append_inst(
-        discarded,
-        InstRec::new(Opcode::StorageDead, none, id.0, 0, 0),
-        unit,
-        ValueFact::Unknown,
-    );
+    f.emit(discarded, InstRec::new(Opcode::StorageDead, none, id.0, 0, 0), unit);
     f.set_term(discarded, Terminator::Return(Some(result)));
     if matches!(case, Case::Clobbered | Case::ForkClobbered) {
-        f.append_inst(
-            consumer,
-            InstRec::new(Opcode::Store, a, 0, src.0, sentinel.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit_store(consumer, a, src, 0, sentinel, unit);
     }
     let (alias, from) = if fork {
         let (args, n) = f.push_extra(&[output.0, dst.0, prefix.0]);
-        f.append_inst(
-            consumer,
-            InstRec::new(Opcode::CopyBytes, c, 1, args, n),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit(consumer, InstRec::new(Opcode::CopyBytes, c, 1, args, n), unit);
         (c, output)
     } else {
         (b, dst)
     };
-    let out = f.append_inst(
-        consumer,
-        InstRec::new(Opcode::Load, alias, 0, from.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let out = f.emit_load(consumer, alias, from, 0, word);
     f.set_term(consumer, Terminator::Return(Some(out)));
 
     let orig = f.clone();

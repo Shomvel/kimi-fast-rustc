@@ -231,7 +231,7 @@ pub(super) fn fold(f: &mut Function) {
 mod tests {
     use super::*;
     use kfrc_body::{DataBinding, DataObject, FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
-    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32, decode_binop};
+    use kfrc_cfg_ir::ir::{JumpTarget, decode_binop};
 
     fn sample() -> (Function, ValueId, ValueId) {
         let mut types = RecordedTypes::new();
@@ -239,23 +239,13 @@ mod tests {
             width: IntegerWidth::W64,
             signed: false,
         });
-        let key_ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W32,
-                signed: false,
-            },
-            Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-        );
+        let key_ty = types.intern_int(IntegerWidth::W32, false);
         let flag = types.intern_shape(TypeShape::Bool);
         let unit = types.intern_shape(TypeShape::Unit);
         let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: key_ty });
         let mut f = Function::new(
             "interval",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 2],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(2),
             flag,
             types,
         );
@@ -279,7 +269,7 @@ mod tests {
         f.blocks[0].insts.push(p);
         let n = f.add_const(ConstData::Scalar(3));
         let z = f.add_const(ConstData::Scalar(0));
-        let mut add = |r, ty| f.append_inst(bb, r, ty, ValueFact::Unknown);
+        let mut add = |r, ty| f.emit(bb, r, ty);
 
         let n = add(
             InstRec::new(Opcode::Const, AliasDomain::NONE, n.0, 0, 0),
@@ -295,13 +285,13 @@ mod tests {
             unit,
         );
         let ro = AliasDomain::READONLY_CONST;
-        let row = add(InstRec::new(Opcode::IndexAddr, ro, 8, p.0, i.0), ptr);
-        let lo = add(InstRec::new(Opcode::Load, ro, 0, row.0, 0), key_ty);
-        let hi = add(InstRec::new(Opcode::Load, ro, 4, row.0, 0), key_ty);
+        let row = add(InstRec::index_addr(ro, p, i, 8), ptr);
+        let lo = add(InstRec::load(ro, row, 0), key_ty);
+        let hi = add(InstRec::load(ro, row, 4), key_ty);
         let left = add(InstRec::binop(BinaryOp::Le, false, lo.0, k.0), flag);
         let right = add(InstRec::binop(BinaryOp::Ge, false, hi.0, k.0), flag);
         let sel = add(
-            InstRec::new(Opcode::Select, AliasDomain::NONE, left.0, zero.0, right.0),
+            InstRec::select(left, zero, right),
             flag,
         );
         f.set_term(bb, Terminator::Return(Some(sel)));
@@ -346,56 +336,15 @@ mod tests {
         let flag = f.return_ty;
         let entry = BlockId(0);
         let [check_end, access, error] = [(); 3].map(|_| f.new_block());
-        let t = |block| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        let x = f.append_inst(
-            entry,
-            InstRec::binop(BinaryOp::Lt, false, end.0, start.0),
-            flag,
-            ValueFact::Unknown,
-        );
-        let y = f.append_inst(
-            check_end,
-            InstRec::binop(BinaryOp::Le, false, end.0, limit.0),
-            flag,
-            ValueFact::Unknown,
-        );
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond: x,
-                then_target: t(error),
-                else_target: t(check_end),
-            },
-        );
-        f.set_term(
-            check_end,
-            Terminator::Branch {
-                cond: y,
-                then_target: t(access),
-                else_target: t(error),
-            },
-        );
+        let t = |block| JumpTarget::empty(block);
+        let x = f.emit_binop(entry, BinaryOp::Lt, end, start, flag);
+        let y = f.emit_binop(check_end, BinaryOp::Le, end, limit, flag);
+        f.set_term(entry, Terminator::branch(x, t(error), t(check_end)));
+        f.set_term(check_end, Terminator::branch(y, t(access), t(error)));
         assert_eq!(checked_slice(&f, access, start, end), Some(3));
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond: x,
-                then_target: t(check_end),
-                else_target: t(error),
-            },
-        );
+        f.set_term(entry, Terminator::branch(x, t(check_end), t(error)));
         assert_eq!(checked_slice(&f, access, start, end), None);
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond: x,
-                then_target: t(access),
-                else_target: t(check_end),
-            },
-        );
+        f.set_term(entry, Terminator::branch(x, t(access), t(check_end)));
         assert_eq!(checked_slice(&f, access, start, end), None);
     }
 }

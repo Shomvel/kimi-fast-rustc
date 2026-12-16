@@ -16,8 +16,6 @@
 pub(crate) mod lookup;
 pub(crate) mod recurrence;
 
-#[cfg(test)]
-use kfrc_body::{SizeAlign, TypeShape};
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
 use kfrc_body::{CastKind, IntegerWidth, Simd128Op, TypeOracle};
@@ -633,15 +631,14 @@ mod tests {
     use super::*;
     use kfrc_body::{BinaryOp, FunctionAbi, Mutability, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::eval_function;
-    use kfrc_cfg_ir::ir::{StackSlotDecl, Terminator, ValueFact, encode_binop};
+    use kfrc_cfg_ir::ir::{StackSlotDecl, Terminator, ValueFact};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; n_args],
-            ret: if has_ret { PassMode::Direct } else { PassMode::Ignore },
-            c_variadic: false,
-        }
+        FunctionAbi::fixed(
+            vec![PassMode::Direct; n_args],
+            if has_ret { PassMode::Direct } else { PassMode::Ignore },
+        )
     }
 
     fn emit_const(f: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
@@ -657,18 +654,9 @@ mod tests {
     #[test]
     fn slp_vectorizes_4x_u32_add_and_store_and_matches_eval() {
         let mut types = RecordedTypes::new();
-        let u32_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W32, signed: false },
-            Some(SizeAlign { size: 4, align: 4 }),
-        );
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let ptr_ty = types.intern(
-            TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u32_ty },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u32_ty = types.intern_int(IntegerWidth::W32, false);
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let ptr_ty = types.intern_thin_ptr(u32_ty, Mutability::Mut);
 
         let mut f = Function::new("slp_4x32", test_abi(0, true), u64_ty, types);
         let bb0 = f.new_block();
@@ -693,29 +681,29 @@ mod tests {
             alias: AliasDomain::local(2),
             is_indirect_ret: false,
         });
-        let pa = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_a.0, 0, 0), ptr_ty, ValueFact::NonNull);
-        let pb = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_b.0, 0, 0), ptr_ty, ValueFact::NonNull);
-        let pd = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(2), s_dst.0, 0, 0), ptr_ty, ValueFact::NonNull);
+        let pa = f.emit_slot_addr(bb0, s_a, AliasDomain::local(0), ptr_ty);
+        let pb = f.emit_slot_addr(bb0, s_b, AliasDomain::local(1), ptr_ty);
+        let pd = f.emit_slot_addr(bb0, s_dst, AliasDomain::local(2), ptr_ty);
 
         for i in 0..4u32 {
             let ca = emit_const(&mut f, bb0, (i as u64 + 1) * 10, u32_ty);
             let cb = emit_const(&mut f, bb0, (i as u64 + 1) * 3, u32_ty);
-            f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), i * 4, pa.0, ca.0), u32_ty, ValueFact::Unknown);
-            f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(1), i * 4, pb.0, cb.0), u32_ty, ValueFact::Unknown);
+            f.emit_store(bb0, AliasDomain::local(0), pa, i * 4, ca, u32_ty);
+            f.emit_store(bb0, AliasDomain::local(1), pb, i * 4, cb, u32_ty);
         }
 
         // 4 isomorphic lanes: `dst[i] = a[i] + b[i]`
         for i in 0..4u32 {
-            let la = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(0), i * 4, pa.0, 0), u32_ty, ValueFact::Unknown);
-            let lb = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(1), i * 4, pb.0, 0), u32_ty, ValueFact::Unknown);
-            let sum = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), la.0, lb.0), u32_ty, ValueFact::Unknown);
-            f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(2), i * 4, pd.0, sum.0), u32_ty, ValueFact::Unknown);
+            let la = f.emit_load(bb0, AliasDomain::local(0), pa, i * 4, u32_ty);
+            let lb = f.emit_load(bb0, AliasDomain::local(1), pb, i * 4, u32_ty);
+            let sum = f.emit_binop(bb0, BinaryOp::Add, la, lb, u32_ty);
+            f.emit_store(bb0, AliasDomain::local(2), pd, i * 4, sum, u32_ty);
         }
 
         // Read back dst[0..4] as two u64s and add them.
-        let r0 = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(2), 0, pd.0, 0), u64_ty, ValueFact::Unknown);
-        let r1 = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(2), 8, pd.0, 0), u64_ty, ValueFact::Unknown);
-        let out = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), r0.0, r1.0), u64_ty, ValueFact::Unknown);
+        let r0 = f.emit_load(bb0, AliasDomain::local(2), pd, 0, u64_ty);
+        let r1 = f.emit_load(bb0, AliasDomain::local(2), pd, 8, u64_ty);
+        let out = f.emit_binop(bb0, BinaryOp::Add, r0, r1, u64_ty);
         f.blocks[bb0.index()].term = Terminator::Return(Some(out));
 
         f.recompute_uses();
@@ -728,7 +716,7 @@ mod tests {
             let pos = hazard.blocks[0].insts.iter().position(|&v| hazard.inst(v).op == Opcode::Load).unwrap();
             let late = emit_const(&mut hazard, bb0, 333, u32_ty);
             hazard.blocks[0].insts.pop();
-            let store = hazard.alloc_inst(InstRec::new(Opcode::Store, raw, 0, pa.0, late.0), u32_ty, ValueFact::Unknown);
+            let store = hazard.alloc_value(InstRec::store(raw, pa, 0, late), u32_ty);
             hazard.blocks[0].insts.splice(pos + 1..pos + 1, [late, store]);
             hazard.analyze_cfg_and_uses();
             let before = eval_function(&hazard, &[], &HashMap::default()).unwrap().value;

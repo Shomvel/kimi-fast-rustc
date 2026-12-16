@@ -30,11 +30,7 @@ fn helper(abi: ScalarAbi, signed: bool) -> Function {
     let mode = PassMode::DirectScalar(abi);
     let mut f = Function::new(
         "helper",
-        FunctionAbi {
-            args: vec![mode],
-            ret: mode,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(vec![mode], mode),
         ty,
         t,
     );
@@ -42,18 +38,8 @@ fn helper(abi: ScalarAbi, signed: bool) -> Function {
     let b = f.new_block();
     if abi.bits == 1 {
         let [yes, no] = [(); 2].map(|_| f.new_block());
-        let target = |block| JumpTarget {
-            block,
-            args: Default::default(),
-        };
-        f.set_term(
-            b,
-            Terminator::Branch {
-                cond: p,
-                then_target: target(yes),
-                else_target: target(no),
-            },
-        );
+        let target = |block| JumpTarget::new(block, Default::default());
+        f.set_term(b, Terminator::branch(p, target(yes), target(no)));
         for (bb, n) in [(yes, 1), (no, 0)] {
             let val = crate::reducers::emit_scalar_const(&mut f, bb, n, ty);
             f.set_term(bb, Terminator::Return(Some(val)));
@@ -79,12 +65,8 @@ fn caller(symbol: &str, f: &Function, value: Option<u64>) -> Function {
         atomic_kind: None,
     });
     let (start, len) = caller.push_extra(&[v.0]);
-    let result = caller.append_inst(
-        b,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, d.0, start, len),
-        f.return_ty,
-        ValueFact::Unknown,
-    );
+    let result =
+        caller.emit(b, InstRec::new(Opcode::Call, AliasDomain::NONE, d.0, start, len), f.return_ty);
     caller.set_term(b, Terminator::Return(Some(result)));
     caller.analyze_cfg_and_uses();
     caller

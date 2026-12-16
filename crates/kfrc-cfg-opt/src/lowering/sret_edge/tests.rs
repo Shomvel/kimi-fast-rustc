@@ -1,9 +1,9 @@
 use super::*;
-use kfrc_body::{CastKind, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TyId};
+use kfrc_body::{CastKind, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TyId};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, InstRec, StackSlotDecl, ValueFact, encode_cast, inst_flags,
+    CalleeDecl, CallingConv, ConstData, InstRec, StackSlotDecl, ValueFact, inst_flags,
 };
 use kfrc_cfg_ir::verify::verify_function;
 
@@ -20,7 +20,7 @@ enum Case {
 }
 
 fn emit(f: &mut Function, bb: BlockId, rec: InstRec, ty: TyId) -> ValueId {
-    f.append_inst(bb, rec, ty, ValueFact::Unknown)
+    f.emit(bb, rec, ty)
 }
 
 fn literal(f: &mut Function, bb: BlockId, ty: TyId, value: u64) -> ValueId {
@@ -34,23 +34,14 @@ fn literal(f: &mut Function, bb: BlockId, ty: TyId, value: u64) -> ValueId {
 }
 
 fn edge(f: &mut Function, block: BlockId, args: &[ValueId]) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: f.push_edge_args(args),
-    }
+    f.edge(block, args)
 }
 
 fn extend(f: &mut Function, bb: BlockId, v: ValueId, ty: TyId) -> ValueId {
     emit(
         f,
         bb,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            v.0,
-            0,
-        ),
+        InstRec::cast(CastKind::IntToInt, v),
         ty,
     )
 }
@@ -106,11 +97,7 @@ fn check(before: bool, case: Case) {
     let ptr = types.intern(TypeShape::PlaceAddress { pointee: aggregate }, size(8, 8));
     let unit = types.intern(TypeShape::Unit, size(0, 1));
     let bit = types.intern(TypeShape::Bool, size(1, 1));
-    let abi = |count| FunctionAbi {
-        args: vec![PassMode::Direct; count],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = |count| FunctionAbi::direct(count);
     let mut callee = Function::new("write_result", abi(3), ptr, types.clone());
     let [out, tag, data] = [ptr, wide, wide].map(|ty| callee.add_param(ty, ValueFact::Unknown, 0));
     let start = callee.new_block();
@@ -118,13 +105,7 @@ fn check(before: bool, case: Case) {
         emit(
             &mut callee,
             start,
-            InstRec::new(
-                Opcode::Store,
-                AliasDomain::SHARED_UNKNOWN,
-                offset,
-                out.0,
-                v.0,
-            ),
+            InstRec::store(AliasDomain::SHARED_UNKNOWN, out, offset, v),
             unit,
         );
     }
@@ -179,7 +160,7 @@ fn check(before: bool, case: Case) {
             emit(
                 &mut f,
                 head,
-                InstRec::new(Opcode::Load, local, offset, addr.0, 0),
+                InstRec::load(local, addr, offset),
                 ty,
             )
         });
@@ -188,7 +169,7 @@ fn check(before: bool, case: Case) {
             emit(
                 &mut f,
                 head,
-                InstRec::new(Opcode::Store, local, 8, addr.0, tag.0),
+                InstRec::store(local, addr, 8, tag),
                 unit,
             );
         }
@@ -225,14 +206,7 @@ fn check(before: bool, case: Case) {
         (edge(&mut f, join, &[tag, lo, hi, mid, top]), packed, packed)
     };
     let then_target = edge(&mut f, short, &[]);
-    f.set_term(
-        head,
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target: other,
-        },
-    );
+    f.set_term(head, Terminator::branch(cond, then_target, other));
     emit(
         &mut f,
         join,
@@ -247,14 +221,7 @@ fn check(before: bool, case: Case) {
     );
     let then_target = edge(&mut f, no, &[]);
     let else_target = edge(&mut f, yes, &[]);
-    f.set_term(
-        join,
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        },
-    );
+    f.set_term(join, Terminator::branch(cond, then_target, else_target));
     let answer = extend(&mut f, yes, joined_lo, wide);
     if case == Case::SharedTarget {
         f.set_term(yes, Terminator::Goto(then_target));

@@ -1,11 +1,11 @@
 use kfrc_body::{
-    BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::{
     LirFunction,
     alias::AliasDomain,
     ir::{
-        CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
+        CallingConv, Function, JumpTarget, Terminator,
         ValueFact,
     },
 };
@@ -19,13 +19,7 @@ use kfrc_cfg_x64::{
 #[test]
 fn wide_return_join_keeps_the_tag_and_omits_the_private_buffer() {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let word = types.intern_int(IntegerWidth::W64, false);
     let body = types.intern(
         TypeShape::Array {
             element: word,
@@ -34,55 +28,19 @@ fn wide_return_join_keeps_the_tag_and_omits_the_private_buffer() {
         Some(SizeAlign { size: 48, align: 8 }),
     );
     let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: body });
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("wide_join", abi, ptr, types);
     f.calling_conv = CallingConv::WideMultiRegReturn { gprs: 6, xmms: 0 };
     let dst = f.add_param(ptr, ValueFact::NonNull, 48);
     let arg = f.add_param(word, ValueFact::Unknown, 8);
     let [entry, ok, err, join] = [(); 4].map(|_| f.new_block());
-    let cid = f.add_const(ConstData::Scalar(7));
-    let tag = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-        word,
-        ValueFact::Const(7),
-    );
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(BinaryOp::Lt, false, arg.0, tag.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: edge(ok),
-            else_target: edge(err),
-        },
-    );
+    let tag = f.emit_scalar(entry, 7, word);
+    let cond = f.emit_binop(entry, BinaryOp::Lt, arg, tag, word);
+    let edge = |block| JumpTarget::empty(block);
+    f.set_term(entry, Terminator::branch(cond, edge(ok), edge(err)));
     for (bb, val, count) in [(ok, tag, 1), (err, arg, 6)] {
         for k in 0..count {
-            f.append_inst(
-                bb,
-                InstRec::new(
-                    Opcode::Store,
-                    AliasDomain::SHARED_UNKNOWN,
-                    k * 8,
-                    dst.0,
-                    val.0,
-                ),
-                word,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb, AliasDomain::SHARED_UNKNOWN, dst, k * 8, val, word);
         }
         f.set_term(bb, Terminator::Goto(edge(join)));
     }

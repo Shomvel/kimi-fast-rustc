@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, TypeShape};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
     ir::{JumpTarget, StackSlotDecl, inst_flags},
@@ -8,29 +8,13 @@ use kfrc_cfg_ir::{
 
 fn fixture() -> Function {
     let mut types = RecordedTypes::new();
-    let byte = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let byte = types.intern_int(IntegerWidth::W8, false);
+    let word = types.intern_int(IntegerWidth::W64, false);
+    let bit = types.intern_bool();
     let unit = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "first_nonzero",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         word,
         types,
     );
@@ -44,74 +28,30 @@ fn fixture() -> Function {
         alias: local,
         is_indirect_ret: false,
     });
-    let addr = f.append_inst(
-        entry,
-        InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
-        word,
-        ValueFact::Unknown,
-    );
-    let limit = f.append_inst(
-        entry,
-        InstRec::new(Opcode::FieldAddr, local, 8, addr.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0), word);
+    let limit = f.emit(entry, InstRec::field_addr(local, addr, 8), word);
     let [zero, one, eight] =
         [0, 1, 8].map(|x| crate::reducers::emit_scalar_const(&mut f, entry, x, word));
     let z = crate::reducers::emit_scalar_const(&mut f, entry, 0, byte);
     let [ptr, index] = [(); 2].map(|_| f.add_block_param(h, word));
-    let edge = |block| JumpTarget {
-        block,
-        args: Default::default(),
-    };
-    let branch = |cond, y, n| Terminator::Branch {
-        cond,
-        then_target: edge(y),
-        else_target: edge(n),
-    };
+    let edge = |block| JumpTarget::new(block, Default::default());
+    let branch = |cond, y, n| Terminator::branch(cond, edge(y), edge(n));
     let op = |f: &mut Function, block, code, a: ValueId, b: ValueId, ty| {
-        f.append_inst(
-            block,
-            InstRec::binop(code, false, a.0, b.0),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit_binop(block, code, a, b, ty)
     };
     let empty = op(&mut f, entry, BinaryOp::Eq, x, zero, bit);
     f.set_term(entry, branch(empty, miss, pre));
-    f.append_inst(
-        pre,
-        InstRec::new(Opcode::Store, local, 0, addr.0, x.0),
-        unit,
-        ValueFact::Unknown,
-    );
+    f.emit_store(pre, local, addr, 0, x, unit);
     let args = f.push_edge_args(&[addr, zero]);
-    f.set_term(pre, Terminator::Goto(JumpTarget { block: h, args }));
+    f.set_term(pre, Terminator::Goto(JumpTarget::new(h, args)));
     let cond = op(&mut f, h, BinaryOp::Eq, ptr, limit, bit);
     f.set_term(h, branch(cond, miss, body));
-    let p = f.append_inst(
-        body,
-        InstRec::new(Opcode::FieldAddr, local, 1, ptr.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
-    let x = f.append_inst(
-        body,
-        InstRec::new(Opcode::Load, local, 0, ptr.0, 0),
-        byte,
-        ValueFact::Unknown,
-    );
+    let p = f.emit(body, InstRec::field_addr(local, ptr, 1), word);
+    let x = f.emit_load(body, local, ptr, 0, byte);
     let n = op(&mut f, body, BinaryOp::Add, index, one, word);
     let yes = op(&mut f, body, BinaryOp::Ne, x, z, bit);
     let args = f.push_edge_args(&[p, n]);
-    f.set_term(
-        body,
-        Terminator::Branch {
-            cond: yes,
-            then_target: edge(hit),
-            else_target: JumpTarget { block: h, args },
-        },
-    );
+    f.set_term(body, Terminator::branch(yes, edge(hit), JumpTarget::new(h, args)));
     f.set_term(hit, Terminator::Return(Some(index)));
     f.set_term(miss, Terminator::Return(Some(eight)));
     f.analyze_cfg_and_uses();
@@ -197,7 +137,7 @@ fn skip_tombstones_but_preserve_live_guards_and_effects() {
         let marker = InstRec::new(Opcode::StorageLive, AliasDomain::NONE, 0, 0, 0);
         let copy = f.inst(store);
         for (b, r) in [(pre, marker), (h, marker), (body, copy)] {
-            let v = f.append_inst(b, r, unit, ValueFact::Unknown);
+            let v = f.emit(b, r, unit);
             if b != pre {
                 f.blocks[b.index()].insts.rotate_right(1);
             }
@@ -215,12 +155,7 @@ fn skip_tombstones_but_preserve_live_guards_and_effects() {
         let next = args
             .iter()
             .map(|&v| {
-                f.append_inst(
-                    body,
-                    InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, v.0, 0),
-                    f.ty(v),
-                    ValueFact::Unknown,
-                )
+                f.emit(body, InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, v.0, 0), f.ty(v))
             })
             .collect::<Vec<_>>();
         let args = f.push_edge_args(&next);
@@ -229,7 +164,7 @@ fn skip_tombstones_but_preserve_live_guards_and_effects() {
         };
         else_target.args = args;
         let dead = f.new_block();
-        f.set_term(dead, Terminator::Goto(JumpTarget { block: h, args }));
+        f.set_term(dead, Terminator::Goto(JumpTarget::new(h, args)));
         if case == 4 {
             f.set_term(ok, Terminator::Return(Some(cond)));
         }
@@ -268,24 +203,9 @@ fn sentinel_uses_the_exact_hit_range_and_preserves_edge_arguments() {
                 let bit = f.ty(f.blocks[2].insts[0]);
                 let limit = crate::reducers::emit_scalar_const(&mut f, hit, n, word);
                 let (a, b) = if swap { (limit, index) } else { (index, limit) };
-                let test = f.append_inst(
-                    hit,
-                    InstRec::binop(code, false, a.0, b.0),
-                    bit,
-                    ValueFact::Unknown,
-                );
-                let [then_target, else_target] = [limit, index].map(|v| JumpTarget {
-                    block: result,
-                    args: f.push_edge_args(&[v]),
-                });
-                f.set_term(
-                    hit,
-                    Terminator::Branch {
-                        cond: test,
-                        then_target,
-                        else_target,
-                    },
-                );
+                let test = f.emit_binop(hit, code, a, b, bit);
+                let [then_target, else_target] = [limit, index].map(|v| f.edge(result, &[v]));
+                f.set_term(hit, Terminator::branch(test, then_target, else_target));
                 let selected = f.add_block_param(result, word);
                 f.set_term(result, Terminator::Return(Some(selected)));
                 f.analyze_cfg_and_uses();

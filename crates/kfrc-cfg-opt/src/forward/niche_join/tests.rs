@@ -1,7 +1,7 @@
 use super::*;
 use crate::reducers::plain_target;
 use kfrc_body::{
-    EnumLayout, FieldLayout, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign,
+    EnumLayout, FieldLayout, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign,
     TagEncoding,
 };
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
@@ -43,49 +43,20 @@ fn diamond(op: BinaryOp, flipped: bool) -> (Function, ValueId, ValueId, ValueId)
     );
     let mut f = Function::new(
         "presence",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         word,
         types,
     );
     let empty = f.add_param(flag, ValueFact::Unknown, 0);
     let input = f.add_param(chr, ValueFact::Unknown, 0);
     let [entry, none, decode, alt, some, join] = std::array::from_fn(|_| f.new_block());
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: empty,
-            then_target: plain_target(none),
-            else_target: plain_target(decode),
-        },
-    );
+    f.set_term(entry, Terminator::branch(empty, plain_target(none), plain_target(decode)));
     let k = emit_scalar_const(&mut f, decode, 128, word);
-    let test = f.append_inst(
-        decode,
-        InstRec::binop(BinaryOp::Lt, false, input.0, k.0),
-        flag,
-        ValueFact::Unknown,
-    );
+    let test = f.emit_binop(decode, BinaryOp::Lt, input, k, flag);
     let other = emit_scalar_const(&mut f, alt, 255, chr);
-    let direct = JumpTarget {
-        block: some,
-        args: f.push_edge_args(&[input]),
-    };
-    f.set_term(
-        decode,
-        Terminator::Branch {
-            cond: test,
-            then_target: direct,
-            else_target: plain_target(alt),
-        },
-    );
-    let redirected = JumpTarget {
-        block: some,
-        args: f.push_edge_args(&[other]),
-    };
+    let direct = f.edge(some, &[input]);
+    f.set_term(decode, Terminator::branch(test, direct, plain_target(alt)));
+    let redirected = f.edge(some, &[other]);
     f.set_term(alt, Terminator::Goto(redirected));
     let payload = f.add_block_param(some, chr);
     let (a, b) = f.push_extra(&[payload.0]);
@@ -97,10 +68,7 @@ fn diamond(op: BinaryOp, flipped: bool) -> (Function, ValueId, ValueId, ValueId)
     );
     let missing = emit_scalar_const(&mut f, none, NICHE, opt);
     for (bb, value) in [(none, missing), (some, ctor)] {
-        let target = JumpTarget {
-            block: join,
-            args: f.push_edge_args(&[value]),
-        };
+        let target = f.edge(join, &[value]);
         f.set_term(bb, Terminator::Goto(target));
     }
     let param = f.add_block_param(join, opt);
@@ -110,12 +78,7 @@ fn diamond(op: BinaryOp, flipped: bool) -> (Function, ValueId, ValueId, ValueId)
     } else {
         [param, constant]
     };
-    let cmp = f.append_inst(
-        join,
-        InstRec::binop(op, false, x.0, y.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let cmp = f.emit_binop(join, op, x, y, word);
     f.set_term(join, Terminator::Return(Some(cmp)));
     f.analyze_cfg_and_uses();
     verify_function(&f).unwrap();
@@ -170,12 +133,7 @@ fn keeps_effects_and_loops_when_the_variant_is_known() {
             3 => f.blocks[2].is_feature_guard = true,
             _ => {
                 let ty = f.ty(test);
-                f.append_inst(
-                    BlockId(2),
-                    InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, test.0, 0),
-                    ty,
-                    ValueFact::Unknown,
-                );
+                f.emit(BlockId(2), InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, test.0, 0), ty);
             }
         }
         let stats = apply(&mut f);
@@ -224,28 +182,14 @@ fn requires_a_whole_word_tag_and_only_known_constructors() {
                 f.set_fact(v, ValueFact::Const(bits));
             }
             5 => {
-                let wide = f.types.intern(
-                    TypeShape::Int {
-                        width: IntegerWidth::W128,
-                        signed: false,
-                    },
-                    Some(SizeAlign {
-                        size: 16,
-                        align: 16,
-                    }),
-                );
+                let wide = f.types.intern_int(IntegerWidth::W128, false);
                 let cmp = *f.blocks[5].insts.last().unwrap();
                 f.set_ty(cmp, wide);
                 f.return_ty = wide;
             }
             _ => {
                 let bp = f.blocks[5].params[0];
-                f.append_inst(
-                    BlockId(5),
-                    InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, bp.0, 0),
-                    ty,
-                    ValueFact::Unknown,
-                );
+                f.emit(BlockId(5), InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, bp.0, 0), ty);
             }
         }
         assert_eq!(apply(&mut f).variants_folded, 0);

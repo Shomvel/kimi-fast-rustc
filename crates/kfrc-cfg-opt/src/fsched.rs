@@ -592,18 +592,17 @@ pub fn run_fsched(func: &mut Function) -> FschedStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
+    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
     use kfrc_cfg_ir::alias::AliasDomain;
-    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, RangeU32, Terminator, encode_binop};
+    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, Terminator, encode_binop};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; n_args],
-            ret: if has_ret { PassMode::Direct } else { PassMode::Ignore },
-            c_variadic: false,
-        }
+        FunctionAbi::fixed(
+            vec![PassMode::Direct; n_args],
+            if has_ret { PassMode::Direct } else { PassMode::Ignore },
+        )
     }
 
     fn emit_const(f: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
@@ -618,11 +617,7 @@ mod tests {
 
     fn add_param(f: &mut Function, ty: kfrc_body::TyId) -> ValueId {
         let idx = f.param_values.len() as u32;
-        let v = f.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let v = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0), ty);
         f.param_values.push(v);
         f.param_tys.push(ty);
         v
@@ -631,11 +626,8 @@ mod tests {
     #[test]
     fn fsched_sinks_constants_and_increments_and_schedules_divs() {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let bool_ty = types.intern_bool();
         let mut f = Function::new("fsched_t", test_abi(3, true), u64_ty, types);
         let p0 = add_param(&mut f, u64_ty);
         let p1 = add_param(&mut f, u64_ty);
@@ -646,28 +638,25 @@ mod tests {
 
         // Constant in entry used ONLY in `bb1`: should sink to `bb1`.
         let c_only_bb1 = emit_const(&mut f, bb0, 77, u64_ty);
-        f.blocks[bb0.index()].term = Terminator::Branch {
-            cond,
-            then_target: JumpTarget { block: bb1, args: RangeU32::EMPTY },
-            else_target: JumpTarget { block: bb2, args: RangeU32::EMPTY },
-        };
+        f.blocks[bb0.index()].term =
+            Terminator::branch(cond, JumpTarget::empty(bb1), JumpTarget::empty(bb2));
 
         // `bb1`: two independent div chains interleaved with unrelated adds -> scheduler should hoist div chains.
         let c1 = emit_const(&mut f, bb1, 1, u64_ty);
         let c3 = emit_const(&mut f, bb1, 3, u64_ty);
         let c5 = emit_const(&mut f, bb1, 5, u64_ty);
-        let d1_num = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p0.0, c_only_bb1.0), u64_ty, ValueFact::Unknown);
+        let d1_num = f.emit_binop(bb1, BinaryOp::Add, p0, c_only_bb1, u64_ty);
         let mut d1_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d1_num.0, c3.0);
         d1_rec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
-        let d1 = f.append_inst(bb1, d1_rec, u64_ty, ValueFact::Unknown);
+        let d1 = f.emit(bb1, d1_rec, u64_ty);
         // Unrelated non-head work between the two divs:
-        let u1 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), d1.0, c1.0), u64_ty, ValueFact::Unknown);
-        let u2 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Mul), u1.0, c3.0), u64_ty, ValueFact::Unknown);
-        let d2_num = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p1.0, c5.0), u64_ty, ValueFact::Unknown);
+        let u1 = f.emit_binop(bb1, BinaryOp::Add, d1, c1, u64_ty);
+        let u2 = f.emit_binop(bb1, BinaryOp::Mul, u1, c3, u64_ty);
+        let d2_num = f.emit_binop(bb1, BinaryOp::Add, p1, c5, u64_ty);
         let mut d2_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d2_num.0, c5.0);
         d2_rec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
-        let d2 = f.append_inst(bb1, d2_rec, u64_ty, ValueFact::Unknown);
-        let sum = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), u2.0, d2.0), u64_ty, ValueFact::Unknown);
+        let d2 = f.emit(bb1, d2_rec, u64_ty);
+        let sum = f.emit_binop(bb1, BinaryOp::Add, u2, d2, u64_ty);
         f.blocks[bb1.index()].term = Terminator::Return(Some(sum));
 
         let c0 = emit_const(&mut f, bb2, 0, u64_ty);

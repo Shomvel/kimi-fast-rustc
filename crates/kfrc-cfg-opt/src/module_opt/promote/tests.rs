@@ -1,6 +1,6 @@
 use super::*;
 use crate::reducers::{emit_scalar_const, intern_bool, intern_ptr_u8, plain_target};
-use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TyId};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, TyId};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
     ir::{CalleeDecl, InstRec, StackSlotDecl, Terminator},
@@ -8,20 +8,10 @@ use kfrc_cfg_ir::{
 
 fn body(name: &str) -> (Function, TyId, TyId, TyId) {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let word = types.intern_int(IntegerWidth::W64, false);
     let mut f = Function::new(
         name,
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         word,
         types,
     );
@@ -36,20 +26,8 @@ fn reader() -> Function {
     let p = f.add_param(ptr, ValueFact::NonNull, 8);
     let pred = f.add_param(cond, ValueFact::Unknown, 0);
     let [entry, yes, no] = [(); 3].map(|_| f.new_block());
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: pred,
-            then_target: plain_target(yes),
-            else_target: plain_target(no),
-        },
-    );
-    let read = f.append_inst(
-        yes,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    f.set_term(entry, Terminator::branch(pred, plain_target(yes), plain_target(no)));
+    let read = f.emit_load(yes, AliasDomain::SHARED_UNKNOWN, p, 0, word);
     f.set_term(yes, Terminator::Return(Some(read)));
     let zero = emit_scalar_const(&mut f, no, 0, word);
     f.set_term(no, Terminator::Return(Some(zero)));
@@ -85,37 +63,20 @@ fn caller(name: &str, reader: &Function, case: Case) -> Function {
 
     let unit = f.types.intern_shape(TypeShape::Unit);
     let address = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
-    let p = f.append_inst(entry, address, ptr, ValueFact::Unknown);
+    let p = f.emit(entry, address, ptr);
     let home = if case == Case::MissingStore {
         left
     } else {
         entry
     };
     let value = if case == Case::Partial { pred } else { x };
-    f.append_inst(
-        home,
-        InstRec::new(Opcode::Store, alias, 0, p.0, value.0),
-        unit,
-        ValueFact::Unknown,
-    );
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: pred,
-            then_target: plain_target(left),
-            else_target: plain_target(join),
-        },
-    );
+    f.emit_store(home, alias, p, 0, value, unit);
+    f.set_term(entry, Terminator::branch(pred, plain_target(left), plain_target(join)));
     f.set_term(left, Terminator::Goto(plain_target(join)));
     if case == Case::Alias {
-        let q = f.append_inst(join, address, ptr, ValueFact::Unknown);
+        let q = f.emit(join, address, ptr);
         let c = emit_scalar_const(&mut f, join, 7, word);
-        f.append_inst(
-            join,
-            InstRec::new(Opcode::Store, alias, 0, q.0, c.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit_store(join, alias, q, 0, c, unit);
     }
     let mut abi = reader.abi.clone();
     if case == Case::UnknownAbi {
@@ -128,19 +89,9 @@ fn caller(name: &str, reader: &Function, case: Case) -> Function {
         atomic_kind: None,
     });
     let (start, len) = f.push_extra(&[p.0, pred.0]);
-    let v = f.append_inst(
-        join,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, target.0, start, len),
-        word,
-        ValueFact::Unknown,
-    );
+    let v = f.emit(join, InstRec::new(Opcode::Call, AliasDomain::NONE, target.0, start, len), word);
     let result = if case == Case::ReadBack {
-        f.append_inst(
-            join,
-            InstRec::new(Opcode::Load, alias, 0, p.0, 0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit_load(join, alias, p, 0, word)
     } else {
         v
     };
@@ -169,21 +120,12 @@ fn promote_only_when_all_callers_supply_the_exact_scalar() {
         if case == Case::NonLeaf {
             let id = g.add_callee(CalleeDecl {
                 symbol: "callback".into(),
-                abi: FunctionAbi {
-                    args: vec![],
-                    ret: PassMode::Ignore,
-                    c_variadic: false,
-                },
+                abi: FunctionAbi::fixed(vec![], PassMode::Ignore),
                 calling_conv: CallingConv::SysV,
                 atomic_kind: None,
             });
             let unit = g.types.intern_shape(TypeShape::Unit);
-            g.append_inst(
-                BlockId(1),
-                InstRec::new(Opcode::Call, AliasDomain::NONE, id.0, 0, 0),
-                unit,
-                ValueFact::Unknown,
-            );
+            g.emit(BlockId(1), InstRec::new(Opcode::Call, AliasDomain::NONE, id.0, 0, 0), unit);
         }
         if case == Case::OrderedRead {
             let read = g.blocks[1].insts[0];

@@ -30,26 +30,15 @@ pub use kfrc_object::{ObjectFunction, SymbolBinding, write_object};
 
 pub fn make_u64_types() -> (RecordedTypes, TyId, TyId, TyId) {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let unit_ty = types.intern_unit();
     (types, u64_ty, bool_ty, unit_ty)
 }
 
 pub fn make_result_u64_types() -> (RecordedTypes, TyId, TyId, TyId) {
     let (mut types, u64_ty, bool_ty, _unit_ty) = make_u64_types();
-    let res_ty = types.intern(
-        TypeShape::Adt {
-            name: "Result<u64, u64>".into(),
-        },
-        Some(SizeAlign { size: 16, align: 8 }),
-    );
+    let res_ty = types.intern_adt("Result<u64, u64>", 16, 8);
     types.record_aggregate(
         res_ty,
         AggregateLayout {
@@ -76,11 +65,7 @@ pub fn make_result_u64_types() -> (RecordedTypes, TyId, TyId, TyId) {
 /// Build `fn sum_loop(n: u64) -> u64 { let mut acc = 0; let mut i = 0; while i < n { acc += i * 2 + 1; i += 1; } acc }`
 pub fn build_sum_loop_body(symbol: &str) -> Body {
     let (types, u64_ty, bool_ty, _) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut b = BodyBuilder::new(symbol, abi, types);
     // _0: ret (acc), _1: n, _2: i, _3: cond, _4: tmp1, _5: tmp2
     for &(ty, name) in &[

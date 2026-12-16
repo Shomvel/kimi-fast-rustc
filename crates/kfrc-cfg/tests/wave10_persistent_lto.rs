@@ -7,8 +7,8 @@ use std::sync::Arc;
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
     BinaryOp, DataBinding, DataObject, DataRelocation, EncodedFunction, FieldPerm, FunctionAbi,
-    HeapAllocDecl, HeapAllocKind, IntegerWidth, PassMode, RecordedTypes, ScalarValidRange,
-    ScalarValidity, SemanticLoopHint, SemanticLoopKind, SizeAlign, TypeShape,
+    HeapAllocDecl, HeapAllocKind, IntegerWidth, RecordedTypes, ScalarValidRange,
+    ScalarValidity, SemanticLoopHint, SemanticLoopKind,
 };
 use kfrc_cfg::cross_crate::{
     CrossCrateBinding, InMemCrateUnit, RuntimeRoutineSpec, WholeProgramLocalInput,
@@ -32,8 +32,7 @@ use kfrc_cfg::runtime::{AtomicOperation, VolatileOperation};
 use kfrc_cfg_ir::TargetFeatureSet;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, Opcode, Terminator, ValueFact,
-    encode_binop,
+    CalleeDecl, CallingConv, Function, InstRec, Opcode, Terminator, ValueFact,
 };
 use kfrc_cfg_ir::summary::{FunctionSummary, compute_module_fnattrs};
 use kfrc_object::{
@@ -42,14 +41,8 @@ use kfrc_object::{
 
 fn build_upstream_unit() -> InMemCrateUnit {
     let mut base_types = RecordedTypes::new();
-    let u64_ty = base_types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = base_types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let u64_ty = base_types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = base_types.intern_bool();
     base_types.record_scalar_validity(
         bool_ty,
         ScalarValidity::Scalar(ScalarValidRange::new(8, 0, 1).unwrap()),
@@ -61,19 +54,9 @@ fn build_upstream_unit() -> InMemCrateUnit {
     let shared_base = Arc::new(base_types);
 
     // Function 1: `dep_add_mul(x: u64) -> u64 { x * 3 + 7 }` (pub, small -> eligible for Thin & Fat)
-    let abi_u64 = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_u64 = FunctionAbi::direct(1);
     let mut overlay1 = RecordedTypes::with_base(Arc::clone(&shared_base));
-    let _extra_u8 = overlay1.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let _extra_u8 = overlay1.intern_int(IntegerWidth::W8, false);
     let mut f1 = Function::new("dep_add_mul", abi_u64.clone(), u64_ty, overlay1);
     f1.protected_frozen_mask = 1;
     f1.heap_allocs.push(HeapAllocDecl {
@@ -95,44 +78,10 @@ fn build_upstream_unit() -> InMemCrateUnit {
 
     let bb0 = f1.new_block();
     let x = f1.add_param(u64_ty, ValueFact::Unknown, 0);
-    let c3 = f1.add_const(ConstData::Scalar(3));
-    let v3 = f1.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c3.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(3),
-    );
-    let mul = f1.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Mul),
-            x.0,
-            v3.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c7 = f1.add_const(ConstData::Scalar(7));
-    let v7 = f1.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c7.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(7),
-    );
-    let add = f1.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            mul.0,
-            v7.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let v3 = f1.emit_scalar(bb0, 3, u64_ty);
+    let mul = f1.emit_binop(bb0, BinaryOp::Mul, x, v3, u64_ty);
+    let v7 = f1.emit_scalar(bb0, 7, u64_ty);
+    let add = f1.emit_binop(bb0, BinaryOp::Add, mul, v7, u64_ty);
     f1.set_term(bb0, Terminator::Return(Some(add)));
 
     let ro_static = DataObject {
@@ -284,49 +233,22 @@ fn wave10_elf_kfrc_ir_section_embed_extract_and_cross_process_lto() {
 
     // 2. Build a downstream executable `caller_main` calling `dep_add_mul(10)` -> 37.
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let abi_main = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let abi_main = FunctionAbi::direct(0);
     let mut main_fn = Function::new("caller_main", abi_main, u64_ty, types);
     let callee_id = main_fn.add_callee(CalleeDecl {
         symbol: "dep_add_mul".to_owned(),
-        abi: FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        abi: FunctionAbi::direct(1),
         calling_conv: CallingConv::SysV,
         atomic_kind: None,
     });
     let bb0 = main_fn.new_block();
-    let c10 = main_fn.add_const(ConstData::Scalar(10));
-    let v10 = main_fn.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c10.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(10),
-    );
+    let v10 = main_fn.emit_scalar(bb0, 10, u64_ty);
     let (ea, eb) = main_fn.push_extra(&[v10.0]);
-    let res = main_fn.append_inst(
+    let res = main_fn.emit(
         bb0,
-        InstRec::new(
-            Opcode::Call,
-            AliasDomain::SHARED_UNKNOWN,
-            callee_id.0,
-            ea,
-            eb,
-        ),
+        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, ea, eb),
         u64_ty,
-        ValueFact::Unknown,
     );
     main_fn.set_term(bb0, Terminator::Return(Some(res)));
 

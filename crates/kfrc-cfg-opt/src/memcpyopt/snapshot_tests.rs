@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
+use kfrc_body::{FunctionAbi, RecordedTypes};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
     ir::inst_flags,
@@ -16,11 +16,7 @@ fn snapshot(write: Opcode, depth: usize, restart: bool, read_only: bool) -> Func
     });
     let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: word });
     let unit = types.intern_shape(TypeShape::Unit);
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new("snapshot", abi, word, types);
     let bb = f.new_block();
     let idx = f.add_param(word, ValueFact::Unknown, 0);
@@ -33,29 +29,24 @@ fn snapshot(write: Opcode, depth: usize, restart: bool, read_only: bool) -> Func
             alias: local(i),
             is_indirect_ret: false,
         });
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::SlotAddr, local(i), slot.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        )
+        f.emit_slot_addr(bb, slot, local(i), ptr)
     });
     let [len, old, new] =
         [8, 11, 99].map(|x| crate::reducers::emit_scalar_const(&mut f, bb, x, word));
     let copy = |f: &mut Function, to: ValueId, from: ValueId| {
         let (a, b) = f.push_extra(&[to.0, from.0, len.0]);
         let r = InstRec::new(Opcode::CopyBytes, f.ptr_access_alias(to), 1, a, b);
-        f.append_inst(bb, r, unit, ValueFact::Unknown);
+        f.emit(bb, r, unit);
     };
     let store = |f: &mut Function, to: ValueId, value: ValueId| {
-        let r = InstRec::new(Opcode::Store, f.ptr_access_alias(to), 0, to.0, value.0);
-        f.append_inst(bb, r, unit, ValueFact::Unknown);
+        let r = InstRec::store(f.ptr_access_alias(to), to, 0, value);
+        f.emit(bb, r, unit);
     };
     store(&mut f, src, old);
     store(&mut f, other, new);
     let mut p = src;
     if depth == 0 {
-        let r = InstRec::new(Opcode::IndexAddr, local(0), 8, src.0, idx.0);
+        let r = InstRec::index_addr(local(0), src, idx, 8);
         p = f.append_inst(bb, r, ptr, ValueFact::NonNull);
     }
     for _ in 0..depth {
@@ -65,12 +56,7 @@ fn snapshot(write: Opcode, depth: usize, restart: bool, read_only: bool) -> Func
     copy(&mut f, tmp, p);
     if restart {
         for op in [Opcode::StorageDead, Opcode::StorageLive] {
-            f.append_inst(
-                bb,
-                InstRec::new(op, local(0), 0, 0, 0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit(bb, InstRec::new(op, local(0), 0, 0, 0), unit);
         }
     }
     match write {
@@ -84,11 +70,11 @@ fn snapshot(write: Opcode, depth: usize, restart: bool, read_only: bool) -> Func
         copy(&mut f, dst, tmp);
         dst
     };
-    let mut load = InstRec::new(Opcode::Load, f.ptr_access_alias(from), 0, from.0, 0);
+    let mut load = InstRec::load(f.ptr_access_alias(from), from, 0);
     if !read_only {
         load.flags |= inst_flags::PINNED;
     }
-    let answer = f.append_inst(bb, load, word, ValueFact::Unknown);
+    let answer = f.emit(bb, load, word);
     f.set_term(bb, Terminator::Return(Some(answer)));
     f.analyze_cfg_and_uses();
     f

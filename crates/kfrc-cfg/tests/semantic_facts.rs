@@ -15,11 +15,7 @@ fn function<const N: usize>(
     word: TyId,
     params: [TyId; N],
 ) -> (Function, [ValueId; N]) {
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; N],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(N);
     let mut f = Function::new(name, abi, word, types.clone());
     let args = params.map(|ty| f.add_param(ty, ValueFact::Unknown, 0));
     f.new_block();
@@ -27,7 +23,7 @@ fn function<const N: usize>(
 }
 
 fn emit(f: &mut Function, rec: InstRec) -> ValueId {
-    f.append_inst(BlockId(0), rec, f.return_ty, ValueFact::Unknown)
+    f.emit(BlockId(0), rec, f.return_ty)
 }
 
 fn constant(f: &mut Function, n: u64) -> ValueId {
@@ -65,10 +61,7 @@ fn prepare(mut f: Function, result: ValueId) -> Function {
 #[test]
 fn untracked_forwarded_argument_prevents_constant_specialization() {
     let (mut types, word, _, _) = make_u64_types();
-    let float = types.intern(
-        TypeShape::Float { bits: 64 },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let float = types.intern_float(64);
     let (id, [x]) = function("identity", &types, word, [word]);
     let id = prepare(id, x);
 
@@ -191,12 +184,7 @@ fn preoptimized_leaf_uses_new_argument_range() {
 #[test]
 fn ipsccp_tracks_physical_words_through_reordered_fields() {
     let (mut types, word, _, _) = make_u64_types();
-    let pair = types.intern(
-        TypeShape::Adt {
-            name: "Reordered".into(),
-        },
-        Some(SizeAlign { size: 16, align: 8 }),
-    );
+    let pair = types.intern_adt("Reordered", 16, 8);
     types.record_aggregate(
         pair,
         AggregateLayout {
@@ -217,7 +205,7 @@ fn ipsccp_tracks_physical_words_through_reordered_fields() {
     worker.abi.args[0] = PassMode::Pair;
     let lo = emit(
         &mut worker,
-        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, p.0, 0),
+        InstRec::extract_word(p, 0),
     );
     let hi = emit(
         &mut worker,
@@ -232,11 +220,10 @@ fn ipsccp_tracks_physical_words_through_reordered_fields() {
     let a = constant(&mut root, 19);
     let b = constant(&mut root, 3);
     let (start, len) = root.push_extra(&[a.0, b.0]);
-    let value = root.append_inst(
+    let value = root.emit(
         BlockId(0),
         InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len),
         pair,
-        ValueFact::Unknown,
     );
     let result = call(&mut root, &worker, &[value.0]);
     root.set_term(BlockId(0), Terminator::Return(Some(result)));
@@ -275,13 +262,7 @@ fn weak_address_is_not_specialized_as_a_non_null_argument() {
 fn constant_static_address_does_not_prove_immutable_storage() {
     use kfrc_body::{DataBinding, DataObject};
     let (mut types, word, _, _) = make_u64_types();
-    let ptr = types.intern(
-        TypeShape::RawPointer {
-            pointee: word,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ptr = types.intern_thin_ptr(word, Mutability::Mut);
     for writable in [false, true] {
         let (mut worker, [p]) = function("worker", &types, word, [ptr]);
         worker.data_objects.push(DataObject {
@@ -294,7 +275,7 @@ fn constant_static_address_does_not_prove_immutable_storage() {
         });
         let val = emit(
             &mut worker,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0),
+            InstRec::load(AliasDomain::SHARED_UNKNOWN, p, 0),
         );
         worker.set_term(BlockId(0), Terminator::Return(Some(val)));
         let (mut root, []) = function("root", &types, word, []);
@@ -317,25 +298,14 @@ fn readonly_wrapper_preserves_loads_both_inlined_and_out_of_line() {
     use kfrc_cfg::opt::forward::{MapCalleeProvider, fused_forward_reduce};
 
     let (mut types, word, _, unit) = make_u64_types();
-    let ptr = types.intern(
-        TypeShape::RawPointer {
-            pointee: word,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let load = |p: ValueId| InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0);
+    let ptr = types.intern_thin_ptr(word, Mutability::Mut);
+    let load = |p: ValueId| InstRec::load(AliasDomain::SHARED_UNKNOWN, p, 0);
     for writes in [false, true] {
         let (mut leaf, [p]) = function("leaf", &types, word, [ptr]);
         let old = emit(&mut leaf, load(p));
         if writes {
             let n = constant(&mut leaf, 99);
-            leaf.append_inst(
-                BlockId(0),
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p.0, n.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            leaf.emit_store(BlockId(0), AliasDomain::SHARED_UNKNOWN, p, 0, n, unit);
         }
         let leaf = prepare(leaf, old);
         let (mut wrapper, [p]) = function("wrapper", &types, word, [ptr]);
@@ -400,19 +370,8 @@ fn packed_scalars_are_fields_not_independent_machine_words() {
     use kfrc_body::{ScalarValidRange, ScalarValidity};
     use kfrc_cfg_opt::semantic::seed_value_facts;
     let (mut types, _, _, _) = make_u64_types();
-    let byte = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let pair = types.intern(
-        TypeShape::Adt {
-            name: "Packed".into(),
-        },
-        Some(SizeAlign { size: 2, align: 1 }),
-    );
+    let byte = types.intern_int(IntegerWidth::W8, false);
+    let pair = types.intern_adt("Packed", 2, 1);
     types.record_aggregate(
         pair,
         AggregateLayout {
@@ -445,7 +404,7 @@ fn packed_scalars_are_fields_not_independent_machine_words() {
         );
         let word = emit(
             &mut f,
-            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, i, p.0, 0),
+            InstRec::extract_word(p, i),
         );
         assert_eq!(seed_value_facts(&f, field).unwrap().umax, 7 + u64::from(i));
         assert!(seed_value_facts(&f, word).is_none());

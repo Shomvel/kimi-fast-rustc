@@ -13,7 +13,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
     AsmOptions, AsmTemplatePiece, BinaryOp, CastKind, CodeRelocation, CodeRelocationKind,
     DataBinding, DataObject, DataRelocation, EncodedFunction, FunctionAbi, IntegerWidth,
-    Mutability, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    Mutability, RecordedTypes,
 };
 use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::cross_crate::{
@@ -21,8 +21,8 @@ use kfrc_cfg::cross_crate::{
     merge_whole_program_lto,
 };
 use kfrc_cfg::ir::{
-    ConstData, Function, InlineAsmDecl, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
-    ValueFact, encode_binop, encode_cast,
+    ConstData, Function, InlineAsmDecl, InstRec, JumpTarget, Opcode, Terminator,
+    ValueFact,
 };
 use kfrc_cfg::opt::forward::NoCallees;
 use kfrc_cfg::opt::lowering::lower_sir_to_lir;
@@ -91,60 +91,21 @@ fn make_types() -> (
     kfrc_body::TyId,
 ) {
     let mut types = RecordedTypes::new();
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: u8_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let bool_ty = types.intern_bool();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_ty = types.intern_thin_ptr(u8_ty, Mutability::Not);
     (types, bool_ty, u8_ty, u64_ty, ptr_ty)
 }
 
 fn make_const_fn(name: &str, ret_val: u64) -> Function {
     let (types, _bool, _u8, u64_ty, _ptr) = make_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new(name, abi, u64_ty, types);
     let p0 = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
-    let c = f.add_const(ConstData::Scalar(u128::from(ret_val)));
-    let vc = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(ret_val),
-    );
-    let sum = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            p0.0,
-            vc.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let vc = f.emit_scalar(bb0, u128::from(ret_val), u64_ty);
+    let sum = f.emit_binop(bb0, BinaryOp::Add, p0, vc, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(sum));
     f.analyze_cfg_and_escapes();
     f
@@ -159,11 +120,7 @@ fn test_stage5_safe_icf_address_uniqueness_and_l35_code_symbol_addr() {
     let f2 = make_const_fn("f2", 0x1234_5678);
 
     // Caller takes addresses of `f1` and `f2` and returns `(f1 as usize) ^ (f2 as usize)`.
-    let abi_0 = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_0 = FunctionAbi::direct(0);
     let mut caller = Function::new("caller", abi_0, u64_ty, types);
     let bb0 = caller.new_block();
     let s1 = caller.intern_symbol("f1");
@@ -180,24 +137,9 @@ fn test_stage5_safe_icf_address_uniqueness_and_l35_code_symbol_addr() {
         ptr_ty,
         ValueFact::NonNull,
     );
-    let i1 = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), a1.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let i2 = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), a2.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let diff = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::BitXor), i1.0, i2.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let i1 = caller.emit_cast(bb0, CastKind::IntToInt, a1, u64_ty);
+    let i2 = caller.emit_cast(bb0, CastKind::IntToInt, a2, u64_ty);
+    let diff = caller.emit_binop(bb0, BinaryOp::BitXor, i1, i2, u64_ty);
     caller.blocks[bb0.index()].term = Terminator::Return(Some(diff));
     caller.analyze_cfg_and_escapes();
 
@@ -354,11 +296,7 @@ fn test_stage5_stb_local_alpha_rename_and_l50_pending_asm_protection() {
 #[test]
 fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
     let (types, _bool, _u8, u64_ty, ptr_ty) = make_types();
-    let abi_0 = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_0 = FunctionAbi::direct(0);
 
     // Helper 1: returns address of NAMED `Local` static `up_named_static` (`unnamed_address: false`).
     let mut f_named = Function::new("up_get_named", abi_0.clone(), u64_ty, types.clone());
@@ -370,12 +308,7 @@ fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
         ptr_ty,
         ValueFact::NonNull,
     );
-    let i_named = f_named.append_inst(
-        bb0,
-        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), p_named.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let i_named = f_named.emit_cast(bb0, CastKind::IntToInt, p_named, u64_ty);
     f_named.blocks[bb0.index()].term = Terminator::Return(Some(i_named));
     f_named.analyze_cfg_and_escapes();
 
@@ -389,12 +322,7 @@ fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
         ptr_ty,
         ValueFact::NonNull,
     );
-    let i_anon = f_anon.append_inst(
-        bb0,
-        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), p_anon.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let i_anon = f_anon.emit_cast(bb0, CastKind::IntToInt, p_anon, u64_ty);
     f_anon.blocks[bb0.index()].term = Terminator::Return(Some(i_anon));
     f_anon.analyze_cfg_and_escapes();
 
@@ -460,13 +388,13 @@ fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
     let mut down = make_const_fn("down_main", 0);
     down.callees.push(kfrc_cfg::ir::CalleeDecl {
         symbol: "up_get_named".into(),
-        abi: FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false },
+        abi: FunctionAbi::direct(0),
         calling_conv: kfrc_cfg::ir::CallingConv::SysV,
         atomic_kind: None,
     });
     down.callees.push(kfrc_cfg::ir::CalleeDecl {
         symbol: "up_get_anon".into(),
-        abi: FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false },
+        abi: FunctionAbi::direct(0),
         calling_conv: kfrc_cfg::ir::CallingConv::SysV,
         atomic_kind: None,
     });
@@ -782,11 +710,7 @@ fn test_stage5_cross_shard_local_promotion_and_3point_verify_program_graph() {
 #[test]
 fn test_stage5_l51_weak_undefined_ref_preserves_null_branch_and_stb_weak() {
     let (types, bool_ty, _u8, u64_ty, ptr_ty) = make_types();
-    let abi_0 = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_0 = FunctionAbi::direct(0);
 
     // `if (&weak_opt_sym as *const u8).is_null() { 100 } else { 200 }`
     let mut f = Function::new("check_weak_sym", abi_0, u64_ty, types);
@@ -796,36 +720,16 @@ fn test_stage5_l51_weak_undefined_ref_preserves_null_branch_and_stb_weak() {
     let bb_def = f.new_block();
 
     let sid = f.intern_symbol("weak_opt_sym");
-    let addr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sid.0, 0, 0),
-        ptr_ty,
-        ValueFact::Unknown,
-    );
-    let addr_int = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), addr.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let v0 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_ty, ValueFact::Const(0));
-    let is_null = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), addr_int.0, v0.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb0.index()].term = Terminator::Branch {
-        cond: is_null,
-        then_target: JumpTarget { block: bb_null, args: RangeU32::EMPTY },
-        else_target: JumpTarget { block: bb_def, args: RangeU32::EMPTY },
-    };
-    let c100 = f.add_const(ConstData::Scalar(100));
-    let v100 = f.append_inst(bb_null, InstRec::new(Opcode::Const, AliasDomain::NONE, c100.0, 0, 0), u64_ty, ValueFact::Const(100));
+    let addr =
+        f.emit(bb0, InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sid.0, 0, 0), ptr_ty);
+    let addr_int = f.emit_cast(bb0, CastKind::IntToInt, addr, u64_ty);
+    let v0 = f.emit_scalar(bb0, 0, u64_ty);
+    let is_null = f.emit_binop(bb0, BinaryOp::Eq, addr_int, v0, bool_ty);
+    f.blocks[bb0.index()].term =
+        Terminator::branch(is_null, JumpTarget::empty(bb_null), JumpTarget::empty(bb_def));
+    let v100 = f.emit_scalar(bb_null, 100, u64_ty);
     f.blocks[bb_null.index()].term = Terminator::Return(Some(v100));
-    let c200 = f.add_const(ConstData::Scalar(200));
-    let v200 = f.append_inst(bb_def, InstRec::new(Opcode::Const, AliasDomain::NONE, c200.0, 0, 0), u64_ty, ValueFact::Const(200));
+    let v200 = f.emit_scalar(bb_def, 200, u64_ty);
     f.blocks[bb_def.index()].term = Terminator::Return(Some(v200));
 
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());

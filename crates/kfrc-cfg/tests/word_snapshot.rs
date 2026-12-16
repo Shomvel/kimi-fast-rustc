@@ -5,7 +5,7 @@ use kfrc_body::{
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, InstRec, Opcode, SlotId, StackSlotDecl, Terminator, ValueFact, ValueId,
+    Function, InstRec, Opcode, SlotId, StackSlotDecl, Terminator, ValueFact, ValueId,
     encode_cast,
 };
 use kfrc_cfg_ir::verify::verify_function;
@@ -34,7 +34,7 @@ fn fixture(size: u32, case: Case) -> (Function, TyId) {
         _ => unreachable!(),
     };
     let word = types.intern(TypeShape::Int { width, signed: false }, layout(size));
-    let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let unit = types.intern_unit();
     let count = types.intern(
         TypeShape::Int { width: IntegerWidth::W64, signed: false },
         layout(8),
@@ -55,7 +55,7 @@ fn fixture(size: u32, case: Case) -> (Function, TyId) {
     );
     let mut f = Function::new(
         "raw_swap",
-        FunctionAbi { args: vec![PassMode::Direct; 2], ret: PassMode::Ignore, c_variadic: false },
+        FunctionAbi::fixed(vec![PassMode::Direct; 2], PassMode::Ignore),
         unit,
         types,
     );
@@ -67,12 +67,9 @@ fn fixture(size: u32, case: Case) -> (Function, TyId) {
     let slot = f.add_slot(StackSlotDecl {
         ty: wrapped, size, align: size, alias: local, is_indirect_ret: false,
     });
-    let one = f.add_const(ConstData::Scalar(1));
-    let n = f.append_inst(
-        bb, InstRec::new(Opcode::Const, AliasDomain::NONE, one.0, 0, 0), count, ValueFact::Const(1),
-    );
+    let n = f.emit_scalar(bb, 1, count);
     let emit = |f: &mut Function, op, alias, aux, x, y, ty| {
-        f.append_inst(bb, InstRec::new(op, alias, aux, x, y), ty, ValueFact::Unknown)
+        f.emit(bb, InstRec::new(op, alias, aux, x, y), ty)
     };
     emit(&mut f, Opcode::StorageLive, local, slot.0, 0, 0, unit);
     let tmp = emit(&mut f, Opcode::SlotAddr, local, slot.0, 0, 0, addr);

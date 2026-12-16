@@ -274,27 +274,17 @@ pub(super) fn rewrite(f: &mut Function, rpo: &[BlockId], plans: &HashMap<ValueId
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes};
+    use kfrc_body::{FunctionAbi, Mutability, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-    use kfrc_cfg_ir::ir::{BlockId, JumpTarget, RangeU32, StackSlotDecl};
+    use kfrc_cfg_ir::ir::{BlockId, JumpTarget, StackSlotDecl};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn fixture(width: u32, off: u32, read_field: bool, overwrite: bool, reset: bool) -> Function {
         let mut types = RecordedTypes::new();
-        let u64ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64ty = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             "packed_field",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 3],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(3),
             u64ty,
             types,
         );
@@ -313,16 +303,8 @@ mod tests {
                 align: width.into(),
             }),
         );
-        let pty = f.types.intern(
-            TypeShape::RawPointer {
-                mutability: Mutability::Mut,
-                pointee: ty,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let bool_ty = f
-            .types
-            .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let pty = f.types.intern_thin_ptr(ty, Mutability::Mut);
+        let bool_ty = f.types.intern_bool();
         let word = f.add_param(u64ty, ValueFact::Unknown, 0);
         let replacement = f.add_param(signed, ValueFact::Unknown, 1);
         let cond = f.add_param(bool_ty, ValueFact::Unknown, 2);
@@ -335,53 +317,20 @@ mod tests {
             alias,
             is_indirect_ret: false,
         });
-        let addr = f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            pty,
-            ValueFact::Unknown,
-        );
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::Store, alias, 0, addr.0, word.0),
-            u64ty,
-            ValueFact::Unknown,
-        );
-        let jt = |block: BlockId| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.blocks[entry.index()].term = Terminator::Branch {
-            cond,
-            then_target: jt(patch),
-            else_target: jt(read),
-        };
+        let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), pty);
+        f.emit_store(entry, alias, addr, 0, word, u64ty);
+        let jt = |block: BlockId| JumpTarget::empty(block);
+        f.blocks[entry.index()].term = Terminator::branch(cond, jt(patch), jt(read));
         if reset {
-            f.append_inst(
-                patch,
-                InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0),
-                u64ty,
-                ValueFact::Unknown,
-            );
+            f.emit(patch, InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0), u64ty);
         }
         if overwrite {
-            f.append_inst(
-                patch,
-                InstRec::new(Opcode::Store, alias, off, addr.0, replacement.0),
-                signed,
-                ValueFact::Unknown,
-            );
+            f.emit_store(patch, alias, addr, off, replacement, signed);
         }
         f.blocks[patch.index()].term = Terminator::Goto(jt(read));
         let value = f.append_inst(
             read,
-            InstRec::new(
-                Opcode::Load,
-                alias,
-                if read_field { off } else { 0 },
-                addr.0,
-                0,
-            ),
+            InstRec::load(alias, addr, if read_field { off } else { 0 }),
             if read_field { signed } else { u64ty },
             ValueFact::Unknown,
         );
@@ -427,13 +376,8 @@ mod tests {
         let first = *f.blocks[bb.index()].insts.last().unwrap();
         let mut rec = f.inst(first);
         rec.aux = 4;
-        let second = f.append_inst(bb, rec, f.ty(first), ValueFact::Unknown);
-        let sum = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Add, false, first.0, second.0),
-            f.ty(first),
-            ValueFact::Unknown,
-        );
+        let second = f.emit(bb, rec, f.ty(first));
+        let sum = f.emit_binop(bb, BinaryOp::Add, first, second, f.ty(first));
         f.blocks[bb.index()].term = Terminator::Return(Some(sum));
         let graph = SlotGraph::new(&f);
         assert!(!promote_local_slots_once(

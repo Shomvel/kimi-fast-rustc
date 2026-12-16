@@ -7,11 +7,7 @@ use kfrc_cfg_ir::ir::{CalleeDecl, InstRec, StackSlotDecl, Terminator, ValueFact}
 #[test]
 fn only_forward_complete_unobserved_register_results() {
     let mut types = RecordedTypes::new();
-    let abi = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Ignore,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::fixed(vec![], PassMode::Ignore);
     let void = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new("relay", abi, void, types);
     let word = intern_u64(&mut f);
@@ -35,40 +31,21 @@ fn only_forward_complete_unobserved_register_results() {
             alias,
             is_indirect_ret: false,
         });
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        )
+        f.emit_slot_addr(bb, slot, alias, ptr)
     };
     let src = local(&mut f);
     let decl = f.add_callee(CalleeDecl {
         symbol: "make_record".into(),
         calling_conv: CallingConv::WideMultiRegReturn { gprs: 3, xmms: 0 },
-        abi: FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        abi: FunctionAbi::direct(1),
         atomic_kind: None,
     });
     let (a, b) = f.push_extra(&[src.0]);
-    let call = f.append_inst(
-        bb,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, decl.0, a, b),
-        ptr,
-        ValueFact::Unknown,
-    );
+    let call = f.emit(bb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, decl.0, a, b), ptr);
     let dst = local(&mut f);
     let n = emit_scalar_const(&mut f, bb, 24, word);
     let (a, b) = f.push_extra(&[dst.0, src.0, n.0]);
-    let copy = f.append_inst(
-        bb,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, a, b),
-        void,
-        ValueFact::Unknown,
-    );
+    let copy = f.emit(bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, a, b), void);
     f.set_term(bb, Terminator::Return(None));
     let mut sysv = f.clone();
     sysv.callees[0].calling_conv = CallingConv::SysV;
@@ -77,21 +54,11 @@ fn only_forward_complete_unobserved_register_results() {
     partial.blocks[0].insts.rotate_right(1);
     partial.set_extra_arg(a as usize + 2, short.0);
     let mut observed = f.clone();
-    observed.append_inst(
-        bb,
-        InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, src.0, 0),
-        ptr,
-        ValueFact::Unknown,
-    );
+    observed.emit(bb, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, src.0, 0), ptr);
     let mut alias = f.clone();
     alias.append_inst(bb, alias.inst(src), ptr, ValueFact::NonNull);
     let mut barrier = f.clone();
-    barrier.append_inst(
-        bb,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, 0, 0, 0),
-        void,
-        ValueFact::Unknown,
-    );
+    barrier.emit(bb, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, 0, 0, 0), void);
     barrier.blocks[0].insts[4..].rotate_right(1);
     for mut blocked in [sysv, partial, observed, alias, barrier] {
         forward(&mut blocked);

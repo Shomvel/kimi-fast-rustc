@@ -1,8 +1,7 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
-    ir::encode_cast,
     verify::verify_function,
 };
 
@@ -19,44 +18,28 @@ fn sample(op: BinaryOp, reverse: bool, stride: u32, different: bool, narrow: boo
     let flag = types.intern_shape(TypeShape::Bool);
     let mut f = Function::new(
         "test",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 4],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(4),
         flag,
         types,
     );
     let [p, q, a, b] = [ptr, ptr, word, word].map(|ty| f.add_param(ty, ValueFact::Unknown, 0));
     let entry = f.new_block();
-    let mut op2 = |rec, ty| f.append_inst(entry, rec, ty, ValueFact::Unknown);
+    let mut op2 = |rec, ty| f.emit(entry, rec, ty);
     let delta = op2(InstRec::binop(BinaryOp::Sub, false, a.0, b.0), word);
     let delta = if narrow {
         op2(
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                delta.0,
-                0,
-            ),
+            InstRec::cast(CastKind::IntToInt, delta),
             u32ty,
         )
     } else {
         delta
     };
     let end = op2(
-        InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, stride, p.0, delta.0),
+        InstRec::index_addr(AliasDomain::NONE, p, delta, stride),
         ptr,
     );
     let end = op2(
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::PtrToPtr),
-            end.0,
-            0,
-        ),
+        InstRec::cast(CastKind::PtrToPtr, end),
         ptr,
     );
     let base = if different { q } else { p };

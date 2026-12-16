@@ -41,19 +41,9 @@ fn sized_chain(size: u32) -> Chain {
         alias,
         is_indirect_ret: true,
     });
-    let staging = f.append_inst(
-        ret,
-        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-        f.ty(tmp),
-        ValueFact::NonNull,
-    );
+    let staging = f.emit_slot_addr(ret, slot, alias, f.ty(tmp));
     let (a, b) = f.push_extra(&[staging.0, tmp.0, count.0]);
-    let first = f.append_inst(
-        ret,
-        InstRec::new(Opcode::CopyBytes, alias, 1, a, b),
-        f.ty(old),
-        ValueFact::Unknown,
-    );
+    let first = f.emit(ret, InstRec::new(Opcode::CopyBytes, alias, 1, a, b), f.ty(old));
     let (a, b) = f.push_extra(&[dst.0, staging.0, count.0]);
     f.inst_mut(last).a = a;
     f.inst_mut(last).b = b;
@@ -111,39 +101,11 @@ fn adjacent_local_return_copies_skip_staging_without_changing_other_arm() {
         .copied()
         .find(|&v| f.inst(v).op == Opcode::Load)
         .unwrap();
-    let bit = f
-        .types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(kfrc_body::BinaryOp::Eq, false, old.0, count.0),
-        bit,
-        ValueFact::Unknown,
-    );
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: edge(other),
-            else_target: edge(ret),
-        },
-    );
-    f.append_inst(
-        other,
-        InstRec::new(
-            Opcode::Store,
-            AliasDomain::SHARED_UNKNOWN,
-            8,
-            dst.0,
-            count.0,
-        ),
-        f.ty(count),
-        ValueFact::Unknown,
-    );
+    let bit = f.types.intern_bool();
+    let cond = f.emit_binop(entry, kfrc_body::BinaryOp::Eq, old, count, bit);
+    let edge = |block| JumpTarget::empty(block);
+    f.set_term(entry, Terminator::branch(cond, edge(other), edge(ret)));
+    f.emit_store(other, AliasDomain::SHARED_UNKNOWN, dst, 8, count, f.ty(count));
     f.set_term(other, Terminator::Return(Some(dst)));
 
     let cases = [
@@ -179,7 +141,7 @@ fn partially_overlapping_caller_source_keeps_a_disjoint_snapshot() {
     // A replacement nonoverlapping copy(dst, dst+8, 16) would violate its contract.
     let src = f.append_inst(
         ret,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::SHARED_UNKNOWN, 8, dst.0, 0),
+        InstRec::field_addr(AliasDomain::SHARED_UNKNOWN, dst, 8),
         f.ty(dst),
         ValueFact::NonNull,
     );
@@ -223,7 +185,7 @@ fn a_subcopy_needs_distinct_endpoints_and_an_unchanged_source() {
                 } else {
                     (0, count.0, 0)
                 };
-                let v = f.alloc_inst(InstRec::new(op, raw, aux, a, b), f.ty(count), ValueFact::Unknown);
+                let v = f.alloc_value(InstRec::new(op, raw, aux, a, b), f.ty(count));
                 let block = &mut f.blocks[ret.index()].insts;
                 block.insert(block.len() - 1, v);
             }
@@ -280,23 +242,13 @@ fn return_copy_preserves_the_snapshot_across_observations_and_mutations() {
         // source (must not affect result) or staging itself (must affect result).
         let tmp_alias = AliasDomain::local(0);
         let ret_alias = AliasDomain::local(1);
-        let old = f.append_inst(
-            ret,
-            InstRec::new(Opcode::Load, ret_alias, 8, staging.0, 0),
-            f.ty(count),
-            ValueFact::Unknown,
-        );
+        let old = f.emit_load(ret, ret_alias, staging, 8, f.ty(count));
         let (target, alias) = if mutate_staging {
             (staging, ret_alias)
         } else {
             (tmp, tmp_alias)
         };
-        f.append_inst(
-            ret,
-            InstRec::new(Opcode::Store, alias, 0, target.0, old.0),
-            f.ty(count),
-            ValueFact::Unknown,
-        );
+        f.emit_store(ret, alias, target, 0, old, f.ty(count));
         let insts = &mut f.blocks[ret.index()].insts;
         insts.retain(|&v| v != last);
         insts.push(last);
@@ -311,13 +263,7 @@ fn return_copy_preserves_the_snapshot_across_observations_and_mutations() {
 }
 
 fn jump(f: &mut Function, from: BlockId, to: BlockId) {
-    f.set_term(
-        from,
-        Terminator::Goto(JumpTarget {
-            block: to,
-            args: RangeU32::EMPTY,
-        }),
-    );
+    f.set_term(from, Terminator::Goto(JumpTarget::empty(to)));
 }
 
 // success: memcpy(ret,tmp,N); StorageDead(tmp); goto exit
@@ -361,12 +307,8 @@ fn check_shared_exit(size: u32, cold_exit: bool, split: bool) {
         .retain(|&v| v != staging && v != first);
     f.blocks[entry.index()].insts.push(staging);
     f.blocks[success.index()].insts.push(first);
-    let end_tmp = f.append_inst(
-        success,
-        InstRec::new(Opcode::StorageDead, AliasDomain::local(0), 0, 0, 0),
-        f.ty(count),
-        ValueFact::Unknown,
-    );
+    let end_tmp =
+        f.emit(success, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), 0, 0, 0), f.ty(count));
     jump(&mut f, success, exit);
     jump(&mut f, fallback, observe);
     jump(&mut f, observe, exit);
@@ -376,50 +318,16 @@ fn check_shared_exit(size: u32, cold_exit: bool, split: bool) {
         .copied()
         .find(|&v| f.inst(v).op == Opcode::Load)
         .unwrap();
-    let bit = f
-        .types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(kfrc_body::BinaryOp::Eq, false, seed.0, count.0),
-        bit,
-        ValueFact::Unknown,
-    );
-    let jt = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: jt(success),
-            else_target: jt(fallback),
-        },
-    );
+    let bit = f.types.intern_bool();
+    let cond = f.emit_binop(entry, kfrc_body::BinaryOp::Eq, seed, count, bit);
+    let jt = |block| JumpTarget::empty(block);
+    f.set_term(entry, Terminator::branch(cond, jt(success), jt(fallback)));
     // The fallback writes size as its first word even when seed differs.
     // The intervening block must still observe the old caller word.
     for off in [0, 8] {
-        f.append_inst(
-            fallback,
-            InstRec::new(
-                Opcode::Store,
-                AliasDomain::local(1),
-                off,
-                staging.0,
-                count.0,
-            ),
-            f.ty(count),
-            ValueFact::Unknown,
-        );
+        f.emit_store(fallback, AliasDomain::local(1), staging, off, count, f.ty(count));
     }
-    let byte = f.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let byte = f.types.intern_int(IntegerWidth::W8, false);
     for (block, addr, alias, val) in [
         (entry, tmp, AliasDomain::local(0), 0xa5),
         (fallback, staging, AliasDomain::local(1), 0x7b),
@@ -432,32 +340,11 @@ fn check_shared_exit(size: u32, cold_exit: bool, split: bool) {
             ValueFact::Const(val as u64),
         );
         for off in 16..size {
-            f.append_inst(
-                block,
-                InstRec::new(Opcode::Store, alias, off, addr.0, fill.0),
-                byte,
-                ValueFact::Unknown,
-            );
+            f.emit_store(block, alias, addr, off, fill, byte);
         }
     }
-    let before = f.append_inst(
-        observe,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
-        f.ty(count),
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        observe,
-        InstRec::new(
-            Opcode::Store,
-            AliasDomain::SHARED_UNKNOWN,
-            size,
-            dst.0,
-            before.0,
-        ),
-        f.ty(count),
-        ValueFact::Unknown,
-    );
+    let before = f.emit_load(observe, AliasDomain::SHARED_UNKNOWN, dst, 0, f.ty(count));
+    f.emit_store(observe, AliasDomain::SHARED_UNKNOWN, dst, size, before, f.ty(count));
     // If the marker ends the staging slot instead, the epilogue may not
     // reuse its pre-marker bytes. Check the decision, not an interpreter
     // value: reading bytes after their lifetime ended has no value oracle.
@@ -590,18 +477,7 @@ fn a_published_staging_pointer_is_not_treated_as_private() {
     } = chain();
     // Publish the address before taking the snapshot, so it is still an
     // adjacent pair. The escape itself must prevent the local-only rewrite.
-    let publish = f.append_inst(
-        ret,
-        InstRec::new(
-            Opcode::Store,
-            AliasDomain::SHARED_UNKNOWN,
-            16,
-            dst.0,
-            staging.0,
-        ),
-        f.ty(staging),
-        ValueFact::Unknown,
-    );
+    let publish = f.emit_store(ret, AliasDomain::SHARED_UNKNOWN, dst, 16, staging, f.ty(staging));
     let ops = &mut f.blocks[ret.index()].insts;
     ops.pop();
     let where_first = ops.iter().position(|&v| v == first).unwrap();

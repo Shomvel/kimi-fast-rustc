@@ -15,32 +15,16 @@ fn fixture(factor: u64) -> Function {
 
 fn fixture_with_source(factor: u64, text: Option<bool>) -> Function {
     let mut types = RecordedTypes::new();
-    let w = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let u = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let w = types.intern_int(IntegerWidth::W64, false);
+    let u = types.intern_int(IntegerWidth::W8, false);
+    let bit = types.intern_bool();
     let pair = types.intern(
         TypeShape::Tuple(vec![w, bit]),
         Some(SizeAlign { size: 16, align: 8 }),
     );
     let mut f = Function::new(
         "accumulate",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         w,
         types,
     );
@@ -65,29 +49,15 @@ fn fixture_with_source(factor: u64, text: Option<bool>) -> Function {
         [0, 1, factor, 101, 102, 103].map(|n| emit_scalar_const(&mut f, entry, n, w));
     let [offset, max] = [48, 9].map(|n| emit_scalar_const(&mut f, entry, n, u));
     let [i, acc] = [(); 2].map(|_| f.add_block_param(h, w));
-    let branch = |cond, t, e| Terminator::Branch {
-        cond,
-        then_target: plain_target(t),
-        else_target: plain_target(e),
-    };
+    let branch = |cond, t, e| Terminator::branch(cond, plain_target(t), plain_target(e));
     let args = f.push_edge_args(&[z, z]);
-    f.set_term(entry, Terminator::Goto(JumpTarget { block: h, args }));
+    f.set_term(entry, Terminator::Goto(JumpTarget::new(h, args)));
 
     let op = |f: &mut Function, b, code, x: ValueId, y: ValueId, ty| {
-        f.append_inst(
-            b,
-            InstRec::binop(code, false, x.0, y.0),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit_binop(b, code, x, y, ty)
     };
     let put = |f: &mut Function, b, opcode, aux, x: ValueId, y: ValueId, ty| {
-        f.append_inst(
-            b,
-            InstRec::new(opcode, AliasDomain::NONE, aux, x.0, y.0),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit(b, InstRec::new(opcode, AliasDomain::NONE, aux, x.0, y.0), ty)
     };
     let (base, len) = if let Some(str_input) = text {
         let view = |types: &mut RecordedTypes, pointee| {
@@ -176,7 +146,7 @@ fn fixture_with_source(factor: u64, text: Option<bool>) -> Function {
     let sum = op(&mut f, latch, BinaryOp::AddUnchecked, lo, item, w);
     let step = op(&mut f, latch, BinaryOp::Add, i, one, w);
     let args = f.push_edge_args(&[step, sum]);
-    f.set_term(latch, Terminator::Goto(JumpTarget { block: h, args }));
+    f.set_term(latch, Terminator::Goto(JumpTarget::new(h, args)));
     let valid = op(&mut f, leave, BinaryOp::Gt, i, z, bit);
     f.set_term(leave, branch(valid, positive, empty));
     f.set_term(empty, branch(i, leading, err));
@@ -187,13 +157,7 @@ fn fixture_with_source(factor: u64, text: Option<bool>) -> Function {
         f.set_term(at, branch(end, equal, byte));
         let is_end = op(&mut f, equal, BinaryOp::Eq, i, len, bit);
         f.set_term(equal, branch(is_end, ok, leading));
-        let signed = f.types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W8,
-                signed: true,
-            },
-            Some(SizeAlign { size: 1, align: 1 }),
-        );
+        let signed = f.types.intern_int(IntegerWidth::W8, true);
         let p = put(&mut f, byte, Opcode::IndexAddr, 1, base, i, w);
         let b = put(&mut f, byte, Opcode::Load, 0, p, ValueId(0), u);
         f.inst_mut(b).alias = AliasDomain::frozen(0);
@@ -207,12 +171,7 @@ fn fixture_with_source(factor: u64, text: Option<bool>) -> Function {
             signed,
         );
         let cutoff = emit_scalar_const(&mut f, byte, (-64i64) as u64, signed);
-        let valid = f.append_inst(
-            byte,
-            InstRec::binop(BinaryOp::Ge, true, s.0, cutoff.0),
-            bit,
-            ValueFact::Unknown,
-        );
+        let valid = f.emit(byte, InstRec::binop(BinaryOp::Ge, true, s.0, cutoff.0), bit);
         f.set_term(byte, branch(valid, ok, leading));
     } else {
         f.set_term(positive, branch(i, ok, overflow));
@@ -317,12 +276,7 @@ fn no_peeling_with_alternate_entries_live_tests_or_unsafe_arithmetic() {
             8 => f.set_term(BlockId(11), Terminator::Goto(plain_target(BlockId(2)))),
             9 => f.set_term(BlockId(11), Terminator::Goto(plain_target(BlockId(14)))),
             10 => {
-                f.append_inst(
-                    BlockId(9),
-                    InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, h.0, 0),
-                    f.ty(h),
-                    ValueFact::Unknown,
-                );
+                f.emit(BlockId(9), InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, h.0, 0), f.ty(h));
             }
             _ => f.edge_args[1] = one,
         }

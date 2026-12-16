@@ -185,7 +185,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, PassMode, RecordedTypes, TypeShape};
+    use kfrc_body::{FunctionAbi, RecordedTypes, TypeShape};
     use kfrc_cfg_ir::{alias::AliasDomain, ir::*};
 
     #[test]
@@ -197,36 +197,20 @@ mod tests {
         let bool_ty = types.intern_shape(TypeShape::Bool);
         let mut f = Function::new(
             "which",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             ty,
             types,
         );
         let [entry, yes, no, join] = [(); 4].map(|_| f.new_block());
         let cond = f.add_param(bool_ty, ValueFact::Unknown, 0);
-        let to = |block| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.blocks[entry.index()].term = Terminator::Branch {
-            cond,
-            then_target: to(yes),
-            else_target: to(no),
-        };
+        let to = |block| JumpTarget::empty(block);
+        f.blocks[entry.index()].term = Terminator::branch(cond, to(yes), to(no));
         let result = f.add_block_param(join, ty);
         f.blocks[join.index()].term = Terminator::Return(Some(result));
         for (i, b) in [yes, no].into_iter().enumerate() {
-            let v = f.append_inst(
-                b,
-                InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, i as u32, 0, 0),
-                ty,
-                ValueFact::Unknown,
-            );
+            let v = f.emit(b, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, i as u32, 0, 0), ty);
             let args = f.push_edge_args(&[v]);
-            f.blocks[b.index()].term = Terminator::Goto(JumpTarget { block: join, args });
+            f.blocks[b.index()].term = Terminator::Goto(JumpTarget::new(join, args));
         }
         mark_err_returns(&mut f);
         assert!(!f.blocks.iter().any(|b| b.is_cold));

@@ -14,18 +14,8 @@ fn repeated_lengths_preserve_priority_and_stop_at_pinned_work() {
         },
         Some(SizeAlign { size: 16, align: 8 }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Pair, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let abi = FunctionAbi::fixed(vec![PassMode::Pair, PassMode::Direct], PassMode::Direct);
+    let word = types.intern_int(IntegerWidth::W64, false);
     let mut f = Function::new("dispatch", abi, word, types);
     let boolean = intern_bool(&mut f);
     let [s, x] = [slice, word].map(|ty| {
@@ -42,12 +32,7 @@ fn repeated_lengths_preserve_priority_and_stop_at_pinned_work() {
         v
     });
     let mut guard = f.new_block();
-    let len = f.append_inst(
-        guard,
-        InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, s.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let len = f.emit(guard, InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, s.0, 0), word);
     let mut guards = Vec::new();
     for (i, k) in [3, 1, 3, 2, 1, 2, 3].into_iter().enumerate() {
         guards.push(guard);
@@ -60,40 +45,16 @@ fn repeated_lengths_preserve_priority_and_stop_at_pinned_work() {
         } else {
             BinaryOp::Eq
         };
-        let cond = f.append_inst(
-            guard,
-            InstRec::binop(test, false, k.0, len.0),
-            boolean,
-            ValueFact::Unknown,
-        );
+        let cond = f.emit_binop(guard, test, k, len, boolean);
         let (yes, no) = if test == BinaryOp::Eq {
             (cmp, next)
         } else {
             (next, cmp)
         };
-        f.set_term(
-            guard,
-            Terminator::Branch {
-                cond,
-                then_target: plain_target(yes),
-                else_target: plain_target(no),
-            },
-        );
+        f.set_term(guard, Terminator::branch(cond, plain_target(yes), plain_target(no)));
         let key = emit_scalar_const(&mut f, cmp, (i % 4) as u64, word);
-        let cond = f.append_inst(
-            cmp,
-            InstRec::binop(BinaryOp::Eq, false, key.0, x.0),
-            boolean,
-            ValueFact::Unknown,
-        );
-        f.set_term(
-            cmp,
-            Terminator::Branch {
-                cond,
-                then_target: plain_target(hit),
-                else_target: plain_target(next),
-            },
-        );
+        let cond = f.emit_binop(cmp, BinaryOp::Eq, key, x, boolean);
+        f.set_term(cmp, Terminator::branch(cond, plain_target(hit), plain_target(next)));
         let val = emit_scalar_const(&mut f, hit, i as u64, word);
         f.set_term(hit, Terminator::Return(Some(val)));
         guard = next;

@@ -1171,8 +1171,8 @@ pub fn freeze_unwritten_statics(
 mod tests {
     use super::*;
     use crate::ir::{
-        AtomicCallKind, CalleeDecl, CallingConv, ConstData, Function, InstRec, Opcode, Terminator,
-        ValueFact, encode_binop,
+        AtomicCallKind, CalleeDecl, CallingConv, Function, InstRec, Opcode, Terminator,
+        ValueFact,
     };
     use crate::pipeline::{SerialExecutor, run_crate_pipeline};
     use crate::summary::FunctionSummary;
@@ -1193,39 +1193,14 @@ mod tests {
     /// Build `fn sym(x: u64) -> u64 { x + addend }` in its own fresh `RecordedTypes`.
     fn make_add_const_fn(sym: &str, addend: u64) -> (Arc<RecordedTypes>, Function) {
         let (rt, u64_ty) = make_u64_types();
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::direct(1);
         let mut f = Function::new(sym, abi, u64_ty, RecordedTypes::with_base(Arc::clone(&rt)));
         let bb = f.new_block();
-        let p0 = f.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let p0 = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty);
         f.param_values.push(p0);
         f.param_tys.push(u64_ty);
-        let c_id = f.add_const(ConstData::Scalar(u128::from(addend)));
-        let cv = f.append_inst(
-            bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c_id.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(addend),
-        );
-        let sum = f.append_inst(
-            bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Add),
-                p0.0,
-                cv.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let cv = f.emit_scalar(bb, u128::from(addend), u64_ty);
+        let sum = f.emit_binop(bb, BinaryOp::Add, p0, cv, u64_ty);
         f.blocks[bb.index()].term = Terminator::Return(Some(sum));
         (rt, f)
     }
@@ -1233,11 +1208,7 @@ mod tests {
     /// Build `fn caller(x: u64) -> u64 { callee(x) }` in its own fresh `RecordedTypes`.
     fn make_call_u64_fn(sym: &str, callee_sym: &str) -> (Arc<RecordedTypes>, Function) {
         let (rt, u64_ty) = make_u64_types();
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::direct(1);
         let mut f = Function::new(
             sym,
             abi.clone(),
@@ -1245,11 +1216,7 @@ mod tests {
             RecordedTypes::with_base(Arc::clone(&rt)),
         );
         let bb = f.new_block();
-        let p0 = f.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let p0 = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty);
         f.param_values.push(p0);
         f.param_tys.push(u64_ty);
         let cid = f.add_callee(CalleeDecl {
@@ -1259,12 +1226,7 @@ mod tests {
             atomic_kind: None,
         });
         let (es, el) = f.push_extra(&[p0.0]);
-        let res = f.append_inst(
-            bb,
-            InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let res = f.emit(bb, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), u64_ty);
         f.blocks[bb.index()].term = Terminator::Return(Some(res));
         (rt, f)
     }
@@ -1615,16 +1577,8 @@ mod tests {
             pointee: u64_ty,
         });
 
-        let abi_ret_u64 = FunctionAbi {
-            args: Vec::new(),
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
-        let atomic_load_abi = FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
+        let abi_ret_u64 = FunctionAbi::fixed(Vec::new(), PassMode::Direct);
+        let atomic_load_abi = FunctionAbi::direct(1);
 
         // Function reading unwritten atomic static `STATIC_UNWRITTEN` (init = 123).
         let mut reader = Function::new("read_unwritten", abi_ret_u64.clone(), u64_ty, rt_mut.clone());
@@ -1646,31 +1600,18 @@ mod tests {
             }),
         });
         let (es, el) = reader.push_extra(&[addr.0]);
-        let val = reader.append_inst(
-            bb,
-            InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let val = reader.emit(bb, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), u64_ty);
         reader.blocks[bb.index()].term = Terminator::Return(Some(val));
 
         // Function writing to `STATIC_WRITTEN`.
         let mut writer = Function::new(
             "write_static",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Ignore,
-                c_variadic: false,
-            },
+            FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
             u64_ty,
             rt_mut,
         );
         let wbb = writer.new_block();
-        let wp0 = writer.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let wp0 = writer.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty);
         writer.param_values.push(wp0);
         writer.param_tys.push(u64_ty);
         let wsid = writer.intern_symbol("STATIC_WRITTEN");
@@ -1680,12 +1621,7 @@ mod tests {
             ptr_ty,
             ValueFact::NonNull,
         );
-        writer.append_inst(
-            wbb,
-            InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, waddr.0, wp0.0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        writer.emit_store(wbb, AliasDomain::SHARED_UNKNOWN, waddr, 0, wp0, u64_ty);
         writer.blocks[wbb.index()].term = Terminator::Return(None);
 
         let mut s_irs = HashMap::default();

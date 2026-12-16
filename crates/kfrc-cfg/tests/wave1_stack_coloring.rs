@@ -4,7 +4,7 @@
 //! - Compact sub-8B stack slot packing (respecting explicit alignment, including ZSTs).
 
 use kfrc_body::{
-    FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign, TyId, TypeShape,
+    FunctionAbi, IntegerWidth, Mutability, RecordedTypes, TyId,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
@@ -18,50 +18,20 @@ use kfrc_cfg_opt::{OptConfig, optimize_function};
 use kfrc_cfg_x64::lower_to_x86_64;
 
 fn jt(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::default(),
-    }
+    JumpTarget::new(block, RangeU32::default())
 }
 
 fn make_base_fn(name: &str) -> (Function, TyId, TyId, TyId, TyId, TyId) {
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: u8_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let big_ty = types.intern(
-        TypeShape::Adt {
-            name: "BigResult128".into(),
-        },
-        Some(SizeAlign { size: 128, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_ty = types.intern_thin_ptr(u8_ty, Mutability::Mut);
+    let big_ty = types.intern_adt("BigResult128", 128, 8);
 
     let func = Function::new(
         name,
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
@@ -71,11 +41,7 @@ fn make_base_fn(name: &str) -> (Function, TyId, TyId, TyId, TyId, TyId) {
 fn add_extern_callee(func: &mut Function, name: &str, arity: usize) -> u32 {
     func.add_callee(CalleeDecl {
         symbol: name.to_string(),
-        abi: FunctionAbi {
-            args: vec![PassMode::Direct; arity],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        abi: FunctionAbi::direct(arity),
         calling_conv: CallingConv::SysV,
         atomic_kind: None,
     })
@@ -109,78 +75,32 @@ fn cross_block_disjoint_call_slots_share_stack_offset() {
     let c_step2 = add_extern_callee(&mut func, "step2", 2);
 
     // bb0: StorageLive(s0); addr0 = SlotAddr(s0); Call(step1, addr0); branch flag -> bb1 else bb2
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a0 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
+    func.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
+    let a0 = func.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_ty);
     let (es1, el1) = func.push_extra(&[a0.0]);
-    let call1 = func.append_inst(
+    let call1 = func.emit(
         bb0,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_step1, es1, el1),
         u64_ty,
-        ValueFact::Unknown,
     );
-    func.blocks[bb0.index()].term = Terminator::Branch {
-        cond: flag,
-        then_target: jt(bb1),
-        else_target: jt(bb2),
-    };
+    func.blocks[bb0.index()].term = Terminator::branch(flag, jt(bb1), jt(bb2));
 
     // bb1 (Ok path): read s0, StorageDead(s0), StorageLive(s1), Call(step2, &s1, v0), StorageDead(s1), ret
-    let v0 = func.append_inst(
-        bb1,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a0.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s1.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a1 = func.append_inst(
-        bb1,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s1.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
+    let v0 = func.emit_load(bb1, AliasDomain::local(0), a0, 0, u64_ty);
+    func.emit(bb1, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
+    func.emit(bb1, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s1.0, 0, 0), unit_ty);
+    let a1 = func.emit_slot_addr(bb1, s1, AliasDomain::local(1), ptr_ty);
     let (es2, el2) = func.push_extra(&[a1.0, v0.0]);
-    let call2 = func.append_inst(
+    let call2 = func.emit(
         bb1,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_step2, es2, el2),
         u64_ty,
-        ValueFact::Unknown,
     );
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s1.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb1, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s1.0, 0, 0), unit_ty);
     func.blocks[bb1.index()].term = Terminator::Return(Some(call2));
 
     // bb2 (Err path): StorageDead(s0), return call1
-    func.append_inst(
-        bb2,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb2, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
     func.blocks[bb2.index()].term = Terminator::Return(Some(call1));
 
     let (opt, _stats) = optimize_function(func, &NoCallees, OptConfig::default());
@@ -226,70 +146,29 @@ fn overlapping_cross_block_slots_do_not_share_stack_offset() {
     let c_combine = add_extern_callee(&mut func, "combine", 2);
 
     // Both s0 and s1 are live simultaneously in bb1!
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a0 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
+    func.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
+    let a0 = func.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_ty);
     let (es0, el0) = func.push_extra(&[a0.0]);
-    let r0 = func.append_inst(
+    let r0 = func.emit(
         bb0,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_init0, es0, el0),
         u64_ty,
-        ValueFact::Unknown,
     );
-    func.blocks[bb0.index()].term = Terminator::Branch {
-        cond: flag,
-        then_target: jt(bb1),
-        else_target: jt(bb2),
-    };
+    func.blocks[bb0.index()].term = Terminator::branch(flag, jt(bb1), jt(bb2));
 
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s1.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a1 = func.append_inst(
-        bb1,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s1.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
+    func.emit(bb1, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s1.0, 0, 0), unit_ty);
+    let a1 = func.emit_slot_addr(bb1, s1, AliasDomain::local(1), ptr_ty);
     let (es1, el1) = func.push_extra(&[a0.0, a1.0]);
-    let r1 = func.append_inst(
+    let r1 = func.emit(
         bb1,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_combine, es1, el1),
         u64_ty,
-        ValueFact::Unknown,
     );
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s1.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb1, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s1.0, 0, 0), unit_ty);
+    func.emit(bb1, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
     func.blocks[bb1.index()].term = Terminator::Return(Some(r1));
 
-    func.append_inst(
-        bb2,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb2, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
     func.blocks[bb2.index()].term = Terminator::Return(Some(r0));
 
     let (opt, _stats) = optimize_function(func, &NoCallees, OptConfig::default());
@@ -333,57 +212,21 @@ fn pointer_stored_to_memory_disqualifies_cross_block_coloring() {
     let c_use_s1 = add_extern_callee(&mut func, "use_s1", 1);
 
     // Store pointer to s0 into caller-provided out_ptr (escapes beyond call!)
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a0 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, out_ptr.0, a0.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
+    let a0 = func.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_ty);
+    func.emit_store(bb0, AliasDomain::SHARED_UNKNOWN, out_ptr, 0, a0, unit_ty);
+    func.emit(bb0, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s0.0, 0, 0), unit_ty);
     func.blocks[bb0.index()].term = Terminator::Goto(jt(bb1));
 
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s1.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a1 = func.append_inst(
-        bb1,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s1.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
+    func.emit(bb1, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s1.0, 0, 0), unit_ty);
+    let a1 = func.emit_slot_addr(bb1, s1, AliasDomain::local(1), ptr_ty);
     let (es, el) = func.push_extra(&[a1.0]);
-    let r = func.append_inst(
+    let r = func.emit(
         bb1,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_use_s1, es, el),
         u64_ty,
-        ValueFact::Unknown,
     );
-    func.append_inst(
-        bb1,
-        InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s1.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb1, InstRec::new(Opcode::StorageDead, AliasDomain::NONE, s1.0, 0, 0), unit_ty);
     func.blocks[bb1.index()].term = Terminator::Return(Some(r));
 
     let (opt, _stats) = optimize_function(func, &NoCallees, OptConfig::default());
@@ -405,12 +248,7 @@ fn pointer_stored_to_memory_disqualifies_cross_block_coloring() {
 #[test]
 fn compact_slot_packing_packs_four_u8_slots_and_preserves_zst_alignment() {
     let (mut func, unit_ty, u8_ty, u64_ty, ptr_ty, _big_ty) = make_base_fn("compact_u8_slots");
-    let zst_ty = func.types.intern(
-        TypeShape::Adt {
-            name: "Align64Zst".into(),
-        },
-        Some(SizeAlign { size: 0, align: 64 }),
-    );
+    let zst_ty = func.types.intern_adt("Align64Zst", 0, 64);
     let _p0 = func.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = func.new_block();
 
@@ -423,12 +261,7 @@ fn compact_slot_packing_packs_four_u8_slots_and_preserves_zst_alignment() {
             alias: AliasDomain::local(i),
             is_indirect_ret: false,
         });
-        let a = func.append_inst(
-            bb0,
-            InstRec::new(Opcode::SlotAddr, AliasDomain::local(i), s.0, 0, 0),
-            ptr_ty,
-            ValueFact::NonNull,
-        );
+        let a = func.emit_slot_addr(bb0, s, AliasDomain::local(i), ptr_ty);
         let cid = func.add_const(ConstData::Scalar(i as u128));
         let c = func.append_inst(
             bb0,
@@ -436,22 +269,13 @@ fn compact_slot_packing_packs_four_u8_slots_and_preserves_zst_alignment() {
             u8_ty,
             ValueFact::Const(i as u64),
         );
-        func.append_inst(
-            bb0,
-            InstRec::new(Opcode::Store, AliasDomain::local(i), 0, a.0, c.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        func.emit_store(bb0, AliasDomain::local(i), a, 0, c, unit_ty);
         addrs.push(a.0);
     }
     let c_sink4 = add_extern_callee(&mut func, "sink4", 4);
     let (es, el) = func.push_extra(&addrs);
-    let r = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_sink4, es, el),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let r =
+        func.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_sink4, es, el), u64_ty);
     func.blocks[bb0.index()].term = Terminator::Return(Some(r));
 
     func.analyze_cfg_and_escapes();
@@ -472,19 +296,13 @@ fn compact_slot_packing_packs_four_u8_slots_and_preserves_zst_alignment() {
         alias: AliasDomain::local(4),
         is_indirect_ret: false,
     });
-    let za = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(4), zst.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
+    let za = func.emit_slot_addr(bb0, zst, AliasDomain::local(4), ptr_ty);
     let c_sink_zst = add_extern_callee(&mut func, "sink_zst", 2);
     let (zs, zl) = func.push_extra(&[za.0, r.0]);
-    let r2 = func.append_inst(
+    let r2 = func.emit(
         bb0,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c_sink_zst, zs, zl),
         u64_ty,
-        ValueFact::Unknown,
     );
     func.blocks[bb0.index()].term = Terminator::Return(Some(r2));
     func.analyze_cfg_and_escapes();

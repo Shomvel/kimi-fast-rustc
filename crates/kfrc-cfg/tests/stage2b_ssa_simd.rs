@@ -10,8 +10,8 @@ use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::codegen::encode::encode_x86_64;
 use kfrc_cfg::eval::{EvalValue, eval_function};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    StackSlotDecl, Terminator, ValueFact, encode_binop, encode_cast, encode_simd_op,
+    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
+    StackSlotDecl, Terminator, ValueFact,
 };
 use kfrc_cfg::opt::forward::NoCallees;
 use kfrc_cfg::opt::{OptConfig, optimize_function};
@@ -33,29 +33,11 @@ fn make_simd_types() -> (
     kfrc_body::TyId,
 ) {
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let bool_ty = types.intern_bool();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u32_ty = types.intern_int(IntegerWidth::W32, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
     let v128_ty = types.intern(
         TypeShape::Simd {
             element: u8_ty,
@@ -98,18 +80,8 @@ fn make_simd_types() -> (
 fn test_stage2b_diff_eval_256_and_512_ops_and_branchless_select() {
     let (mut types, unit_ty, bool_ty, u8_ty, _u32_ty, u64_ty, _v128_ty, v256_ty, _v512_ty) =
         make_simd_types();
-    let ptr_u8 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u8_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
+    let abi = FunctionAbi::direct(3);
     let mut f = Function::new("diff_256_ops_and_select", abi, u64_ty, types);
     f.target_features.enable("avx2");
     let p_a = f.add_param(u64_ty, ValueFact::Unknown, 0);
@@ -124,153 +96,23 @@ fn test_stage2b_diff_eval_256_and_512_ops_and_branchless_select() {
         alias: AliasDomain::local(0),
         is_indirect_ret: false,
     });
-    let a_buf = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_buf.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
-    let c0_id = f.add_const(ConstData::Scalar(0));
-    let c0 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
+    let a_buf = f.emit_slot_addr(bb0, s_buf, AliasDomain::local(0), ptr_u8);
+    let c0 = f.emit_scalar(bb0, 0, u64_ty);
     let vz_id = f.add_const(ConstData::VecZero);
-    let v_zero = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, vz_id.0, 0, 0),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let va = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Splat8),
-            p_a.0,
-            0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let vb = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Splat8),
-            p_b.0,
-            0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
+    let v_zero = f.emit(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, vz_id.0, 0, 0), v256_ty);
+    let va = f.emit(bb0, InstRec::vec_unary(Simd128Op::Splat8, p_a), v256_ty);
+    let vb = f.emit(bb0, InstRec::vec_unary(Simd128Op::Splat8, p_b), v256_ty);
     // Exercise CmpGtU8 (explicit EarlyDef tmp!), CmpLtU8, Add8, Sub8, Store/Load, and Vec256 Select!
-    let vgt = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::CmpGtU8),
-            va.0,
-            vb.0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let vlt = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::CmpLtU8),
-            va.0,
-            vb.0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let vsum = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Add8),
-            va.0,
-            vb.0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let vx = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::BitXor),
-            vgt.0,
-            vsum.0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a_buf.0, vx.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let v_reloaded = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a_buf.0, 0),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let cond = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Ne),
-            p_sel.0,
-            c0.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    let vsel = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, v_reloaded.0, vlt.0),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let vfin = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::BitOr),
-            vsel.0,
-            v_zero.0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let bm = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Bitmask8),
-            vfin.0,
-            0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let vgt = f.emit(bb0, InstRec::vec_binary(Simd128Op::CmpGtU8, va, vb), v256_ty);
+    let vlt = f.emit(bb0, InstRec::vec_binary(Simd128Op::CmpLtU8, va, vb), v256_ty);
+    let vsum = f.emit(bb0, InstRec::vec_binary(Simd128Op::Add8, va, vb), v256_ty);
+    let vx = f.emit(bb0, InstRec::vec_binary(Simd128Op::BitXor, vgt, vsum), v256_ty);
+    f.emit_store(bb0, AliasDomain::local(0), a_buf, 0, vx, unit_ty);
+    let v_reloaded = f.emit_load(bb0, AliasDomain::local(0), a_buf, 0, v256_ty);
+    let cond = f.emit_binop(bb0, BinaryOp::Ne, p_sel, c0, bool_ty);
+    let vsel = f.emit(bb0, InstRec::select(cond, v_reloaded, vlt), v256_ty);
+    let vfin = f.emit(bb0, InstRec::vec_binary(Simd128Op::BitOr, vsel, v_zero), v256_ty);
+    let bm = f.emit(bb0, InstRec::vec_unary(Simd128Op::Bitmask8, vfin), u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(bm));
 
     let unopt = f.clone();
@@ -339,37 +181,9 @@ fn test_stage2b_l13_bitmask_upper_bound_256_not_clamped_to_u16() {
     f.target_features.enable("avx2");
     let p_v = f.add_param(v256_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
-    let bm = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Bitmask8),
-            p_v.0,
-            0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c_hi_id = f.add_const(ConstData::Scalar(0x0001_0000));
-    let c_hi = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c_hi_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0x0001_0000),
-    );
-    let masked = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::BitAnd),
-            bm.0,
-            c_hi.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let bm = f.emit(bb0, InstRec::vec_unary(Simd128Op::Bitmask8, p_v), u64_ty);
+    let c_hi = f.emit_scalar(bb0, 0x0001_0000, u64_ty);
+    let masked = f.emit_binop(bb0, BinaryOp::BitAnd, bm, c_hi, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(masked));
 
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
@@ -393,13 +207,7 @@ fn test_stage2b_l14_l47_recorded_types_import_ty_preserves_simd_and_metadata() {
     // L14 + L47: `RecordedTypes::import_ty` must recursively migrate TypeShape::Simd,
     // nominal names, SizeAlign, and field layouts from a foreign RecordedTypes table.
     let mut src = RecordedTypes::new();
-    let u8_s = src.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_s = src.intern_int(IntegerWidth::W8, false);
     let simd_s = src.intern(
         TypeShape::Simd {
             element: u8_s,
@@ -423,7 +231,7 @@ fn test_stage2b_l14_l47_recorded_types_import_ty_preserves_simd_and_metadata() {
     );
 
     let mut dst = RecordedTypes::new();
-    let _dummy = dst.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let _dummy = dst.intern_bool();
     let mut map = HashMap::default();
     let arr_d = dst.import_ty(&src, arr_s, &mut map);
     assert_eq!(
@@ -467,24 +275,14 @@ fn test_stage2b_wide_rhs_mem_folding_soundness_positive_and_negative() {
     let build_fn = |insert_clobber_store: bool| -> Function {
         let (mut types, unit_ty, _bool_ty, u8_ty, _u32_ty, u64_ty, _v128_ty, v256_ty, _v512_ty) =
             make_simd_types();
-        let ptr_v = types.intern(
-            TypeShape::RawPointer {
-                pointee: v256_ty,
-                mutability: Mutability::Mut,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let ptr_v = types.intern_thin_ptr(v256_ty, Mutability::Mut);
         let mut f = Function::new(
             if insert_clobber_store {
                 "rhs_mem_negative"
             } else {
                 "rhs_mem_positive"
             },
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             u64_ty,
             types,
         );
@@ -498,109 +296,22 @@ fn test_stage2b_wide_rhs_mem_folding_soundness_positive_and_negative() {
             alias: AliasDomain::local(0),
             is_indirect_ret: false,
         });
-        let a_s = f.append_inst(
-            bb0,
-            InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s.0, 0, 0),
-            ptr_v,
-            ValueFact::NonNull,
-        );
-        let c_ff_id = f.add_const(ConstData::Scalar(0x80));
-        let c_ff = f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c_ff_id.0, 0, 0),
-            u8_ty,
-            ValueFact::Const(0x80),
-        );
-        let c_0_id = f.add_const(ConstData::Scalar(0));
-        let c_0 = f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c_0_id.0, 0, 0),
-            u8_ty,
-            ValueFact::Const(0),
-        );
-        let v_80 = f.append_inst(
-            bb0,
-            InstRec::new(
-                Opcode::VecUnary,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::Splat8),
-                c_ff.0,
-                0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let v_zero = f.append_inst(
-            bb0,
-            InstRec::new(
-                Opcode::VecUnary,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::Splat8),
-                c_0.0,
-                0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
+        let a_s = f.emit_slot_addr(bb0, s, AliasDomain::local(0), ptr_v);
+        let c_ff = f.emit_scalar(bb0, 0x80, u8_ty);
+        let c_0 = f.emit_scalar(bb0, 0, u8_ty);
+        let v_80 = f.emit(bb0, InstRec::vec_unary(Simd128Op::Splat8, c_ff), v256_ty);
+        let v_zero = f.emit(bb0, InstRec::vec_unary(Simd128Op::Splat8, c_0), v256_ty);
         // Initialize slot to 0x80..0x80.
-        f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a_s.0, v_80.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        f.emit_store(bb0, AliasDomain::local(0), a_s, 0, v_80, unit_ty);
         // Load old value (0x80..0x80) BEFORE potential clobbering store!
-        let v_rhs = f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a_s.0, 0),
-            v256_ty,
-            ValueFact::Unknown,
-        );
+        let v_rhs = f.emit_load(bb0, AliasDomain::local(0), a_s, 0, v256_ty);
         if insert_clobber_store {
             // Clobber slot with 0x00..0x00 between `v_rhs = Load(a_s)` and `VecBinOp(vx, v_rhs)`!
-            f.append_inst(
-                bb0,
-                InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a_s.0, v_zero.0),
-                unit_ty,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb0, AliasDomain::local(0), a_s, 0, v_zero, unit_ty);
         }
-        let vx = f.append_inst(
-            bb0,
-            InstRec::new(
-                Opcode::VecUnary,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::Splat8),
-                p_x.0,
-                0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let v_or = f.append_inst(
-            bb0,
-            InstRec::new(
-                Opcode::VecBinOp,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::BitOr),
-                vx.0,
-                v_rhs.0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let bm = f.append_inst(
-            bb0,
-            InstRec::new(
-                Opcode::VecUnary,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::Bitmask8),
-                v_or.0,
-                0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let vx = f.emit(bb0, InstRec::vec_unary(Simd128Op::Splat8, p_x), v256_ty);
+        let v_or = f.emit(bb0, InstRec::vec_binary(Simd128Op::BitOr, vx, v_rhs), v256_ty);
+        let bm = f.emit(bb0, InstRec::vec_unary(Simd128Op::Bitmask8, v_or), u64_ty);
         f.blocks[bb0.index()].term = Terminator::Return(Some(bm));
         f
     };
@@ -683,20 +394,10 @@ fn test_stage2b_slim_avx2_192b_sroa_and_wimmer_zero_loop_spills() {
             align: 32,
         }),
     );
-    let ptr_u8 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u8_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
     let mut f = Function::new(
         "slim_avx2_3_sroa_wimmer_gate",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         u64_ty,
         types,
     );
@@ -725,243 +426,53 @@ fn test_stage2b_slim_avx2_192b_sroa_and_wimmer_zero_loop_spills() {
     let bb_loop = f.new_block();
     let bb_exit = f.new_block();
 
-    let a_masks = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_masks.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
-    let a_acc = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_acc.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
+    let a_masks = f.emit_slot_addr(bb0, s_masks, AliasDomain::local(0), ptr_u8);
+    let a_acc = f.emit_slot_addr(bb0, s_acc, AliasDomain::local(1), ptr_u8);
     // Copy 192B masks into local slot `s_masks` (6 × 32B) and zero-init 96B `s_acc` (3 × 32B).
-    let c192_id = f.add_const(ConstData::Scalar(192));
-    let c192 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c192_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(192),
-    );
+    let c192 = f.emit_scalar(bb0, 192, u64_ty);
     let (ce, cl) = f.push_extra(&[a_masks.0, p_masks_src.0, c192.0]);
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ce, cl),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    f.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ce, cl), unit_ty);
     let vz_id = f.add_const(ConstData::VecZero);
-    let vz = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, vz_id.0, 0, 0),
-        v256_ty,
-        ValueFact::Unknown,
-    );
+    let vz = f.emit(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, vz_id.0, 0, 0), v256_ty);
     for k in 0..3u32 {
-        f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Store, AliasDomain::local(1), k * 32, a_acc.0, vz.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        f.emit_store(bb0, AliasDomain::local(1), a_acc, k * 32, vz, unit_ty);
     }
-    let c0_id = f.add_const(ConstData::Scalar(0));
-    let c0 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let c32_id = f.add_const(ConstData::Scalar(32));
-    let c32 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c32_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(32),
-    );
+    let c0 = f.emit_scalar(bb0, 0, u64_ty);
+    let c32 = f.emit_scalar(bb0, 32, u64_ty);
     let init_args = f.push_edge_args(&[c0]);
-    f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_loop,
-        args: init_args,
-    });
+    f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget::new(bb_loop, init_args));
 
     // Hot loop: load 32B chunk from haystack, pshufb against all 6 masks, accumulate into 3 accs.
     let iv = f.add_block_param(bb_loop, u64_ty);
     let chunk_ptr = f.append_inst(
         bb_loop,
-        InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, p_hay.0, iv.0),
+        InstRec::index_addr(AliasDomain::NONE, p_hay, iv, 1),
         ptr_u8,
         ValueFact::NonNull,
     );
-    let chunk = f.append_inst(
-        bb_loop,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, chunk_ptr.0, 0),
-        v256_ty,
-        ValueFact::Unknown,
-    );
+    let chunk = f.emit_load(bb_loop, AliasDomain::SHARED_UNKNOWN, chunk_ptr, 0, v256_ty);
     for k in 0..3u32 {
-        let m_lo = f.append_inst(
-            bb_loop,
-            InstRec::new(Opcode::Load, AliasDomain::local(0), k * 64, a_masks.0, 0),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let m_hi = f.append_inst(
-            bb_loop,
-            InstRec::new(
-                Opcode::Load,
-                AliasDomain::local(0),
-                k * 64 + 32,
-                a_masks.0,
-                0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let s1 = f.append_inst(
-            bb_loop,
-            InstRec::new(
-                Opcode::VecBinOp,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::Pshufb),
-                m_lo.0,
-                chunk.0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let s2 = f.append_inst(
-            bb_loop,
-            InstRec::new(
-                Opcode::VecBinOp,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::Pshufb),
-                m_hi.0,
-                chunk.0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let both = f.append_inst(
-            bb_loop,
-            InstRec::new(
-                Opcode::VecBinOp,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::BitAnd),
-                s1.0,
-                s2.0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let cur_acc = f.append_inst(
-            bb_loop,
-            InstRec::new(Opcode::Load, AliasDomain::local(1), k * 32, a_acc.0, 0),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        let next_acc = f.append_inst(
-            bb_loop,
-            InstRec::new(
-                Opcode::VecBinOp,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::BitOr),
-                cur_acc.0,
-                both.0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        f.append_inst(
-            bb_loop,
-            InstRec::new(
-                Opcode::Store,
-                AliasDomain::local(1),
-                k * 32,
-                a_acc.0,
-                next_acc.0,
-            ),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        let m_lo = f.emit_load(bb_loop, AliasDomain::local(0), a_masks, k * 64, v256_ty);
+        let m_hi = f.emit_load(bb_loop, AliasDomain::local(0), a_masks, k * 64 + 32, v256_ty);
+        let s1 = f.emit(bb_loop, InstRec::vec_binary(Simd128Op::Pshufb, m_lo, chunk), v256_ty);
+        let s2 = f.emit(bb_loop, InstRec::vec_binary(Simd128Op::Pshufb, m_hi, chunk), v256_ty);
+        let both = f.emit(bb_loop, InstRec::vec_binary(Simd128Op::BitAnd, s1, s2), v256_ty);
+        let cur_acc = f.emit_load(bb_loop, AliasDomain::local(1), a_acc, k * 32, v256_ty);
+        let next_acc = f.emit(bb_loop, InstRec::vec_binary(Simd128Op::BitOr, cur_acc, both), v256_ty);
+        f.emit_store(bb_loop, AliasDomain::local(1), a_acc, k * 32, next_acc, unit_ty);
     }
-    let iv_next = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            iv.0,
-            c32.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let cond = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            iv_next.0,
-            p_n.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let iv_next = f.emit_binop(bb_loop, BinaryOp::Add, iv, c32, u64_ty);
+    let cond = f.emit_binop(bb_loop, BinaryOp::Lt, iv_next, p_n, bool_ty);
     let back_args = f.push_edge_args(&[iv_next]);
-    f.blocks[bb_loop.index()].term = Terminator::Branch {
-        cond,
-        then_target: JumpTarget {
-            block: bb_loop,
-            args: back_args,
-        },
-        else_target: JumpTarget {
-            block: bb_exit,
-            args: RangeU32::EMPTY,
-        },
-    };
+    f.blocks[bb_loop.index()].term =
+        Terminator::branch(cond, JumpTarget::new(bb_loop, back_args), JumpTarget::empty(bb_exit));
 
-    let mut combined = f.append_inst(
-        bb_exit,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 0, a_acc.0, 0),
-        v256_ty,
-        ValueFact::Unknown,
-    );
+    let mut combined = f.emit_load(bb_exit, AliasDomain::local(1), a_acc, 0, v256_ty);
     for k in 1..3u32 {
-        let a_k = f.append_inst(
-            bb_exit,
-            InstRec::new(Opcode::Load, AliasDomain::local(1), k * 32, a_acc.0, 0),
-            v256_ty,
-            ValueFact::Unknown,
-        );
-        combined = f.append_inst(
-            bb_exit,
-            InstRec::new(
-                Opcode::VecBinOp,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::BitOr),
-                combined.0,
-                a_k.0,
-            ),
-            v256_ty,
-            ValueFact::Unknown,
-        );
+        let a_k = f.emit_load(bb_exit, AliasDomain::local(1), a_acc, k * 32, v256_ty);
+        combined = f.emit(bb_exit, InstRec::vec_binary(Simd128Op::BitOr, combined, a_k), v256_ty);
     }
-    let final_bm = f.append_inst(
-        bb_exit,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Bitmask8),
-            combined.0,
-            0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let final_bm = f.emit(bb_exit, InstRec::vec_unary(Simd128Op::Bitmask8, combined), u64_ty);
     f.blocks[bb_exit.index()].term = Terminator::Return(Some(final_bm));
 
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
@@ -1028,12 +539,7 @@ fn test_stage2b_l44_nine_wide_vec_args_triggers_dynamic_realign() {
     });
     let bb0 = f.new_block();
     let (es, el) = f.push_extra(&[p0.0; 9]);
-    let res = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el),
-        v256_ty,
-        ValueFact::Unknown,
-    );
+    let res = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), v256_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(res));
 
     verify_function_strict(&f).unwrap();
@@ -1069,65 +575,19 @@ fn test_stage2b_cast_transmute_vec128_roundtrip() {
     );
     let mut f = Function::new(
         "transmute_vec128_pair",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         u64_ty,
         types,
     );
     let p_lo = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let p_hi = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
-    let packed = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, p_lo.0, p_hi.0),
-        pair_ty,
-        ValueFact::Unknown,
-    );
-    let v = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::Transmute),
-            packed.0,
-            0,
-        ),
-        v128_ty,
-        ValueFact::Unknown,
-    );
-    let doubled = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Add64),
-            v.0,
-            v.0,
-        ),
-        v128_ty,
-        ValueFact::Unknown,
-    );
-    let back = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::Transmute),
-            doubled.0,
-            0,
-        ),
-        pair_ty,
-        ValueFact::Unknown,
-    );
-    let hi_out = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, back.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let packed =
+        f.emit(bb0, InstRec::pack_words(p_lo, p_hi), pair_ty);
+    let v = f.emit_cast(bb0, CastKind::Transmute, packed, v128_ty);
+    let doubled = f.emit(bb0, InstRec::vec_binary(Simd128Op::Add64, v, v), v128_ty);
+    let back = f.emit_cast(bb0, CastKind::Transmute, doubled, pair_ty);
+    let hi_out = f.emit(bb0, InstRec::extract_word(back, 1), u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(hi_out));
 
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
@@ -1156,14 +616,8 @@ fn test_stage2b_cast_transmute_vec128_roundtrip() {
 #[test]
 fn test_stage2b_dynamic_realign_slot_addr_uses_rsp() {
     let mut types = RecordedTypes::default();
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let unit_ty = types.intern_unit();
     let v256_ty = types.intern(
         TypeShape::Simd {
             element: u8_ty,
@@ -1175,13 +629,7 @@ fn test_stage2b_dynamic_realign_slot_addr_uses_rsp() {
             align: 32,
         }),
     );
-    let ptr_v = types.intern(
-        TypeShape::RawPointer {
-            pointee: v256_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ptr_v = types.intern_thin_ptr(v256_ty, Mutability::Mut);
     let mut f = Function::new(
         "realign_slot_addr_check",
         FunctionAbi {
@@ -1202,41 +650,17 @@ fn test_stage2b_dynamic_realign_slot_addr_uses_rsp() {
         alias: AliasDomain::local(0),
         is_indirect_ret: false,
     });
-    let addr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0),
-        ptr_v,
-        ValueFact::NonNull,
-    );
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, addr.0, p_v.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let addr = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_v);
+    f.emit_store(bb0, AliasDomain::local(0), addr, 0, p_v, unit_ty);
     let callee = f.add_callee(CalleeDecl {
         symbol: "ext_mutate_vec256".to_owned(),
-        abi: FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
+        abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
         calling_conv: CallingConv::SysV,
         atomic_kind: None,
     });
     let (s, l) = f.push_extra(&[addr.0]);
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, s, l),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let loaded = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, addr.0, 0),
-        v256_ty,
-        ValueFact::Unknown,
-    );
+    f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, s, l), unit_ty);
+    let loaded = f.emit_load(bb0, AliasDomain::local(0), addr, 0, v256_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
 
     verify_function_strict(&f).unwrap();
@@ -1275,13 +699,7 @@ fn test_stage2b_sret_simd_return_ty_normalized() {
     };
 
     let mut types = RecordedTypes::default();
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
     let v256_ty = types.intern(
         TypeShape::Simd {
             element: u8_ty,
@@ -1295,11 +713,7 @@ fn test_stage2b_sret_simd_return_ty_normalized() {
     );
     let mut b = BodyBuilder::new(
         "sret_simd_id",
-        FunctionAbi {
-            args: vec![PassMode::Indirect],
-            ret: PassMode::Indirect,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(vec![PassMode::Indirect], PassMode::Indirect),
         types,
     );
     b.add_local(LocalDecl {

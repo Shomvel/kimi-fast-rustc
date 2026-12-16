@@ -1,13 +1,12 @@
 use kfrc_body::{
-    FunctionAbi, IntegerWidth, PassMode, RecordedTypes, Simd128Op, SizeAlign, TypeShape,
+    FunctionAbi, IntegerWidth, RecordedTypes, Simd128Op, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::{
     LirFunction,
     alias::AliasDomain,
     eval::eval_function,
     ir::{
-        ConstData, Function, InstRec, Opcode, SlotId, StackSlotDecl, Terminator, ValueFact,
-        encode_simd_op, inst_flags,
+        ConstData, Function, InstRec, Opcode, SlotId, StackSlotDecl, Terminator, inst_flags,
     },
     verify::verify_function_strict,
 };
@@ -33,7 +32,7 @@ const HALF: u128 = 0x8f00_0203_0405_aa88_0809_ff0b_000d_0e80;
 fn fixture(case: Case) -> Function {
     let mut types = RecordedTypes::new();
     let layout = |size| Some(SizeAlign { size, align: size });
-    let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let unit = types.intern_unit();
     let word = types.intern(
         TypeShape::Int {
             width: IntegerWidth::W64,
@@ -58,11 +57,7 @@ fn fixture(case: Case) -> Function {
         layout(32),
     );
     let ptr = types.intern(TypeShape::PlaceAddress { pointee: wide }, layout(8));
-    let abi = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(0);
     let mut f = Function::new("constant_halves", abi, word, types);
     if case != Case::NoAvx2 {
         f.target_features.enable("avx2");
@@ -77,12 +72,7 @@ fn fixture(case: Case) -> Function {
         is_indirect_ret: case == Case::IndirectReturn,
     });
     let emit = |f: &mut Function, op, aux, a, b, ty| {
-        f.append_inst(
-            bb,
-            InstRec::new(op, local, aux, a, b),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit(bb, InstRec::new(op, local, aux, a, b), ty)
     };
     let addr = emit(&mut f, Opcode::SlotAddr, s.0, 0, 0, ptr);
     if case == Case::Lifetime {
@@ -96,12 +86,7 @@ fn fixture(case: Case) -> Function {
             _ => (half, HALF),
         };
         let c = f.add_const(ConstData::Scalar(bits));
-        let val = f.append_inst(
-            bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let val = f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty);
         emit(&mut f, Opcode::Store, off, addr.0, val.0, unit);
     }
     let load = emit(&mut f, Opcode::Load, 0, addr.0, 0, wide);
@@ -119,18 +104,7 @@ fn fixture(case: Case) -> Function {
         Case::PinnedRead => f.inst_mut(load).flags |= inst_flags::PINNED,
         _ => {}
     }
-    let mask = f.append_inst(
-        bb,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Bitmask8),
-            load.0,
-            0,
-        ),
-        word,
-        ValueFact::Unknown,
-    );
+    let mask = f.emit(bb, InstRec::vec_unary(Simd128Op::Bitmask8, load), word);
     f.set_term(bb, Terminator::Return(Some(mask)));
     f
 }

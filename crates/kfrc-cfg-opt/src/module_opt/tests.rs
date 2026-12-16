@@ -1,20 +1,19 @@
 use super::*;
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use kfrc_body::{
-    BinaryOp, FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    BinaryOp, FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{BlockId, CalleeDecl, CallingConv, InstRec, JumpTarget, RangeU32, Terminator, ValueFact};
+use kfrc_cfg_ir::ir::{BlockId, CalleeDecl, CallingConv, InstRec, JumpTarget, Terminator, ValueFact};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-use kfrc_cfg_ir::ir::{StackSlotDecl, encode_binop};
+use kfrc_cfg_ir::ir::StackSlotDecl;
 use kfrc_cfg_ir::verify::verify_function;
 
 fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-    FunctionAbi {
-        args: vec![PassMode::Direct; n_args],
-        ret: if has_ret { PassMode::Direct } else { PassMode::Ignore },
-        c_variadic: false,
-    }
+    FunctionAbi::fixed(
+        vec![PassMode::Direct; n_args],
+        if has_ret { PassMode::Direct } else { PassMode::Ignore },
+    )
 }
 
 fn emit_const(f: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
@@ -29,11 +28,7 @@ fn emit_const(f: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> V
 
 fn add_param(f: &mut Function, ty: kfrc_body::TyId) -> ValueId {
     let idx = f.param_values.len() as u32;
-    let v = f.alloc_inst(
-        InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let v = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0), ty);
     f.param_values.push(v);
     f.param_tys.push(ty);
     v
@@ -42,21 +37,13 @@ fn add_param(f: &mut Function, ty: kfrc_body::TyId) -> ValueId {
 #[test]
 fn ipcp_propagates_uniform_const_arg_into_internal_callee() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int { width: IntegerWidth::W64, signed: false },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
 
     let mut callee = Function::new("helper_internal", test_abi(2, true), u64_ty, types.clone());
     let p0 = add_param(&mut callee, u64_ty);
     let p1 = add_param(&mut callee, u64_ty);
     let cbb = callee.new_block();
-    let sum = callee.append_inst(
-        cbb,
-        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p0.0, p1.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let sum = callee.emit_binop(cbb, BinaryOp::Add, p0, p1, u64_ty);
     callee.blocks[cbb.index()].term = Terminator::Return(Some(sum));
     callee.recompute_uses();
 
@@ -71,7 +58,7 @@ fn ipcp_propagates_uniform_const_arg_into_internal_callee() {
         atomic_kind: None,
     });
     let (es, el) = caller.push_extra(&[x.0, c42.0]);
-    let r = caller.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty, ValueFact::Unknown);
+    let r = caller.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
     caller.blocks[bb0.index()].term = Terminator::Return(Some(r));
     caller.recompute_uses();
 
@@ -96,19 +83,13 @@ fn ipcp_propagates_uniform_const_arg_into_internal_callee() {
 #[test]
 fn argfacts_upgrades_deref_and_unique_domain_from_private_slot() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int { width: IntegerWidth::W64, signed: false },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u64_ty },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Mut);
 
     let mut callee = Function::new("read_slot", test_abi(1, true), u64_ty, types.clone());
     let p = add_param(&mut callee, ptr_ty);
     let cbb = callee.new_block();
-    let ld = callee.append_inst(cbb, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0), u64_ty, ValueFact::Unknown);
+    let ld = callee.emit_load(cbb, AliasDomain::SHARED_UNKNOWN, p, 0, u64_ty);
     callee.blocks[cbb.index()].term = Terminator::Return(Some(ld));
     callee.recompute_uses();
 
@@ -121,7 +102,7 @@ fn argfacts_upgrades_deref_and_unique_domain_from_private_slot() {
         alias: AliasDomain::local(0),
         is_indirect_ret: false,
     });
-    let sp = caller.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0), ptr_ty, ValueFact::NonNull);
+    let sp = caller.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_ty);
     let cid = caller.add_callee(CalleeDecl {
         symbol: "read_slot".into(),
         calling_conv: CallingConv::SysV,
@@ -129,7 +110,7 @@ fn argfacts_upgrades_deref_and_unique_domain_from_private_slot() {
         atomic_kind: None,
     });
     let (es, el) = caller.push_extra(&[sp.0]);
-    let r = caller.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty, ValueFact::Unknown);
+    let r = caller.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
     caller.blocks[bb0.index()].term = Terminator::Return(Some(r));
     caller.recompute_uses();
 
@@ -151,18 +132,15 @@ fn argfacts_upgrades_deref_and_unique_domain_from_private_slot() {
 #[test]
 fn fastpath_splits_leaf_fast_return_from_calling_slow_path_and_matches_eval() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int { width: IntegerWidth::W64, signed: false },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
 
     // Helper callee `@slow_work(x) = x + 100`
     let mut work = Function::new("slow_work", test_abi(1, true), u64_ty, types.clone());
     let wx = add_param(&mut work, u64_ty);
     let wbb = work.new_block();
     let c100 = emit_const(&mut work, wbb, 100, u64_ty);
-    let wres = work.append_inst(wbb, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), wx.0, c100.0), u64_ty, ValueFact::Unknown);
+    let wres = work.emit_binop(wbb, BinaryOp::Add, wx, c100, u64_ty);
     work.blocks[wbb.index()].term = Terminator::Return(Some(wres));
 
     // `f(x)`: if `x < 10` return `x + 1` (fast leaf path!) else `return slow_work(x) + 5` (slow path!)
@@ -173,15 +151,12 @@ fn fastpath_splits_leaf_fast_return_from_calling_slow_path_and_matches_eval() {
     let bb_slow = f.new_block();
 
     let c10 = emit_const(&mut f, bb0, 10, u64_ty);
-    let cond = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), x.0, c10.0), bool_ty, ValueFact::Unknown);
-    f.blocks[bb0.index()].term = Terminator::Branch {
-        cond,
-        then_target: JumpTarget { block: bb_fast, args: RangeU32::EMPTY },
-        else_target: JumpTarget { block: bb_slow, args: RangeU32::EMPTY },
-    };
+    let cond = f.emit_binop(bb0, BinaryOp::Lt, x, c10, bool_ty);
+    f.blocks[bb0.index()].term =
+        Terminator::branch(cond, JumpTarget::empty(bb_fast), JumpTarget::empty(bb_slow));
 
     let c1 = emit_const(&mut f, bb_fast, 1, u64_ty);
-    let fast_r = f.append_inst(bb_fast, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), x.0, c1.0), u64_ty, ValueFact::Unknown);
+    let fast_r = f.emit_binop(bb_fast, BinaryOp::Add, x, c1, u64_ty);
     f.blocks[bb_fast.index()].term = Terminator::Return(Some(fast_r));
 
     let cid = f.add_callee(CalleeDecl {
@@ -191,9 +166,9 @@ fn fastpath_splits_leaf_fast_return_from_calling_slow_path_and_matches_eval() {
         atomic_kind: None,
     });
     let (es, el) = f.push_extra(&[x.0]);
-    let called = f.append_inst(bb_slow, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty, ValueFact::Unknown);
+    let called = f.emit(bb_slow, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
     let c5 = emit_const(&mut f, bb_slow, 5, u64_ty);
-    let slow_r = f.append_inst(bb_slow, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), called.0, c5.0), u64_ty, ValueFact::Unknown);
+    let slow_r = f.emit_binop(bb_slow, BinaryOp::Add, called, c5, u64_ty);
     f.blocks[bb_slow.index()].term = Terminator::Return(Some(slow_r));
     f.blocks[bb_slow.index()].cold_path_hint = true;
 
@@ -223,21 +198,15 @@ fn fastpath_splits_leaf_fast_return_from_calling_slow_path_and_matches_eval() {
 #[test]
 fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int { width: IntegerWidth::W64, signed: false },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u64_ty },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Mut);
 
     let mut helper = Function::new("slow_h", test_abi(1, true), u64_ty, types.clone());
     let hx = add_param(&mut helper, u64_ty);
     let hbb = helper.new_block();
     let c7 = emit_const(&mut helper, hbb, 7, u64_ty);
-    let hres = helper.append_inst(hbb, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), hx.0, c7.0), u64_ty, ValueFact::Unknown);
+    let hres = helper.emit_binop(hbb, BinaryOp::Add, hx, c7, u64_ty);
     helper.blocks[hbb.index()].term = Terminator::Return(Some(hres));
 
     // `multi(x)`: x == 0 -> return 1 (fast leaf!), x == 1 -> use stack slot + call slow_h(x),
@@ -258,26 +227,20 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
     let bb_s2 = f.new_block();
 
     let c0 = emit_const(&mut f, bb0, 0, u64_ty);
-    let is0 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), x.0, c0.0), bool_ty, ValueFact::Unknown);
-    f.blocks[bb0.index()].term = Terminator::Branch {
-        cond: is0,
-        then_target: JumpTarget { block: bb_fast, args: RangeU32::EMPTY },
-        else_target: JumpTarget { block: bb_check1, args: RangeU32::EMPTY },
-    };
+    let is0 = f.emit_binop(bb0, BinaryOp::Eq, x, c0, bool_ty);
+    f.blocks[bb0.index()].term =
+        Terminator::branch(is0, JumpTarget::empty(bb_fast), JumpTarget::empty(bb_check1));
 
     let c1f = emit_const(&mut f, bb_fast, 1, u64_ty);
     f.blocks[bb_fast.index()].term = Terminator::Return(Some(c1f));
 
     let c1 = emit_const(&mut f, bb_check1, 1, u64_ty);
-    let is1 = f.append_inst(bb_check1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Eq), x.0, c1.0), bool_ty, ValueFact::Unknown);
-    f.blocks[bb_check1.index()].term = Terminator::Branch {
-        cond: is1,
-        then_target: JumpTarget { block: bb_s1, args: RangeU32::EMPTY },
-        else_target: JumpTarget { block: bb_s2, args: RangeU32::EMPTY },
-    };
+    let is1 = f.emit_binop(bb_check1, BinaryOp::Eq, x, c1, bool_ty);
+    f.blocks[bb_check1.index()].term =
+        Terminator::branch(is1, JumpTarget::empty(bb_s1), JumpTarget::empty(bb_s2));
 
     // `bb_s1`: uses slow-only stack slot + calls `slow_h(x)`
-    let sp = f.append_inst(bb_s1, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0), ptr_ty, ValueFact::NonNull);
+    let sp = f.emit_slot_addr(bb_s1, slot, AliasDomain::local(0), ptr_ty);
     let cid = f.add_callee(CalleeDecl {
         symbol: "slow_h".into(),
         calling_conv: CallingConv::SysV,
@@ -285,16 +248,16 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
         atomic_kind: None,
     });
     let (es1, el1) = f.push_extra(&[x.0]);
-    let r1 = f.append_inst(bb_s1, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es1, el1), u64_ty, ValueFact::Unknown);
-    f.append_inst(bb_s1, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sp.0, r1.0), u64_ty, ValueFact::Unknown);
-    let ld1 = f.append_inst(bb_s1, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp.0, 0), u64_ty, ValueFact::Unknown);
+    let r1 = f.emit(bb_s1, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es1, el1), u64_ty);
+    f.emit_store(bb_s1, AliasDomain::local(0), sp, 0, r1, u64_ty);
+    let ld1 = f.emit_load(bb_s1, AliasDomain::local(0), sp, 0, u64_ty);
     f.blocks[bb_s1.index()].term = Terminator::Return(Some(ld1));
 
     // `bb_s2`: calls `slow_h(x) + 100`
     let (es2, el2) = f.push_extra(&[x.0]);
-    let r2 = f.append_inst(bb_s2, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es2, el2), u64_ty, ValueFact::Unknown);
+    let r2 = f.emit(bb_s2, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es2, el2), u64_ty);
     let c100 = emit_const(&mut f, bb_s2, 100, u64_ty);
-    let r2p = f.append_inst(bb_s2, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), r2.0, c100.0), u64_ty, ValueFact::Unknown);
+    let r2p = f.emit_binop(bb_s2, BinaryOp::Add, r2, c100, u64_ty);
     f.blocks[bb_s2.index()].term = Terminator::Return(Some(r2p));
     f.blocks[bb_s1.index()].cold_path_hint = true;
     f.blocks[bb_s2.index()].cold_path_hint = true;
@@ -325,17 +288,9 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
     assert!(try_split_fastpath(&mut shared).is_some());
 
     // Two independent guards each have a path to the leaf return.
-    let edge = |block| JumpTarget { block, args: RangeU32::EMPTY };
-    exits.set_term(bb0, Terminator::Branch {
-        cond: is0,
-        then_target: edge(bb_s1),
-        else_target: edge(bb_check1),
-    });
-    exits.set_term(bb_check1, Terminator::Branch {
-        cond: is1,
-        then_target: edge(bb_fast),
-        else_target: edge(bb_s2),
-    });
+    let edge = |block| JumpTarget::empty(block);
+    exits.set_term(bb0, Terminator::branch(is0, edge(bb_s1), edge(bb_check1)));
+    exits.set_term(bb_check1, Terminator::branch(is1, edge(bb_fast), edge(bb_s2)));
     exits.analyze_cfg_and_uses();
     verify_function(&exits).unwrap();
     assert!(try_split_fastpath(&mut exits).is_none());
@@ -363,24 +318,13 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
 fn cold_calls_share_setup_without_changing_site_arguments() {
     use kfrc_cfg_ir::LirFunction;
     let mut types = RecordedTypes::new();
-    let ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ty = types.intern_int(IntegerWidth::W64, false);
     let mut work = Function::new("construct_error", test_abi(3, true), ty, types.clone());
     let args: Vec<_> = (0..3).map(|_| add_param(&mut work, ty)).collect();
     let bb = work.new_block();
     let mut v = args[0];
-    for a in &args[1..] {
-        v = work.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Add, false, v.0, a.0),
-            ty,
-            ValueFact::Unknown,
-        );
+    for &a in &args[1..] {
+        v = work.emit_binop(bb, BinaryOp::Add, v, a, ty);
     }
     work.blocks[bb.index()].term = Terminator::Return(Some(v));
     let mut funcs = FxHashMap::default();
@@ -389,10 +333,7 @@ fn cold_calls_share_setup_without_changing_site_arguments() {
         let mut f = Function::new(s, test_abi(0, true), ty, types.clone());
         let entry = f.new_block();
         let cold = f.new_block();
-        f.blocks[entry.index()].term = Terminator::Goto(JumpTarget {
-            block: cold,
-            args: RangeU32::EMPTY,
-        });
+        f.blocks[entry.index()].term = Terminator::Goto(JumpTarget::empty(cold));
         f.blocks[cold.index()].is_cold = true;
         let args = [9, 33, i as u64].map(|x| emit_const(&mut f, cold, x, ty).0);
         let (a, b) = f.push_extra(&args);
@@ -402,12 +343,7 @@ fn cold_calls_share_setup_without_changing_site_arguments() {
             calling_conv: CallingConv::SysV,
             atomic_kind: None,
         });
-        let v = f.append_inst(
-            cold,
-            InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c.0, a, b),
-            ty,
-            ValueFact::Unknown,
-        );
+        let v = f.emit(cold, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c.0, a, b), ty);
         f.blocks[cold.index()].term = Terminator::Return(Some(v));
         f.recompute_uses();
         funcs.insert(s.clone(), LirFunction::try_seal(f).unwrap());

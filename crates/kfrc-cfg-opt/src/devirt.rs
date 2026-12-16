@@ -822,41 +822,33 @@ mod tests {
     use kfrc_cfg_ir::alias::AliasDomain;
     use kfrc_body::{
         DataBinding, DataRelocation, FunctionAbi, IntegerWidth, Mutability, PassMode,
-        RecordedTypes, SizeAlign, TypeShape,
+        RecordedTypes,
     };
-    use kfrc_cfg_ir::ir::RangeU32;
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; n_args],
-            ret: if has_ret { PassMode::Direct } else { PassMode::Ignore },
-            c_variadic: false,
-        }
+        FunctionAbi::fixed(
+            vec![PassMode::Direct; n_args],
+            if has_ret { PassMode::Direct } else { PassMode::Ignore },
+        )
     }
 
     #[test]
     fn devirt_resolves_vtable_through_join_and_converts_call_indirect() {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-        let ptr_ty = types.intern(
-            TypeShape::RawPointer { mutability: Mutability::Not, pointee: u64_ty },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let bool_ty = types.intern_bool();
+        let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Not);
 
         let mut f = Function::new("dyn_dispatch", test_abi(2, true), u64_ty, types);
         let cond_p = {
-            let v = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), bool_ty, ValueFact::Unknown);
+            let v = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), bool_ty);
             f.param_values.push(v);
             f.param_tys.push(bool_ty);
             v
         };
         let self_p = {
-            let v = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+            let v = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty);
             f.param_values.push(v);
             f.param_tys.push(u64_ty);
             v
@@ -885,28 +877,25 @@ mod tests {
         let bb_b = f.new_block();
         let bb_j = f.new_block();
 
-        f.blocks[bb0.index()].term = Terminator::Branch {
-            cond: cond_p,
-            then_target: JumpTarget { block: bb_a, args: RangeU32::EMPTY },
-            else_target: JumpTarget { block: bb_b, args: RangeU32::EMPTY },
-        };
+        f.blocks[bb0.index()].term =
+            Terminator::branch(cond_p, JumpTarget::empty(bb_a), JumpTarget::empty(bb_b));
 
         let sa = f.intern_symbol(".Lvtable_a");
         let va = f.append_inst(bb_a, InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sa.0, 0, 0), ptr_ty, ValueFact::NonNull);
         let ea = f.push_edge_args(&[va]);
-        f.blocks[bb_a.index()].term = Terminator::Goto(JumpTarget { block: bb_j, args: ea });
+        f.blocks[bb_a.index()].term = Terminator::Goto(JumpTarget::new(bb_j, ea));
 
         let sb = f.intern_symbol(".Lvtable_b");
         let vb = f.append_inst(bb_b, InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sb.0, 0, 0), ptr_ty, ValueFact::NonNull);
         let eb = f.push_edge_args(&[vb]);
-        f.blocks[bb_b.index()].term = Terminator::Goto(JumpTarget { block: bb_j, args: eb });
+        f.blocks[bb_b.index()].term = Terminator::Goto(JumpTarget::new(bb_j, eb));
 
         let vt_p = f.add_block_param(bb_j, ptr_ty);
-        let method_fn = f.append_inst(bb_j, InstRec::new(Opcode::Load, AliasDomain::READONLY_CONST, 24, vt_p.0, 0), ptr_ty, ValueFact::NonNull);
+        let method_fn = f.append_inst(bb_j, InstRec::load(AliasDomain::READONLY_CONST, vt_p, 24), ptr_ty, ValueFact::NonNull);
         let abi_idx = f.indirect_abis.len() as u32;
         f.indirect_abis.push(test_abi(1, true));
         let (es, el) = f.push_extra(&[method_fn.0, self_p.0]);
-        let res = f.append_inst(bb_j, InstRec::new(Opcode::CallIndirect, AliasDomain::SHARED_UNKNOWN, abi_idx, es, el), u64_ty, ValueFact::Unknown);
+        let res = f.emit(bb_j, InstRec::new(Opcode::CallIndirect, AliasDomain::SHARED_UNKNOWN, abi_idx, es, el), u64_ty);
         f.blocks[bb_j.index()].term = Terminator::Return(Some(res));
 
         f.recompute_uses();

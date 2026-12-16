@@ -806,21 +806,17 @@ pub(super) fn try_inline_mem_intrinsic_call(
 
 #[test]
 fn slice_view_observes_the_last_overlapping_store() {
-    use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
+    use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
     let mut t = RecordedTypes::new();
-    let byte = t.intern(TypeShape::Int { width: IntegerWidth::W8, signed: false },
-        Some(SizeAlign { size: 1, align: 1 }));
-    let word = t.intern(TypeShape::Int { width: IntegerWidth::Pointer, signed: false },
-        Some(SizeAlign { size: 8, align: 8 }));
+    let byte = t.intern_int(IntegerWidth::W8, false);
+    let word = t.intern_int(IntegerWidth::Pointer, false);
     let text = t.intern_shape(TypeShape::Str);
     let bytes = t.intern_shape(TypeShape::Slice { element: byte });
     let [ptr, slice, view] = [(byte, 8), (bytes, 16), (text, 16)].map(|(pointee, size)| {
         t.intern(TypeShape::RawPointer { pointee, mutability: Mutability::Mut },
             Some(SizeAlign { size, align: 8 }))
     });
-    let mut f = Function::new("slice_view", FunctionAbi {
-        args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic: false,
-    }, byte, t);
+    let mut f = Function::new("slice_view", FunctionAbi::direct(3), byte, t);
     let p = f.add_param(ptr, ValueFact::Unknown, 2);
     let a = f.add_param(byte, ValueFact::Unknown, 0);
     let b = f.add_param(byte, ValueFact::Unknown, 0);

@@ -15,7 +15,7 @@ use kfrc_body::fx_hash::HashMap as FxHashMap;
 use kfrc_body::{Mutability, UnaryOp};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, JumpTarget, RangeU32, StackSlotDecl, encode_unop,
+    CalleeDecl, CallingConv, JumpTarget, StackSlotDecl,
 };
 use kfrc_cfg_ir::summary::FunctionSummary;
 use kfrc_cfg_ir::LirFunction;
@@ -30,28 +30,17 @@ use kfrc_cfg_x64::mir::{AluOp, MInst};
 use kfrc_cfg_x64::regalloc::allocate_registers;
 
 fn direct_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-    FunctionAbi {
-        args: vec![PassMode::Direct; n_args],
-        ret: if has_ret {
-            PassMode::Direct
-        } else {
-            PassMode::Ignore
-        },
-        c_variadic: false,
-    }
+    FunctionAbi::fixed(
+        vec![PassMode::Direct; n_args],
+        if has_ret { PassMode::Direct } else { PassMode::Ignore },
+    )
 }
 
 #[test]
 fn wave20_inline_recursion_and_compound_drop_guard() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let unit_ty = types.intern_unit();
 
     // 1. Self-recursive callee `median3_rec`: calls itself directly.
     let mut rec_fn = Function::new("median3_rec", direct_abi(1, true), u64_ty, types.clone());
@@ -64,11 +53,10 @@ fn wave20_inline_recursion_and_compound_drop_guard() {
         atomic_kind: None,
     });
     let (es, el) = rec_fn.push_extra(&[rx.0]);
-    let call_v = rec_fn.append_inst(
+    let call_v = rec_fn.emit(
         rbb,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, rcid.0, es, el),
         u64_ty,
-        ValueFact::Unknown,
     );
     rec_fn.blocks[rbb.index()].term = Terminator::Return(Some(call_v));
     rec_fn.analyze_cfg_and_escapes();
@@ -126,27 +114,15 @@ fn wave20_inline_recursion_and_compound_drop_guard() {
         atomic_kind: None,
     });
     let mut acc = dp;
-    let c1 = comp_drop.add_const(ConstData::Scalar(1));
-    let c1v = comp_drop.append_inst(
-        dbb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
+    let c1v = comp_drop.emit_scalar(dbb, 1, u64_ty);
     for _ in 0..40 {
-        acc = comp_drop.append_inst(
-            dbb,
-            InstRec::binop(BinaryOp::Add, false, acc.0, c1v.0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        acc = comp_drop.emit_binop(dbb, BinaryOp::Add, acc, c1v, u64_ty);
     }
     let (des, del) = comp_drop.push_extra(&[acc.0]);
-    comp_drop.append_inst(
+    comp_drop.emit(
         dbb,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, dcid.0, des, del),
         unit_ty,
-        ValueFact::Unknown,
     );
     comp_drop.blocks[dbb.index()].term = Terminator::Return(None);
     comp_drop.analyze_cfg_and_escapes();
@@ -192,21 +168,9 @@ fn wave20_inline_recursion_and_compound_drop_guard() {
 #[test]
 fn wave20_fastpath_skips_hot_call_and_remats_field_addr() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Mut);
 
     // 1. Hot non-cold returning call (`Shlex::next -> parse_word` shape) must NOT be split!
     let mut hot_f = Function::new("shlex_next_like", direct_abi(1, true), u64_ty, types.clone());
@@ -214,36 +178,11 @@ fn wave20_fastpath_skips_hot_call_and_remats_field_addr() {
     let bb0 = hot_f.new_block();
     let bb_empty = hot_f.new_block();
     let bb_parse = hot_f.new_block();
-    let len_v = hot_f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, px.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c0 = hot_f.add_const(ConstData::Scalar(0));
-    let c0v = hot_f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let is_empty = hot_f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::Eq, false, len_v.0, c0v.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    hot_f.blocks[bb0.index()].term = Terminator::Branch {
-        cond: is_empty,
-        then_target: JumpTarget {
-            block: bb_empty,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: bb_parse,
-            args: RangeU32::EMPTY,
-        },
-    };
+    let len_v = hot_f.emit_load(bb0, AliasDomain::SHARED_UNKNOWN, px, 0, u64_ty);
+    let c0v = hot_f.emit_scalar(bb0, 0, u64_ty);
+    let is_empty = hot_f.emit_binop(bb0, BinaryOp::Eq, len_v, c0v, bool_ty);
+    hot_f.blocks[bb0.index()].term =
+        Terminator::branch(is_empty, JumpTarget::empty(bb_empty), JumpTarget::empty(bb_parse));
     hot_f.blocks[bb_empty.index()].term = Terminator::Return(Some(c0v));
     let pcid = hot_f.add_callee(CalleeDecl {
         symbol: "parse_word".into(),
@@ -252,11 +191,10 @@ fn wave20_fastpath_skips_hot_call_and_remats_field_addr() {
         atomic_kind: None,
     });
     let (es, el) = hot_f.push_extra(&[px.0]);
-    let pv = hot_f.append_inst(
+    let pv = hot_f.emit(
         bb_parse,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, pcid.0, es, el),
         u64_ty,
-        ValueFact::Unknown,
     );
     hot_f.blocks[bb_parse.index()].term = Terminator::Return(Some(pv));
     hot_f.analyze_cfg_and_escapes();
@@ -274,46 +212,21 @@ fn wave20_fastpath_skips_hot_call_and_remats_field_addr() {
     let cbb_slow = cold_f.new_block();
     let f1 = cold_f.append_inst(
         cbb0,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::SHARED_UNKNOWN, 8, base.0, 0),
+        InstRec::field_addr(AliasDomain::SHARED_UNKNOWN, base, 8),
         ptr_ty,
         ValueFact::NonNull,
     );
     let f2 = cold_f.append_inst(
         cbb0,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::SHARED_UNKNOWN, 16, base.0, 0),
+        InstRec::field_addr(AliasDomain::SHARED_UNKNOWN, base, 16),
         ptr_ty,
         ValueFact::NonNull,
     );
-    let v0 = cold_f.append_inst(
-        cbb0,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, base.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let k0 = cold_f.add_const(ConstData::Scalar(0));
-    let k0v = cold_f.append_inst(
-        cbb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, k0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let cond = cold_f.append_inst(
-        cbb0,
-        InstRec::binop(BinaryOp::Eq, false, v0.0, k0v.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    cold_f.blocks[cbb0.index()].term = Terminator::Branch {
-        cond,
-        then_target: JumpTarget {
-            block: cbb_fast,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: cbb_slow,
-            args: RangeU32::EMPTY,
-        },
-    };
+    let v0 = cold_f.emit_load(cbb0, AliasDomain::SHARED_UNKNOWN, base, 0, u64_ty);
+    let k0v = cold_f.emit_scalar(cbb0, 0, u64_ty);
+    let cond = cold_f.emit_binop(cbb0, BinaryOp::Eq, v0, k0v, bool_ty);
+    cold_f.blocks[cbb0.index()].term =
+        Terminator::branch(cond, JumpTarget::empty(cbb_fast), JumpTarget::empty(cbb_slow));
     cold_f.blocks[cbb_fast.index()].term = Terminator::Return(Some(v0));
     let scid = cold_f.add_callee(CalleeDecl {
         symbol: "slow_sink".into(),
@@ -322,11 +235,10 @@ fn wave20_fastpath_skips_hot_call_and_remats_field_addr() {
         atomic_kind: None,
     });
     let (ses, sel) = cold_f.push_extra(&[f1.0, f2.0]);
-    let sr = cold_f.append_inst(
+    let sr = cold_f.emit(
         cbb_slow,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, scid.0, ses, sel),
         u64_ty,
-        ValueFact::Unknown,
     );
     cold_f.blocks[cbb_slow.index()].term = Terminator::Return(Some(sr));
     cold_f.blocks[cbb_slow.index()].cold_path_hint = true;
@@ -352,81 +264,24 @@ fn wave20_promote_cold_call_flushes_and_reloads_accurately() {
     //     merge: buf.len = buf.len + 1
     //   return buf.len + buf.cap
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let buf_ty = types.intern(
-        TypeShape::Adt { name: "Buf".into() },
-        Some(SizeAlign { size: 16, align: 8 }),
-    );
-    let ref_buf_ty = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Mut,
-            pointee: buf_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let unit_ty = types.intern_unit();
+    let buf_ty = types.intern_adt("Buf", 16, 8);
+    let ref_buf_ty = types.intern_thin_ref(buf_ty, Mutability::Mut);
 
     // Helper `grow_one(&mut buf)`: cap += 4, len += 100
     let mut grow = Function::new("grow_one", direct_abi(1, false), unit_ty, types.clone());
     let gp = grow.add_param(ref_buf_ty, ValueFact::NonNull, 8);
     let gbb = grow.new_block();
-    let gl = grow.append_inst(
-        gbb,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, gp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let gc = grow.append_inst(
-        gbb,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 8, gp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let k100 = grow.add_const(ConstData::Scalar(100));
-    let k100v = grow.append_inst(
-        gbb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, k100.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(100),
-    );
-    let k4 = grow.add_const(ConstData::Scalar(4));
-    let k4v = grow.append_inst(
-        gbb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, k4.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(4),
-    );
-    let gl2 = grow.append_inst(
-        gbb,
-        InstRec::binop(BinaryOp::Add, false, gl.0, k100v.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let gc2 = grow.append_inst(
-        gbb,
-        InstRec::binop(BinaryOp::Add, false, gc.0, k4v.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    grow.append_inst(
-        gbb,
-        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, gp.0, gl2.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    grow.append_inst(
-        gbb,
-        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 8, gp.0, gc2.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let gl = grow.emit_load(gbb, AliasDomain::SHARED_UNKNOWN, gp, 0, u64_ty);
+    let gc = grow.emit_load(gbb, AliasDomain::SHARED_UNKNOWN, gp, 8, u64_ty);
+    let k100v = grow.emit_scalar(gbb, 100, u64_ty);
+    let k4v = grow.emit_scalar(gbb, 4, u64_ty);
+    let gl2 = grow.emit_binop(gbb, BinaryOp::Add, gl, k100v, u64_ty);
+    let gc2 = grow.emit_binop(gbb, BinaryOp::Add, gc, k4v, u64_ty);
+    grow.emit_store(gbb, AliasDomain::SHARED_UNKNOWN, gp, 0, gl2, unit_ty);
+    grow.emit_store(gbb, AliasDomain::SHARED_UNKNOWN, gp, 8, gc2, unit_ty);
     grow.blocks[gbb.index()].term = Terminator::Return(None);
     grow.analyze_cfg_and_escapes();
 
@@ -446,99 +301,25 @@ fn wave20_promote_cold_call_flushes_and_reloads_accurately() {
     let merge = f.new_block();
     let exit = f.new_block();
 
-    let sp = f.append_inst(
-        pre,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0),
-        ref_buf_ty,
-        ValueFact::NonNull,
-    );
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let c0v = f.append_inst(
-        pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let c2 = f.add_const(ConstData::Scalar(2));
-    let c2v = f.append_inst(
-        pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c2.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(2),
-    );
-    let c1 = f.add_const(ConstData::Scalar(1));
-    let c1v = f.append_inst(
-        pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
-    f.append_inst(
-        pre,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sp.0, c0v.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        pre,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 8, sp.0, c2v.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let sp = f.emit_slot_addr(pre, slot, AliasDomain::local(0), ref_buf_ty);
+    let c0v = f.emit_scalar(pre, 0, u64_ty);
+    let c2v = f.emit_scalar(pre, 2, u64_ty);
+    let c1v = f.emit_scalar(pre, 1, u64_ty);
+    f.emit_store(pre, AliasDomain::local(0), sp, 0, c0v, unit_ty);
+    f.emit_store(pre, AliasDomain::local(0), sp, 8, c2v, unit_ty);
     let pre_args = f.push_edge_args(&[c0v]);
-    f.blocks[pre.index()].term = Terminator::Goto(JumpTarget {
-        block: hdr,
-        args: pre_args,
-    });
+    f.blocks[pre.index()].term = Terminator::Goto(JumpTarget::new(hdr, pre_args));
 
     let i_bp = f.add_block_param(hdr, u64_ty);
-    let cond_loop = f.append_inst(
-        hdr,
-        InstRec::binop(BinaryOp::Lt, false, i_bp.0, n.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[hdr.index()].term = Terminator::Branch {
-        cond: cond_loop,
-        then_target: JumpTarget {
-            block: check_cap,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: exit,
-            args: RangeU32::EMPTY,
-        },
-    };
+    let cond_loop = f.emit_binop(hdr, BinaryOp::Lt, i_bp, n, bool_ty);
+    f.blocks[hdr.index()].term =
+        Terminator::branch(cond_loop, JumpTarget::empty(check_cap), JumpTarget::empty(exit));
 
-    let len_v = f.append_inst(
-        check_cap,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let cap_v = f.append_inst(
-        check_cap,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 8, sp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let need_grow = f.append_inst(
-        check_cap,
-        InstRec::binop(BinaryOp::Eq, false, len_v.0, cap_v.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[check_cap.index()].term = Terminator::Branch {
-        cond: need_grow,
-        then_target: JumpTarget {
-            block: cold_grow,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: merge,
-            args: RangeU32::EMPTY,
-        },
-    };
+    let len_v = f.emit_load(check_cap, AliasDomain::local(0), sp, 0, u64_ty);
+    let cap_v = f.emit_load(check_cap, AliasDomain::local(0), sp, 8, u64_ty);
+    let need_grow = f.emit_binop(check_cap, BinaryOp::Eq, len_v, cap_v, bool_ty);
+    f.blocks[check_cap.index()].term =
+        Terminator::branch(need_grow, JumpTarget::empty(cold_grow), JumpTarget::empty(merge));
 
     let gcid = f.add_callee(CalleeDecl {
         symbol: "grow_one".into(),
@@ -547,66 +328,20 @@ fn wave20_promote_cold_call_flushes_and_reloads_accurately() {
         atomic_kind: None,
     });
     let (ges, gel) = f.push_extra(&[sp.0]);
-    f.append_inst(
-        cold_grow,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, gcid.0, ges, gel),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[cold_grow.index()].term = Terminator::Goto(JumpTarget {
-        block: merge,
-        args: RangeU32::EMPTY,
-    });
+    f.emit(cold_grow, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, gcid.0, ges, gel), unit_ty);
+    f.blocks[cold_grow.index()].term = Terminator::Goto(JumpTarget::empty(merge));
     f.blocks[cold_grow.index()].cold_path_hint = true;
 
-    let m_len = f.append_inst(
-        merge,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let m_len2 = f.append_inst(
-        merge,
-        InstRec::binop(BinaryOp::Add, false, m_len.0, c1v.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        merge,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, sp.0, m_len2.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let i_next = f.append_inst(
-        merge,
-        InstRec::binop(BinaryOp::Add, false, i_bp.0, c1v.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let m_len = f.emit_load(merge, AliasDomain::local(0), sp, 0, u64_ty);
+    let m_len2 = f.emit_binop(merge, BinaryOp::Add, m_len, c1v, u64_ty);
+    f.emit_store(merge, AliasDomain::local(0), sp, 0, m_len2, unit_ty);
+    let i_next = f.emit_binop(merge, BinaryOp::Add, i_bp, c1v, u64_ty);
     let back_args = f.push_edge_args(&[i_next]);
-    f.blocks[merge.index()].term = Terminator::Goto(JumpTarget {
-        block: hdr,
-        args: back_args,
-    });
+    f.blocks[merge.index()].term = Terminator::Goto(JumpTarget::new(hdr, back_args));
 
-    let ex_len = f.append_inst(
-        exit,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, sp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let ex_cap = f.append_inst(
-        exit,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 8, sp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let res = f.append_inst(
-        exit,
-        InstRec::binop(BinaryOp::Add, false, ex_len.0, ex_cap.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let ex_len = f.emit_load(exit, AliasDomain::local(0), sp, 0, u64_ty);
+    let ex_cap = f.emit_load(exit, AliasDomain::local(0), sp, 8, u64_ty);
+    let res = f.emit_binop(exit, BinaryOp::Add, ex_len, ex_cap, u64_ty);
     f.blocks[exit.index()].term = Terminator::Return(Some(res));
 
     f.analyze_cfg_and_escapes();
@@ -643,14 +378,8 @@ fn wave20_promote_cold_call_flushes_and_reloads_accurately() {
 #[test]
 fn wave20_cfg_switchify_merges_cascaded_eq_branches() {
     let mut types = RecordedTypes::new();
-    let u32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let u32_ty = types.intern_int(IntegerWidth::W32, false);
+    let bool_ty = types.intern_bool();
 
     // Cascade: if x == 10 { 1 } else if x == 12 { 2 } else if x == 13 { 3 } else if x == 15 { 4 } else { 0 }
     let mut f = Function::new("switchify_test", direct_abi(1, true), u32_ty, types);
@@ -669,28 +398,14 @@ fn wave20_cfg_switchify_merges_cascaded_eq_branches() {
             u32_ty,
             ValueFact::Const(keys[i]),
         );
-        let cmp = f.append_inst(
-            checks[i],
-            InstRec::binop(BinaryOp::Eq, false, x.0, kv.0),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let cmp = f.emit_binop(checks[i], BinaryOp::Eq, x, kv, bool_ty);
         let next_bb = if i + 1 < keys.len() {
             checks[i + 1]
         } else {
             def_bb
         };
-        f.blocks[checks[i].index()].term = Terminator::Branch {
-            cond: cmp,
-            then_target: JumpTarget {
-                block: arms[i],
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: next_bb,
-                args: RangeU32::EMPTY,
-            },
-        };
+        f.blocks[checks[i].index()].term =
+            Terminator::branch(cmp, JumpTarget::empty(arms[i]), JumpTarget::empty(next_bb));
         let rv_c = f.add_const(ConstData::Scalar(rets[i] as u128));
         let rv = f.append_inst(
             arms[i],
@@ -700,13 +415,7 @@ fn wave20_cfg_switchify_merges_cascaded_eq_branches() {
         );
         f.blocks[arms[i].index()].term = Terminator::Return(Some(rv));
     }
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let c0v = f.append_inst(
-        def_bb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u32_ty,
-        ValueFact::Const(0),
-    );
+    let c0v = f.emit_scalar(def_bb, 0, u32_ty);
     f.blocks[def_bb.index()].term = Terminator::Return(Some(c0v));
     f.analyze_cfg_and_escapes();
     verify_function(&f).unwrap();
@@ -733,21 +442,9 @@ fn wave20_cfg_switchify_merges_cascaded_eq_branches() {
 #[test]
 fn wave20_x64_select_cmp_not_and_mul_lea_3x_and_cmp_mem_zero() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let ptr_bool_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: bool_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let ptr_bool_ty = types.intern_thin_ptr(bool_ty, Mutability::Not);
 
     // 1. `Select(Not(Lt(a, b)), t, e)` -> `CmpRR + CMov`, zero `SetCc`!
     let mut f_sel = Function::new("select_not_cmp", direct_abi(4, true), u64_ty, types.clone());
@@ -756,30 +453,10 @@ fn wave20_x64_select_cmp_not_and_mul_lea_3x_and_cmp_mem_zero() {
     let t = f_sel.add_param(u64_ty, ValueFact::Unknown, 8);
     let e = f_sel.add_param(u64_ty, ValueFact::Unknown, 8);
     let bb0 = f_sel.new_block();
-    let cmp = f_sel.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::Lt, false, a.0, b.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    let not_c = f_sel.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::UnaryOp,
-            AliasDomain::NONE,
-            encode_unop(UnaryOp::Not),
-            cmp.0,
-            0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    let sel = f_sel.append_inst(
-        bb0,
-        InstRec::new(Opcode::Select, AliasDomain::NONE, not_c.0, t.0, e.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let cmp = f_sel.emit_binop(bb0, BinaryOp::Lt, a, b, bool_ty);
+    let not_c = f_sel.emit(bb0, InstRec::unary(UnaryOp::Not, cmp), bool_ty);
+    let sel =
+        f_sel.emit(bb0, InstRec::select(not_c, t, e), u64_ty);
     f_sel.blocks[bb0.index()].term = Terminator::Return(Some(sel));
     f_sel.analyze_cfg_and_escapes();
     f_sel.recompute_uses();
@@ -802,31 +479,10 @@ fn wave20_x64_select_cmp_not_and_mul_lea_3x_and_cmp_mem_zero() {
     let base = f_mul.add_param(u64_ty, ValueFact::Unknown, 8);
     let idx = f_mul.add_param(u64_ty, ValueFact::Unknown, 8);
     let mbb = f_mul.new_block();
-    let k24 = f_mul.add_const(ConstData::Scalar(24));
-    let k24v = f_mul.append_inst(
-        mbb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, k24.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(24),
-    );
-    let m1 = f_mul.append_inst(
-        mbb,
-        InstRec::binop(BinaryOp::Mul, false, idx.0, k24v.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let ia = f_mul.append_inst(
-        mbb,
-        InstRec::new(Opcode::IndexAddr, AliasDomain::SHARED_UNKNOWN, 24, base.0, idx.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let sum = f_mul.append_inst(
-        mbb,
-        InstRec::binop(BinaryOp::Add, false, m1.0, ia.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let k24v = f_mul.emit_scalar(mbb, 24, u64_ty);
+    let m1 = f_mul.emit_binop(mbb, BinaryOp::Mul, idx, k24v, u64_ty);
+    let ia = f_mul.emit(mbb, InstRec::index_addr(AliasDomain::SHARED_UNKNOWN, base, idx, 24), u64_ty);
+    let sum = f_mul.emit_binop(mbb, BinaryOp::Add, m1, ia, u64_ty);
     f_mul.blocks[mbb.index()].term = Terminator::Return(Some(sum));
     f_mul.analyze_cfg_and_escapes();
     f_mul.recompute_uses();
@@ -858,57 +514,24 @@ fn wave20_x64_select_cmp_not_and_mul_lea_3x_and_cmp_mem_zero() {
     let b0 = f_cmp.new_block();
     let bt = f_cmp.new_block();
     let be = f_cmp.new_block();
-    let flag = f_cmp.append_inst(
-        b0,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f_cmp.blocks[b0.index()].term = Terminator::Branch {
-        cond: flag,
-        then_target: JumpTarget {
-            block: bt,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: be,
-            args: RangeU32::EMPTY,
-        },
-    };
-    let c10 = f_cmp.add_const(ConstData::Scalar(10));
-    let c10v = f_cmp.append_inst(
-        bt,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c10.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(10),
-    );
+    let flag = f_cmp.emit_load(b0, AliasDomain::SHARED_UNKNOWN, p, 0, bool_ty);
+    f_cmp.blocks[b0.index()].term =
+        Terminator::branch(flag, JumpTarget::empty(bt), JumpTarget::empty(be));
+    let c10v = f_cmp.emit_scalar(bt, 10, u64_ty);
     f_cmp.blocks[bt.index()].term = Terminator::Return(Some(c10v));
-    let c20 = f_cmp.add_const(ConstData::Scalar(20));
-    let c20v = f_cmp.append_inst(
-        be,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c20.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(20),
-    );
+    let c20v = f_cmp.emit_scalar(be, 20, u64_ty);
     f_cmp.blocks[be.index()].term = Terminator::Return(Some(c20v));
     // A loop polling one byte may compare it directly. An ordered load
     // or a write between the read and the branch must keep the snapshot.
     for (pinned, overwrite) in [(false, false), (true, false), (false, true)] {
         let mut g = f_cmp.clone();
-        g.set_term(bt, Terminator::Goto(JumpTarget { block: b0, args: RangeU32::EMPTY }));
+        g.set_term(bt, Terminator::Goto(JumpTarget::empty(b0)));
         if pinned {
             g.inst_mut(flag).flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
         }
         if overwrite {
-            let k = g.add_const(ConstData::Scalar(0));
-            let no = g.append_inst(
-                b0, InstRec::new(Opcode::Const, AliasDomain::NONE, k.0, 0, 0),
-                bool_ty, ValueFact::Const(0),
-            );
-            g.append_inst(
-                b0, InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p.0, no.0),
-                bool_ty, ValueFact::Unknown,
-            );
+            let no = g.emit_scalar(b0, 0, bool_ty);
+            g.emit_store(b0, AliasDomain::SHARED_UNKNOWN, p, 0, no, bool_ty);
         }
         g.analyze_cfg_and_uses();
         assert!(g.blocks[b0.index()].loop_depth > 0);

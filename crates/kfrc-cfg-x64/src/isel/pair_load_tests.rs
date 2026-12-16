@@ -24,52 +24,32 @@ fn only_unobserved_halves_of_unpinned_pairs_can_disappear() {
                 let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: a });
                 let mut f = Function::new(
                     "read_pair",
-                    FunctionAbi {
-                        args: vec![PassMode::Direct],
-                        ret: PassMode::Direct,
-                        c_variadic: false,
-                    },
+                    FunctionAbi::direct(1),
                     word,
                     types,
                 );
                 let src = f.add_param(ptr, ValueFact::NonNull, 16);
                 let bb = f.new_block();
-                let mut load = InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, src.0, 0);
+                let mut load = InstRec::load(AliasDomain::SHARED_UNKNOWN, src, 0);
                 if pinned {
                     load.flags |= inst_flags::PINNED;
                 }
-                let mut pair = f.append_inst(bb, load, a, ValueFact::Unknown);
+                let mut pair = f.emit(bb, load, a);
                 let none = AliasDomain::NONE;
                 if via_cast {
-                    pair = f.append_inst(
+                    pair = f.emit(
                         bb,
-                        InstRec::new(
-                            Opcode::Cast,
-                            none,
-                            encode_cast(CastKind::Transmute),
-                            pair.0,
-                            0,
-                        ),
+                        InstRec::new(Opcode::Cast, none, encode_cast(CastKind::Transmute), pair.0, 0),
                         b,
-                        ValueFact::Unknown,
                     );
                 }
                 let mut result = None::<ValueId>;
                 for lane in 0..2 {
                     if mask & (1 << lane) != 0 {
-                        let val = f.append_inst(
-                            bb,
-                            InstRec::new(Opcode::ExtractWord, none, lane, pair.0, 0),
-                            word,
-                            ValueFact::Unknown,
-                        );
+                        let val =
+                            f.emit(bb, InstRec::new(Opcode::ExtractWord, none, lane, pair.0, 0), word);
                         result = Some(if let Some(prev) = result {
-                            f.append_inst(
-                                bb,
-                                InstRec::binop(BinaryOp::BitXor, false, prev.0, val.0),
-                                word,
-                                ValueFact::Unknown,
-                            )
+                            f.emit_binop(bb, BinaryOp::BitXor, prev, val, word)
                         } else {
                             val
                         });

@@ -27,11 +27,7 @@ fn compare(op: BinaryOp) -> Function {
     };
     let mut b = BodyBuilder::new(
         "wide_cmp",
-        FunctionAbi {
-            args: vec![PassMode::Pair; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(vec![PassMode::Pair; 2], PassMode::Direct),
         types,
     );
     let [dest, a, bp] = [ret, ptr, ptr].map(|ty| {

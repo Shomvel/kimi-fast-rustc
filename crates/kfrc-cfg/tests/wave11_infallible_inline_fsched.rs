@@ -4,32 +4,21 @@
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    Terminator, ValueFact, encode_binop,
+    BlockId, CalleeDecl, CallingConv, Function, InstRec, JumpTarget, Opcode,
+    Terminator, ValueFact,
 };
 use kfrc_cfg_ir::summary::{FunctionSummary, compute_module_fnattrs};
 use kfrc_cfg_opt::fsched::run_fsched;
 
 fn make_result_types() -> (RecordedTypes, kfrc_body::TyId, kfrc_body::TyId, kfrc_body::TyId) {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let res_ty = types.intern(
-        TypeShape::Adt {
-            name: "Result<(), u64>".to_owned(),
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let res_ty = types.intern_adt("Result<(), u64>", 8, 8);
     types.record_semantic_enum(res_ty, vec![0, 1]);
     types.record_result_err(res_ty, 1);
     (types, u64_ty, bool_ty, res_ty)
@@ -38,22 +27,13 @@ fn make_result_types() -> (RecordedTypes, kfrc_body::TyId, kfrc_body::TyId, kfrc
 #[test]
 fn wave11_ipa_return_fact_propagates_across_tail_wrappers_and_guards_mixed_returns() {
     let (types, u64_ty, bool_ty, res_ty) = make_result_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
 
     // 1. `inner_ok(x)`: unconditionally returns `MakeVariant(0)` (`Ok`).
     let mut inner = Function::new("inner_ok", abi.clone(), res_ty, types.clone());
     let b0 = inner.new_block();
     let _x = inner.add_param(u64_ty, ValueFact::Unknown, 0);
-    let ok = inner.append_inst(
-        b0,
-        InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 0, 0, 0),
-        res_ty,
-        ValueFact::Unknown,
-    );
+    let ok = inner.emit(b0, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 0, 0, 0), res_ty);
     inner.set_term(b0, Terminator::Return(Some(ok)));
 
     // 2. `mid_wrap(x)`: tail-calls `inner_ok(x)` and returns its result directly.
@@ -67,12 +47,7 @@ fn wave11_ipa_return_fact_propagates_across_tail_wrappers_and_guards_mixed_retur
         atomic_kind: None,
     });
     let (es, el) = mid.push_extra(&[mx.0]);
-    let call_v = mid.append_inst(
-        mb0,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el),
-        res_ty,
-        ValueFact::Unknown,
-    );
+    let call_v = mid.emit(mb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), res_ty);
     mid.set_term(mb0, Terminator::Return(Some(call_v)));
 
     // 3. `mixed_fn(x)`: returns `inner_ok(x)` on one arm and `MakeVariant(1)` (`Err`) on the other.
@@ -81,39 +56,9 @@ fn wave11_ipa_return_fact_propagates_across_tail_wrappers_and_guards_mixed_retur
     let xb_ok = mixed.new_block();
     let xb_err = mixed.new_block();
     let xx = mixed.add_param(u64_ty, ValueFact::Unknown, 0);
-    let c0 = mixed.add_const(ConstData::Scalar(0));
-    let v0 = mixed.append_inst(
-        xb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let cmp = mixed.append_inst(
-        xb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Eq),
-            xx.0,
-            v0.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    mixed.set_term(
-        xb0,
-        Terminator::Branch {
-            cond: cmp,
-            then_target: JumpTarget {
-                block: xb_ok,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: xb_err,
-                args: RangeU32::EMPTY,
-            },
-        },
-    );
+    let v0 = mixed.emit_scalar(xb0, 0, u64_ty);
+    let cmp = mixed.emit_binop(xb0, BinaryOp::Eq, xx, v0, bool_ty);
+    mixed.set_term(xb0, Terminator::branch(cmp, JumpTarget::empty(xb_ok), JumpTarget::empty(xb_err)));
     let xcid = mixed.add_callee(CalleeDecl {
         symbol: "inner_ok".to_owned(),
         abi: abi.clone(),
@@ -121,19 +66,11 @@ fn wave11_ipa_return_fact_propagates_across_tail_wrappers_and_guards_mixed_retur
         atomic_kind: None,
     });
     let (xes, xel) = mixed.push_extra(&[xx.0]);
-    let xcall = mixed.append_inst(
-        xb_ok,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, xcid.0, xes, xel),
-        res_ty,
-        ValueFact::Unknown,
-    );
+    let xcall =
+        mixed.emit(xb_ok, InstRec::new(Opcode::Call, AliasDomain::NONE, xcid.0, xes, xel), res_ty);
     mixed.set_term(xb_ok, Terminator::Return(Some(xcall)));
-    let err_v = mixed.append_inst(
-        xb_err,
-        InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0),
-        res_ty,
-        ValueFact::Unknown,
-    );
+    let err_v =
+        mixed.emit(xb_err, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0), res_ty);
     mixed.set_term(xb_err, Terminator::Return(Some(err_v)));
 
     let mut irs = HashMap::default();
@@ -162,19 +99,9 @@ fn wave11_ipa_return_fact_propagates_across_tail_wrappers_and_guards_mixed_retur
 #[test]
 fn wave11_fsched_sinks_large_swar_const_to_loop_preheader_after_early_exit() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let abi = FunctionAbi::direct(1);
 
     let mut f = Function::new("swar_early_exit", abi, u64_ty, types);
     let bb0 = f.new_block(); // entry (depth 0): defines SWAR const, checks early exit
@@ -187,123 +114,29 @@ fn wave11_fsched_sinks_large_swar_const_to_loop_preheader_after_early_exit() {
     f.single_natural_loop = true;
 
     let n = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let swar_cid = f.add_const(ConstData::Scalar(0x0101_0101_0101_0101));
-    let swar_v = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, swar_cid.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0x0101_0101_0101_0101),
-    );
-    let c8 = f.add_const(ConstData::Scalar(8));
-    let v8 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c8.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(8),
-    );
-    let short = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            n.0,
-            v8.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let swar_v = f.emit_scalar(bb0, 0x0101_0101_0101_0101, u64_ty);
+    let v8 = f.emit_scalar(bb0, 8, u64_ty);
+    let short = f.emit_binop(bb0, BinaryOp::Lt, n, v8, bool_ty);
     f.set_term(
         bb0,
-        Terminator::Branch {
-            cond: short,
-            then_target: JumpTarget {
-                block: bb_early,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb_pre,
-                args: RangeU32::EMPTY,
-            },
-        },
+        Terminator::branch(short, JumpTarget::empty(bb_early), JumpTarget::empty(bb_pre)),
     );
 
     f.set_term(bb_early, Terminator::Return(Some(n)));
 
     let pre_args = f.push_edge_args(&[n]);
-    f.set_term(
-        bb_pre,
-        Terminator::Goto(JumpTarget {
-            block: bb_loop,
-            args: pre_args,
-        }),
-    );
+    f.set_term(bb_pre, Terminator::Goto(JumpTarget::new(bb_loop, pre_args)));
 
     let acc = f.add_block_param(bb_loop, u64_ty);
-    let xored = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::BitXor),
-            acc.0,
-            swar_v.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c1 = f.add_const(ConstData::Scalar(1));
-    let v1 = f.append_inst(
-        bb_loop,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
-    let next = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Sub),
-            xored.0,
-            v1.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let v0 = f.append_inst(
-        bb_loop,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let cont = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Ne),
-            next.0,
-            v0.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let xored = f.emit_binop(bb_loop, BinaryOp::BitXor, acc, swar_v, u64_ty);
+    let v1 = f.emit_scalar(bb_loop, 1, u64_ty);
+    let next = f.emit_binop(bb_loop, BinaryOp::Sub, xored, v1, u64_ty);
+    let v0 = f.emit_scalar(bb_loop, 0, u64_ty);
+    let cont = f.emit_binop(bb_loop, BinaryOp::Ne, next, v0, bool_ty);
     let back_args = f.push_edge_args(&[next]);
     f.set_term(
         bb_loop,
-        Terminator::Branch {
-            cond: cont,
-            then_target: JumpTarget {
-                block: bb_loop,
-                args: back_args,
-            },
-            else_target: JumpTarget {
-                block: bb_done,
-                args: RangeU32::EMPTY,
-            },
-        },
+        Terminator::branch(cont, JumpTarget::new(bb_loop, back_args), JumpTarget::empty(bb_done)),
     );
 
     f.set_term(bb_done, Terminator::Return(Some(xored)));

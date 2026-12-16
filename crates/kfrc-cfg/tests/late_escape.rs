@@ -5,10 +5,7 @@ use kfrc_cfg::opt::forward::{ForwardStats, promote_local_slots};
 use kfrc_cfg::verify::verify_function_strict;
 
 fn edge(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    }
+    JumpTarget::empty(block)
 }
 
 // Publish a pointer through an external argument, then observe the word through
@@ -23,11 +20,7 @@ fn accumulator() -> Function {
         TypeShape::PlaceAddress { pointee: addr },
         Some(SizeAlign { size: 8, align: 8 }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("publish_acc", abi, word, types);
     let n = f.add_param(word, ValueFact::Unknown, 0);
     let result = f.add_param(out, ValueFact::NonNull, 8);
@@ -49,104 +42,33 @@ fn accumulator() -> Function {
     let iv = f.add_block_param(header, word);
     let c0 = f.add_const(ConstData::Scalar(0));
     let c1 = f.add_const(ConstData::Scalar(1));
-    let zero = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Const, none, c0.0, 0, 0),
-        word,
-        ValueFact::Const(0),
-    );
-    let one = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Const, none, c1.0, 0, 0),
-        word,
-        ValueFact::Const(1),
-    );
-    let ptr = f.append_inst(
-        entry,
-        InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
-        addr,
-        ValueFact::NonNull,
-    );
-    f.append_inst(
-        entry,
-        InstRec::new(Opcode::Store, local, 0, ptr.0, one.0),
-        unit,
-        ValueFact::Unknown,
-    );
-    f.blocks[entry.index()].term = Terminator::Goto(JumpTarget {
-        block: header,
-        args: f.push_edge_args(&[zero]),
-    });
-    let cond = f.append_inst(
+    let zero =
+        f.append_inst(entry, InstRec::new(Opcode::Const, none, c0.0, 0, 0), word, ValueFact::Const(0));
+    let one =
+        f.append_inst(entry, InstRec::new(Opcode::Const, none, c1.0, 0, 0), word, ValueFact::Const(1));
+    let ptr = f.emit_slot_addr(entry, slot, local, addr);
+    f.emit_store(entry, local, ptr, 0, one, unit);
+    f.blocks[entry.index()].term = Terminator::Goto(f.edge(header, &[zero]));
+    let cond = f.emit(
         header,
         InstRec::new(Opcode::BinOp, none, encode_binop(BinaryOp::Lt), iv.0, n.0),
         boolean,
-        ValueFact::Unknown,
     );
-    f.blocks[header.index()].term = Terminator::Branch {
-        cond,
-        then_target: edge(body),
-        else_target: edge(publish),
-    };
-    let acc = f.append_inst(
+    f.blocks[header.index()].term = Terminator::branch(cond, edge(body), edge(publish));
+    let acc = f.emit_load(body, local, ptr, 0, word);
+    let next =
+        f.emit(body, InstRec::new(Opcode::BinOp, none, encode_binop(BinaryOp::Add), iv.0, one.0), word);
+    let sum = f.emit(
         body,
-        InstRec::new(Opcode::Load, local, 0, ptr.0, 0),
+        InstRec::new(Opcode::BinOp, none, encode_binop(BinaryOp::Add), acc.0, next.0),
         word,
-        ValueFact::Unknown,
     );
-    let next = f.append_inst(
-        body,
-        InstRec::new(
-            Opcode::BinOp,
-            none,
-            encode_binop(BinaryOp::Add),
-            iv.0,
-            one.0,
-        ),
-        word,
-        ValueFact::Unknown,
-    );
-    let sum = f.append_inst(
-        body,
-        InstRec::new(
-            Opcode::BinOp,
-            none,
-            encode_binop(BinaryOp::Add),
-            acc.0,
-            next.0,
-        ),
-        word,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        body,
-        InstRec::new(Opcode::Store, local, 0, ptr.0, sum.0),
-        unit,
-        ValueFact::Unknown,
-    );
-    f.blocks[body.index()].term = Terminator::Goto(JumpTarget {
-        block: header,
-        args: f.push_edge_args(&[next]),
-    });
-    f.append_inst(
-        publish,
-        InstRec::new(Opcode::Store, shared, 0, result.0, ptr.0),
-        unit,
-        ValueFact::Unknown,
-    );
+    f.emit_store(body, local, ptr, 0, sum, unit);
+    f.blocks[body.index()].term = Terminator::Goto(f.edge(header, &[next]));
+    f.emit_store(publish, shared, result, 0, ptr, unit);
     f.blocks[publish.index()].term = Terminator::Goto(edge(read));
-    let escaped = f.append_inst(
-        read,
-        InstRec::new(Opcode::Load, shared, 0, result.0, 0),
-        addr,
-        ValueFact::Unknown,
-    );
-    let value = f.append_inst(
-        read,
-        InstRec::new(Opcode::Load, shared, 0, escaped.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let escaped = f.emit_load(read, shared, result, 0, addr);
+    let value = f.emit_load(read, shared, escaped, 0, word);
     f.blocks[read.index()].term = Terminator::Return(Some(value));
     f.analyze_cfg_and_escapes();
     f
@@ -197,12 +119,7 @@ fn retain_memory_if_published_pointers_can_observe_new_accesses() {
     let mut f = accumulator();
     let ptr = f.blocks[0].insts[2];
     let ty = f.ty(f.blocks[0].insts[0]);
-    let v = f.append_inst(
-        BlockId(4),
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, ptr.0, 0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let v = f.emit_load(BlockId(4), AliasDomain::local(0), ptr, 0, ty);
     f.blocks[4].term = Terminator::Return(Some(v));
     promote_local_slots(&mut f, &mut ForwardStats::default());
     assert_eq!(loop_accesses(&f), 2);
@@ -213,12 +130,7 @@ fn reject_fresh_uninitialized_lifetime() {
     let mut f = accumulator();
     let init = *f.blocks[0].insts.last().unwrap();
     let ty = f.ty(init);
-    f.append_inst(
-        BlockId(0),
-        InstRec::new(Opcode::StorageLive, AliasDomain::local(0), 0, 0, 0),
-        ty,
-        ValueFact::Unknown,
-    );
+    f.emit(BlockId(0), InstRec::new(Opcode::StorageLive, AliasDomain::local(0), 0, 0, 0), ty);
     promote_local_slots(&mut f, &mut ForwardStats::default());
     assert_eq!(loop_accesses(&f), 2);
 }
@@ -231,63 +143,31 @@ fn call_accumulator() -> (Function, Function) {
     let mut f = accumulator();
     let word = f.return_ty;
     let ptr = f.blocks[0].insts[2];
-    let wrapper = f.types.intern(
-        TypeShape::Adt {
-            name: "State".into(),
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let wrapper = f.types.intern_adt("State", 8, 8);
     f.slots[0].ty = wrapper;
     let addr = f.types.intern(
         TypeShape::PlaceAddress { pointee: wrapper },
         Some(SizeAlign { size: 8, align: 8 }),
     );
-    let raw = f.types.intern(
-        TypeShape::RawPointer {
-            pointee: word,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let raw = f.types.intern_thin_ptr(word, Mutability::Mut);
     f.set_ty(ptr, addr);
     let st = f.blocks[2].insts.pop().unwrap();
     let unit = f.ty(st);
-    f.append_inst(
+    f.emit(BlockId(2), InstRec::new(Opcode::Escape, AliasDomain::local(0), 0, ptr.0, 0), unit);
+    let cast = f.emit(
         BlockId(2),
-        InstRec::new(Opcode::Escape, AliasDomain::local(0), 0, ptr.0, 0),
-        unit,
-        ValueFact::Unknown,
-    );
-    let cast = f.append_inst(
-        BlockId(2),
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::SHARED_UNKNOWN,
-            encode_cast(CastKind::PtrToPtr),
-            ptr.0,
-            0,
-        ),
+        InstRec::new(Opcode::Cast, AliasDomain::SHARED_UNKNOWN, encode_cast(CastKind::PtrToPtr), ptr.0, 0),
         raw,
-        ValueFact::Unknown,
     );
     f.inst_mut(st).a = cast.0;
     f.inst_mut(st).alias = AliasDomain::SHARED_UNKNOWN;
     f.blocks[2].insts.push(st);
 
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut read = Function::new("observe", abi.clone(), word, f.types.clone());
     let p = read.add_param(addr, ValueFact::NonNull, 8);
     let entry = read.new_block();
-    let v = read.append_inst(
-        entry,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let v = read.emit_load(entry, AliasDomain::SHARED_UNKNOWN, p, 0, word);
     read.set_term(entry, Terminator::Return(Some(v)));
 
     let callee = f.add_callee(CalleeDecl {
@@ -337,12 +217,7 @@ fn stale_single_use_does_not_hide_a_second_raw_pointer_consumer() {
     let store = *f.blocks[2].insts.last().unwrap();
     let cast = ValueId(f.inst(store).a);
     assert_eq!(f.inst(cast).uses, 1);
-    f.append_inst(
-        BlockId(2),
-        InstRec::new(Opcode::Copy, AliasDomain::SHARED_UNKNOWN, 0, cast.0, 0),
-        f.ty(cast),
-        ValueFact::Unknown,
-    );
+    f.emit(BlockId(2), InstRec::new(Opcode::Copy, AliasDomain::SHARED_UNKNOWN, 0, cast.0, 0), f.ty(cast));
     f.inst_mut(cast).uses = 1;
     promote_local_slots(&mut f, &mut ForwardStats::default());
     assert_eq!(loop_accesses(&f), 2);
@@ -357,28 +232,17 @@ fn reject_observers_and_partial_writes_at_terminal_call() {
     partial.inst_mut(store).aux = 1;
     let mut late = base.clone();
     late.set_term(BlockId(3), Terminator::Goto(edge(BlockId(4))));
-    let v = late.append_inst(
-        BlockId(4),
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, ptr.0, 0),
-        late.return_ty,
-        ValueFact::Unknown,
-    );
+    let v = late.emit_load(BlockId(4), AliasDomain::local(0), ptr, 0, late.return_ty);
     late.set_term(BlockId(4), Terminator::Return(Some(v)));
     let mut extra = base.clone();
-    extra.append_inst(
+    extra.emit(
         BlockId(2),
         InstRec::new(Opcode::Escape, AliasDomain::local(0), 0, ptr.0, 0),
         base.ty(store),
-        ValueFact::Unknown,
     );
     let mut repeated = base.clone();
     let call = base.blocks[3].insts[0];
-    repeated.append_inst(
-        BlockId(3),
-        base.inst(call),
-        base.ty(call),
-        ValueFact::Unknown,
-    );
+    repeated.emit(BlockId(3), base.inst(call), base.ty(call));
     for mut f in [partial, late, extra, repeated] {
         f.analyze_cfg_and_uses();
         promote_local_slots(&mut f, &mut ForwardStats::default());
@@ -402,22 +266,10 @@ fn promotion_splits_shared_argument_ranges_before_appending_values() {
     assert_eq!(store.op, Opcode::Store);
     store.b = zero.0;
     let clear = f.new_block();
-    f.append_inst(clear, store, f.ty(init), ValueFact::Unknown);
+    f.emit(clear, store, f.ty(init));
     f.set_term(clear, Terminator::Goto(header));
-    let route = f.append_inst(
-        BlockId(0),
-        InstRec::binop(BinaryOp::Eq, false, n.0, zero.0),
-        f.ty(cond),
-        ValueFact::Unknown,
-    );
-    f.set_term(
-        BlockId(0),
-        Terminator::Branch {
-            cond: route,
-            then_target: edge(clear),
-            else_target: header,
-        },
-    );
+    let route = f.emit_binop(BlockId(0), BinaryOp::Eq, n, zero, f.ty(cond));
+    f.set_term(BlockId(0), Terminator::branch(route, edge(clear), header));
     f.analyze_cfg_and_escapes();
     let original = f.clone();
     promote_local_slots(&mut f, &mut ForwardStats::default());

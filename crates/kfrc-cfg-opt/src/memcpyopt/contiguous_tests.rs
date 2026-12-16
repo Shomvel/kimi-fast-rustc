@@ -1,6 +1,6 @@
 use super::inplace_nrvo::run_narrow_and_inplace_copies;
 use super::*;
-use kfrc_body::{FunctionAbi, PassMode, RecordedTypes, TyId};
+use kfrc_body::{FunctionAbi, RecordedTypes, TyId};
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg_ir::ir::StackSlotDecl;
 use kfrc_cfg_ir::verify::verify_function;
@@ -60,18 +60,14 @@ fn packet(shape: Shape) -> Function {
     let large = record("WithTrailer", 72);
     let mut f = Function::new(
         "construct",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         word,
         tys,
     );
     let bb = f.new_block();
     let result = f.add_param(large.1, ValueFact::NonNull, 72);
     let seed = f.add_param(word, ValueFact::Unknown, 0);
-    let append = |f: &mut Function, rec, ty: TyId| f.append_inst(bb, rec, ty, ValueFact::Unknown);
+    let append = |f: &mut Function, rec, ty: TyId| f.emit(bb, rec, ty);
     let mut slot = |index, (ty, ptr), size| {
         let alias = AliasDomain::local(index);
         let id = f.add_slot(StackSlotDecl {
@@ -111,13 +107,7 @@ fn packet(shape: Shape) -> Function {
     let store = |f: &mut Function, index, offset, addr: ValueId, value: ValueId| {
         append(
             f,
-            InstRec::new(
-                Opcode::Store,
-                AliasDomain::local(index),
-                offset,
-                addr.0,
-                value.0,
-            ),
+            InstRec::store(AliasDomain::local(index), addr, offset, value),
             unit,
         );
     };
@@ -131,7 +121,7 @@ fn packet(shape: Shape) -> Function {
             // Moving earlier stores into dst prematurely would change this read.
             append(
                 &mut f,
-                InstRec::new(Opcode::Load, AliasDomain::local(1), 0, dst.0, 0),
+                InstRec::load(AliasDomain::local(1), dst, 0),
                 word,
             )
         } else {
@@ -243,10 +233,7 @@ fn a_late_numbered_definition_preserves_every_projected_field() {
         let body = f.new_block();
         let mut base = f.blocks[0].insts[0];
         let next = |block| {
-            Terminator::Goto(JumpTarget {
-                block,
-                args: Default::default(),
-            })
+            Terminator::Goto(JumpTarget::new(block, Default::default()))
         };
         let tail = f.blocks[0].insts.split_off(2);
         let mut prev = (0..depth).map(|_| f.new_block()).collect::<Vec<_>>();
@@ -267,7 +254,7 @@ fn a_late_numbered_definition_preserves_every_projected_field() {
         f.set_term(block, next(body));
         let field = f.append_inst(
             body,
-            InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 48, base.0, 0),
+            InstRec::field_addr(AliasDomain::local(0), base, 48),
             f.ty(base),
             ValueFact::NonNull,
         );

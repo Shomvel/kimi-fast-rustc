@@ -11,20 +11,16 @@ fn bb(label: u32, depth: u16, insts: Vec<MInst>) -> MBlock {
     }
 }
 fn machine(blocks: Vec<MBlock>) -> MFunc {
-    use kfrc_body::{FunctionAbi, PassMode, RecordedTypes, SizeAlign, TypeShape};
+    use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
     use kfrc_cfg_ir::{
         LirFunction,
         ir::{Function, Terminator},
     };
     let mut types = RecordedTypes::new();
-    let ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let ty = types.intern_unit();
     let mut f = Function::new(
         "placement",
-        FunctionAbi {
-            args: vec![],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(vec![], PassMode::Ignore),
         ty,
         types,
     );

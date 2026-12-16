@@ -4,26 +4,15 @@ use kfrc_cfg::ir::{BlockId, ValueId};
 use kfrc_cfg::opt::loops::{FullUnrollBudget, LoopOptStats, run_full_unroll};
 
 fn edge(f: &mut Function, block: BlockId, args: &[ValueId]) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: f.push_edge_args(args),
-    }
+    f.edge(block, args)
 }
 
 fn scan(bounded: bool, implicit_exit: bool) -> Function {
     let (types, word, boolean, _) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 3],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(3);
     let mut f = Function::new("first_match", abi, word, types);
     let [base, count, key] = std::array::from_fn(|i| {
-        let v = f.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, i as u32, 0, 0),
-            word,
-            ValueFact::Unknown,
-        );
+        let v = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, i as u32, 0, 0), word);
         f.param_values.push(v);
         f.param_tys.push(word);
         v
@@ -31,60 +20,26 @@ fn scan(bounded: bool, implicit_exit: bool) -> Function {
     let [entry, head, body, latch, exit, early] = std::array::from_fn(|_| f.new_block());
     let konstant = |f: &mut Function, n| {
         let id = f.add_const(ConstData::Scalar(n));
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit(entry, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), word)
     };
     let one = konstant(&mut f, 1);
     let eight = konstant(&mut f, 8);
     let len = if bounded {
         let mask = konstant(&mut f, 7);
-        f.append_inst(
-            entry,
-            InstRec::binop(BinaryOp::BitAnd, false, count.0, mask.0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit_binop(entry, BinaryOp::BitAnd, count, mask, word)
     } else {
         eight
     };
-    let end = f.append_inst(
-        entry,
-        InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, base.0, len.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let end = f.emit(entry, InstRec::index_addr(AliasDomain::NONE, base, len, 1), word);
     let enter = edge(&mut f, head, &[base]);
     f.blocks[entry.index()].term = Terminator::Goto(enter);
     let iv = f.add_block_param(head, word);
-    let cmp = f.append_inst(
-        head,
-        InstRec::binop(BinaryOp::Ne, false, end.0, iv.0),
-        boolean,
-        ValueFact::Unknown,
-    );
+    let cmp = f.emit_binop(head, BinaryOp::Ne, end, iv, boolean);
     let yes = edge(&mut f, body, &[]);
     let no = edge(&mut f, exit, &[end]);
-    f.blocks[head.index()].term = Terminator::Branch {
-        cond: cmp,
-        then_target: yes,
-        else_target: no,
-    };
-    let hit = f.append_inst(
-        body,
-        InstRec::binop(BinaryOp::Eq, false, iv.0, key.0),
-        boolean,
-        ValueFact::Unknown,
-    );
-    let next = f.append_inst(
-        body,
-        InstRec::binop(BinaryOp::Add, false, iv.0, one.0),
-        word,
-        ValueFact::Unknown,
-    );
+    f.blocks[head.index()].term = Terminator::branch(cmp, yes, no);
+    let hit = f.emit_binop(body, BinaryOp::Eq, iv, key, boolean);
+    let next = f.emit_binop(body, BinaryOp::Add, iv, one, word);
     let yes = if implicit_exit {
         edge(&mut f, early, &[])
     } else {
@@ -96,11 +51,7 @@ fn scan(bounded: bool, implicit_exit: bool) -> Function {
     } else {
         edge(&mut f, head, &[next])
     };
-    f.blocks[body.index()].term = Terminator::Branch {
-        cond: hit,
-        then_target: yes,
-        else_target: no,
-    };
+    f.blocks[body.index()].term = Terminator::branch(hit, yes, no);
     if bounded {
         let back = edge(&mut f, head, &[next]);
         f.blocks[latch.index()].term = Terminator::Goto(back);
@@ -158,7 +109,7 @@ fn implicit_early_exit_live_out_prevents_unroll() {
 #[test]
 fn runtime_unroll_preserves_latch_values() {
     use kfrc_body::Simd128Op;
-    use kfrc_cfg::ir::{DomTree, encode_simd_op};
+    use kfrc_cfg::ir::DomTree;
     use kfrc_cfg::opt::loops::run_runtime_unroll;
     #[derive(Clone, Copy, Debug)]
     enum Use {
@@ -177,11 +128,7 @@ fn runtime_unroll_preserves_latch_values() {
     ] {
         for vector in [false, true] {
             let (types, word, boolean, unit) = make_u64_types();
-            let abi = FunctionAbi {
-                args: vec![PassMode::Direct; 2],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            };
+            let abi = FunctionAbi::direct(2);
             let ret = if matches!(usage, Use::PreviousSum) {
                 word
             } else {
@@ -208,71 +155,24 @@ fn runtime_unroll_preserves_latch_values() {
             let acc = f.add_block_param(head, word);
             let enter = edge(&mut f, head, &[zero, no, zero]);
             f.set_term(pre, Terminator::Goto(enter));
-            let next = f.append_inst(
-                head,
-                InstRec::binop(BinaryOp::Add, false, iv.0, one.0),
-                word,
-                ValueFact::Unknown,
-            );
-            let cond = f.append_inst(
-                head,
-                InstRec::binop(BinaryOp::Lt, false, next.0, n.0),
-                boolean,
-                ValueFact::Unknown,
-            );
+            let next = f.emit_binop(head, BinaryOp::Add, iv, one, word);
+            let cond = f.emit_binop(head, BinaryOp::Lt, next, n, boolean);
             let index = if vector {
                 let ty = f.intern_simd_ty(word, 2);
-                let vec = f.append_inst(
-                    head,
-                    InstRec::new(
-                        Opcode::VecUnary,
-                        AliasDomain::NONE,
-                        encode_simd_op(Simd128Op::Splat64),
-                        iv.0,
-                        0,
-                    ),
-                    ty,
-                    ValueFact::Unknown,
-                );
-                f.append_inst(
-                    head,
-                    InstRec::new(
-                        Opcode::VecUnary,
-                        AliasDomain::NONE,
-                        encode_simd_op(Simd128Op::ExtractLane0),
-                        vec.0,
-                        0,
-                    ),
-                    word,
-                    ValueFact::Unknown,
-                )
+                let vec = f.emit(head, InstRec::vec_unary(Simd128Op::Splat64, iv), ty);
+                f.emit(head, InstRec::vec_unary(Simd128Op::ExtractLane0, vec), word)
             } else {
                 iv
             };
-            let dst = f.append_inst(
-                head,
-                InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, base.0, index.0),
-                word,
-                ValueFact::Unknown,
-            );
+            let dst = f.emit(head, InstRec::index_addr(AliasDomain::NONE, base, index, 1), word);
             let flag = if matches!(usage, Use::Body) {
                 cond
             } else {
                 prev
             };
-            f.append_inst(
-                head,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, flag.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit_store(head, AliasDomain::SHARED_UNKNOWN, dst, 0, flag, unit);
             let arg = if matches!(usage, Use::Back) { cond } else { no };
-            let sum = f.append_inst(
-                head,
-                InstRec::binop(BinaryOp::Add, false, acc.0, next.0),
-                word,
-                ValueFact::Unknown,
-            );
+            let sum = f.emit_binop(head, BinaryOp::Add, acc, next, word);
             let back = edge(&mut f, head, &[next, arg, sum]);
             let (leave, result) = match usage {
                 Use::Exit => (
@@ -283,14 +183,7 @@ fn runtime_unroll_preserves_latch_values() {
                 Use::LiveOut => (edge(&mut f, exit, &[]), cond),
                 _ => (edge(&mut f, exit, &[]), no),
             };
-            f.set_term(
-                head,
-                Terminator::Branch {
-                    cond,
-                    then_target: back,
-                    else_target: leave,
-                },
-            );
+            f.set_term(head, Terminator::branch(cond, back, leave));
             f.set_term(exit, Terminator::Return(Some(result)));
             f.analyze_cfg_and_escapes();
             verify_function(&f).unwrap();
