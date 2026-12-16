@@ -2998,13 +2998,10 @@ pub(super) fn reduce_single_inst(
                     AliasDomain::READONLY_CONST
                 } else if is_protected_frozen {
                     rec.alias
-                } else if rec.alias.is_none()
-                    || addr_dom == AliasDomain::SHARED_UNKNOWN
-                    || out.inst(addr).op == Opcode::Load
-                {
+                } else if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
                     AliasDomain::SHARED_UNKNOWN
                 } else {
-                    rec.alias
+                    rec.alias.through(addr_dom)
                 };
             let load_fact = if fact != ValueFact::Unknown {
                 fact
@@ -3029,13 +3026,10 @@ pub(super) fn reduce_single_inst(
             // Storing a pointer value into memory escapes its pointed-to domain!
             cur_escape.mark_escaped(out.value_ptr_alias(val));
             let addr_dom = out.value_ptr_alias(addr);
-            let writer_dom = if rec.alias.is_none()
-                || addr_dom == AliasDomain::SHARED_UNKNOWN
-                || out.inst(addr).op == Opcode::Load
-            {
+            let writer_dom = if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
                 AliasDomain::SHARED_UNKNOWN
             } else {
-                rec.alias
+                rec.alias.through(addr_dom)
             };
             let (norm_base, norm_off) = normalize_mem_base_off(out, addr, rec.aux);
             let w_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, out.ty(val));
@@ -3535,15 +3529,13 @@ pub(super) fn reduce_single_inst(
                         .unwrap_or(AliasDomain::SHARED_UNKNOWN);
                     let unescaped_local_dst =
                         dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
-                    let w_dom = if unescaped_local_dst {
+                    nrec.alias = if unescaped_local_dst {
                         dst_dom
-                    } else if rec.alias.is_none() {
-                        AliasDomain::SHARED_UNKNOWN
                     } else {
-                        rec.alias
+                        rec.alias.through(dst_dom)
                     };
                     mem_cache.retain(|_, cached| {
-                        !write_may_clobber_read(w_dom, cached.domain, *cur_escape)
+                        !write_may_clobber_read(nrec.alias, cached.domain, *cur_escape)
                             && (dst_dom.is_none()
                                 || !write_may_clobber_read(dst_dom, cached.domain, *cur_escape))
                             && (unescaped_local_dst

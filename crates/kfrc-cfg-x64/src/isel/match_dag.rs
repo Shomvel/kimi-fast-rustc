@@ -450,7 +450,7 @@ impl BlockEffectMap {
             match rec.op {
                 Opcode::Store => {
                     cur_epoch += 1;
-                    writers.push((pi, rec.alias, false));
+                    writers.push((pi, func.memory_access_alias(rec), false));
                 }
                 Opcode::Call
                 | Opcode::CallIndirect
@@ -486,14 +486,16 @@ impl BlockEffectMap {
     #[inline]
     pub(super) fn mem_safe_between(
         &self,
+        func: &Function,
         load_pos: usize,
         consumer_pos: usize,
-        load_alias: AliasDomain,
+        load: kfrc_cfg_ir::ir::InstRec,
     ) -> bool {
         debug_assert!(load_pos < consumer_pos);
         if self.epoch[load_pos + 1] == self.epoch[consumer_pos] {
             return true;
         }
+        let load_alias = func.memory_access_alias(load);
         // Binary search first writer with `w_pos > load_pos`.
         let start = self.writers.partition_point(|&(wp, _, _)| wp <= load_pos);
         for &(wp, w_alias, hard_barrier) in &self.writers[start..] {
@@ -694,7 +696,7 @@ pub(super) fn match_block_dag(
                             if lbits != bits {
                                 return None;
                             }
-                            if effects.mem_safe_between(lpos, pi, lrec.alias) {
+                            if effects.mem_safe_between(func, lpos, pi, lrec) {
                                 Some(lpos)
                             } else {
                                 None
@@ -768,7 +770,7 @@ pub(super) fn match_block_dag(
                     if !lrec.is_dead()
                         && lrec.op == Opcode::Load
                         && lrec.uses == 1
-                        && effects.mem_safe_between(lpos, pi, lrec.alias)
+                        && effects.mem_safe_between(func, lpos, pi, lrec)
                     {
                         let mem_ptr = ValueId(lrec.a);
                         let mem_off = lrec.aux as i32;
@@ -822,7 +824,7 @@ pub(super) fn match_block_dag(
                         if lbits != bits {
                             return false;
                         }
-                        effects.mem_safe_between(lpos, pi, lrec.alias)
+                        effects.mem_safe_between(func, lpos, pi, lrec)
                     };
                     let alu_mem = if check_mem_src(rhs_id, lhs_id) {
                         Some((lhs_id, rhs_id))

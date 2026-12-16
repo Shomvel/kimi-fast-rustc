@@ -56,7 +56,7 @@ pub(super) fn match_load(
     };
     let pos = effects.inst_pos[&load];
     let end = effects.inst_pos[&root];
-    (pos < end && effects.mem_safe_between(pos, end, lr.alias)).then_some((
+    (pos < end && effects.mem_safe_between(func, pos, end, lr)).then_some((
         kind,
         load,
         middle.map(|mid| [mid, insert]),

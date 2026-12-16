@@ -726,7 +726,7 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
         ValueFact::Const(999),
     );
     // Clobbering store between Load and Add!
-    bad.append_inst(
+    let clobber = bad.append_inst(
         bb0,
         InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p0.0, v999.0),
         unit_ty,
@@ -748,6 +748,20 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
     bad.compile_tier = CompileTier::Tier2Hot;
     bad.analyze_cfg_and_escapes();
     bad.recompute_uses();
+
+    // Late address substitution may expose a single local behind two
+    // differently tagged accesses. Neither direction permits sinking.
+    for read_is_local in [true, false] {
+        let mut mixed = bad.clone();
+        let local = AliasDomain::local(s0.0);
+        mixed.slots[s0.0 as usize].alias = local;
+        mixed.inst_mut(p0).alias = local;
+        mixed.inst_mut(if read_is_local { old_val } else { clobber }).alias = local;
+        mixed.analyze_cfg_and_uses();
+        let lir = lower_sir_to_lir(SirFunction::new(mixed)).unwrap();
+        let mach = lower_to_x86_64(&lir);
+        assert_eq!(eval_machine(&mach.mfunc, &[10, 20]).unwrap().0, 30);
+    }
 
     let bad_lir = lower_sir_to_lir(SirFunction::new(bad)).expect("seal bad");
     let bad_mach = lower_to_x86_64(&bad_lir);

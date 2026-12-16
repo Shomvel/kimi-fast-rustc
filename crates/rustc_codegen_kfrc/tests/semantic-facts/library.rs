@@ -1,6 +1,20 @@
 #![feature(core_intrinsics)]
 #![allow(internal_features)]
 
+// RangeInclusive updates its cursor through an inlined mutable reference.
+// The next iteration must read that field again, including at u8::MAX.
+#[no_mangle]
+#[inline(never)]
+pub fn collect_range(lo: u8, hi: u8) -> Vec<u8> {
+    (std::hint::black_box(lo)..=std::hint::black_box(hi)).collect()
+}
+
+#[no_mangle]
+#[inline(never)]
+pub fn full_range() -> Vec<u8> {
+    (0u8..=255).collect()
+}
+
 #[no_mangle]
 #[inline(never)]
 pub fn raw_len_mask(p: *const [u64]) -> usize {

@@ -1029,7 +1029,7 @@ impl<'a> IselCtx<'a> {
                     || self.func.ty(load) != self.func.ty(mask)
                     || !matches!(self.func.scalar_int_info(self.func.ty(load)),Some((8|16|32|64,_))) { continue; }
                 if let Some(&pos) = inst_pos.get(&load)
-                    && effects.mem_safe_between(pos,block.insts.len(),lr.alias)
+                    && effects.mem_safe_between(self.func, pos, block.insts.len(), lr)
                 { return Some((and,load,mask,cc)); }
             }
             None
@@ -1079,7 +1079,7 @@ impl<'a> IselCtx<'a> {
                 && !skipped_loads.contains_key(&cur)
                 && !self.wide_edges.sub_loads.contains_key(&cur)
                 && let Some(&pos) = inst_pos.get(&cur)
-                && effects.mem_safe_between(pos, block.insts.len(), lr.alias)
+                && effects.mem_safe_between(self.func, pos, block.insts.len(), lr)
             {
                 skipped_loads.insert(cur, ());
                 if let Some(nv) = skipped_not {
@@ -1177,7 +1177,7 @@ impl<'a> IselCtx<'a> {
                     return None;
                 }
                 let pos = *inst_pos.get(&load)?;
-                (pos < exec_pos && effects.mem_safe_between(pos,exec_pos,lr.alias)).then_some(load)
+                (pos < exec_pos && effects.mem_safe_between(self.func, pos, exec_pos, lr)).then_some(load)
             };
             if let Some(load) = can_fuse(lhs_id,rhs_id,true) {
                 fused_cmp_loads.insert(v,(load,true));
@@ -1258,7 +1258,7 @@ impl<'a> IselCtx<'a> {
                 }
                 if let Some(&lpos) = inst_pos.get(&cur)
                     && lpos < pi
-                    && effects.mem_safe_between(lpos, pi, lrec.alias)
+                    && effects.mem_safe_between(self.func, lpos, pi, lrec)
                 {
                     return Some((cur, intermediates, n_inter));
                 }
@@ -1406,7 +1406,7 @@ impl<'a> IselCtx<'a> {
                     let ilrec = self.func.inst(il);
                     let safe = inst_pos
                         .get(&il)
-                        .is_some_and(|&lpos| lpos < pi && effects.mem_safe_between(lpos, pi, ilrec.alias));
+                        .is_some_and(|&lpos| lpos < pi && effects.mem_safe_between(self.func, lpos, pi, ilrec));
                     if !safe {
                         continue;
                     }

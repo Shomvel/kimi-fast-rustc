@@ -278,7 +278,7 @@ pub(super) fn run_alias_licm(
                         loop_has_frozen_load = true;
                     }
                     Opcode::Store | Opcode::CopyBytes => {
-                        written_domains.push(rec.alias);
+                        written_domains.push(func.memory_access_alias(rec));
                     }
                     Opcode::Call => {
                         let cdecl = &func.callees[rec.aux as usize];

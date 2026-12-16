@@ -3,6 +3,97 @@ use crate::forward::NoCallees;
 use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::{ir::inst_flags, verify::verify_function};
 
+#[test]
+fn reread_a_local_updated_through_a_remapped_destination() {
+    use kfrc_cfg_ir::eval::eval_function;
+    use kfrc_cfg_ir::ir::encode_binop;
+
+    for bulk in [false, true] {
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed: false,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let ptr = types.intern(
+            TypeShape::RawPointer {
+                pointee: word,
+                mutability: Mutability::Mut,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let unit = types.intern_shape(TypeShape::Unit);
+        let abi = FunctionAbi {
+            args: vec![],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("cursor", abi, word, types);
+        let [entry, head, body, done] = [(); 4].map(|_| f.new_block());
+        let target = |block| JumpTarget {
+            block,
+            args: RangeU32::EMPTY,
+        };
+        let [dst, src] = [0, 1].map(|index| {
+            let alias = AliasDomain::local(index);
+            let slot = f.add_slot(StackSlotDecl {
+                ty: word,
+                size: 8,
+                align: 8,
+                alias,
+                is_indirect_ret: false,
+            });
+            let r = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
+            f.append_inst(entry, r, ptr, ValueFact::Unknown)
+        });
+        let [zero, eight] =
+            [0, 8].map(|n| crate::reducers::emit_scalar_const(&mut f, entry, n, word));
+        let raw = AliasDomain::SHARED_UNKNOWN;
+        for (i, addr, value) in [(0, dst, zero), (1, src, eight)] {
+            let r = InstRec::new(Opcode::Store, AliasDomain::local(i), 0, addr.0, value.0);
+            f.append_inst(entry, r, unit, ValueFact::Unknown);
+        }
+        f.set_term(entry, Terminator::Goto(target(head)));
+        let read = InstRec::new(Opcode::Load, AliasDomain::local(0), 0, dst.0, 0);
+        let cursor = f.append_inst(head, read, word, ValueFact::Unknown);
+        let cmp = InstRec::new(
+            Opcode::BinOp,
+            AliasDomain::NONE,
+            encode_binop(BinaryOp::Eq),
+            cursor.0,
+            zero.0,
+        );
+        let cond = f.append_inst(head, cmp, bit, ValueFact::Unknown);
+        f.set_term(
+            head,
+            Terminator::Branch {
+                cond,
+                then_target: target(body),
+                else_target: target(done),
+            },
+        );
+        let write = if bulk {
+            let (start, len) = f.push_extra(&[dst.0, src.0, eight.0]);
+            InstRec::new(Opcode::CopyBytes, raw, 1, start, len)
+        } else {
+            InstRec::new(Opcode::Store, raw, 0, dst.0, eight.0)
+        };
+        f.append_inst(body, write, unit, ValueFact::Unknown);
+        f.set_term(body, Terminator::Goto(target(head)));
+        f.set_term(done, Terminator::Return(Some(cursor)));
+        f.analyze_cfg_and_uses();
+        let dom = DomTree::build(&f);
+        run_alias_licm(&mut f, &dom, &NoCallees, &[], &mut LoopOptStats::default());
+        verify_function(&f).unwrap();
+        assert!(f.blocks[head.index()].insts.contains(&cursor));
+        let result = eval_function(&f, &[], &Default::default()).unwrap();
+        assert_eq!(result.value.as_u64().unwrap(), 8);
+    }
+}
+
 // Only the edge from a *reachable* side entry makes this loop irreducible.
 // A zero-trip loop cannot speculate the full word from a short argument.
 #[test]

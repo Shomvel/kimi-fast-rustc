@@ -1811,6 +1811,25 @@ impl Function {
         }
     }
 
+    /// Effective read or destination domain after operand substitution.
+    /// Some late rewrites replace addresses without rebuilding the access.
+    #[inline]
+    pub fn memory_access_alias(&self, rec: InstRec) -> AliasDomain {
+        debug_assert!(matches!(rec.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes));
+        if !rec.alias.is_shared_unknown() && !rec.alias.is_none() {
+            return rec.alias;
+        }
+        let addr = if rec.op == Opcode::CopyBytes {
+            let Some(&dst) = self.extra_slice(rec.a, rec.b).first() else {
+                return AliasDomain::SHARED_UNKNOWN;
+            };
+            dst
+        } else {
+            rec.a
+        };
+        rec.alias.through(self.value_ptr_alias(ValueId(addr)))
+    }
+
     /// Single source of truth for flow-sensitive escape transitions:
     /// whenever a `Local(i)` or `Unique(i)` pointer escapes into memory, a call,
     /// an aggregate/fat-pointer/enum/slice, a non-preserving cast, or a domain-laundering op,

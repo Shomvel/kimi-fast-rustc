@@ -325,12 +325,17 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
         u64_ty,
         ValueFact::Const(99),
     );
-    caller.append_inst(
+    let through_ptr = caller.append_inst(
         bb0,
         InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, loaded_ptr.0, c99.0),
         unit_ty,
         ValueFact::Unknown,
     );
+    for container in [AliasDomain::local(0), AliasDomain::unique(0)] {
+        let mut variant = caller.clone();
+        variant.inst_mut(loaded_ptr).alias = container;
+        assert_eq!(variant.memory_access_alias(variant.inst(through_ptr)), AliasDomain::SHARED_UNKNOWN);
+    }
     let (s2, l2) = caller.push_extra(&[loaded_ptr.0]);
     let v_after = caller.append_inst(
         bb0,

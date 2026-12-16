@@ -46,6 +46,22 @@ fn check_formatting() {
     }
 }
 
+fn check_inclusive_ranges() {
+    let bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+    assert_eq!(subject::full_range(), bytes);
+    for lo in 0..=255usize {
+        for hi in 0..=255usize {
+            let expected = &bytes[lo..(hi + 1).max(lo)];
+            assert_eq!(
+                subject::collect_range(lo as u8, hi as u8),
+                expected,
+                "{lo}..={hi}"
+            );
+        }
+    }
+    println!("all inclusive byte ranges");
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("spin") {
         eprintln!("entering spin");
@@ -53,6 +69,7 @@ fn main() {
         return;
     }
     check_formatting();
+    check_inclusive_ranges();
     let mask = isize::MAX as usize;
     for len in [0, 7, mask, mask + 1, usize::MAX] {
         // Metadata inspection neither dereferences p nor constructs a reference.
