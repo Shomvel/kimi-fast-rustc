@@ -5,6 +5,61 @@
 use super::{EncodeCtx, MInst};
 use kfrc_body::fx_hash::HashMap;
 
+pub(super) struct Alignment {
+    cold: bool,
+    pub has_loop: bool,
+    vector_loop: bool,
+    required: u64,
+    aligned_asm: bool,
+}
+
+impl Alignment {
+    pub fn new(f: &crate::mir::MFunc) -> Self {
+        Self {
+            cold: f.section_tier == kfrc_body::CodeSectionTier::Cold
+                || f.blocks.first().is_some_and(|b| b.is_cold),
+            has_loop: false,
+            vector_loop: false,
+            required: 1,
+            aligned_asm: false,
+        }
+    }
+
+    pub fn observe(&mut self, inst: &MInst, in_loop: bool) {
+        match inst {
+            MInst::Simd128Xmm { .. } | MInst::SimdWideXmm { .. } | MInst::Vpternlogq512 { .. }
+                if in_loop => self.vector_loop = true,
+            MInst::InlineAsm { align, .. } if *align > 1 => {
+                self.aligned_asm = true;
+                self.required = self.required.max(u64::from(*align));
+            }
+            MInst::LeaTable { align, .. } => self.required = self.required.max(u64::from(*align)),
+            _ => {}
+        }
+    }
+
+    // Aligned assembly has position-dependent length: inserting padding
+    // before it can invalidate the branch slack used by the planner.
+    pub fn pad_loops(&self) -> bool {
+        self.has_loop && !self.cold && !self.aligned_asm
+    }
+
+    pub fn preferred(&self, size: usize, scalar: u64, vector: u64) -> u64 {
+        let preferred = if self.cold {
+            1
+        } else if self.vector_loop {
+            vector
+        } else if self.has_loop {
+            scalar
+        } else if size <= 32 {
+            4
+        } else {
+            16
+        };
+        preferred.max(self.required)
+    }
+}
+
 /// A backward branch in physical layout may just rejoin a diamond in
 /// the loop body. Pad only targets of DFS backedges: the source must
 /// reach an ancestor on its current path, not a completed sibling.
@@ -40,15 +95,6 @@ pub(super) fn plan(
     respect_rel8_slack: bool,
 ) -> Option<Vec<u8>> {
     let blocks = &ctx.mfunc.blocks;
-    // Explicit assembly alignment is position dependent. Re-encoding with
-    // inserted padding could change its own padding and thus the slack.
-    if blocks.iter().any(|b| {
-        b.insts
-            .iter()
-            .any(|i| matches!(i, MInst::InlineAsm { align: 2.., .. }))
-    }) {
-        return None;
-    }
     let indices: HashMap<_, _> = blocks
         .iter()
         .enumerate()

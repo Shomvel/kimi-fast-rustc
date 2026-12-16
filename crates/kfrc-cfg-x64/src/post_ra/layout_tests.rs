@@ -156,12 +156,45 @@ fn edge_copy_cannot_clobber_the_other_path() {
 }
 
 #[test]
+fn entry_alignment_distinguishes_vector_work_from_register_moves() {
+    use crate::mir::XmmOperand;
+    use kfrc_body::{CodeSectionTier, Simd128Op};
+    let encode = |m: &MFunc| crate::encode::encode_with_alignment(m, 16, 32).align;
+    let xmm = XmmOperand::phys(1);
+    let mut m = machine(vec![bb(0, 1, vec![MInst::ZeroXmm { dst: xmm }, ret()])]);
+    m.section_tier = CodeSectionTier::Hot;
+    assert_eq!(encode(&m), 16);
+    m.blocks[0].insts[0] = MInst::Simd128Xmm {
+        op: Simd128Op::BitXor,
+        dst: xmm,
+        lhs: xmm,
+        rhs: XmmOperand::phys(2),
+        bitmask_dst: None,
+        tmp1: None,
+        tmp2: None,
+        aux_xmm0: None,
+    };
+    assert_eq!(encode(&m), 32);
+    m.blocks[0].is_cold = true;
+    assert_eq!(encode(&m), 1);
+    m.blocks[0].is_cold = false;
+    m.section_tier = CodeSectionTier::Cold;
+    assert_eq!(encode(&m), 1);
+    m.blocks[0].insts[0] = MInst::LeaTable {
+        dst: Reg::Phys(PReg::Rax),
+        align: 8,
+        data: vec![0; 8].into(),
+    };
+    assert_eq!(encode(&m), 8);
+}
+
+#[test]
 fn loop_padding_relaxes_tight_short_branch_to_align_hot_loop() {
     // 2-byte entry jump, 5-byte mov, 2-byte loop back edge. 120 bytes
     // before the return leave the initial entry branch exactly at +127.
     // Reliable loop alignment relaxes `je 3` to `0F 84 rel32` so the hot
     // loop header still lands on a 32-byte boundary with an exact target.
-    let make = |fill: usize| {
+    let make = |fill: usize, align| {
         let mut b = vec![
             bb(0, 0, vec![je(3)]),
             bb(1, 1, vec![mov(PReg::Rax, 0x12345678), je(1)]),
@@ -170,16 +203,17 @@ fn loop_padding_relaxes_tight_short_branch_to_align_hot_loop() {
         ];
         // >200 blocks without changing any actual PC offsets.
         b.extend((4..206).map(|label| bb(label, 0, vec![])));
-        crate::encode::encode_x86_64(&machine(b)).bytes
+        crate::encode::encode_with_alignment(&machine(b), align, 32).bytes
     };
     let find_mov = |code: &[u8]| {
         code.windows(5)
             .position(|x| x == [0xb8, 0x78, 0x56, 0x34, 0x12])
             .unwrap()
     };
-    let roomy = make(0);
+    assert_eq!(find_mov(&make(0, 16)), 16);
+    let roomy = make(0, 32);
     assert_eq!(find_mov(&roomy), 32);
-    let tight = make(60); // ud2 is two bytes.
+    let tight = make(60, 32); // ud2 is two bytes.
     assert_eq!(&tight[..2], &[0x0F, 0x84]);
     assert_eq!(find_mov(&tight), 32);
     let rel32 = i32::from_le_bytes(tight[2..6].try_into().unwrap());
@@ -195,7 +229,7 @@ fn preheader_branch_skips_padding_and_preserves_loop_alignment() {
         bb(2, 1, vec![cmp(), je(2)]),
         bb(3, 0, vec![ret()]),
     ];
-    let bytes = crate::encode::encode_x86_64(&machine(blocks)).bytes;
+    let bytes = crate::encode::encode_with_alignment(&machine(blocks), 32, 32).bytes;
     let entry = 2 + usize::from(bytes[1]);
     assert_eq!(&bytes[entry..entry + 5], &[0xb8, 0x78, 0x56, 0x34, 0x12]);
     assert_eq!(entry + 5, 32);
@@ -228,12 +262,12 @@ fn shift_split_backward_join_only_when_both_windows_improve() {
         entry.extend([mov(PReg::Rax, 0), mov(PReg::Rax, 0), j(2)]);
         let mut body = vec![mov(PReg::Rax, 42); count];
         body.push(j(2));
-        crate::encode::encode_x86_64(&machine(vec![
+        crate::encode::encode_with_alignment(&machine(vec![
             bb(0, 0, entry),
             bb(1, 1, body),
             bb(2, 1, vec![cmp(), je(1)]),
             bb(3, 0, vec![ret()]),
-        ]))
+        ]), 32, 32)
         .bytes
     };
     // Entry jumps over the pad. The target at 31 and CMP/Jcc at 63

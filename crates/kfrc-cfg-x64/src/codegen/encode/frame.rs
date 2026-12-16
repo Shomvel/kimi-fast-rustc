@@ -24,7 +24,7 @@ pub(super) enum EpilogueShareMode {
 }
 
 pub(super) struct FrameLayout {
-    pub uses_wide_vec: bool,
+    pub alignment: super::align::Alignment,
     pub use_vex_128: bool,
     pub emit_vzeroupper: bool,
     pub use_dynamic_realign: bool,
@@ -40,7 +40,6 @@ pub(super) struct FrameLayout {
     pub shared_ret_total: usize,
     pub branch_count: usize,
     pub epilogue_share: EpilogueShareMode,
-    pub max_loop_depth: u16,
     pub sw_bb0_insts: Option<Vec<MInst>>,
 }
 
@@ -151,8 +150,12 @@ impl FrameLayout {
     let mut ret_count = 0usize;
     let mut cold_ret_count = 0usize;
     let mut branch_count = 0usize;
+    let mut alignment = super::align::Alignment::new(mfunc);
     for (bi, block) in mfunc.blocks.iter().enumerate() {
+        let in_loop = !block.is_cold && block.loop_depth > 0;
+        alignment.has_loop |= in_loop;
         for inst in &block.insts {
+            alignment.observe(inst, in_loop);
             if matches!(inst, MInst::Jmp { .. } | MInst::Jcc { .. }) {
                 branch_count += 1;
             } else if matches!(inst, MInst::Ret { .. }) && exit_frames.is_none() && Some(bi) != fast_no_epilogue_bi {
@@ -198,9 +201,6 @@ impl FrameLayout {
     };
 
 
-    let max_loop_depth = mfunc.blocks.iter().filter(|b| !b.is_cold)
-        .map(|b| b.loop_depth).max().unwrap_or(0);
-
     let sw_bb0_insts: Option<Vec<MInst>> = shrink_wrap.as_ref().and_then(|sw| {
         if sw.sunk_entry_moves.is_empty() || mfunc.blocks.is_empty() {
             return None;
@@ -215,7 +215,7 @@ impl FrameLayout {
     });
 
         Self {
-            uses_wide_vec,
+            alignment,
             use_vex_128,
             emit_vzeroupper,
             use_dynamic_realign,
@@ -231,7 +231,6 @@ impl FrameLayout {
             shared_ret_total,
             branch_count,
             epilogue_share,
-            max_loop_depth,
             sw_bb0_insts,
         }
     }

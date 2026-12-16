@@ -17,7 +17,7 @@ use crate::ir::Function;
 ///   `heap2stack`, `rotate`, `bce`, `licm`, `promote`, `runroll`, `unroll`, `memcpyopt`,
 ///   `straight_line_dse`, `endian_combine`, `store_merge`, `legalize`, `shrink_wrap`).
 /// - `KFRC_PRINT_AFTER=<pass>`: print dumped IR to stderr right after the named pass.
-/// - `KFRC_FN_ALIGN=16|32|64`: override loop/SIMD entry alignment (default: 64 B for hot or SIMD functions, 32 B for other loops).
+/// - `KFRC_FN_ALIGN=16|32|64`: override loop/SIMD entry alignment (default: 32 B for vector loops, 16 B for scalar loops).
 /// - `KFRC_INLINE_ORDINARY`, `KFRC_INLINE_HOT`, `KFRC_INLINE_HOT_TOTAL`,
 ///   `KFRC_INLINE_ORD_TOTAL`, `KFRC_INLINE_STATS=1`: inliner cost budgets & telemetry.
 #[derive(Debug)]
@@ -78,8 +78,8 @@ impl PassEnv {
                 verify_each_pass,
                 disabled,
                 print_after,
-                fn_align: fn_align.unwrap_or(32),
-                hot_simd_align: fn_align.unwrap_or(64),
+                fn_align: fn_align.unwrap_or(16),
+                hot_simd_align: fn_align.unwrap_or(32),
                 inline_ordinary: env_u32("KFRC_INLINE_ORDINARY", 16),
                 inline_hot: env_u32("KFRC_INLINE_HOT", 68),
                 inline_hot_total: env_u32("KFRC_INLINE_HOT_TOTAL", 360),
