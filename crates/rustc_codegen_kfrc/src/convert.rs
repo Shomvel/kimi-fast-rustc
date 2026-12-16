@@ -13,12 +13,14 @@
 use kfrc_body::fx_hash::HashMap;
 
 use crate::constants::ConstantCx;
+use crate::type_identity::in_root_module;
 use kfrc_body::{
     AggregateKind, Body, BodyBuilder, CalleeHints, FunctionAbi, LocalDecl, LocalId, Mutability,
     Operand, Place, RecordedTypes, Rvalue, StatementKind, Terminator, TyId,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
+use rustc_span::def_id::DefId;
 
 mod asm_x86;
 mod calls;
@@ -32,6 +34,66 @@ mod trait_object;
 mod types;
 mod unsize;
 mod unsize_adt;
+
+/// Only the x86 intrinsic wrappers need a module path check.
+fn stdarch_intrinsic(tcx: TyCtxt<'_>, id: DefId) -> Option<rustc_span::Symbol> {
+    let name = tcx.opt_item_name(id)?;
+    (name.as_str().starts_with("_mm")
+        && tcx
+            .lang_items()
+            .sized_trait()
+            .is_some_and(|sized| sized.krate == id.krate)
+        && in_root_module(tcx, id, "core_arch"))
+    .then_some(name)
+}
+
+#[derive(Clone, Copy)]
+enum BufferOwner<'tcx> {
+    Other,
+    Erased,
+    Typed(Ty<'tcx>),
+}
+
+/// The element belongs to the inherent impl's Self, never to a generic
+/// argument in its printed name or a nested return type (Vec<String>::pop).
+fn buffer_owner<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> BufferOwner<'tcx> {
+    let ty::InstanceKind::Item(id) = instance.def else {
+        return BufferOwner::Other;
+    };
+    let Some(alloc) = tcx.lang_items().owned_box() else {
+        return BufferOwner::Other;
+    };
+    if id.krate != alloc.krate {
+        return BufferOwner::Other;
+    }
+    let Some(owner) = tcx.inherent_impl_of_assoc(id) else {
+        return BufferOwner::Other;
+    };
+    let self_ty = tcx.instantiate_and_normalize_erasing_regions(
+        instance.args,
+        TypingEnv::fully_monomorphized(),
+        tcx.type_of(owner),
+    );
+    let ty::Adt(adt, args) = *self_ty.kind() else {
+        return BufferOwner::Other;
+    };
+    let did = adt.did();
+    if tcx.lang_items().string() == Some(did) {
+        return BufferOwner::Typed(tcx.types.u8);
+    }
+    if tcx.is_diagnostic_item(rustc_span::sym::Vec, did) {
+        return BufferOwner::Typed(args.type_at(0));
+    }
+    if did.krate != alloc.krate || !in_root_module(tcx, did, "raw_vec") {
+        return BufferOwner::Other;
+    }
+    match tcx.item_name(did).as_str() {
+        "RawVec" => BufferOwner::Typed(args.type_at(0)),
+        // RawVecInner<A> stores only the allocator type, not the element.
+        "RawVecInner" => BufferOwner::Erased,
+        _ => BufferOwner::Other,
+    }
+}
 
 /// Crate-lifetime cache shared across all `convert_instance_with_cache` calls in a CGU/crate.
 /// Eliminates redundant `tcx.layout_of`, `enum_description`, `inhabited_predicate`,
@@ -163,6 +225,7 @@ fn convert_instance_inner<'tcx>(
         tcx,
         cache: std::rc::Rc::clone(cache),
         instance,
+        buffer: buffer_owner(tcx, instance),
         types: init_ty_ids,
         constants: ConstantCx::new(tcx, symbol.clone()),
         caller_location: None,
@@ -173,54 +236,12 @@ fn convert_instance_inner<'tcx>(
         builder: BodyBuilder::new(symbol, abi, init_types),
     };
     converter.builder.set_cold(is_cold);
-    // Wave 3-B: Record exact `(elem_ty, elem_needs_drop)` on monomorphized `RawVec<T>` /
-    // `Vec<T>` / `String` methods so inlining type-erased `RawVecInner` helpers refines
-    // their conservative `GrowableBuf` `elem_needs_drop = true` with the caller's `T::needs_drop`.
-    {
-        let enclosing_path = tcx.def_path_str(instance.def_id());
-        if (enclosing_path.contains("alloc::vec::")
-            || enclosing_path.contains("alloc::raw_vec::")
-            || enclosing_path.contains("alloc::string::"))
-            && !enclosing_path.contains("RawVecInner")
-        {
-            let mut extract_container_elem = |mut t: Ty<'tcx>| -> Option<Ty<'tcx>> {
-                t = converter.monomorphize(t);
-                for _ in 0..3 {
-                    match *t.kind() {
-                        ty::Ref(_, inner, _) => t = inner,
-                        ty::Adt(adt_def, adt_args) => {
-                            let p = tcx.def_path_str(adt_def.did());
-                            if p == "alloc::string::String" {
-                                return Some(tcx.types.u8);
-                            }
-                            if p == "alloc::vec::Vec" || p == "alloc::raw_vec::RawVec" {
-                                return adt_args.types().next();
-                            }
-                            if p == "core::result::Result" || p == "core::option::Option" {
-                                if let Some(inner) = adt_args.types().next() {
-                                    t = inner;
-                                    continue;
-                                }
-                            }
-                            return None;
-                        }
-                        _ => return None,
-                    }
-                }
-                None
-            };
-            let mut elem_ty_opt = extract_container_elem(mir.local_decls[mir::RETURN_PLACE].ty);
-            if elem_ty_opt.is_none()
-                && let Some(arg0) = mir.local_decls.get(mir::Local::from_usize(1))
-            {
-                elem_ty_opt = extract_container_elem(arg0.ty);
-            }
-            if let Some(et) = elem_ty_opt {
-                let needs_drop = et.needs_drop(tcx, TypingEnv::fully_monomorphized());
-                let tid = converter.ty(et);
-                converter.builder.set_container_elem_info(Some((tid, needs_drop)));
-            }
-        }
+    if let BufferOwner::Typed(element) = converter.buffer {
+        let needs_drop = element.needs_drop(tcx, TypingEnv::fully_monomorphized());
+        let tid = converter.ty(element);
+        converter
+            .builder
+            .set_container_elem_info(Some((tid, needs_drop)));
     }
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
     let ret = converter.builder.add_local(LocalDecl {
@@ -249,14 +270,9 @@ fn convert_instance_inner<'tcx>(
     // Fast-path AVX2 stdarch wrappers themselves into single `Rvalue::SimdWide` bodies so
     // non-AVX2 `#[inline(always)]` callers (`httparse`, `aho-corasick`, `ppv-lite86`) can keep
     // legal calls standalone while still inlining to single AVX2 instructions in AVX2 callers!
-    if matches!(
-            tcx.crate_name(instance.def_id().krate).as_str(),
-            "core" | "std" | "core_arch"
-        )
-        && let Some(item_name) = tcx.opt_item_name(instance.def_id())
-        && tcx.def_path_str(instance.def_id()).contains("arch::")
-        && definition.spread_local.is_none()
+    if definition.spread_local.is_none()
         && matches!(definition.parts.len(), 1 | 2)
+        && let Some(item_name) = stdarch_intrinsic(tcx, instance.def_id())
     {
         let imm8_const = || {
             instance
@@ -514,6 +530,7 @@ struct Converter<'tcx> {
     tcx: TyCtxt<'tcx>,
     cache: std::rc::Rc<std::cell::RefCell<ExtractCache<'tcx>>>,
     instance: Instance<'tcx>,
+    buffer: BufferOwner<'tcx>,
     types: HashMap<Ty<'tcx>, TyId>,
     constants: ConstantCx<'tcx>,
     caller_location: Option<LocalId>,
@@ -550,3 +567,6 @@ fn convert_mutability(mutability: mir::Mutability) -> Mutability {
         mir::Mutability::Not => Mutability::Not,
     }
 }
+
+#[cfg(test)]
+mod owner_tests;

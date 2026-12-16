@@ -1,6 +1,6 @@
 //! Resolve call targets and map MIR arguments to the rustc call ABI.
 
-use super::Converter;
+use super::{BufferOwner, Converter};
 use kfrc_body::{
     Callee, Constant, ConstantKind, FieldIndex, HeapAllocDecl, HeapAllocKind, Operand, PassMode,
     Place, ProjectionElem, Rvalue, Terminator,
@@ -206,12 +206,7 @@ impl<'tcx> Converter<'tcx> {
             // normal call to the AVX2-gated stdarch callee so it verifies cleanly standalone
             // and inlines once the wrapper is inlined into an AVX2 caller.
             if let Some(cont_bb) = target.as_ref().map(block)
-                && matches!(
-                    self.tcx.crate_name(instance.def_id().krate).as_str(),
-                    "core" | "std" | "core_arch"
-                )
-                && let Some(item_name) = self.tcx.opt_item_name(instance.def_id())
-                && self.tcx.def_path_str(instance.def_id()).contains("arch::")
+                && let Some(item_name) = super::stdarch_intrinsic(self.tcx, instance.def_id())
             {
                 // The 256-bit stdarch wrapper itself only requires AVX.
                 // A caller with AVX2 can select the lane before inlining it.
@@ -598,52 +593,35 @@ impl<'tcx> Converter<'tcx> {
             return;
         }
 
-        let enclosing_path = self.tcx.def_path_str(self.instance.def_id());
-        let is_growable_buf = enclosing_path.contains("raw_vec::")
-            || enclosing_path.contains("RawVec")
-            || enclosing_path.contains("alloc::vec::")
-            || enclosing_path.contains("alloc::string::");
-        let kind = if is_exchange_malloc {
-            HeapAllocKind::BoxedObject
-        } else if is_growable_buf {
-            HeapAllocKind::GrowableBuf
-        } else {
-            HeapAllocKind::RawBytes
-        };
-
-        let is_allocator_ty = |t: ty::Ty<'tcx>| -> bool {
-            if let ty::Adt(adt_def, _) = *t.kind() {
-                let p = self.tcx.def_path_str(adt_def.did());
-                return p == "alloc::alloc::Global"
-                    || p.ends_with("::Global")
-                    || p.contains("alloc::alloc::");
-            }
-            false
-        };
-
-        let mut elem_rustc_ty: Option<ty::Ty<'tcx>> = None;
-        if enclosing_path.contains("alloc::string::String") {
-            elem_rustc_ty = Some(self.tcx.types.u8);
-        } else if is_exchange_malloc || is_growable_buf {
-            for t in self.instance.args.types() {
-                let mono_t = self.monomorphize(t);
-                if !is_allocator_ty(mono_t) {
-                    elem_rustc_ty = Some(mono_t);
-                    break;
-                }
-            }
-        }
-        if elem_rustc_ty.is_none() {
-            let dst_ty = self.monomorphize(destination.ty(local_decls, self.tcx).ty);
-            if let Some(inner) = dst_ty.boxed_ty() {
-                elem_rustc_ty = Some(inner);
-            } else if let ty::RawPtr(inner, _) = *dst_ty.kind()
-                && inner != self.tcx.types.u8
+        let (kind, elem_rustc_ty) = match (is_exchange_malloc, self.buffer) {
+            (false, BufferOwner::Typed(element)) => (HeapAllocKind::GrowableBuf, Some(element)),
+            (false, BufferOwner::Erased) => (HeapAllocKind::GrowableBuf, None),
+            // MIR lowers Box::new<T> to exchange_malloc returning *mut u8.
+            // Only this constructor proves the allocated type from its arguments.
+            (true, _)
+                if self
+                    .tcx
+                    .is_diagnostic_item(rustc_span::sym::box_new, self.instance.def_id()) =>
             {
-                elem_rustc_ty = Some(inner);
+                (
+                    HeapAllocKind::BoxedObject,
+                    Some(self.instance.args.type_at(0)),
+                )
             }
-        }
-
+            _ => {
+                let kind = if is_exchange_malloc {
+                    HeapAllocKind::BoxedObject
+                } else {
+                    HeapAllocKind::RawBytes
+                };
+                let dst_ty = self.monomorphize(destination.ty(local_decls, self.tcx).ty);
+                let element = match *dst_ty.kind() {
+                    ty::RawPtr(inner, _) if inner != self.tcx.types.u8 => Some(inner),
+                    _ => dst_ty.boxed_ty(),
+                };
+                (kind, element)
+            }
+        };
         let typing_env = TypingEnv::fully_monomorphized();
         let (elem_ty, elem_needs_drop) = match elem_rustc_ty {
             Some(et) => {

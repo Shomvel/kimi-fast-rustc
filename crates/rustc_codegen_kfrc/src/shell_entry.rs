@@ -54,7 +54,11 @@ impl<'tcx> UnitEntryPlan<'tcx> {
         } else if let ty::Adt(adt, _) = main_ret_ty.kind()
             && tcx.crate_name(adt.did().krate).as_str() == "std"
             && tcx.item_name(adt.did()).as_str() == "ExitCode"
-            && tcx.def_path_str(adt.did()).ends_with("::process::ExitCode")
+            && tcx
+                .lang_items()
+                .start_fn()
+                .is_some_and(|start| start.krate == adt.did().krate)
+            && crate::type_identity::in_root_module(tcx, adt.did(), "process")
             && tcx
                 .layout_of(TypingEnv::fully_monomorphized().as_query_input(main_ret_ty))
                 .is_ok_and(|l| l.size.bytes() == 1)

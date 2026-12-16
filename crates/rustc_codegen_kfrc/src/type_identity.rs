@@ -7,6 +7,15 @@ use kfrc_body::fx_hash::HashMap;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hasher::{HashStable, StableHasher};
 use rustc_middle::ty::{Ty, TyCtxt};
+use rustc_span::def_id::DefId;
+
+/// Consult the defining module directly. Formatting a diagnostic path can
+/// traverse all dependencies looking for re-exports (visible_parent_map).
+pub(crate) fn in_root_module(tcx: TyCtxt<'_>, id: DefId, module: &str) -> bool {
+    use rustc_hir::definitions::DefPathData;
+    matches!(tcx.def_path(id).data.first().map(|p| p.data),
+        Some(DefPathData::TypeNs(name)) if name.as_str() == module)
+}
 
 thread_local! {
     static TYPE_NAME_CACHE: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::default());
