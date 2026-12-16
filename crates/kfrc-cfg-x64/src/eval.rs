@@ -2,6 +2,7 @@
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::BitCountKind;
+use kfrc_cfg_ir::eval::{madd_ub_sw, madd_wd, sad_bw};
 use crate::isel::SYSV_ARG_REGS;
 
 use crate::encode::phys;
@@ -872,6 +873,8 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         kfrc_body::Simd128Op::Sub64 => set_xmm_u128(&mut xmms, dx, lane_op(8, u64::wrapping_sub)),
                         kfrc_body::Simd128Op::MulLo16 => set_xmm_u128(&mut xmms, dx, lane_op(2, u64::wrapping_mul)),
                         kfrc_body::Simd128Op::MulHiU16 => set_xmm_u128(&mut xmms, dx, lane_op(2, |x, y| (x * y) >> 16)),
+                        kfrc_body::Simd128Op::PmaddUbSw => set_xmm_u128(&mut xmms, dx, lane_op(2, madd_ub_sw)),
+                        kfrc_body::Simd128Op::PmaddWd => set_xmm_u128(&mut xmms, dx, lane_op(4, madd_wd)),
                         kfrc_body::Simd128Op::SatSubU8 => set_xmm_u128(&mut xmms, dx, lane_op(1, u64::saturating_sub)),
                         kfrc_body::Simd128Op::SatSubU16 => set_xmm_u128(&mut xmms, dx, lane_op(2, u64::saturating_sub)),
                         kfrc_body::Simd128Op::SatSubS8 => set_xmm_u128(&mut xmms, dx, lane_op(1, |x, y| (x as i8).saturating_sub(y as i8) as u64)),
@@ -891,13 +894,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                                 regs[phys(*bd) as usize] = mask;
                             }
                         }
-                        kfrc_body::Simd128Op::PsadBw => {
-                            let ab = a128.to_le_bytes();
-                            let bb = b128.to_le_bytes();
-                            let lo: u64 = (0..8).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
-                            let hi: u64 = (8..16).map(|i| u64::from(ab[i].abs_diff(bb[i]))).sum();
-                            set_xmm_u128(&mut xmms, dx, u128::from(lo) | (u128::from(hi) << 64));
-                        }
+                        kfrc_body::Simd128Op::PsadBw => set_xmm_u128(&mut xmms, dx, lane_op(8, sad_bw)),
                         kfrc_body::Simd128Op::Splat8 => {
                             let byte = (a128 as u8) as u64;
                             let w = byte * 0x0101_0101_0101_0101u64;
@@ -1103,6 +1100,9 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                             kfrc_body::Simd128Op::Sub64 => lane_op(8, u64::wrapping_sub, &mut out),
                             kfrc_body::Simd128Op::MulLo16 => lane_op(2, u64::wrapping_mul, &mut out),
                             kfrc_body::Simd128Op::MulHiU16 => lane_op(2, |x, y| (x * y) >> 16, &mut out),
+                            kfrc_body::Simd128Op::PmaddUbSw => lane_op(2, madd_ub_sw, &mut out),
+                            kfrc_body::Simd128Op::PsadBw => lane_op(8, sad_bw, &mut out),
+                            kfrc_body::Simd128Op::PmaddWd => lane_op(4, madd_wd, &mut out),
                             kfrc_body::Simd128Op::SatSubU8 => lane_op(1, u64::saturating_sub, &mut out),
                             kfrc_body::Simd128Op::SatSubU16 => lane_op(2, u64::saturating_sub, &mut out),
                             kfrc_body::Simd128Op::SatSubS8 => lane_op(1, |x, y| (x as i8).saturating_sub(y as i8) as u64, &mut out),

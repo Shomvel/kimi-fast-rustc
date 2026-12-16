@@ -1313,6 +1313,28 @@ fn eval_binop_128(op: BinaryOp, l: u128, r: u128, signed: bool) -> Result<EvalVa
     })
 }
 
+/// PSADBW reduces eight unsigned byte differences into one 64-bit lane.
+pub fn sad_bw(a: u64, b: u64) -> u64 {
+    a.to_le_bytes().into_iter().zip(b.to_le_bytes())
+        .map(|(x, y)| u64::from(x.abs_diff(y)))
+        .sum()
+}
+
+/// One PMADDUBSW result: unsigned bytes times signed bytes, saturated
+/// *after* summing adjacent products. Operand order is significant.
+pub fn madd_ub_sw(a: u64, b: u64) -> u64 {
+    let lo = i32::from(a as u8) * i32::from(b as i8);
+    let hi = i32::from((a >> 8) as u8) * i32::from((b >> 8) as i8);
+    (lo + hi).clamp(i16::MIN.into(), i16::MAX.into()) as u16 as u64
+}
+
+/// PMADDWD wraps when both products are (-32768) * (-32768).
+pub fn madd_wd(a: u64, b: u64) -> u64 {
+    let lo = i32::from(a as i16) * i32::from(b as i16);
+    let hi = i32::from((a >> 16) as i16) * i32::from((b >> 16) as i16);
+    u64::from(lo.wrapping_add(hi) as u32)
+}
+
 fn eval_simd_op(
     sop: kfrc_body::SimdOp,
     width_bytes: usize,
@@ -1424,6 +1446,8 @@ fn eval_simd_op(
         Simd128Op::Sub64 => lane_op(8, u64::wrapping_sub),
         Simd128Op::MulLo16 => lane_op(2, u64::wrapping_mul),
         Simd128Op::MulHiU16 => lane_op(2, |x, y| (x * y) >> 16),
+        Simd128Op::PmaddUbSw => lane_op(2, madd_ub_sw),
+        Simd128Op::PmaddWd => lane_op(4, madd_wd),
         Simd128Op::SatSubU8 => lane_op(1, u64::saturating_sub),
         Simd128Op::SatSubU16 => lane_op(2, u64::saturating_sub),
         Simd128Op::SatSubS8 => lane_op(1, |x, y| (x as i8).saturating_sub(y as i8) as u64),
@@ -1489,14 +1513,7 @@ fn eval_simd_op(
             }
             res
         }
-        Simd128Op::PsadBw => {
-            let mut res = vec![0u8; width_bytes];
-            for off in (0..width_bytes).step_by(8) {
-                let s: u64 = (0..8).map(|i| u64::from(ab[off + i].abs_diff(bb[off + i]))).sum();
-                res[off..off + 8].copy_from_slice(&s.to_le_bytes());
-            }
-            res
-        }
+        Simd128Op::PsadBw => lane_op(8, sad_bw),
         Simd128Op::ShrU16Imm(imm) => {
             let mut res = vec![0u8; width_bytes];
             for off in (0..width_bytes).step_by(2) {

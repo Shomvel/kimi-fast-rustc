@@ -619,6 +619,7 @@ pub fn simd_legality(
             | MulLo16 | MulHiU16 | SatSubU8 | SatSubU16 | SatSubS8 | SatSubS16
             | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8 | CmpGtS16 | CmpGtS32
             | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpLtU8 | MinU8 | MaxU8 | MinS8 | MaxS8
+            | PmaddUbSw | PmaddWd | PsadBw
             | Pshufb | Bitmask8 | Splat8 | Palignr(_) | PermD | Perm2x128(_) | ShrU16Imm(_)
             | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | Pshufd(_)
             | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ExtractLane0 | Insert128(_)
@@ -627,7 +628,7 @@ pub fn simd_legality(
             Pclmul00 | Pclmul01 | Pclmul10 | Pclmul11 => tf.has_vpclmulqdq(),
             // Not natively encoded at 256-bit in `encode.rs`: must split to 128-bit or reject.
             CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 | Bitmask16 | Bitmask32 | Bitmask64
-            | PsadBw | PmaddUbSw | PmaddWd | Shl32 | Splat16 | Splat32 | Splat64 | Sha1NextE
+            | Shl32 | Splat16 | Splat32 | Splat64 | Sha1NextE
             | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1 | Sha256Msg2
             | AesImc | AesEnc | AesEncLast | AesDec | AesDecLast | AesKeygenAssist(_)
             | VcvtPh2Ps | VcvtPs2Ph(_) | PackSsDw | PackSsWb | PackUsWb | PackUsDw
