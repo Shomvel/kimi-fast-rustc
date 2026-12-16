@@ -21,24 +21,49 @@ impl<Token> Drop for FinishAdmission<Token> {
 }
 
 pub(crate) fn thread_limit() -> Result<usize, String> {
-    let limit = std::thread::available_parallelism().map_or(1, usize::from);
-    let cfg = crate::config::get();
-    match &cfg.codegen_threads {
-        None => {
-            // Avoid massive N*N thread oversubscription when Cargo runs many `rustc` processes
-            // concurrently under its jobserver (`CARGO_MAKEFLAGS` contains `--jobserver`).
-            if cfg.cargo_makeflags_has_jobserver && limit > 4 {
-                Ok((limit / 2).clamp(2, 4))
-            } else {
-                Ok(limit)
-            }
-        }
+    let limit = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16);
+    match &crate::config::get().codegen_threads {
+        None => Ok(limit),
         Some(Ok(value)) => value
             .to_str()
             .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
             .map(|requested| requested.get().min(limit))
             .ok_or_else(|| "KFRC_CODEGEN_THREADS must be a positive integer".into()),
         Some(Err(())) => Err("KFRC_CODEGEN_THREADS must be a positive integer".into()),
+    }
+}
+
+/// Leave capacity for downstream crates. An executable can use idle slots
+/// when it reaches its first parallel batch, subject to normal token admission.
+fn cargo_limit(limit: usize, is_executable: bool) -> usize {
+    let cfg = crate::config::get();
+    if cfg.codegen_threads.is_some() || !cfg.cargo_makeflags_has_jobserver || limit <= 4 {
+        return limit;
+    }
+    let client = (is_executable && !cfg.in_server).then(rustc_data_structures::jobserver::client);
+    shared_limit(limit, client.as_ref())
+}
+
+fn shared_limit(limit: usize, client: Option<&rustc_data_structures::jobserver::Client>) -> usize {
+    let shared = (limit / 2).clamp(2, 4);
+    // The caller already holds one slot. Ignore counts beyond our local
+    // budget: rustc can substitute a private pool if inheritance failed.
+    match client.and_then(|c| c.available().ok()) {
+        Some(idle) if idle < limit => shared.max(idle + 1),
+        _ => shared,
+    }
+}
+
+fn server_limit(limit: usize, active_crates: usize, items: usize) -> usize {
+    // A busy server normally keeps a pair of workers per crate, but never
+    // override an explicit serial build or a single available CPU.
+    let budget = (limit / active_crates).max(2).min(limit);
+    match items {
+        0..64 => budget.min(2),
+        64..256 => budget.min(4),
+        _ => budget,
     }
 }
 
@@ -167,7 +192,36 @@ pub(crate) struct WorkPool {
 }
 
 impl WorkPool {
-    pub(crate) fn new(limit: usize) -> Self {
+    pub(crate) fn for_crate(
+        max_threads: usize,
+        fn_count_est: usize,
+        active_crates: usize,
+        is_executable: bool,
+    ) -> Self {
+        let cfg = crate::config::get();
+        let max_threads = cargo_limit(max_threads, is_executable);
+        let effective_max = if cfg.in_server {
+            server_limit(max_threads, active_crates, fn_count_est)
+        } else if cfg.under_jobserver {
+            if fn_count_est < 128 {
+                max_threads.min(4)
+            } else if fn_count_est < 512 {
+                max_threads.min(6)
+            } else {
+                max_threads
+            }
+        } else {
+            max_threads
+        };
+        let threads = fn_count_est.div_ceil(8).clamp(1, effective_max);
+        Self::new(threads)
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn new(limit: usize) -> Self {
         let limit = limit.max(1);
         if limit <= 1 {
             return Self {
@@ -583,6 +637,31 @@ mod tests {
         let mut results = Arc::try_unwrap(results).ok().unwrap().into_inner().unwrap();
         results.sort_unstable_by_key(|(index, _)| *index);
         results.into_iter().map(|(_, value)| value).collect()
+    }
+
+    #[test]
+    fn server_respects_serial_limit_even_with_multiple_crates() {
+        for items in [9, 64, 256] {
+            assert_eq!(server_limit(1, 1, items), 1);
+            assert_eq!(server_limit(1, 3, items), 1);
+        }
+        assert_eq!(server_limit(8, 2, 256), 4);
+        assert_eq!(server_limit(8, 8, 256), 2);
+    }
+
+    #[test]
+    fn idle_capacity_is_a_hint_not_a_reservation() {
+        use rustc_data_structures::jobserver::Client;
+
+        let client = Client::new(7).unwrap();
+        assert_eq!(shared_limit(8, None), 4);
+        assert_eq!(shared_limit(8, Some(&client)), 8);
+        assert_eq!(client.available().unwrap(), 7);
+        let _other_compiler = client.acquire().unwrap();
+        assert_eq!(shared_limit(8, Some(&client)), 7);
+        assert_eq!(shared_limit(8, Some(&Client::new(0).unwrap())), 4);
+        assert_eq!(shared_limit(8, Some(&Client::new(8).unwrap())), 4);
+        assert_eq!(shared_limit(8, Some(&Client::new(32).unwrap())), 4);
     }
 
     #[test]

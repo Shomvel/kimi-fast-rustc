@@ -15,6 +15,9 @@ rustc MIR → kfrc_body::Body → kfrc-cfg (flat RPO CFG-SSA + fused opt + direc
 
 - `KFRC_OPTIMIZE=0` disables optimization; `KFRC_INLINE=0` disables inlining.
 - `KFRC_CODEGEN_THREADS=N` sets the worker thread limit (`1` for serial execution).
+  Under Cargo, executable-only builds can raise the default limit based on
+  idle jobserver slots when parallel work begins. This can increase peak
+  memory use; set a lower limit to bound per-crate parallelism.
 - `KFRC_DUMP_BODY=1` dumps converted `kfrc-body` Typed Bodies.
 - `KFRC_PHASE_TIMINGS=1` prints per-crate compile phase timings.
 - `KFRC_GAP_SURVEY=/absolute/report/directory` runs an opt-in per-item capability

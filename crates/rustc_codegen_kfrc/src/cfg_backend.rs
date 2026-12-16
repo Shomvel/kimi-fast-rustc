@@ -87,9 +87,7 @@ struct AsyncCfgJob {
 pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let cfg = config::get();
     let t_start = cfg.phase_timings.then(std::time::Instant::now);
-    let max_threads = parallel::thread_limit()
-        .unwrap_or_else(|error| tcx.dcx().fatal(error))
-        .min(16);
+    let max_threads = parallel::thread_limit().unwrap_or_else(|error| tcx.dcx().fatal(error));
     let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
     let measurement = profile::start_total(crate_name.as_str());
     let outputs = tcx.output_filenames(());
@@ -102,8 +100,6 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let partition = tcx.collect_and_partition_mono_items(());
     let t_collect = cfg.phase_timings.then(std::time::Instant::now);
 
-    // Adaptive thread count: avoid spawning 12–16 threads for tiny crates, and reduce
-    // oversubscription when Cargo's jobserver (`CARGO_MAKEFLAGS`) runs many rustc processes in parallel!
     let fn_count_est: usize = partition
         .codegen_units
         .iter()
@@ -113,33 +109,14 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let optimize = cfg.optimize_override.unwrap_or(opt_from_sess);
     let inline = cfg.inline_override.unwrap_or(optimize);
     let (_active_guard, active_crates) = ActiveCrateGuard::enter();
-    let in_server = cfg.in_server;
-    let under_jobserver = cfg.under_jobserver;
-    let effective_max = if in_server {
-        let dynamic_budget = (max_threads / active_crates).max(2);
-        if fn_count_est < 64 {
-            dynamic_budget.min(2)
-        } else if fn_count_est < 256 {
-            dynamic_budget.min(4)
-        } else {
-            dynamic_budget
-        }
-    } else if under_jobserver {
-        if fn_count_est < 128 {
-            max_threads.min(4)
-        } else if fn_count_est < 512 {
-            max_threads.min(6)
-        } else {
-            max_threads
-        }
-    } else {
-        max_threads
+    let is_executable = tcx.crate_types() == [CrateType::Executable];
+    let start_pool = || {
+        parallel::WorkPool::for_crate(max_threads, fn_count_est, active_crates, is_executable)
     };
-    let threads = fn_count_est.div_ceil(8).clamp(1, effective_max);
-    let pool = parallel::WorkPool::new(threads);
+    // Overlap worker startup with MIR extraction unless other Cargo jobs
+    // could use the tokens while our workers would still be idle.
+    let early_pool = (!cfg.cargo_makeflags_has_jobserver).then(start_pool);
 
-    // Build exact compiler-synthesized atomic symbol table BEFORE streaming extraction so
-    // background workers can immediately build + pre_opt_fast every extracted Body!
     let mut exact_atomic_symbols: HashMap<String, kfrc_cfg::ir::AtomicCallKind> =
         HashMap::default();
     exact_atomic_symbols.insert(
@@ -203,10 +180,7 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
     let enable_cgu_reinternalize =
         optimize && !kfrc_cfg::PassEnv::get().is_disabled("cgu_reinternalize");
     let is_compiler_builtins = tcx.is_compiler_builtins(rustc_span::def_id::LOCAL_CRATE);
-    let crate_types_list = tcx.crate_types();
-    let is_pure_exe = crate_types_list.len() == 1
-        && crate_types_list[0] == CrateType::Executable
-        && !tcx.sess.opts.cg.prefer_dynamic;
+    let is_pure_exe = is_executable && !tcx.sess.opts.cg.prefer_dynamic;
     let mut cgu_reinternalized_count = 0usize;
 
     for cgu in partition.codegen_units {
@@ -542,9 +516,10 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         kfrc_cfg::LtoScope::SingleCrate
     };
     let cha_table = crate::dod_bridge::extract_closed_cha_table(tcx, lto_scope);
+    let pool = early_pool.unwrap_or_else(start_pool);
     let job = AsyncCfgJob {
         crate_name: crate_name_str.clone(),
-        threads,
+        threads: pool.limit(),
         optimize,
         inline,
         pre_opt,
