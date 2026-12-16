@@ -273,8 +273,7 @@ impl BlockRelations {
         }
         let a = ValueId(rec.a);
         let b = ValueId(rec.b);
-        if matches!(func.types.shape(func.ty(a)), TypeShape::Float { .. })
-            || matches!(func.types.shape(func.ty(b)), TypeShape::Float { .. })
+        if func.word_int_info(func.ty(a)).is_none() || func.word_int_info(func.ty(b)).is_none()
         {
             return;
         }
@@ -380,8 +379,7 @@ impl BlockRelations {
         }
         let a = ValueId(rec.a);
         let b = ValueId(rec.b);
-        if matches!(func.types.shape(func.ty(a)), TypeShape::Float { .. })
-            || matches!(func.types.shape(func.ty(b)), TypeShape::Float { .. })
+        if func.word_int_info(func.ty(a)).is_none() || func.word_int_info(func.ty(b)).is_none()
         {
             return;
         }
@@ -728,6 +726,9 @@ impl<'a> SemanticQuery<'a> {
         if k == 0 {
             return true;
         }
+        if self.func.word_int_info(self.func.ty(v)).is_none() {
+            return false;
+        }
         if k == 1 && !self.may_equal_const(v, 0, at_block) {
             return true;
         }
@@ -819,18 +820,16 @@ impl<'a> SemanticQuery<'a> {
     pub fn max_u_of(&self, v: ValueId, at_block: Option<BlockId>, depth: u8) -> Option<u64> {
         if !v.is_valid()
             || v.index() >= self.func.num_insts()
-            || matches!(self.func.types.shape(self.func.ty(v)), TypeShape::Float { .. })
         {
             return None;
         }
+        let (bits, signed) = self.func.word_int_info(self.func.ty(v))?;
         if let Some(c) = const_u64_with_vals(self.func, self.vals, v) {
             return Some(c);
         }
         let vf = self.val_facts(v, at_block);
         let mut best = (vf.umax < u64::MAX).then_some(vf.umax);
-        if let Some((bits, false)) = self.func.scalar_int_info(self.func.ty(v))
-            && bits < 64
-        {
+        if !signed && bits < 64 {
             let type_max = (1u64 << bits) - 1;
             best = Some(best.map_or(type_max, |b| b.min(type_max)));
         }
@@ -939,11 +938,12 @@ impl<'a> SemanticQuery<'a> {
             || !rhs.is_valid()
             || lhs.index() >= self.func.num_insts()
             || rhs.index() >= self.func.num_insts()
-            || matches!(self.func.types.shape(self.func.ty(lhs)), TypeShape::Float { .. })
-            || matches!(self.func.types.shape(self.func.ty(rhs)), TypeShape::Float { .. })
         {
             return None;
         }
+        // Gate *all* comparison proofs, including the early offset and mask bounds.
+        let (bits, _) = self.func.word_int_info(self.func.ty(lhs))?;
+        self.func.word_int_info(self.func.ty(rhs))?;
         let is_signed = signed;
         let rel = self.rel_at(at_block);
         let a_const = const_u64_with_vals(self.func, self.vals, lhs);
@@ -1222,10 +1222,6 @@ impl<'a> SemanticQuery<'a> {
         }
 
         // 4. Unified 5D `SemanticFacts` & canonical-var scalar integer comparison folding.
-        let (bits, _ty_signed) = self
-            .func
-            .scalar_int_info(self.func.ty(lhs))
-            .filter(|&(b, _)| b > 0 && b <= 64)?;
         let cl = rel.map_or(lhs, |r| r.canonical_var(self.func, lhs));
         let cr = rel.map_or(rhs, |r| r.canonical_var(self.func, rhs));
         if cl == cr {
@@ -1382,6 +1378,11 @@ impl<'a> SemanticQuery<'a> {
     /// True if `idx <u len` is provable at `at_block` via 5D ranges, `DomRelationTable`
     /// (`lt_u`, `u_ge_const`, `eq_vars` canonicalization), or `AddUnchecked` constant offsets.
     pub fn provably_lt_u(&self, idx: ValueId, len: ValueId, at_block: BlockId) -> bool {
+        if self.func.word_int_info(self.func.ty(idx)).is_none()
+            || self.func.word_int_info(self.func.ty(len)).is_none()
+        {
+            return false;
+        }
         let fi = self.val_facts(idx, Some(at_block));
         let fl = self.val_facts(len, Some(at_block));
         if fi.umax < fl.umin {

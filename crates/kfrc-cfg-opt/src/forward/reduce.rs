@@ -3421,7 +3421,7 @@ pub(super) fn reduce_single_inst(
                         if s.is_pure
                             && !s.has_loops
                             && let ValueFact::Const(c) = s.return_fact
-                            && out.scalar_int_info(ty).is_some()
+                            && out.word_int_info(ty).is_some()
                         {
                             stats.constants_folded += 1;
                             return emit_const_scalar(out, bb, c, ty, gvn);
@@ -3434,7 +3434,7 @@ pub(super) fn reduce_single_inst(
                             return ValueId(arg_raw);
                         }
                         if let Some(rule) = s.fast_exit
-                            && out.scalar_int_info(ty).is_some()
+                            && out.word_int_info(ty).is_some()
                             && eval_fast_exit_proven(out, &mapped, rule)
                         {
                             stats.constants_folded += 1;

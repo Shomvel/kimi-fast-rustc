@@ -643,7 +643,7 @@ fn fused_forward_reduce_impl(
                 && !matches!(rec.op, Opcode::Const | Opcode::Param | Opcode::BlockParam)
                 && let Some(vals) = lat_values
                 && let Some(c) = vals[old_v.index()].as_const()
-                && out.scalar_int_info(ty).is_some()
+                && out.word_int_info(ty).is_some()
             {
                 let new_v = emit_const_scalar(&mut out, cur_bb, c, ty, &mut gvn);
                 let emitted = out.insts()[before_out_len..]

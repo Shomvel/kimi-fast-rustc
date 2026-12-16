@@ -1,4 +1,4 @@
-use super::run_memcpyopt;
+use super::{MemcpyOptStats, run_memcpyopt, run_slot_tag_threading};
 use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, TypeShape};
 use kfrc_cfg_ir::{
     alias::AliasDomain as D,
@@ -123,8 +123,13 @@ fn deep_tag_write_supersedes_the_earlier_constant() {
                 f.analyze_cfg_and_uses();
 
                 let before = f.clone();
+                let mut direct = before.clone();
+                let mut stats = MemcpyOptStats::default();
+                assert!(run_slot_tag_threading(&mut direct, &mut stats));
+                assert!(stats.tags_threaded > 0);
+                direct.analyze_cfg_and_uses();
                 run_memcpyopt(&mut f);
-                for g in [&before, &f] {
+                for g in [&before, &direct, &f] {
                     verify_function_strict(g).unwrap();
                     for flag in [0, 1] {
                         let got = eval_function(g, &[EvalValue::Scalar(flag)], &Default::default())

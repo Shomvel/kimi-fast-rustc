@@ -46,7 +46,7 @@ impl PathFacts {
         };
         if let Some(c) = self.known_const_of(cur) {
             let ty = out.ty(cur);
-            if out.scalar_int_info(ty).is_some() {
+            if out.word_int_info(ty).is_some() {
                 return emit_const_scalar(out, bb, c, ty, gvn);
             }
         }

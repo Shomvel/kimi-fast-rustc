@@ -2096,6 +2096,12 @@ impl Function {
         scalar_int_info_in(&self.types, ty)
     }
 
+    /// Integer or thin pointer representable by the word-sized fact domain.
+    #[inline]
+    pub fn word_int_info(&self, ty: TyId) -> Option<(u8, bool)> {
+        self.scalar_int_info(ty).filter(|&(bits, _)| (1..=64).contains(&bits))
+    }
+
     /// Return `Some(128 | 256 | 512)` iff `ty` is a first-class SSA `TypeShape::Simd` vector.
     /// Non-standard `#[repr(simd)]` widths (e.g. 64-bit `i8x8`) return `None`.
     #[inline]

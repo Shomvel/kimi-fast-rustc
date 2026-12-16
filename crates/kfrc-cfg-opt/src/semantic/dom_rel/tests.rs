@@ -70,6 +70,36 @@ fn wide_literals_never_alias_their_low_word_in_constant_queries() {
 }
 
 #[test]
+fn high_mask_bits_participate_in_comparisons_before_and_after_reduction() {
+    for bit in [64, 100, 127] {
+        let high = 1u128 << bit;
+        let (mut f, bb, x, limit) = pair(IntegerWidth::W128, IntegerWidth::W128);
+        let boolean = f.types.intern_shape(TypeShape::Bool);
+        let id = f.add_const(ConstData::Scalar(high | 7));
+        let mask = f.append_inst(
+            bb, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+            f.ty(x), ValueFact::Unknown,
+        );
+        let masked = bin(&mut f, bb, BinaryOp::BitAnd, x, mask);
+        let ty = f.ty(limit);
+        let eight = literal(&mut f, bb, ty, 8);
+        let cmp = f.append_inst(
+            bb, InstRec::binop(BinaryOp::Lt, false, masked.0, eight.0),
+            boolean, ValueFact::Unknown,
+        );
+        f.return_ty = boolean;
+        let after = reduced(f, bb, cmp);
+        for n in [0, 7, high, high | 5, u128::MAX] {
+            let args = [n, 42].map(EvalValue::Scalar128);
+            assert_eq!(
+                eval_function(&after, &args, &Default::default()).unwrap().value,
+                EvalValue::Scalar(u64::from(n & high == 0))
+            );
+        }
+    }
+}
+
+#[test]
 fn equality_propagates_through_promoted_words_but_not_truncations() {
     for width in [IntegerWidth::Pointer, IntegerWidth::W32, IntegerWidth::W64] {
         let (mut f, bb, x, y) = pair(IntegerWidth::W64, IntegerWidth::W64);

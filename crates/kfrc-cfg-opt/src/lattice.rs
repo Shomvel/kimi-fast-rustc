@@ -39,7 +39,9 @@ fn val_from_type(func: &Function, ty: kfrc_body::TyId) -> SemanticVal {
 
 #[inline]
 fn val_from_fact(func: &Function, ty: kfrc_body::TyId, fact: ValueFact) -> SemanticVal {
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
+    if matches!(func.types.shape(ty), TypeShape::Float { .. })
+        || func.scalar_int_info(ty).is_some_and(|(bits, _)| bits > 64)
+    {
         return SemanticVal::Bottom;
     }
     match fact {
@@ -574,7 +576,7 @@ fn eval_inst_lattice(
                 {
                     SemanticVal::Bottom
                 } else {
-                    SemanticVal::constant(*c as u64)
+                    u64::try_from(*c).map_or(SemanticVal::Bottom, SemanticVal::constant)
                 }
             }
             ConstData::ZeroSized => SemanticVal::constant(0),

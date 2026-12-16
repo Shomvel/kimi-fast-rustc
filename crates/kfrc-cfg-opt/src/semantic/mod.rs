@@ -11,7 +11,7 @@ pub use dom_rel::{BlockRelations, DomRelationTable, SemanticQuery, SpecLoadMode}
 pub use facts::{SemanticFacts, SemanticVal};
 
 use kfrc_body::{BinaryOp, ScalarValidity, TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{ConstData, DomTree, Function, Opcode, ValueFact, ValueId, decode_binop};
+use kfrc_cfg_ir::ir::{DomTree, Function, Opcode, ValueFact, ValueId, decode_binop};
 
 /// Epoch-cacheable whole-function semantic analysis bundle (`SemanticVal` lattice +
 /// lazily constructed `DomRelationTable`), consumed by mid-end passes via [`SemanticQuery`].
@@ -322,19 +322,29 @@ pub fn guaranteed_ref_align(func: &Function, ty: kfrc_body::TyId) -> u64 {
     func.types.guaranteed_ref_align(ty)
 }
 
+// Preserve aggregate variant facts, but never interpret a wide integer
+// as its low word, even when an old lattice or side-column fact is present.
+#[inline]
+fn fact_mask(func: &Function, v: ValueId) -> Option<u64> {
+    match func.scalar_int_info(func.ty(v)) {
+        Some((bits @ 1..=64, _)) => Some(u64::MAX >> (64 - bits)),
+        Some(_) => None,
+        None => Some(u64::MAX),
+    }
+}
+
 /// Single value-level fact query unifying `vals[v]`, `seed_value_facts`, `Function::fact(v)`
 /// (width-masked), and `Opcode::Const` (width-masked).
 pub fn value_facts(func: &Function, vals: &[SemanticVal], v: ValueId) -> SemanticFacts {
     if !v.is_valid() || v.index() >= func.num_insts() {
         return SemanticFacts::UNCONSTRAINED;
     }
+    let Some(width_mask) = fact_mask(func, v) else {
+        return SemanticFacts::UNCONSTRAINED;
+    };
     if v.index() < vals.len() {
         return vals[v.index()].facts();
     }
-    let width_mask = func
-        .scalar_int_info(func.ty(v))
-        .filter(|&(b, _)| b > 0 && b < 64)
-        .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
     let mut f = seed_value_facts(func, v).unwrap_or(SemanticFacts::UNCONSTRAINED);
     let ir_fact = match func.fact(v) {
         ValueFact::Const(c) => Some(SemanticFacts::constant(c & width_mask)),
@@ -348,12 +358,10 @@ pub fn value_facts(func: &Function, vals: &[SemanticVal], v: ValueId) -> Semanti
     {
         f = m;
     }
-    let rec = func.inst(v);
-    if !rec.is_dead()
-        && rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(s)) = func.consts.get(rec.aux as usize)
+    if let Some(bits) = func.scalar_literal(v)
+        && let Ok(c) = u64::try_from(bits)
     {
-        let cf = SemanticFacts::constant((*s as u64) & width_mask);
+        let cf = SemanticFacts::constant(c & width_mask);
         f = f.meet(cf).unwrap_or(cf);
     }
     f
@@ -365,25 +373,10 @@ pub fn const_u64_with_vals(func: &Function, vals: &[SemanticVal], v: ValueId) ->
     if !v.is_valid() || v.index() >= func.num_insts() {
         return None;
     }
-    let width_mask = func
-        .scalar_int_info(func.ty(v))
-        .filter(|&(b, _)| b > 0 && b < 64)
-        .map_or(u64::MAX, |(b, _)| (1u64 << b) - 1);
-    if v.index() < vals.len()
-        && let Some(c) = vals[v.index()].as_const()
-    {
-        return Some(c & width_mask);
-    }
-    if let ValueFact::Const(c) = func.fact(v) {
-        return Some(c & width_mask);
-    }
-    let rec = func.inst(v);
-    if rec.op == Opcode::Const
-        && let Some(ConstData::Scalar(s)) = func.consts.get(rec.aux as usize)
-    {
-        return Some((*s as u64) & width_mask);
-    }
-    None
+    let width_mask = fact_mask(func, v)?;
+    let c = vals.get(v.index()).and_then(|sv| sv.as_const())
+        .or_else(|| crate::util::const_scalar_of(func, v))?;
+    Some(c & width_mask)
 }
 
 /// Derive base `SemanticFacts` from a Rust `TyId` alone (used at value boundaries and widening).

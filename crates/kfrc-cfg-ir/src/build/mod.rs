@@ -607,7 +607,11 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         _ => val as u64,
                     }
                 };
-                if targets.cases.len() == 2 && otherwise_is_unreachable {
+                if matches!(disc_int, Some((128, _))) {
+                    wide_switch(&mut func, pt.src_cfg, disc_val, usize_ty, targets, |f, dst| {
+                        make_target(f, &mut env, pt.src_cfg, dst)
+                    })
+                } else if targets.cases.len() == 2 && otherwise_is_unreachable {
                     let (k0, d0) = targets.cases[0];
                     let (k1, d1) = targets.cases[1];
                     if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
@@ -858,6 +862,51 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         }
     }
     Ok(func)
+}
+
+/// CFG switch keys are words. Test the high word first, then only the
+/// low keys belonging to that group. Each edge owns its argument range.
+fn wide_switch(
+    f: &mut Function,
+    src: BlockId,
+    disc: ValueId,
+    word: TyId,
+    targets: &kfrc_body::SwitchTargets,
+    mut edge: impl FnMut(&mut Function, BodyBlockId) -> JumpTarget,
+) -> Terminator {
+    if targets.cases.is_empty() {
+        return Terminator::Goto(edge(f, targets.otherwise));
+    }
+    let [lo, hi] = [0, 1].map(|lane| {
+        f.append_inst(
+            src,
+            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, lane, disc.0, 0),
+            word,
+            ValueFact::Unknown,
+        )
+    });
+    let mut groups = std::collections::BTreeMap::new();
+    for &(key, dst) in &targets.cases {
+        groups.entry((key >> 64) as u64).or_insert_with(Vec::new)
+            .push((key as u64, edge(f, dst)));
+    }
+    let mut cases = Vec::with_capacity(groups.len());
+    for (high, lows) in groups {
+        let block = f.new_block();
+        f.blocks[block.index()].cold_path_hint = f.blocks[src.index()].cold_path_hint;
+        let otherwise = edge(f, targets.otherwise);
+        f.set_term(block, Terminator::Switch {
+            discriminant: lo,
+            cases: lows,
+            otherwise,
+        });
+        cases.push((high, JumpTarget { block, args: RangeU32::EMPTY }));
+    }
+    Terminator::Switch {
+        discriminant: hi,
+        cases,
+        otherwise: edge(f, targets.otherwise),
+    }
 }
 
 fn assign_param_alias(
