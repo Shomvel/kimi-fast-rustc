@@ -41,7 +41,7 @@ const MAX_VISITS: u32 = 512;
 const CLOSED: usize = usize::MAX;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum RodataSlot {
+pub(crate) enum RodataSlot {
     Addr(String, i64),
     Bits(u64),
 }
@@ -61,36 +61,18 @@ fn scalar_const_i64(func: &Function, v: ValueId) -> Option<i64> {
     None
 }
 
-fn find_rodata<'a>(
-    func: &'a Function,
-    module_data: Option<&'a FxHashMap<String, DataObject>>,
-    sym: &str,
-) -> Option<&'a DataObject> {
-    if let Some(obj) = func
-        .data_objects
-        .iter()
-        .find(|o| o.symbol == sym && !o.writable && !o.thread_local)
-    {
-        return Some(obj);
-    }
-    if let Some(map) = module_data
-        && let Some(obj) = map.get(sym)
-        && !obj.writable
-        && !obj.thread_local
-    {
-        return Some(obj);
-    }
-    None
-}
-
-fn read_rodata_slot(
+pub(crate) fn read_rodata_slot(
     func: &Function,
     module_data: Option<&FxHashMap<String, DataObject>>,
     sym: &str,
     off: i64,
     size: u64,
 ) -> Option<RodataSlot> {
-    let obj = find_rodata(func, module_data, sym)?;
+    let obj = func
+        .data_objects
+        .iter()
+        .find(|o| o.symbol == sym && !o.writable && !o.thread_local)
+        .or_else(|| module_data?.get(sym).filter(|o| !o.writable && !o.thread_local))?;
     if off < 0 || size == 0 || size > 8 {
         return None;
     }
@@ -367,65 +349,52 @@ fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) {
     func.remap_all_operands(|op| if op == from { to } else { op });
 }
 
-fn trace_vtable_load(func: &Function, mut callee_ptr: ValueId) -> Option<(ValueId, u32)> {
+/// Follow the copies wrapping a function pointer and the constant byte
+/// offsets wrapping its vtable. Callers differ on which literals are usable.
+pub(crate) fn trace_vtable_load(
+    func: &Function,
+    mut callee_ptr: ValueId,
+    offset: impl Fn(&Function, ValueId) -> Option<i64>,
+) -> Option<(ValueId, u32)> {
+    let passthrough = |r: InstRec| {
+        r.op == Opcode::Copy
+            || (r.op == Opcode::Cast
+                && matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute))
+    };
     for _ in 0..4 {
         let rec = func.inst(callee_ptr);
         if rec.is_dead() {
             return None;
         }
-        match rec.op {
-            Opcode::Copy => callee_ptr = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                callee_ptr = ValueId(rec.a);
-            }
-            Opcode::Load => {
-                let mut base = ValueId(rec.a);
-                let mut off: i64 = i64::from(rec.aux);
-                for _ in 0..6 {
-                    let brec = func.inst(base);
-                    if brec.is_dead() {
-                        break;
-                    }
-                    match brec.op {
-                        Opcode::Copy => base = ValueId(brec.a),
-                        Opcode::Cast
-                            if matches!(
-                                decode_cast(brec.aux),
-                                CastKind::PtrToPtr | CastKind::Transmute
-                            ) =>
-                        {
-                            base = ValueId(brec.a);
-                        }
-                        Opcode::FieldAddr => {
-                            off = off.checked_add(i64::from(brec.aux))?;
-                            base = ValueId(brec.a);
-                        }
-                        Opcode::BinOp => {
-                            let bop = decode_binop(brec.aux);
-                            if matches!(
-                                bop,
-                                BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset
-                            ) && let Some(c) = scalar_const_i64(func, ValueId(brec.b))
-                            {
-                                off = off.checked_add(c)?;
-                                base = ValueId(brec.a);
-                                continue;
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                let slot_off = u32::try_from(off).ok()?;
-                return Some((base, slot_off));
-            }
-            _ => return None,
+        if passthrough(rec) {
+            callee_ptr = ValueId(rec.a);
+            continue;
         }
+        if rec.op != Opcode::Load {
+            return None;
+        }
+        let mut base = ValueId(rec.a);
+        let mut off = i64::from(rec.aux);
+        for _ in 0..6 {
+            let r = func.inst(base);
+            if r.is_dead() {
+                break;
+            }
+            let delta = match r.op {
+                _ if passthrough(r) => 0,
+                Opcode::FieldAddr => i64::from(r.aux),
+                Opcode::BinOp if matches!(
+                    decode_binop(r.aux), BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset
+                ) => {
+                    let Some(c) = offset(func, ValueId(r.b)) else { break };
+                    c
+                }
+                _ => break,
+            };
+            off = off.checked_add(delta)?;
+            base = ValueId(r.a);
+        }
+        return Some((base, u32::try_from(off).ok()?));
     }
     None
 }
@@ -496,7 +465,7 @@ pub fn run_devirt_with_cha(
 
                     // Pillar 7 `ClosedChaTable` resolution (strictly honoring `LtoScope`).
                     if let Some(table) = cha_active {
-                        let vt_info = trace_vtable_load(func, callee_ptr);
+                        let vt_info = trace_vtable_load(func, callee_ptr, scalar_const_i64);
                         let vt_sym_slot = vt_info.and_then(|(vt_ptr, off)| {
                             walk.targets(vt_ptr).and_then(|(ts, c)| {
                                 if c == CLOSED && ts.len() == 1 && ts[0].1 == 0 {

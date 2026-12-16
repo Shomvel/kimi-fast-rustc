@@ -14,11 +14,10 @@
 use std::collections::BTreeSet;
 
 use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet, HashSet as FxHashSet};
-use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, TypeOracle, TypeShape};
+use kfrc_body::{DataObject, PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable, LtoScope};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-    decode_cast,
+    BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId,
 };
 
 use super::{
@@ -240,36 +239,11 @@ fn read_rodata_reloc(
     sym: &str,
     off: u32,
 ) -> Option<String> {
-    let obj = func
-        .data_objects
-        .iter()
-        .find(|o| o.symbol == sym && !o.writable && !o.thread_local)
-        .or_else(|| {
-            module_data
-                .and_then(|m| m.get(sym))
-                .filter(|o| !o.writable && !o.thread_local)
-        })?;
-    let start = off as usize;
-    let end = start.checked_add(8)?;
-    if end > obj.bytes.len() {
-        return None;
+    use crate::devirt::{RodataSlot, read_rodata_slot};
+    match read_rodata_slot(func, module_data, sym, i64::from(off), 8)? {
+        RodataSlot::Addr(symbol, 0) => Some(symbol),
+        _ => None,
     }
-    let mut found: Option<String> = None;
-    for r in &obj.relocations {
-        let rs = r.offset as usize;
-        let re = rs.saturating_add(8);
-        if rs < end && start < re {
-            if found.is_some()
-                || rs != start
-                || r.addend != 0
-                || func.weak_extern_symbols.contains(&r.target)
-            {
-                return None;
-            }
-            found = Some(r.target.clone());
-        }
-    }
-    found
 }
 
 // Preserve the storage proof when IPO substitutes a symbol for a parameter.
@@ -284,74 +258,104 @@ fn record_literal_table(f: &mut Function, sym: &str, data: Option<&FxHashMap<Str
 }
 
 /// Trace whether `callee_ptr` is `Load(ExtractWord(pv, 1) + slot_off)` and return `slot_off`.
-fn match_vtable_slot_from_pair_param(f: &Function, mut callee_ptr: ValueId, pv: ValueId) -> Option<u32> {
-    for _ in 0..4 {
-        let rec = f.inst(callee_ptr);
-        if rec.is_dead() {
-            return None;
+fn match_vtable_slot_from_pair_param(f: &Function, ptr: ValueId, pv: ValueId) -> Option<u32> {
+    let (base, offset) = crate::devirt::trace_vtable_load(f, ptr, |f, v| {
+        scalar_const_u64(f, v).map(|c| c as i64)
+    })?;
+    let r = f.inst(base);
+    (!r.is_dead()
+        && matches!(r.op, Opcode::ExtractWord | Opcode::Field)
+        && crate::semantic::projection_word(f, base) == Some(1)
+        && peel_copy_cast(f, ValueId(r.a)) == pv)
+        .then_some(offset)
+}
+
+#[derive(Clone, Copy)]
+enum Site {
+    Param { narrow: bool },
+    Return { bb: BlockId, width: Option<u8> },
+}
+
+// Parameters dominate the entry; call results only dominate uses after
+// that call. Both carry the same lattice facts, but return replacements
+// additionally have to agree with the producer's width.
+fn propagate(
+    f: &mut Function,
+    value: ValueId,
+    fact: IpLattice,
+    site: Site,
+    data: Option<&FxHashMap<String, DataObject>>,
+    stats: &mut IpcpStats,
+) -> bool {
+    let ty = f.ty(value);
+    let mask = |bits: u8| if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let (replacement, counter) = match fact {
+        IpLattice::Const(c) => {
+            let Some((bits, _)) = f.scalar_int_info(ty) else { return false };
+            if let Site::Return { width: Some(width), .. } = site && width != bits {
+                return false;
+            }
+            // Narrow literals already have canonical sign/zero extension.
+            let c = if matches!(site, Site::Param { narrow: true }) { c } else { c & mask(bits) };
+            let count = match site {
+                Site::Param { .. } => &mut stats.const_args_propagated,
+                Site::Return { .. } => &mut stats.const_returns_propagated,
+            };
+            (f.alloc_scalar(u128::from(c), ty), count)
         }
-        match rec.op {
-            Opcode::Copy => callee_ptr = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                callee_ptr = ValueId(rec.a);
-            }
-            Opcode::Load => {
-                let mut base = ValueId(rec.a);
-                let mut off: i64 = i64::from(rec.aux);
-                for _ in 0..6 {
-                    let brec = f.inst(base);
-                    if brec.is_dead() {
-                        break;
+        IpLattice::Sym { sym, off } => {
+            let count = match site {
+                Site::Param { .. } => &mut stats.sym_args_propagated,
+                Site::Return { .. } => {
+                    if f.types.size_align(ty).is_none_or(|sa| sa.size != 8) {
+                        return false;
                     }
-                    match brec.op {
-                        Opcode::Copy => base = ValueId(brec.a),
-                        Opcode::Cast
-                            if matches!(
-                                decode_cast(brec.aux),
-                                CastKind::PtrToPtr | CastKind::Transmute
-                            ) =>
-                        {
-                            base = ValueId(brec.a);
-                        }
-                        Opcode::FieldAddr => {
-                            off = off.checked_add(i64::from(brec.aux))?;
-                            base = ValueId(brec.a);
-                        }
-                        Opcode::BinOp => {
-                            let bop = decode_binop(brec.aux);
-                            if matches!(
-                                bop,
-                                BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset
-                            ) && let Some(c) = scalar_const_u64(f, ValueId(brec.b))
-                            {
-                                off = off.checked_add(c as i64)?;
-                                base = ValueId(brec.a);
-                                continue;
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
+                    &mut stats.sym_returns_propagated
                 }
-                let brec = f.inst(base);
-                if !brec.is_dead()
-                    && matches!(brec.op, Opcode::ExtractWord | Opcode::Field)
-                    && crate::semantic::projection_word(f, base) == Some(1)
-                    && peel_copy_cast(f, ValueId(brec.a)) == pv
+            };
+            record_literal_table(f, &sym, data);
+            (f.alloc_symbol_address(&sym, off, ty), count)
+        }
+        IpLattice::Top | IpLattice::Bottom => return false,
+        fact => {
+            if f.fact(value) != ValueFact::Unknown {
+                return false;
+            }
+            let inferred = match (fact, f.scalar_int_info(ty)) {
+                (IpLattice::Range { min, max, .. }, Some((bits, false))) => {
+                    let limit = mask(bits);
+                    if max > limit || (min == 0 && max == limit) {
+                        return false;
+                    }
+                    ValueFact::UnsignedRange { min, max }
+                }
+                (IpLattice::SymSet(_) | IpLattice::Range { non_null: true, .. }, _)
+                    if matches!(f.types.shape(ty), TypeShape::RawPointer { .. } | TypeShape::Reference { .. }) =>
                 {
-                    return u32::try_from(off).ok();
+                    ValueFact::NonNull
                 }
-                return None;
+                _ => return false,
+            };
+            f.set_fact(value, inferred);
+            stats.range_facts_propagated += 1;
+            return true;
+        }
+    };
+    if !replace_all_uses(f, value, replacement) {
+        f.inst_mut(replacement).mark_dead();
+        return false;
+    }
+    match site {
+        Site::Param { .. } => f.blocks[0].insts.insert(0, replacement),
+        Site::Return { bb, .. } => {
+            let block = &mut f.blocks[bb.index()].insts;
+            if let Some(pos) = block.iter().position(|&v| v == value) {
+                block.insert(pos + 1, replacement);
             }
-            _ => return None,
         }
     }
-    None
+    *counter += 1;
+    true
 }
 
 /// Backward-compatible single-crate IPCP entrypoint (delegates to [`run_module_ipsccp`]).
@@ -559,85 +563,9 @@ pub fn run_module_ipsccp(
                         continue;
                     }
                     let pv = f.param_values[k];
-                    let pty = f.ty(pv);
-                    match fact {
-                        IpLattice::Const(c) => {
-                            let Some((bits, _)) = f.scalar_int_info(pty) else {
-                                continue;
-                            };
-                            let mask = if bits >= 64 {
-                                u64::MAX
-                            } else {
-                                (1u64 << bits) - 1
-                            };
-                            // Narrow literals already have canonical sign/zero extension.
-                            let c = if narrow { c } else { c & mask };
-                            let cv = f.alloc_scalar(u128::from(c), pty);
-                            if replace_all_uses(f, pv, cv) {
-                                f.blocks[0].insts.insert(0, cv);
-                                stats.const_args_propagated += 1;
-                                changed = true;
-                            } else {
-                                f.insts_mut()[cv.index()].mark_dead();
-                            }
-                        }
-                        IpLattice::Sym { sym: target_sym, off } => {
-                            record_literal_table(f, &target_sym, module_data);
-                            let sv = f.alloc_symbol_address(&target_sym, off, pty);
-                            if replace_all_uses(f, pv, sv) {
-                                f.blocks[0].insts.insert(0, sv);
-                                stats.sym_args_propagated += 1;
-                                changed = true;
-                            } else {
-                                f.insts_mut()[sv.index()].mark_dead();
-                            }
-                        }
-                        IpLattice::Range {
-                            min,
-                            max,
-                            non_null,
-                            ..
-                        } => {
-                            if let Some((bits, false)) = f.scalar_int_info(pty) {
-                                let mask = if bits >= 64 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << bits) - 1
-                                };
-                                if max <= mask
-                                    && (min > 0 || max < mask)
-                                    && matches!(f.fact(pv), ValueFact::Unknown)
-                                {
-                                    f.inst_table
-                                        .set_fact(pv, ValueFact::UnsignedRange { min, max });
-                                    stats.range_facts_propagated += 1;
-                                    changed = true;
-                                }
-                            } else if non_null
-                                && matches!(
-                                    f.types.shape(pty),
-                                    TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-                                )
-                                && matches!(f.fact(pv), ValueFact::Unknown)
-                            {
-                                f.inst_table.set_fact(pv, ValueFact::NonNull);
-                                stats.range_facts_propagated += 1;
-                                changed = true;
-                            }
-                        }
-                        IpLattice::SymSet(_) => {
-                            if matches!(
-                                f.types.shape(pty),
-                                TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-                            ) && matches!(f.fact(pv), ValueFact::Unknown)
-                            {
-                                f.inst_table.set_fact(pv, ValueFact::NonNull);
-                                stats.range_facts_propagated += 1;
-                                changed = true;
-                            }
-                        }
-                        IpLattice::Top | IpLattice::Bottom => {}
-                    }
+                    changed |= propagate(
+                        f, pv, fact, Site::Param { narrow }, module_data, &mut stats,
+                    );
                 }
                 ParamSlot::PairLo(k) | ParamSlot::PairHi(k) => {
                     let is_hi = matches!(slot, ParamSlot::PairHi(_));
@@ -845,99 +773,8 @@ pub fn run_module_ipsccp(
             }
             let mut changed = false;
             for (bb, call_v, rf, rinfo) in sites {
-                let ty = f.ty(call_v);
-                match rf {
-                    IpLattice::Const(c) => {
-                        let Some((bits, _)) = f.scalar_int_info(ty) else {
-                            continue;
-                        };
-                        if rinfo.is_some_and(|(rbits, _)| rbits != bits) {
-                            continue;
-                        }
-                        let mask = if bits >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
-                        let c = c & mask;
-                        let cv = f.alloc_scalar(u128::from(c), ty);
-                        if replace_all_uses(f, call_v, cv) {
-                            if let Some(pos) =
-                                f.blocks[bb.index()].insts.iter().position(|&x| x == call_v)
-                            {
-                                f.blocks[bb.index()].insts.insert(pos + 1, cv);
-                            }
-                            stats.const_returns_propagated += 1;
-                            changed = true;
-                        } else {
-                            f.insts_mut()[cv.index()].mark_dead();
-                        }
-                    }
-                    IpLattice::Sym { sym: rsym, off } => {
-                        let sz = f.types.size_align(ty).map_or(0, |sa| sa.size);
-                        if sz != 8 {
-                            continue;
-                        }
-                        record_literal_table(f, &rsym, module_data);
-                        let sv = f.alloc_symbol_address(&rsym, off, ty);
-                        if replace_all_uses(f, call_v, sv) {
-                            if let Some(pos) =
-                                f.blocks[bb.index()].insts.iter().position(|&x| x == call_v)
-                            {
-                                f.blocks[bb.index()].insts.insert(pos + 1, sv);
-                            }
-                            stats.sym_returns_propagated += 1;
-                            changed = true;
-                        } else {
-                            f.insts_mut()[sv.index()].mark_dead();
-                        }
-                    }
-                    IpLattice::Range {
-                        min,
-                        max,
-                        non_null,
-                        ..
-                    } => {
-                        if let Some((bits, false)) = f.scalar_int_info(ty) {
-                            let mask = if bits >= 64 {
-                                u64::MAX
-                            } else {
-                                (1u64 << bits) - 1
-                            };
-                            if max <= mask
-                                && (min > 0 || max < mask)
-                                && matches!(f.fact(call_v), ValueFact::Unknown)
-                            {
-                                f.inst_table
-                                    .set_fact(call_v, ValueFact::UnsignedRange { min, max });
-                                stats.range_facts_propagated += 1;
-                                changed = true;
-                            }
-                        } else if non_null
-                            && matches!(
-                                f.types.shape(ty),
-                                TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-                            )
-                            && matches!(f.fact(call_v), ValueFact::Unknown)
-                        {
-                            f.inst_table.set_fact(call_v, ValueFact::NonNull);
-                            stats.range_facts_propagated += 1;
-                            changed = true;
-                        }
-                    }
-                    IpLattice::SymSet(_) => {
-                        if matches!(
-                            f.types.shape(ty),
-                            TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-                        ) && matches!(f.fact(call_v), ValueFact::Unknown)
-                        {
-                            f.inst_table.set_fact(call_v, ValueFact::NonNull);
-                            stats.range_facts_propagated += 1;
-                            changed = true;
-                        }
-                    }
-                    IpLattice::Top | IpLattice::Bottom => {}
-                }
+                let site = Site::Return { bb, width: rinfo.map(|(bits, _)| bits) };
+                changed |= propagate(f, call_v, rf, site, module_data, &mut stats);
             }
             if changed {
                 f.recompute_uses();
