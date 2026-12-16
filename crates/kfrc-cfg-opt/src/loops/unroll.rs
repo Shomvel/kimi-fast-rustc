@@ -1,4 +1,5 @@
 use super::*;
+use super::single_block::{SingleBlock, as_word};
 
 /// Lightweight 2x Self-Loop Unrolling (Pillar 4B):
 /// For tiny call-free single-block `do-while` self-loops (`<= 28` live insts), unroll 2x
@@ -1369,535 +1370,269 @@ pub(super) fn run_runtime_unroll_4x(
     for _pass in 0..4 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut unrolled_any = false;
-        let candidates: Vec<BlockId> = dom.rpo.clone();
-        for bb in candidates {
+        for &bb in &dom.rpo {
             if bb == BlockId(0)
                 || runrolled_headers.contains(&bb)
                 || func.blocks[bb.index()].is_cold
             {
                 continue;
             }
-        let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => (cond, then_target, else_target),
-            _ => continue,
-        };
-        let (back_t, exit_t, back_is_then) = if then_t.block == bb && else_t.block != bb {
-            (then_t, else_t, true)
-        } else if else_t.block == bb && then_t.block != bb {
-            (else_t, then_t, false)
-        } else {
-            continue;
-        };
-
-        // Require unique outside preheader with `Goto(bb)` so guard insertion is zero-phi clean.
-        let outside_preds: Vec<BlockId> = preds[bb.index()]
-            .iter()
-            .copied()
-            .filter(|&p| p != bb && dom.rpo_pos[p.index()] != u32::MAX)
-            .collect();
-        if outside_preds.len() != 1 {
-            continue;
-        }
-        let preheader = outside_preds[0];
-        let pre_init_args = match func.blocks[preheader.index()].term {
-            Terminator::Goto(t) if t.block == bb => func.edge_arg_slice(t.args).to_vec(),
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } if then_target.block == bb && else_target.block != bb => {
-                func.edge_arg_slice(then_target.args).to_vec()
-            }
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } if else_target.block == bb && then_target.block != bb => {
-                func.edge_arg_slice(else_target.args).to_vec()
-            }
-            _ => continue,
-        };
-
-        let live_insts: Vec<ValueId> = func.blocks[bb.index()]
-            .insts
-            .iter()
-            .copied()
-            .filter(|&v| !func.inst(v).is_dead())
-            .collect();
-        let is_zero_cost_noop = |v: ValueId| -> bool {
-            let r = func.inst(v);
-            r.op == Opcode::Copy
-                || (r.op == Opcode::Cast
-                    && matches!(
-                        kfrc_cfg_ir::ir::decode_cast(r.aux),
-                        kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                    ))
-        };
-        let has_simd = live_insts.iter().any(|&v| {
-            matches!(
-                func.inst(v).op,
-                Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3
-            )
-        });
-        let non_noop_len = live_insts
-            .iter()
-            .filter(|&&v| !is_zero_cost_noop(v))
-            .count();
-        let unroll_factor: u64 = if has_simd { 2 } else { 4 };
-        if live_insts.is_empty()
-            || (has_simd && (non_noop_len > 18 || live_insts.len() > 48))
-            || (!has_simd && live_insts.len() > 22)
-        {
-            continue;
-        }
-        // Only unroll loops that access memory, had memory accesses promoted to scalars,
-        // or have non-trivial bodies (`>= 8` insts) — tiny pure-arithmetic loops like `sum(0..n)`
-        // are dependency-chain bound and would only bloat `.text` with a 3-block guard+tail!
-        let has_mem_op = live_insts
-            .iter()
-            .any(|&v| matches!(func.inst(v).op, Opcode::Load | Opcode::Store));
-        if !has_mem_op && !has_simd && stats.scalars_promoted == 0 && live_insts.len() < 8 {
-            continue;
-        }
-        let all_unrollable = live_insts.iter().all(|&v| {
-            !matches!(
-                func.inst(v).op,
-                Opcode::Call
-                    | Opcode::CallIndirect
-                    | Opcode::InlineAsm
-                    | Opcode::HeapAlloc
-                    | Opcode::HeapFree
-                   
-                    | Opcode::SlotAddr
-                    | Opcode::CopyBytes
-                    | Opcode::BoundsCheck
-            )
-        });
-        if !all_unrollable {
-            continue;
-        }
-
-        let params = func.blocks[bb.index()].params.clone();
-        let back_args = func.edge_arg_slice(back_t.args).to_vec();
-        if back_args.len() != params.len() || pre_init_args.len() != params.len() {
-            continue;
-        }
-
-        // Collect all defs inside `bb` and find any live-out `bb_defs` used in blocks outside `bb`.
-        // If `exit_t.block` has `bb` as its sole predecessor and dominates all external uses
-        // (standard LCSSA condition for single-exit loops!), we lift those live-outs into
-        // `BlockParam`s on `exit_t.block` so both `fast_bb` and scalar tail `bb` merge cleanly!
-        let mut bb_defs: HashSet<ValueId> = HashSet::default();
-        for &p in &params {
-            bb_defs.insert(p);
-        }
-        for &iv in &live_insts {
-            bb_defs.insert(iv);
-        }
-        let mut live_out_order: Vec<ValueId> = Vec::new();
-        let mut live_out_seen: HashSet<ValueId> = HashSet::default();
-        let mut escapes_non_exit = false;
-        let exit_sole_pred_is_bb = preds[exit_t.block.index()]
-            .iter()
-            .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-            .all(|&p| p == bb);
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            let ob = BlockId(bi as u32);
-            if ob == bb || bi >= dom.rpo_pos.len() || dom.rpo_pos[bi] == u32::MAX {
+            let Some(shape) = SingleBlock::read(func, &dom, &preds, bb) else {
+                continue;
+            };
+            let live_insts = &shape.body;
+            let is_zero_cost_noop = |v: ValueId| -> bool {
+                let r = func.inst(v);
+                r.op == Opcode::Copy
+                    || (r.op == Opcode::Cast
+                        && matches!(
+                            kfrc_cfg_ir::ir::decode_cast(r.aux),
+                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
+                        ))
+            };
+            let has_simd = shape.has_simd(func);
+            let non_noop_len = live_insts
+                .iter()
+                .filter(|&&v| !is_zero_cost_noop(v))
+                .count();
+            let unroll_factor: u64 = if has_simd { 2 } else { 4 };
+            if (has_simd && (non_noop_len > 18 || live_insts.len() > 48))
+                || (!has_simd && live_insts.len() > 22)
+            {
                 continue;
             }
-            let ob_dom_by_exit = exit_sole_pred_is_bb && dom.dominates(exit_t.block, ob);
-            let mut record_use = |op: ValueId| {
-                if bb_defs.contains(&op) {
-                    if !ob_dom_by_exit {
-                        escapes_non_exit = true;
-                    } else if live_out_seen.insert(op) {
-                        live_out_order.push(op);
-                    }
-                }
-            };
-            for &iv in &blk.insts {
-                if func.inst(iv).is_dead() {
-                    continue;
-                }
-                func.for_each_operand(iv, &mut record_use);
-            }
-            func.for_each_term_operand(&func.blocks[ob.index()].term, &mut record_use);
-            if escapes_non_exit {
-                break;
-            }
-        }
-        if escapes_non_exit {
-            continue;
-        }
-
-        // Pattern-match counted/pointer induction:
-        // - `back_is_then`: `(iv_next < limit)` unsigned 64-bit, or `(iv_next != limit)` with `step == 1`
-        // - `!back_is_then`: `(iv_next == limit)` with `step == 1` (e.g. `slice::Iter::next`)
-        let crec = func.inst(cond);
-        if crec.op != Opcode::BinOp || crec.is_signed() {
-            continue;
-        }
-        let cmp_op = decode_binop(crec.aux);
-        let valid_cmp = (back_is_then && matches!(cmp_op, BinaryOp::Lt | BinaryOp::Ne))
-            || (!back_is_then && cmp_op == BinaryOp::Eq);
-        if !valid_cmp {
-            continue;
-        }
-        let is_8b_addr_or_u64 = |ty: kfrc_body::TyId| -> bool {
-            func.scalar_int_info(ty) == Some((64, false))
-                || (func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
-                    && !matches!(func.types.shape(ty), TypeShape::Float { .. }))
-        };
-        let lhs_v = ValueId(crec.a);
-        let rhs_v = ValueId(crec.b);
-        let try_pair = |cand_next: ValueId, cand_lim: ValueId| -> Option<(usize, ValueId, u64)> {
-            if bb_defs.contains(&cand_lim) {
-                return None;
-            }
-            if !is_8b_addr_or_u64(func.ty(cand_next)) || !is_8b_addr_or_u64(func.ty(cand_lim)) {
-                return None;
-            }
-            let p_next = peel_ptr_copy(func, cand_next);
-            let iv_idx = back_args
+            // Only unroll loops that access memory, had memory accesses promoted to scalars,
+            // or have non-trivial bodies (`>= 8` insts) — tiny pure-arithmetic loops like `sum(0..n)`
+            // are dependency-chain bound and would only bloat `.text` with a 3-block guard+tail!
+            let has_mem_op = live_insts
                 .iter()
-                .position(|&a| peel_ptr_copy(func, a) == p_next)?;
-            let step = match_iv_step(func, cand_next, params[iv_idx])?;
-            if step == 0 || step > 64 || (matches!(cmp_op, BinaryOp::Ne | BinaryOp::Eq) && step != 1) {
-                return None;
+                .any(|&v| matches!(func.inst(v).op, Opcode::Load | Opcode::Store));
+            if !has_mem_op && !has_simd && stats.scalars_promoted == 0 && live_insts.len() < 8 {
+                continue;
             }
-            Some((iv_idx, cand_lim, step))
-        };
-        let matched = try_pair(lhs_v, rhs_v).or_else(|| {
-            if matches!(cmp_op, BinaryOp::Eq | BinaryOp::Ne) {
-                try_pair(rhs_v, lhs_v)
-            } else {
-                None
-            }
-        });
-        let Some((iv_idx, limit, step)) = matched else {
-            continue;
-        };
-        let step_k = step * unroll_factor;
-
-        // If any live-out `bb_defs` were used outside `bb` (under LCSSA dominance of `exit_t.block`),
-        // lift them into `BlockParam`s on `exit_t.block` now!
-        let mut exit_t = exit_t;
-        if !live_out_order.is_empty() {
-            let mut lcssa_map: HashMap<ValueId, ValueId> = HashMap::default();
-            let mut new_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
-            for &lv in &live_out_order {
-                let ep = func.add_block_param(exit_t.block, func.ty(lv));
-                lcssa_map.insert(lv, ep);
-                new_exit_args.push(lv);
-            }
-            exit_t.args = func.push_edge_args(&new_exit_args);
-            func.blocks[bb.index()].term = if back_is_then {
-                Terminator::Branch {
-                    cond,
-                    then_target: back_t,
-                    else_target: exit_t,
-                }
-            } else {
-                Terminator::Branch {
-                    cond,
-                    then_target: exit_t,
-                    else_target: back_t,
-                }
+            let defs = shape.defs();
+            let Some((iv_idx, limit, step)) = shape.induction(func, &defs, 64) else {
+                continue;
             };
-            for bi in 0..func.blocks.len() {
-                let ob = BlockId(bi as u32);
-                if ob != bb {
-                    remap_block_operands(func, ob, &lcssa_map);
-                }
-            }
-        }
+            let Some(live_outs) = shape.latch.live_outs(func, &dom, &preds, &defs) else {
+                continue;
+            };
+            let params = &shape.params;
+            let back_args = &shape.carried;
+            let cond = shape.latch.cond;
+            let exit_t = shape.latch.lift(func, &live_outs);
+            let guard = shape.guard(func, iv_idx, limit, step * unroll_factor, u64_ty, bool_ty);
 
-        // Helper: transmute 8-byte pointer/u64 to `u64` inside `dst_bb`.
-        let as_u64 = |func: &mut Function, dst_bb: BlockId, v: ValueId| -> ValueId {
-            if func.scalar_int_info(func.ty(v)) == Some((64, false)) {
-                v
-            } else {
-                func.emit_cast(dst_bb, kfrc_body::CastKind::Transmute, v, u64_ty)
-            }
-        };
+            // Dedicated `fast_pre_bb` (`Goto(fast_bb)`) when `has_simd128` so `LoopXmmPlan` pins XMMs,
+            // AND hosts `limit_fast = lim_u64_pre - step_k` (proven non-underflowing on the fast path!).
+            let fast_pre_bb = func.new_block();
+            func.blocks[fast_pre_bb.index()].loop_depth = func.blocks[guard.block.index()].loop_depth;
+            func.blocks[fast_pre_bb.index()].is_cold = false;
+            let limit_fast = func.emit_binop(fast_pre_bb, BinaryOp::Sub, guard.limit, guard.step, u64_ty);
 
-        // Patch `preheader` (or a fresh `guard_bb` when `preheader` is a rotated `Branch` guard)
-        // FIRST so `limit_fast = (u64)limit - step_k` dominates `fast_bb` with zero per-iter `sub`!
-        let guard_bb = match func.blocks[preheader.index()].term {
-            Terminator::Goto(_) => preheader,
-            Terminator::Branch {
-                cond: pcond,
-                then_target,
-                else_target,
-            } => {
-                let g = func.new_block();
-                func.blocks[g.index()].loop_depth = func.blocks[preheader.index()].loop_depth;
-                func.blocks[g.index()].is_cold = false;
-                let g_target = JumpTarget {
-                    block: g,
-                    args: RangeU32::EMPTY,
-                };
-                func.blocks[preheader.index()].term = if then_target.block == bb {
-                    Terminator::Branch {
-                        cond: pcond,
-                        then_target: g_target,
-                        else_target,
-                    }
-                } else {
-                    Terminator::Branch {
-                        cond: pcond,
-                        then_target,
-                        else_target: g_target,
-                    }
-                };
-                g
+            // Build `fast_bb` (`unroll_factor`x branchless unrolled loop) and `check_tail_bb`!
+            let fast_bb = func.new_block();
+            func.blocks[fast_bb.index()].loop_depth = func.blocks[bb.index()].loop_depth;
+            func.blocks[fast_bb.index()].is_cold = false;
+            let mut fast_params = Vec::with_capacity(params.len());
+            for &p in params {
+                fast_params.push(func.add_block_param(fast_bb, func.ty(p)));
             }
-            _ => unreachable!(),
-        };
-        let iv0 = pre_init_args[iv_idx];
-        let iv0_u64 = as_u64(func, guard_bb, iv0);
-        let lim_u64_pre = as_u64(func, guard_bb, limit);
-        let ck_pre = func.emit_scalar(guard_bb, u128::from(step_k), u64_ty);
-        let lt0 = func.emit_binop(guard_bb, BinaryOp::Lt, iv0_u64, lim_u64_pre, bool_ty);
-        let rem0 = func.emit_binop(guard_bb, BinaryOp::Sub, lim_u64_pre, iv0_u64, u64_ty);
-        let ge_k = func.emit_binop(guard_bb, BinaryOp::Ge, rem0, ck_pre, bool_ty);
-        let enter_fast = func.emit_binop(guard_bb, BinaryOp::BitAnd, lt0, ge_k, bool_ty);
 
-        // Dedicated `fast_pre_bb` (`Goto(fast_bb)`) when `has_simd128` so `LoopXmmPlan` pins XMMs,
-        // AND hosts `limit_fast = lim_u64_pre - step_k` (proven non-underflowing on the fast path!).
-        let fast_pre_bb = func.new_block();
-        func.blocks[fast_pre_bb.index()].loop_depth = func.blocks[guard_bb.index()].loop_depth;
-        func.blocks[fast_pre_bb.index()].is_cold = false;
-        let limit_fast = func.emit_binop(fast_pre_bb, BinaryOp::Sub, lim_u64_pre, ck_pre, u64_ty);
-
-        // Build `fast_bb` (`unroll_factor`x branchless unrolled loop) and `check_tail_bb`!
-        let fast_bb = func.new_block();
-        func.blocks[fast_bb.index()].loop_depth = func.blocks[bb.index()].loop_depth;
-        func.blocks[fast_bb.index()].is_cold = false;
-        let mut fast_params = Vec::with_capacity(params.len());
-        for &p in &params {
-            fast_params.push(func.add_block_param(fast_bb, func.ty(p)));
-        }
-
-        // The new latch replaces the branch, not uses of its condition as data.
-        // Include live-outs just lifted to the exit edge, and do not rely on
-        // use counts left over from before loop rotation or earlier unrolls.
-        let mut carries_cond =
-            back_args.contains(&cond) || func.edge_arg_slice(exit_t.args).contains(&cond);
-        for &v in &live_insts {
-            func.for_each_operand(v, |arg| carries_cond |= arg == cond);
-        }
-        let mut cur_in: Vec<ValueId> = fast_params.clone();
-        let mut iter_cur_in: Vec<Vec<ValueId>> = Vec::with_capacity(unroll_factor as usize + 1);
-        iter_cur_in.push(cur_in.clone());
-        let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
-        for _iter in 0..unroll_factor {
-            let mut map: HashMap<ValueId, ValueId> = HashMap::default();
-            for (&p, &val) in params.iter().zip(&cur_in) {
-                map.insert(p, val);
+            // The new latch replaces the branch, not uses of its condition as data.
+            // Include live-outs just lifted to the exit edge, and do not rely on
+            // use counts left over from before loop rotation or earlier unrolls.
+            let mut carries_cond =
+                back_args.contains(&cond) || func.edge_arg_slice(exit_t.args).contains(&cond);
+            for &v in live_insts {
+                func.for_each_operand(v, |arg| carries_cond |= arg == cond);
             }
-            for &iv in &live_insts {
-                if iv == cond && !carries_cond {
-                    continue;
-                }
-                let cloned = clone_inst_into_block(func, fast_bb, iv, &map);
-                map.insert(iv, cloned);
-            }
-            cur_in = back_args
-                .iter()
-                .map(|&a| *map.get(&a).unwrap_or(&a))
-                .collect();
+            let mut cur_in: Vec<ValueId> = fast_params.clone();
+            let mut iter_cur_in: Vec<Vec<ValueId>> = Vec::with_capacity(unroll_factor as usize + 1);
             iter_cur_in.push(cur_in.clone());
-            last_map = map;
-        }
-
-        // Wave F3: Reassociate 4-way wrapping `Add` reduction chains (`(((acc + x0) + x1) + x2) + x3`
-        // -> `acc + ((x0 + x1) + (x2 + x3))`) to cut the loop-carried latency chain from 4 cycles to 1!
-        if unroll_factor == 4 {
-            for (pi, &acc_bp) in fast_params.iter().enumerate() {
-                if pi == iv_idx {
-                    continue;
+            let mut last_map: HashMap<ValueId, ValueId> = HashMap::default();
+            for _iter in 0..unroll_factor {
+                let mut map: HashMap<ValueId, ValueId> = HashMap::default();
+                for (&p, &val) in params.iter().zip(&cur_in) {
+                    map.insert(p, val);
                 }
-                let a1 = iter_cur_in[1][pi];
-                let a2 = iter_cur_in[2][pi];
-                let a3 = iter_cur_in[3][pi];
-                let a4 = iter_cur_in[4][pi];
-                let extract_add_rhs = |f: &Function, v: ValueId, prev: ValueId| -> Option<ValueId> {
-                    let r = f.inst(v);
-                    if r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Add {
-                        if ValueId(r.a) == prev {
-                            Some(ValueId(r.b))
-                        } else if ValueId(r.b) == prev {
-                            Some(ValueId(r.a))
+                for &iv in live_insts {
+                    if iv == cond && !carries_cond {
+                        continue;
+                    }
+                    let cloned = clone_inst_into_block(func, fast_bb, iv, &map);
+                    map.insert(iv, cloned);
+                }
+                cur_in = back_args
+                    .iter()
+                    .map(|&a| *map.get(&a).unwrap_or(&a))
+                    .collect();
+                iter_cur_in.push(cur_in.clone());
+                last_map = map;
+            }
+
+            // Wave F3: Reassociate 4-way wrapping `Add` reduction chains (`(((acc + x0) + x1) + x2) + x3`
+            // -> `acc + ((x0 + x1) + (x2 + x3))`) to cut the loop-carried latency chain from 4 cycles to 1!
+            if unroll_factor == 4 {
+                for (pi, &acc_bp) in fast_params.iter().enumerate() {
+                    if pi == iv_idx {
+                        continue;
+                    }
+                    let a1 = iter_cur_in[1][pi];
+                    let a2 = iter_cur_in[2][pi];
+                    let a3 = iter_cur_in[3][pi];
+                    let a4 = iter_cur_in[4][pi];
+                    let extract_add_rhs = |f: &Function, v: ValueId, prev: ValueId| -> Option<ValueId> {
+                        let r = f.inst(v);
+                        if r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Add {
+                            if ValueId(r.a) == prev {
+                                Some(ValueId(r.b))
+                            } else if ValueId(r.b) == prev {
+                                Some(ValueId(r.a))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
-                    }
-                };
-                if let (Some(x0), Some(x1), Some(x2), Some(x3)) = (
-                    extract_add_rhs(func, a1, acc_bp),
-                    extract_add_rhs(func, a2, a1),
-                    extract_add_rhs(func, a3, a2),
-                    extract_add_rhs(func, a4, a3),
-                ) && ![x0, x1, x2, x3].contains(&a1)
-                    && ![x0, x1, x2, x3].contains(&a2)
-                    && ![x0, x1, x2, x3].contains(&a3)
-                    && func.scalar_int_info(func.ty(acc_bp)).is_some()
-                {
-                    // Only this accumulator and the final sum on the exit edge
-                    // are rewritten below. An edge can also observe a prefix
-                    // (e.g. the value *before* the last iteration's addition).
-                    let chain = [a1, a2, a3, a4];
-                    if cur_in.iter().enumerate().any(|(i, v)| i != pi && chain.contains(v))
-                        || func.edge_arg_slice(exit_t.args).iter().any(|arg| {
-                            last_map.get(arg).is_some_and(|v| chain[..3].contains(v))
-                        })
+                    };
+                    if let (Some(x0), Some(x1), Some(x2), Some(x3)) = (
+                        extract_add_rhs(func, a1, acc_bp),
+                        extract_add_rhs(func, a2, a1),
+                        extract_add_rhs(func, a3, a2),
+                        extract_add_rhs(func, a4, a3),
+                    ) && ![x0, x1, x2, x3].contains(&a1)
+                        && ![x0, x1, x2, x3].contains(&a2)
+                        && ![x0, x1, x2, x3].contains(&a3)
+                        && func.scalar_int_info(func.ty(acc_bp)).is_some()
                     {
-                        continue;
-                    }
-                    let mut chain_only = true;
-                    for &fv in &func.blocks[fast_bb.index()].insts {
-                        if fv == a2 || fv == a3 || fv == a4 || func.inst(fv).is_dead() {
+                        // Only this accumulator and the final sum on the exit edge
+                        // are rewritten below. An edge can also observe a prefix
+                        // (e.g. the value *before* the last iteration's addition).
+                        let chain = [a1, a2, a3, a4];
+                        if cur_in.iter().enumerate().any(|(i, v)| i != pi && chain.contains(v))
+                            || func.edge_arg_slice(exit_t.args).iter().any(|arg| {
+                                last_map.get(arg).is_some_and(|v| chain[..3].contains(v))
+                            })
+                        {
                             continue;
                         }
-                        func.for_each_operand(fv, |op| {
-                            if chain.contains(&op) {
-                                chain_only = false;
+                        let mut chain_only = true;
+                        for &fv in &func.blocks[fast_bb.index()].insts {
+                            if fv == a2 || fv == a3 || fv == a4 || func.inst(fv).is_dead() {
+                                continue;
                             }
-                        });
-                    }
-                    if chain_only {
-                        let acc_ty = func.ty(acc_bp);
-                        let add_aux = kfrc_cfg_ir::ir::encode_binop(BinaryOp::Add);
-                        let s01 = func.emit(
-                            fast_bb,
-                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x0.0, x1.0),
-                            acc_ty,
-                        );
-                        let s23 = func.emit(
-                            fast_bb,
-                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x2.0, x3.0),
-                            acc_ty,
-                        );
-                        let s0123 = func.emit(
-                            fast_bb,
-                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, s01.0, s23.0),
-                            acc_ty,
-                        );
-                        let a4_new = func.emit(
-                            fast_bb,
-                            InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, acc_bp.0, s0123.0),
-                            acc_ty,
-                        );
-                        func.insts_mut()[a1.index()].mark_dead();
-                        func.insts_mut()[a2.index()].mark_dead();
-                        func.insts_mut()[a3.index()].mark_dead();
-                        func.insts_mut()[a4.index()].mark_dead();
-                        cur_in[pi] = a4_new;
-                        for v_mut in last_map.values_mut() {
-                            if *v_mut == a4 {
-                                *v_mut = a4_new;
+                            func.for_each_operand(fv, |op| {
+                                if chain.contains(&op) {
+                                    chain_only = false;
+                                }
+                            });
+                        }
+                        if chain_only {
+                            let acc_ty = func.ty(acc_bp);
+                            let add_aux = kfrc_cfg_ir::ir::encode_binop(BinaryOp::Add);
+                            let s01 = func.emit(
+                                fast_bb,
+                                InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x0.0, x1.0),
+                                acc_ty,
+                            );
+                            let s23 = func.emit(
+                                fast_bb,
+                                InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, x2.0, x3.0),
+                                acc_ty,
+                            );
+                            let s0123 = func.emit(
+                                fast_bb,
+                                InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, s01.0, s23.0),
+                                acc_ty,
+                            );
+                            let a4_new = func.emit(
+                                fast_bb,
+                                InstRec::new(Opcode::BinOp, AliasDomain::NONE, add_aux, acc_bp.0, s0123.0),
+                                acc_ty,
+                            );
+                            func.insts_mut()[a1.index()].mark_dead();
+                            func.insts_mut()[a2.index()].mark_dead();
+                            func.insts_mut()[a3.index()].mark_dead();
+                            func.insts_mut()[a4.index()].mark_dead();
+                            cur_in[pi] = a4_new;
+                            for v_mut in last_map.values_mut() {
+                                if *v_mut == a4 {
+                                    *v_mut = a4_new;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // At end of `fast_bb`: check `(u64)iv_k <= limit_fast` (single `cmp + jbe`, zero `sub`!).
-        let iv4 = cur_in[iv_idx];
-        let iv4_u64_fast = as_u64(func, fast_bb, iv4);
-        let again4 = func.emit_binop(fast_bb, BinaryOp::Le, iv4_u64_fast, limit_fast, bool_ty);
+            // At end of `fast_bb`: check `(u64)iv_k <= limit_fast` (single `cmp + jbe`, zero `sub`!).
+            let iv4 = cur_in[iv_idx];
+            let iv4_u64_fast = as_word(func, fast_bb, iv4, u64_ty);
+            let again4 = func.emit_binop(fast_bb, BinaryOp::Le, iv4_u64_fast, limit_fast, bool_ty);
 
-        // `check_tail_bb` (sole pred = `fast_bb`): pass `cur_in` via `BlockParam`s on `check_tail_bb`
-        // so `fast_bb`'s exit edge carries all 16B SIMD accumulators as explicit exit-edge args,
-        // enabling `LoopXmmPlan` to sink cross-domain `movq`/`movhlps` unpacks completely out of `fast_bb`!
-        let check_tail_bb = func.new_block();
-        func.blocks[check_tail_bb.index()].loop_depth =
-            func.blocks[bb.index()].loop_depth.saturating_sub(1);
-        func.blocks[check_tail_bb.index()].is_cold = false;
-        let mut check_tail_params = Vec::with_capacity(cur_in.len());
-        let mut tail_val_map: HashMap<ValueId, ValueId> = HashMap::default();
-        for &cv in &cur_in {
-            let tp = func.add_block_param(check_tail_bb, func.ty(cv));
-            check_tail_params.push(tp);
-            tail_val_map.insert(cv, tp);
-        }
-        let iv4_tail_param = check_tail_params[iv_idx];
-        let iv4_u64_tail = as_u64(func, check_tail_bb, iv4_tail_param);
-        let lim_u64_tail = as_u64(func, check_tail_bb, limit);
-        let need_tail =
-            func.emit_binop(check_tail_bb, BinaryOp::Lt, iv4_u64_tail, lim_u64_tail, bool_ty);
-        let tail_args = func.push_edge_args(&check_tail_params);
-        let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
-        let exit_args3 = if exit_args_orig.is_empty() {
-            RangeU32::EMPTY
-        } else {
-            let mapped: Vec<ValueId> = exit_args_orig
-                .iter()
-                .map(|&a| {
-                    let from_fast = *last_map.get(&a).unwrap_or(&a);
-                    *tail_val_map.get(&from_fast).unwrap_or(&from_fast)
-                })
-                .collect();
-            func.push_edge_args(&mapped)
-        };
-        func.blocks[check_tail_bb.index()].term = Terminator::Branch {
-            cond: need_tail,
-            then_target: JumpTarget {
-                block: bb,
-                args: tail_args,
-            },
-            else_target: JumpTarget {
-                block: exit_t.block,
-                args: exit_args3,
-            },
-        };
+            // `check_tail_bb` (sole pred = `fast_bb`): pass `cur_in` via `BlockParam`s on `check_tail_bb`
+            // so `fast_bb`'s exit edge carries all 16B SIMD accumulators as explicit exit-edge args,
+            // enabling `LoopXmmPlan` to sink cross-domain `movq`/`movhlps` unpacks completely out of `fast_bb`!
+            let check_tail_bb = func.new_block();
+            func.blocks[check_tail_bb.index()].loop_depth =
+                func.blocks[bb.index()].loop_depth.saturating_sub(1);
+            func.blocks[check_tail_bb.index()].is_cold = false;
+            let mut check_tail_params = Vec::with_capacity(cur_in.len());
+            let mut tail_val_map: HashMap<ValueId, ValueId> = HashMap::default();
+            for &cv in &cur_in {
+                let tp = func.add_block_param(check_tail_bb, func.ty(cv));
+                check_tail_params.push(tp);
+                tail_val_map.insert(cv, tp);
+            }
+            let iv4_tail_param = check_tail_params[iv_idx];
+            let iv4_u64_tail = as_word(func, check_tail_bb, iv4_tail_param, u64_ty);
+            let lim_u64_tail = as_word(func, check_tail_bb, limit, u64_ty);
+            let need_tail =
+                func.emit_binop(check_tail_bb, BinaryOp::Lt, iv4_u64_tail, lim_u64_tail, bool_ty);
+            let tail_args = func.push_edge_args(&check_tail_params);
+            let exit_args3 = func.clone_edge_args(exit_t.args, |v| {
+                let from_fast = *last_map.get(&v).unwrap_or(&v);
+                *tail_val_map.get(&from_fast).unwrap_or(&from_fast)
+            });
+            func.blocks[check_tail_bb.index()].term = Terminator::Branch {
+                cond: need_tail,
+                then_target: JumpTarget {
+                    block: bb,
+                    args: tail_args,
+                },
+                else_target: JumpTarget {
+                    block: exit_t.block,
+                    args: exit_args3,
+                },
+            };
 
-        let fast_back_args = func.push_edge_args(&cur_in);
-        let fast_exit_args = func.push_edge_args(&cur_in);
-        func.blocks[fast_bb.index()].term = Terminator::Branch {
-            cond: again4,
-            then_target: JumpTarget {
+            let fast_back_args = func.push_edge_args(&cur_in);
+            let fast_exit_args = func.push_edge_args(&cur_in);
+            func.blocks[fast_bb.index()].term = Terminator::Branch {
+                cond: again4,
+                then_target: JumpTarget {
+                    block: fast_bb,
+                    args: fast_back_args,
+                },
+                else_target: JumpTarget {
+                    block: check_tail_bb,
+                    args: fast_exit_args,
+                },
+            };
+
+            let pre_fast_args = func.push_edge_args(&shape.initial);
+            func.blocks[fast_pre_bb.index()].term = Terminator::Goto(JumpTarget {
                 block: fast_bb,
-                args: fast_back_args,
-            },
-            else_target: JumpTarget {
-                block: check_tail_bb,
-                args: fast_exit_args,
-            },
-        };
+                args: pre_fast_args,
+            });
+            shape.connect(func, guard, fast_pre_bb);
 
-        let pre_fast_args = func.push_edge_args(&pre_init_args);
-        let pre_tail_args = func.push_edge_args(&pre_init_args);
-        func.blocks[fast_pre_bb.index()].term = Terminator::Goto(JumpTarget {
-            block: fast_bb,
-            args: pre_fast_args,
-        });
-        func.blocks[guard_bb.index()].term = Terminator::Branch {
-            cond: enter_fast,
-            then_target: JumpTarget {
-                block: fast_pre_bb,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb,
-                args: pre_tail_args,
-            },
-        };
-
-        runrolled_headers.insert(bb);
-        runrolled_headers.insert(fast_bb);
-        stats.loops_runrolled += 1;
-        unrolled_any = true;
-        break;
+            runrolled_headers.insert(bb);
+            runrolled_headers.insert(fast_bb);
+            stats.loops_runrolled += 1;
+            unrolled_any = true;
+            break;
         }
         if !unrolled_any {
             break;

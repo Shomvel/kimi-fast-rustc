@@ -114,6 +114,12 @@ pub struct JumpTarget {
     pub args: RangeU32,
 }
 
+impl JumpTarget {
+    pub const fn empty(block: BlockId) -> Self {
+        Self { block, args: RangeU32::EMPTY }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RangeU32 {
     pub start: u32,
@@ -184,6 +190,22 @@ impl Terminator {
             Self::Return(_) | Self::Trap { .. } | Self::Unreachable => (&[], None, None),
         };
         cases.iter().map(|&(_, t)| t).chain(first).chain(last)
+    }
+
+    /// A single edge, not just a single successor: parallel edges may pass different values.
+    pub fn unique_target(&self, block: BlockId) -> Option<JumpTarget> {
+        let mut edges = self.targets().filter(|t| t.block == block);
+        let first = edges.next()?;
+        edges.next().is_none().then_some(first)
+    }
+
+    /// Replace all edges to a destination, including their argument ranges.
+    pub fn retarget(&mut self, old: BlockId, new: JumpTarget) {
+        self.for_each_target_mut(|t| {
+            if t.block == old {
+                *t = new;
+            }
+        });
     }
 
     /// Operand consumed by the terminator itself, excluding arguments passed to successors.

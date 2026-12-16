@@ -1,4 +1,5 @@
 use super::*;
+use super::single_block::{SingleBlock, as_word};
 
 /// Guardless Auto-Vectorization Eligibility Proof (Issue #24 P1.4):
 /// Identifies counted loops whose memory writes target an unescaped `Unique` domain and
@@ -7,18 +8,18 @@ use super::*;
 /// Diagnostic helper (not invoked by the production loop pipeline): counts remaining
 /// natural loops eligible for guardless SIMD auto-vectorization.
 pub fn count_guardless_vectorizable_loops(func: &Function) -> u32 {
-    let dom = DomTree::build(func);
+    let (dom, preds) = DomTree::build_with_predecessors(func);
     let mut stats = LoopOptStats::default();
-    analyze_guardless_vectorizable_loops(func, &dom, &mut stats);
+    analyze_guardless_vectorizable_loops(func, &dom, &preds, &mut stats);
     stats.guardless_vectorizable_loops
 }
 
 fn analyze_guardless_vectorizable_loops(
     func: &Function,
     dom: &DomTree,
+    preds: &[Vec<BlockId>],
     stats: &mut LoopOptStats,
 ) {
-    let preds = func.predecessors();
     for &header in &dom.rpo {
         let h_pos = dom.rpo_pos[header.index()];
         let has_back = preds[header.index()]
@@ -97,188 +98,31 @@ pub(super) fn run_guardless_simd_autovec(
     for _pass in 0..4 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut vec_any = false;
-        let candidates: Vec<BlockId> = dom.rpo.clone();
-
-        for bb in candidates {
+        for &bb in &dom.rpo {
             if bb == BlockId(0)
                 || vectorized_headers.contains(&bb)
                 || func.blocks[bb.index()].is_cold
             {
                 continue;
             }
-            let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => (cond, then_target, else_target),
-                _ => continue,
-            };
-            let (back_t, exit_t, back_is_then) = if then_t.block == bb && else_t.block != bb {
-                (then_t, else_t, true)
-            } else if else_t.block == bb && then_t.block != bb {
-                (else_t, then_t, false)
-            } else {
+            let Some(shape) = SingleBlock::read(func, &dom, &preds, bb) else {
                 continue;
             };
-
-            let outside_preds: Vec<BlockId> = preds[bb.index()]
-                .iter()
-                .copied()
-                .filter(|&p| p != bb && dom.rpo_pos[p.index()] != u32::MAX)
-                .collect();
-            if outside_preds.len() != 1 {
+            let params = &shape.params;
+            if shape.body.len() > 20 || params.len() > 2 || shape.has_simd(func) {
                 continue;
             }
-            let preheader = outside_preds[0];
-            let pre_init_args = match func.blocks[preheader.index()].term {
-                Terminator::Goto(t) if t.block == bb => func.edge_arg_slice(t.args).to_vec(),
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } if then_target.block == bb && else_target.block != bb => {
-                    func.edge_arg_slice(then_target.args).to_vec()
-                }
-                Terminator::Branch {
-                    then_target,
-                    else_target,
-                    ..
-                } if else_target.block == bb && then_target.block != bb => {
-                    func.edge_arg_slice(else_target.args).to_vec()
-                }
-                _ => continue,
-            };
-
-            let live_insts: Vec<ValueId> = func.blocks[bb.index()]
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
-            if live_insts.is_empty() || live_insts.len() > 20 {
-                continue;
-            }
-            let has_forbidden = live_insts.iter().any(|&v| {
-                matches!(
-                    func.inst(v).op,
-                    Opcode::Call
-                        | Opcode::CallIndirect
-                        | Opcode::InlineAsm
-                        | Opcode::HeapAlloc
-                        | Opcode::HeapFree
-                       
-                        | Opcode::SlotAddr
-                        | Opcode::CopyBytes
-                        | Opcode::VecUnary
-                        | Opcode::VecBinOp
-                        | Opcode::VecOp3
-                        | Opcode::BoundsCheck
-                )
-            });
-            if has_forbidden {
-                continue;
-            }
-
-            let params = func.blocks[bb.index()].params.clone();
-            let back_args = func.edge_arg_slice(back_t.args).to_vec();
-            if back_args.len() != params.len()
-                || pre_init_args.len() != params.len()
-                || params.is_empty()
-                || params.len() > 2
-            {
-                continue;
-            }
-
-            let mut bb_defs: HashSet<ValueId> = HashSet::default();
-            for &p in &params {
-                bb_defs.insert(p);
-            }
-            for &iv in &live_insts {
-                bb_defs.insert(iv);
-            }
-
-            // Collect LCSSA live-outs (must all be dominated by single-pred `exit_t.block`).
-            let mut live_out_order: Vec<ValueId> = Vec::new();
-            let mut live_out_seen: HashSet<ValueId> = HashSet::default();
-            let mut escapes_non_exit = false;
-            let exit_sole_pred_is_bb = preds[exit_t.block.index()]
-                .iter()
-                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-                .all(|&p| p == bb);
-            for (bi, blk) in func.blocks.iter().enumerate() {
-                let ob = BlockId(bi as u32);
-                if ob == bb || bi >= dom.rpo_pos.len() || dom.rpo_pos[bi] == u32::MAX {
-                    continue;
-                }
-                let ob_dom_by_exit = exit_sole_pred_is_bb && dom.dominates(exit_t.block, ob);
-                let mut record_use = |op: ValueId| {
-                    if bb_defs.contains(&op) {
-                        if !ob_dom_by_exit {
-                            escapes_non_exit = true;
-                        } else if live_out_seen.insert(op) {
-                            live_out_order.push(op);
-                        }
-                    }
-                };
-                for &iv in &blk.insts {
-                    if func.inst(iv).is_dead() {
-                        continue;
-                    }
-                    func.for_each_operand(iv, &mut record_use);
-                }
-                func.for_each_term_operand(&func.blocks[ob.index()].term, &mut record_use);
-                if escapes_non_exit {
-                    break;
-                }
-            }
-            if escapes_non_exit {
-                continue;
-            }
-
-            // Match counted/pointer induction (`iv_next = iv + 1`, `iv_next < limit` / `!= limit` / `== limit`).
-            let crec = func.inst(cond);
-            if crec.op != Opcode::BinOp || crec.is_signed() {
-                continue;
-            }
-            let cmp_op = decode_binop(crec.aux);
-            let valid_cmp = (back_is_then && matches!(cmp_op, BinaryOp::Lt | BinaryOp::Ne))
-                || (!back_is_then && cmp_op == BinaryOp::Eq);
-            if !valid_cmp {
-                continue;
-            }
-            let is_8b_addr_or_u64 = |ty: kfrc_body::TyId| -> bool {
-                func.scalar_int_info(ty) == Some((64, false))
-                    || (func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
-                        && !matches!(func.types.shape(ty), TypeShape::Float { .. }))
-            };
-            let try_pair = |cand_next: ValueId, cand_lim: ValueId| -> Option<(usize, ValueId, u64)> {
-                if bb_defs.contains(&cand_lim) {
-                    return None;
-                }
-                if !is_8b_addr_or_u64(func.ty(cand_next)) || !is_8b_addr_or_u64(func.ty(cand_lim)) {
-                    return None;
-                }
-                let p_next = peel_ptr_copy(func, cand_next);
-                let iv_idx = back_args
-                    .iter()
-                    .position(|&a| peel_ptr_copy(func, a) == p_next)?;
-                let step = match_iv_step(func, cand_next, params[iv_idx])?;
-                if step != 1 {
-                    return None;
-                }
-                Some((iv_idx, cand_lim, step))
-            };
-            let matched = try_pair(ValueId(crec.a), ValueId(crec.b)).or_else(|| {
-                if matches!(cmp_op, BinaryOp::Eq | BinaryOp::Ne) {
-                    try_pair(ValueId(crec.b), ValueId(crec.a))
-                } else {
-                    None
-                }
-            });
-            let Some((iv_idx, limit, _step)) = matched else {
+            let bb_defs = shape.defs();
+            let Some((iv_idx, limit, _)) = shape.induction(func, &bb_defs, 1) else {
                 continue;
             };
+            let Some(live_out_order) = shape.latch.live_outs(func, &dom, &preds, &bb_defs) else {
+                continue;
+            };
+            let exit_t = shape.latch.exit;
+            let pre_init_args = &shape.initial;
+            let live_insts = &shape.body;
+            let back_args = &shape.carried;
             let iv_param = params[iv_idx];
             let iv_next_v = back_args[iv_idx];
 
@@ -320,15 +164,6 @@ pub(super) fn run_guardless_simd_autovec(
                 .filter(|&v| func.inst(v).op == Opcode::Store)
                 .collect();
 
-            // Helper to emit `(u64)v` cast only when `v` isn't already `u64`.
-            let as_u64 = |func: &mut Function, dst_bb: BlockId, v: ValueId| -> ValueId {
-                if func.scalar_int_info(func.ty(v)) == Some((64, false)) {
-                    v
-                } else {
-                    func.emit_cast(dst_bb, kfrc_body::CastKind::Transmute, v, u64_ty)
-                }
-            };
-
             // =================================================================
             // Pattern 1: Contiguous `u8` Byte-Sum Reduction (`psadbw` + `paddq`)
             // =================================================================
@@ -367,7 +202,7 @@ pub(super) fn run_guardless_simd_autovec(
                             && matches_u8_zext(ValueId(acc_rec.a))));
 
                 // Verify exit args / live-outs ONLY depend on `acc_next`, `iv_next`, or loop-invariants!
-                let exit_args_orig = func.edge_arg_slice(exit_t.args).to_vec();
+                let exit_args_orig = func.edge_arg_slice(exit_t.args);
                 let exit_ok = exit_args_orig
                     .iter()
                     .chain(live_out_order.iter())
@@ -379,37 +214,7 @@ pub(super) fn run_guardless_simd_autovec(
                     let iv_ty = func.ty(iv_param);
                     let acc_ty = func.ty(acc_param);
 
-                    // Lift LCSSA live-outs onto `exit_t.block` if needed.
-                    let mut exit_t = exit_t;
-                    if !live_out_order.is_empty() {
-                        let mut lcssa_map: HashMap<ValueId, ValueId> = HashMap::default();
-                        let mut new_exit_args = func.edge_arg_slice(exit_t.args).to_vec();
-                        for &lv in &live_out_order {
-                            let ep = func.add_block_param(exit_t.block, func.ty(lv));
-                            lcssa_map.insert(lv, ep);
-                            new_exit_args.push(lv);
-                        }
-                        exit_t.args = func.push_edge_args(&new_exit_args);
-                        func.blocks[bb.index()].term = if back_is_then {
-                            Terminator::Branch {
-                                cond,
-                                then_target: back_t,
-                                else_target: exit_t,
-                            }
-                        } else {
-                            Terminator::Branch {
-                                cond,
-                                then_target: exit_t,
-                                else_target: back_t,
-                            }
-                        };
-                        for bi in 0..func.blocks.len() {
-                            let ob = BlockId(bi as u32);
-                            if ob != bb {
-                                remap_block_operands(func, ob, &lcssa_map);
-                            }
-                        }
-                    }
+                    let exit_t = shape.latch.lift(func, &live_out_order);
 
                     // Build `vec_pre_bb` (dedicated `Goto` preheader so `LoopXmmPlan` pins `v_acc` + `zero_v`!),
                     // `vec_bb` (16B `LoadXmm128` + `PsadBw` + `Add64`), and `vec_exit_bb`.
@@ -470,16 +275,10 @@ pub(super) fn run_guardless_simd_autovec(
                             func.emit_binop(vec_bb, BinaryOp::Add, v_iv, c16v, iv_ty)
                         }
                     };
-                    let lim_u64_v = as_u64(func, vec_bb, limit);
-                    let iv_next_u64_v = as_u64(func, vec_bb, v_iv_next);
+                    let lim_u64_v = as_word(func, vec_bb, limit, u64_ty);
+                    let iv_next_u64_v = as_word(func, vec_bb, v_iv_next, u64_ty);
                     let rem_v = func.emit_binop(vec_bb, BinaryOp::Sub, lim_u64_v, iv_next_u64_v, u64_ty);
-                    let c16_id = func.add_const(ConstData::Scalar(16));
-                    let c16_cmp = func.append_inst(
-                        vec_bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, c16_id.0, 0, 0),
-                        u64_ty,
-                        ValueFact::Const(16),
-                    );
+                    let c16_cmp = func.emit_scalar(vec_bb, 16, u64_ty);
                     let again16 = func.emit_binop(vec_bb, BinaryOp::Ge, rem_v, c16_cmp, bool_ty);
                     let vback_args = func.push_edge_args(&[v_iv_next, v_acc_next]);
                     let vexit_args = func.push_edge_args(&[v_iv_next, v_acc_next]);
@@ -516,8 +315,8 @@ pub(super) fn run_guardless_simd_autovec(
                     );
                     let hsum = func.emit_binop(vec_exit_bb, BinaryOp::Add, lo64, hi64, acc_ty);
                     let acc_after = func.emit_binop(vec_exit_bb, BinaryOp::Add, acc0, hsum, acc_ty);
-                    let fin_iv_u64 = as_u64(func, vec_exit_bb, fin_iv);
-                    let lim_u64_ex = as_u64(func, vec_exit_bb, limit);
+                    let fin_iv_u64 = as_word(func, vec_exit_bb, fin_iv, u64_ty);
+                    let lim_u64_ex = as_word(func, vec_exit_bb, limit, u64_ty);
                     let need_tail =
                         func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
                     let mut tail_in = vec![ValueId::NONE; 2];
@@ -554,62 +353,8 @@ pub(super) fn run_guardless_simd_autovec(
                         },
                     };
 
-                    // Patch `preheader` -> `guard_bb`: `if iv0 < limit && (limit - iv0) >= 16 { goto vec_pre_bb } else { goto bb(init) }`.
-                    let guard_bb = match func.blocks[preheader.index()].term {
-                        Terminator::Goto(_) => preheader,
-                        Terminator::Branch {
-                            cond: pcond,
-                            then_target,
-                            else_target,
-                        } => {
-                            let g = func.new_block();
-                            func.blocks[g.index()].loop_depth =
-                                func.blocks[preheader.index()].loop_depth;
-                            let gt = JumpTarget {
-                                block: g,
-                                args: RangeU32::EMPTY,
-                            };
-                            func.blocks[preheader.index()].term = if then_target.block == bb {
-                                Terminator::Branch {
-                                    cond: pcond,
-                                    then_target: gt,
-                                    else_target,
-                                }
-                            } else {
-                                Terminator::Branch {
-                                    cond: pcond,
-                                    then_target,
-                                    else_target: gt,
-                                }
-                            };
-                            g
-                        }
-                        _ => unreachable!(),
-                    };
-                    let iv0_u64 = as_u64(func, guard_bb, iv0);
-                    let lim_u64_g = as_u64(func, guard_bb, limit);
-                    let c16_g = func.append_inst(
-                        guard_bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, c16_id.0, 0, 0),
-                        u64_ty,
-                        ValueFact::Const(16),
-                    );
-                    let lt0 = func.emit_binop(guard_bb, BinaryOp::Lt, iv0_u64, lim_u64_g, bool_ty);
-                    let diff0 = func.emit_binop(guard_bb, BinaryOp::Sub, lim_u64_g, iv0_u64, u64_ty);
-                    let ge16 = func.emit_binop(guard_bb, BinaryOp::Ge, diff0, c16_g, bool_ty);
-                    let enter_vec = func.emit_binop(guard_bb, BinaryOp::BitAnd, lt0, ge16, bool_ty);
-                    let scalar_init_args = func.push_edge_args(&pre_init_args);
-                    func.blocks[guard_bb.index()].term = Terminator::Branch {
-                        cond: enter_vec,
-                        then_target: JumpTarget {
-                            block: vec_pre_bb,
-                            args: RangeU32::EMPTY,
-                        },
-                        else_target: JumpTarget {
-                            block: bb,
-                            args: scalar_init_args,
-                        },
-                    };
+                    let guard = shape.guard(func, iv_idx, limit, 16, u64_ty, bool_ty);
+                    shape.connect(func, guard, vec_pre_bb);
 
                     vectorized_headers.insert(bb);
                     vectorized_headers.insert(vec_bb);
@@ -776,23 +521,12 @@ pub(super) fn run_guardless_simd_autovec(
                 );
                 let unit_ty = func.types.intern_unit();
                 func.emit_store(vec_bb, dst_alias, dst_p, 0, vres, unit_ty);
-                let cl_id = func.add_const(ConstData::Scalar(u128::from(lanes)));
-                let cl_iv = func.append_inst(
-                    vec_bb,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cl_id.0, 0, 0),
-                    iv_ty,
-                    ValueFact::Const(lanes),
-                );
+                let cl_iv = func.emit_scalar(vec_bb, u128::from(lanes), iv_ty);
                 let v_iv_next = func.emit_binop(vec_bb, BinaryOp::Add, v_iv, cl_iv, iv_ty);
-                let lim_u64_v = as_u64(func, vec_bb, limit);
-                let iv_next_u64_v = as_u64(func, vec_bb, v_iv_next);
+                let lim_u64_v = as_word(func, vec_bb, limit, u64_ty);
+                let iv_next_u64_v = as_word(func, vec_bb, v_iv_next, u64_ty);
                 let rem_v = func.emit_binop(vec_bb, BinaryOp::Sub, lim_u64_v, iv_next_u64_v, u64_ty);
-                let cl_cmp = func.append_inst(
-                    vec_bb,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cl_id.0, 0, 0),
-                    u64_ty,
-                    ValueFact::Const(lanes),
-                );
+                let cl_cmp = func.emit_scalar(vec_bb, u128::from(lanes), u64_ty);
                 let again_v = func.emit_binop(vec_bb, BinaryOp::Ge, rem_v, cl_cmp, bool_ty);
                 let vback_args = func.push_edge_args(&[v_iv_next]);
                 let vexit_args = func.push_edge_args(&[v_iv_next]);
@@ -809,8 +543,8 @@ pub(super) fn run_guardless_simd_autovec(
                 };
 
                 let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
-                let fin_iv_u64 = as_u64(func, vec_exit_bb, fin_iv);
-                let lim_u64_ex = as_u64(func, vec_exit_bb, limit);
+                let fin_iv_u64 = as_word(func, vec_exit_bb, fin_iv, u64_ty);
+                let lim_u64_ex = as_word(func, vec_exit_bb, limit, u64_ty);
                 let need_tail =
                     func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
                 let tail_args = func.push_edge_args(&[fin_iv]);
@@ -823,61 +557,8 @@ pub(super) fn run_guardless_simd_autovec(
                     else_target: exit_t,
                 };
 
-                let guard_bb = match func.blocks[preheader.index()].term {
-                    Terminator::Goto(_) => preheader,
-                    Terminator::Branch {
-                        cond: pcond,
-                        then_target,
-                        else_target,
-                    } => {
-                        let g = func.new_block();
-                        func.blocks[g.index()].loop_depth =
-                            func.blocks[preheader.index()].loop_depth;
-                        let gt = JumpTarget {
-                            block: g,
-                            args: RangeU32::EMPTY,
-                        };
-                        func.blocks[preheader.index()].term = if then_target.block == bb {
-                            Terminator::Branch {
-                                cond: pcond,
-                                then_target: gt,
-                                else_target,
-                            }
-                        } else {
-                            Terminator::Branch {
-                                cond: pcond,
-                                then_target,
-                                else_target: gt,
-                            }
-                        };
-                        g
-                    }
-                    _ => unreachable!(),
-                };
-                let iv0_u64 = as_u64(func, guard_bb, iv0);
-                let lim_u64_g = as_u64(func, guard_bb, limit);
-                let cl_g = func.append_inst(
-                    guard_bb,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cl_id.0, 0, 0),
-                    u64_ty,
-                    ValueFact::Const(lanes),
-                );
-                let lt0 = func.emit_binop(guard_bb, BinaryOp::Lt, iv0_u64, lim_u64_g, bool_ty);
-                let diff0 = func.emit_binop(guard_bb, BinaryOp::Sub, lim_u64_g, iv0_u64, u64_ty);
-                let ge_l = func.emit_binop(guard_bb, BinaryOp::Ge, diff0, cl_g, bool_ty);
-                let enter_vec = func.emit_binop(guard_bb, BinaryOp::BitAnd, lt0, ge_l, bool_ty);
-                let scalar_init_args = func.push_edge_args(&pre_init_args);
-                func.blocks[guard_bb.index()].term = Terminator::Branch {
-                    cond: enter_vec,
-                    then_target: JumpTarget {
-                        block: vec_pre_bb,
-                        args: RangeU32::EMPTY,
-                    },
-                    else_target: JumpTarget {
-                        block: bb,
-                        args: scalar_init_args,
-                    },
-                };
+                let guard = shape.guard(func, iv_idx, limit, lanes, u64_ty, bool_ty);
+                shape.connect(func, guard, vec_pre_bb);
 
                 vectorized_headers.insert(bb);
                 vectorized_headers.insert(vec_bb);

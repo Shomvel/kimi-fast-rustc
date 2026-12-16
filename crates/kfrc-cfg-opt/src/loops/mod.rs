@@ -30,6 +30,7 @@ pub mod peel;
 mod promote;
 pub mod scev;
 pub(crate) mod scaled_iv;
+mod single_block;
 mod unroll;
 pub mod vplan;
 

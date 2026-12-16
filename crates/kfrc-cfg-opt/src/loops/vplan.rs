@@ -30,6 +30,7 @@ use kfrc_cfg_ir::ir::{
 use kfrc_cfg_ir::target_features::TargetFeatureSet;
 
 use super::LoopOptStats;
+use super::single_block::Latch;
 use super::scev::{LoopScev, ScevMemAccess, TripCount, const_i64};
 
 /// Global runtime capability flag symbol probed by CPUID multi-versioned loops (S6).
@@ -176,10 +177,9 @@ pub fn run_vplan_vectorize(
     let mut total_vec = 0u32;
     for _round in 0..4 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
-        let candidates: Vec<BlockId> = dom.rpo.clone();
         let mut did_one = false;
 
-        for bb in candidates {
+        for &bb in &dom.rpo {
             if bb == BlockId(0)
                 || vectorized_headers.contains(&bb)
                 || func.blocks[bb.index()].is_cold
@@ -230,28 +230,16 @@ fn try_vectorize_loop(
     }
     let preheader = scev.preheader;
 
-    // Verify latch branches cleanly `(back_t -> bb, exit_t -> exit_bb)`.
-    let Terminator::Branch {
-        then_target,
-        else_target,
-        ..
-    } = func.blocks[bb.index()].term
-    else {
+    let Some(latch) = Latch::read(func, bb) else {
         return false;
     };
-    let (back_t, exit_t) = if then_target.block == bb && else_target.block != bb {
-        (then_target, else_target)
-    } else if else_target.block == bb && then_target.block != bb {
-        (else_target, then_target)
-    } else {
+    let exit_bb = latch.exit.block;
+    let params = &func.blocks[bb.index()].params;
+    let back_args = func.edge_arg_slice(latch.back.args);
+    let Some(entry) = func.blocks[preheader.index()].term.unique_target(bb) else {
         return false;
     };
-    let exit_bb = exit_t.block;
-    let params = func.blocks[bb.index()].params.clone();
-    let back_args = func.edge_arg_slice(back_t.args).to_vec();
-    let Some(pre_init_args) = get_single_edge_args(func, preheader, bb) else {
-        return false;
-    };
+    let pre_init_args = func.edge_arg_slice(entry.args).to_vec();
     if params.len() != back_args.len() || params.len() != pre_init_args.len() || params.len() > 2 {
         return false;
     }
@@ -289,59 +277,13 @@ fn try_vectorize_loop(
         return false;
     }
 
-    let mut bb_defs: HashSet<ValueId> = HashSet::default();
-    for &p in &params {
-        bb_defs.insert(p);
-    }
-    for &iv in &live_insts {
-        bb_defs.insert(iv);
-    }
-
-    let exit_sole_pred = preds[exit_bb.index()]
-        .iter()
-        .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-        .all(|&p| p == bb);
-    let mut direct_live_outs: Vec<ValueId> = Vec::new();
-    let mut escapes_bad = false;
-    for (bi, blk) in func.blocks.iter().enumerate() {
-        let ob = BlockId(bi as u32);
-        if ob == bb || bi >= dom.rpo_pos.len() || dom.rpo_pos[bi] == u32::MAX {
-            continue;
-        }
-        let dom_by_exit = exit_sole_pred && dom.dominates(exit_bb, ob);
-        let mut check_op = |op: ValueId| {
-            if bb_defs.contains(&op) {
-                if !dom_by_exit {
-                    escapes_bad = true;
-                } else if !direct_live_outs.contains(&op) {
-                    direct_live_outs.push(op);
-                }
-            }
-        };
-        for &iv in &blk.insts {
-            if !func.inst(iv).is_dead() {
-                func.for_each_operand(iv, &mut check_op);
-            }
-        }
-        match blk.term {
-            Terminator::Return(Some(rv)) => check_op(rv),
-            Terminator::Branch { cond, .. } => check_op(cond),
-            Terminator::Switch { discriminant, .. } => check_op(discriminant),
-            _ => {}
-        }
-        blk.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                check_op(a);
-            }
-        });
-        if escapes_bad {
-            return false;
-        }
-    }
-    // Check `bb`'s own exit edge args too.
-    let exit_edge_args = func.edge_arg_slice(exit_t.args).to_vec();
-    let mut live_outs = direct_live_outs.clone();
-    for &a in &exit_edge_args {
+    let bb_defs = params.iter().chain(&live_insts).copied().collect();
+    let Some(direct_live_outs) = latch.live_outs(func, dom, preds, &bb_defs) else {
+        return false;
+    };
+    let exit_edge_args = func.edge_arg_slice(latch.exit.args);
+    let mut live_outs = direct_live_outs;
+    for &a in exit_edge_args {
         if bb_defs.contains(&a) && !live_outs.contains(&a) {
             live_outs.push(a);
         }
@@ -372,12 +314,9 @@ fn try_vectorize_loop(
         let acc_bp = params[acc_param_idx];
         let acc_init = pre_init_args[acc_param_idx];
         let acc_next = back_args[acc_param_idx];
-        let acc_via_exit_param =
-            direct_live_outs.is_empty() && exit_edge_args.contains(&acc_next);
-        if live_outs.len() == 1
-            && live_outs[0] == acc_next
-            && (exit_sole_pred || acc_via_exit_param)
-        {
+        // A direct use has already proved single-predecessor dominance. An
+        // explicit exit argument alone also works for a shared exit block.
+        if live_outs.as_slice() == [acc_next] {
             match_int_reduction(
                 func,
                 loads[0],
@@ -431,21 +370,12 @@ fn try_vectorize_loop(
     // For reductions with `exit_bb` directly using `acc_next` without a `BlockParam`,
     // promote `acc_next` into a new `BlockParam` on `exit_bb` so both scalar & vector
     // epilogues can jump to `exit_bb` with clean SSA dominance!
-    let exit_acc_slot = if let VPlanKernel::IntReduction {
-        elem_ty, acc_next, ..
-    } = kernel
-    {
-        if let Some(pos) = exit_edge_args.iter().position(|&a| a == acc_next) {
-            Some((pos, false))
-        } else {
-            let merged_bp = func.add_block_param(exit_bb, elem_ty);
-            replace_uses_outside_block(func, bb, acc_next, merged_bp);
-            let mut new_exit_args = exit_edge_args.clone();
-            new_exit_args.push(acc_next);
-            let new_range = func.push_edge_args(&new_exit_args);
-            patch_edge_args(func, bb, exit_bb, new_range);
-            Some((new_exit_args.len() - 1, true))
-        }
+    let mut exit = latch.exit;
+    let exit_acc_slot = if let VPlanKernel::IntReduction { acc_next, .. } = kernel {
+        Some(exit_edge_args.iter().position(|&a| a == acc_next).unwrap_or_else(|| {
+            exit = latch.lift(func, &[acc_next]);
+            exit.args.len as usize - 1
+        }))
     } else {
         None
     };
@@ -453,12 +383,12 @@ fn try_vectorize_loop(
     let usize_ty = func.ty(iv_bp);
     let bool_ty = func.types.intern_bool();
     let orig_depth = func.blocks[bb.index()].loop_depth;
-    let final_exit_args = get_single_edge_args(func, bb, exit_bb).unwrap_or_default();
+    let final_exit_args = func.edge_arg_slice(exit.args).to_vec();
 
     // Create dispatch block `bb_dispatch` and retarget `preheader -> bb` to `bb_dispatch`.
     let bb_dispatch = func.new_block();
     func.blocks[bb_dispatch.index()].loop_depth = orig_depth.saturating_sub(1);
-    retarget_single_edge(func, preheader, bb, bb_dispatch, RangeU32::EMPTY);
+    func.blocks[preheader.index()].term.retarget(bb, JumpTarget::empty(bb_dispatch));
 
     if static_avx2 {
         let (bb_v256_pre, v256_hdr) = emit_vplan_loop(
@@ -475,7 +405,7 @@ fn try_vectorize_loop(
             iv_param_idx,
             &pre_init_args,
             &final_exit_args,
-            exit_acc_slot.map(|(p, _)| p),
+            exit_acc_slot,
         );
         vectorized_headers.insert(v256_hdr);
 
@@ -519,7 +449,7 @@ fn try_vectorize_loop(
             iv_param_idx,
             &pre_init_args,
             &final_exit_args,
-            exit_acc_slot.map(|(p, _)| p),
+            exit_acc_slot,
         );
         let (bb_v128_pre, v128_hdr) = emit_vplan_loop(
             func,
@@ -535,7 +465,7 @@ fn try_vectorize_loop(
             iv_param_idx,
             &pre_init_args,
             &final_exit_args,
-            exit_acc_slot.map(|(p, _)| p),
+            exit_acc_slot,
         );
         vectorized_headers.insert(v256_hdr);
         vectorized_headers.insert(v128_hdr);
@@ -613,7 +543,7 @@ fn try_vectorize_loop(
             iv_param_idx,
             &pre_init_args,
             &final_exit_args,
-            exit_acc_slot.map(|(p, _)| p),
+            exit_acc_slot,
         );
         vectorized_headers.insert(v128_hdr);
 
@@ -1109,194 +1039,4 @@ fn is_commutative_int_op(op: BinaryOp) -> bool {
             | BinaryOp::BitOr
             | BinaryOp::BitOrDisjoint
     )
-}
-
-fn get_single_edge_args(func: &Function, src: BlockId, dst: BlockId) -> Option<Vec<ValueId>> {
-    let mut found = None;
-    let mut count = 0usize;
-    func.blocks[src.index()].term.for_each_target(|t| {
-        if t.block == dst {
-            count += 1;
-            found = Some(func.edge_arg_slice(t.args).to_vec());
-        }
-    });
-    if count == 1 { found } else { None }
-}
-
-fn retarget_single_edge(
-    func: &mut Function,
-    src: BlockId,
-    old_dst: BlockId,
-    new_dst: BlockId,
-    new_args: RangeU32,
-) {
-    let mut term = std::mem::replace(&mut func.blocks[src.index()].term, Terminator::Unreachable);
-    let patch = |t: &mut JumpTarget| {
-        if t.block == old_dst {
-            t.block = new_dst;
-            t.args = new_args;
-        }
-    };
-    match &mut term {
-        Terminator::Goto(t) => patch(t),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            patch(then_target);
-            patch(else_target);
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for (_, t) in cases {
-                patch(t);
-            }
-            patch(otherwise);
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    func.blocks[src.index()].term = term;
-}
-
-fn patch_edge_args(func: &mut Function, src: BlockId, dst: BlockId, new_args: RangeU32) {
-    let mut term = std::mem::replace(&mut func.blocks[src.index()].term, Terminator::Unreachable);
-    let patch = |t: &mut JumpTarget| {
-        if t.block == dst {
-            t.args = new_args;
-        }
-    };
-    match &mut term {
-        Terminator::Goto(t) => patch(t),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            patch(then_target);
-            patch(else_target);
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for (_, t) in cases {
-                patch(t);
-            }
-            patch(otherwise);
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    func.blocks[src.index()].term = term;
-}
-
-fn replace_uses_outside_block(
-    func: &mut Function,
-    skip_bb: BlockId,
-    old_v: ValueId,
-    new_v: ValueId,
-) {
-    let map_raw = |raw: u32| if raw == old_v.0 { new_v.0 } else { raw };
-    let n_blks = func.blocks.len();
-    for bi in 0..n_blks {
-        if BlockId(bi as u32) == skip_bb {
-            continue;
-        }
-        let insts_len = func.blocks[bi].insts.len();
-        for ii in 0..insts_len {
-            let v = func.blocks[bi].insts[ii];
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::Call
-                | Opcode::CallIndirect
-                | Opcode::MakeAggregate
-                | Opcode::MakeVariant
-                | Opcode::IntIntrinsic
-                | Opcode::FloatIntrinsic
-                | Opcode::VecOp3
-                | Opcode::CopyBytes
-                | Opcode::InlineAsm
-                | Opcode::HeapFree => {
-                    let s = rec.a as usize;
-                    let e = s + rec.b as usize;
-                    for slot in &mut func.extra[s..e] {
-                        *slot = map_raw(*slot);
-                    }
-                }
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::MakeSlice
-                | Opcode::PackWords
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
-                | Opcode::VecBinOp
-                | Opcode::UpdateField => {
-                    let mut r = rec;
-                    r.a = map_raw(r.a);
-                    r.b = map_raw(r.b);
-                    *func.inst_mut(v) = r;
-                }
-                Opcode::Select => {
-                    let mut r = rec;
-                    r.aux = map_raw(r.aux);
-                    r.a = map_raw(r.a);
-                    r.b = map_raw(r.b);
-                    *func.inst_mut(v) = r;
-                }
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::FieldAddr
-                | Opcode::Load
-                | Opcode::ExtractWord
-                | Opcode::Field
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::Assume
-                | Opcode::Escape
-                | Opcode::VecUnary => {
-                    let mut r = rec;
-                    r.a = map_raw(r.a);
-                    *func.inst_mut(v) = r;
-                }
-                Opcode::Param
-                | Opcode::BlockParam
-                | Opcode::Const
-                | Opcode::SlotAddr
-                | Opcode::SymbolAddr
-                | Opcode::TlsAddr
-                | Opcode::StorageLive
-                | Opcode::StorageDead => {}
-            }
-        }
-        let mut term = std::mem::replace(&mut func.blocks[bi].term, Terminator::Unreachable);
-        match &mut term {
-            Terminator::Return(Some(rv)) if *rv == old_v => *rv = new_v,
-            Terminator::Branch { cond, .. } if *cond == old_v => *cond = new_v,
-            Terminator::Switch { discriminant, .. } if *discriminant == old_v => {
-                *discriminant = new_v;
-            }
-            _ => {}
-        }
-        let mut ranges = Vec::new();
-        term.for_each_target(|t| ranges.push(t.args));
-        for r in ranges {
-            let s = r.start as usize;
-            let e = s + r.len as usize;
-            for a in &mut func.edge_args[s..e] {
-                if *a == old_v {
-                    *a = new_v;
-                }
-            }
-        }
-        func.blocks[bi].term = term;
-    }
 }
