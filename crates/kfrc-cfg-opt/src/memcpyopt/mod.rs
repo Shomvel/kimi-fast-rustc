@@ -138,6 +138,24 @@ pub(crate) fn run_memcpyopt_stage_cached(
     stats
 }
 
+/// Missing offsets do not imply a non-local pointer. In particular, an
+/// indexed projection can still name the exact domain being written.
+fn touches_slot(
+    f: &Function,
+    slot: SlotId,
+    source: Option<(SlotId, u64)>,
+    domain: AliasDomain,
+    escape: kfrc_cfg_ir::alias::EscapeState,
+) -> bool {
+    match source {
+        Some((id, _)) => id == slot,
+        None => {
+            let local = f.slots[slot.index()].alias;
+            local.is_none() || domain.is_none() || kfrc_cfg_ir::alias::may_alias(local, domain, escape)
+        }
+    }
+}
+
 /// Two independent non-overlapping copies through a temporary do not prove
 /// that the endpoints themselves are disjoint. In particular, two distinct
 /// raw parameters can point into overlapping ranges of the same allocation.
@@ -412,3 +430,5 @@ fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
 
 #[cfg(test)]
 mod contiguous_tests;
+#[cfg(test)]
+mod snapshot_tests;

@@ -353,10 +353,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         }
                         match mr.op {
                             Opcode::StorageLive | Opcode::StorageDead => {
-                                if src_slot.map_or_else(
-                                    || sc.src_dom == AliasDomain::local(mr.aux),
-                                    |(ss_id, _)| mr.aux == ss_id.0,
-                                ) {
+                                if touches_slot(func, SlotId(mr.aux), src_slot, sc.src_dom, esc) {
                                     clobbered = true;
                                     break;
                                 }
@@ -368,15 +365,9 @@ pub(super) fn run_narrow_and_inplace_copies(
                                     func.extra_slice(mr.a, mr.b).first().and_then(|&a| val_slot[a as usize])
                                 };
                                 let w_dom = func.memory_access_alias(mr);
-                                let same_or_unknown = match (w_slot, src_slot) {
-                                    (Some((ws, _)), Some((ss_id, _))) => ws == ss_id,
-                                    (Some((ws, _)), None)
-                                        if ws == sid
-                                            || !func.slots[ws.index()].alias.is_escaped(esc) =>
-                                    {
-                                        false
-                                    }
-                                    _ => {
+                                let same_or_unknown = match w_slot {
+                                    Some((ws, _)) => touches_slot(func, ws, src_slot, sc.src_dom, esc),
+                                    None => {
                                         w_dom.is_shared_unknown()
                                             || sc.src_dom.is_shared_unknown()
                                             || write_may_clobber_read(w_dom, sc.src_dom, esc)
