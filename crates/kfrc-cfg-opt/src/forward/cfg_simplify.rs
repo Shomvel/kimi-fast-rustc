@@ -1984,10 +1984,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
                 continue;
             }
             let x_ty = func.ty(x1);
-            let bool_ty = func.types.intern(
-                TypeShape::Bool,
-                Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-            );
+            let bool_ty = func.types.intern_bool();
             let diff = if lo == 0 {
                 x1
             } else {

@@ -781,11 +781,7 @@ impl<'tcx> Converter<'tcx> {
                 ty: unit_ty,
                 kind: ConstantKind::Function(Callee::Function {
                     symbol: sym_name,
-                    abi: FunctionAbi {
-                        args: abi_args,
-                        ret: ret_mode,
-                        c_variadic: false,
-                    },
+                    abi: FunctionAbi::fixed(abi_args, ret_mode),
                 }),
             });
 
@@ -1079,11 +1075,7 @@ impl<'tcx> Converter<'tcx> {
             ty: unit_ty,
             kind: ConstantKind::Function(Callee::Function {
                 symbol: sym_name,
-                abi: FunctionAbi {
-                    args: abi_args,
-                    ret: PassMode::Ignore,
-                    c_variadic: false,
-                },
+                abi: FunctionAbi::fixed(abi_args, PassMode::Ignore),
             }),
         });
 

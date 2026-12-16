@@ -65,49 +65,24 @@ pub(crate) fn emit_scalar_const(func: &mut Function, bb: BlockId, val: u64, ty: 
 }
 
 pub(crate) fn intern_u8(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    )
+    func.types.intern_int(IntegerWidth::W8, false)
 }
 
 pub(crate) fn intern_u32(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    )
+    func.types.intern_int(IntegerWidth::W32, false)
 }
 
 pub(crate) fn intern_u64(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    )
+    func.types.intern_int(IntegerWidth::W64, false)
 }
 
 pub(crate) fn intern_bool(func: &mut Function) -> kfrc_body::TyId {
-    func.types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }))
+    func.types.intern_bool()
 }
 
 pub(crate) fn intern_ptr_u8(func: &mut Function) -> kfrc_body::TyId {
     let u8_ty = intern_u8(func);
-    func.types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: u8_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    )
+    func.types.intern_thin_ptr(u8_ty, Mutability::Not)
 }
 
 

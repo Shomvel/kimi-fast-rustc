@@ -113,11 +113,7 @@ impl<'tcx> Converter<'tcx> {
             ty: fn_ty,
             kind: ConstantKind::Function(Callee::Function {
                 symbol: crate::volatile::copy_symbol(self.tcx),
-                abi: FunctionAbi {
-                    args: vec![PassMode::Direct; 3],
-                    ret: PassMode::Ignore,
-                    c_variadic: false,
-                },
+                abi: FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore),
             }),
         }));
         match operation {

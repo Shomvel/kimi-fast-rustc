@@ -267,11 +267,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 );
                                 let callee_id = self.func.add_callee(CalleeDecl {
                                     symbol: "memset".to_owned(),
-                                    abi: FunctionAbi {
-                                        args: vec![PassMode::Direct; 3],
-                                        ret: PassMode::Direct,
-                                        c_variadic: false,
-                                    },
+                                    abi: FunctionAbi::direct(3),
                                     calling_conv: CallingConv::SysV,
                                     atomic_kind: None,
                                 });
@@ -438,11 +434,7 @@ impl<'a> BlockLowerCtx<'a> {
                             }
                             let callee_id = self.func.add_callee(CalleeDecl {
                                 symbol: name.clone(),
-                                abi: kfrc_body::FunctionAbi {
-                                    args: vec![PassMode::Direct; arg_vals.len()],
-                                    ret: PassMode::Direct,
-                                    c_variadic: false,
-                                },
+                                abi: kfrc_body::FunctionAbi::direct(arg_vals.len()),
                                 calling_conv: CallingConv::SysV,
                                 atomic_kind: None,
                             });
@@ -670,11 +662,7 @@ impl<'a> BlockLowerCtx<'a> {
                 raw.extend(arg_vals.iter().map(|v| v.0));
                 let (start, len) = self.func.push_extra(&raw);
                 let abi_idx = self.func.indirect_abis.len() as u32;
-                self.func.indirect_abis.push(kfrc_body::FunctionAbi {
-                    args: vec![PassMode::Direct; arg_vals.len()],
-                    ret: PassMode::Direct,
-                    c_variadic: false,
-                });
+                self.func.indirect_abis.push(kfrc_body::FunctionAbi::direct(arg_vals.len()));
                 let res = self.func.append_inst(
                     self.bb,
                     InstRec::new(

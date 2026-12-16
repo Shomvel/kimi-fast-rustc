@@ -84,24 +84,9 @@ pub(super) fn run_guardless_simd_autovec(
     if func.blocks.len() > 100 {
         return;
     }
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W8,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W64,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = func.types.intern(
-        TypeShape::Bool,
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_ty = func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
+    let u64_ty = func.types.intern_int(kfrc_body::IntegerWidth::W64, false);
+    let bool_ty = func.types.intern_bool();
     // 16-byte Bank-1 SIMD vector type (`TypeShape::Simd`, u8x16).
     let vec16_ty = func.intern_simd_ty(u8_ty, 16);
     let pair_u64_ty = func.types.intern(
@@ -979,10 +964,7 @@ pub(super) fn run_guardless_simd_autovec(
                     dst_ptr_ty,
                     ValueFact::Unknown,
                 );
-                let unit_ty = func.types.intern(
-                    TypeShape::Unit,
-                    Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
-                );
+                let unit_ty = func.types.intern_unit();
                 func.append_inst(
                     vec_bb,
                     InstRec::new(Opcode::Store, dst_alias, 0, dst_p.0, vres.0),

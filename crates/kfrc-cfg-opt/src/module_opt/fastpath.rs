@@ -456,11 +456,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     }
 
     let slow_sym = format!("{}.slow", func.symbol);
-    let slow_abi = FunctionAbi {
-        args: slow_arg_modes,
-        ret: slow_ret_mode.clone(),
-        c_variadic: false,
-    };
+    let slow_abi = FunctionAbi::fixed(slow_arg_modes, slow_ret_mode.clone());
 
     // 6. Construct `f.slow`!
     let mut slow = Function::new(
@@ -486,13 +482,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     slow.weak_extern_symbols
         .clone_from(&func.weak_extern_symbols);
     slow.frozen_ref_params = func.frozen_ref_params;
-    let u8_ty = slow.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W8,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_ty = slow.types.intern_int(kfrc_body::IntegerWidth::W8, false);
     let mut vmap: HashMap<ValueId, ValueId> = HashMap::default();
     let sel_param = if needs_selector {
         let p = slow.alloc_inst(
@@ -746,13 +736,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
             }
         }
     }
-    let func_u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W8,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
+    let func_u8_ty = func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
     let cid = func.add_callee(CalleeDecl {
         symbol: slow_sym,
         calling_conv: CallingConv::SysV,

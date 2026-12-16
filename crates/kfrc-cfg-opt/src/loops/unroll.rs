@@ -1361,17 +1361,8 @@ pub(super) fn run_runtime_unroll_4x(
     if func.blocks.len() > 100 {
         return;
     }
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W64,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = func.types.intern(
-        TypeShape::Bool,
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
+    let u64_ty = func.types.intern_int(kfrc_body::IntegerWidth::W64, false);
+    let bool_ty = func.types.intern_bool();
 
     // Recompute DomTree/predecessors after each unrolled loop so newly inserted `fast_bb`
     // blocks never cause stale `dom.rpo_pos` indexing on a subsequent loop in the same function!

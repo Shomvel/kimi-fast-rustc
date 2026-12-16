@@ -243,11 +243,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
         let symbol = tcx.symbol_name(self.start).name.to_owned();
         let mut builder = BodyBuilder::new(
             &symbol,
-            FunctionAbi {
-                args: Vec::new(),
-                ret: PassMode::Ignore,
-                c_variadic: false,
-            },
+            FunctionAbi::fixed(Vec::new(), PassMode::Ignore),
             RecordedTypes::new(),
         );
         let mut constants = crate::constants::ConstantCx::new(tcx, &symbol);

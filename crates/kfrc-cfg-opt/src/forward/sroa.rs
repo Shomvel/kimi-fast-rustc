@@ -653,34 +653,10 @@ fn sroa_split_slot_copies_and_pairs(
         return false;
     }
     let mut changed_any = false;
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W8,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-    );
-    let u16_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W16,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
-    );
-    let u32_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W32,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-    );
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W64,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-    );
+    let u8_ty = func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
+    let u16_ty = func.types.intern_int(kfrc_body::IntegerWidth::W16, false);
+    let u32_ty = func.types.intern_int(kfrc_body::IntegerWidth::W32, false);
+    let u64_ty = func.types.intern_int(kfrc_body::IntegerWidth::W64, false);
 
     // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
     // field layouts hop-by-hop before any unguided fallback runs.
@@ -2083,10 +2059,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                             },
                             Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
                         );
-                        let unit_ty = func.types.intern(
-                            TypeShape::Unit,
-                            Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
-                        );
+                        let unit_ty = func.types.intern_unit();
                         let s_alias = func.slots[si].alias;
                         for &(_, l_inst, _) in &hot_loads {
                             let alias = func.value_ptr_alias(stored_val);
@@ -2356,34 +2329,10 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             } else if let Some((sz, signed, 0)) = slot_layout {
                 let signed = signed && !needs_undef_zero && enum_word.is_none();
                 let neutral = match sz {
-                    1 => func.types.intern(
-                        TypeShape::Int {
-                            width: kfrc_body::IntegerWidth::W8,
-                            signed,
-                        },
-                        Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-                    ),
-                    2 => func.types.intern(
-                        TypeShape::Int {
-                            width: kfrc_body::IntegerWidth::W16,
-                            signed,
-                        },
-                        Some(kfrc_body::SizeAlign { size: 2, align: 2 }),
-                    ),
-                    4 => func.types.intern(
-                        TypeShape::Int {
-                            width: kfrc_body::IntegerWidth::W32,
-                            signed,
-                        },
-                        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-                    ),
-                    8 => func.types.intern(
-                        TypeShape::Int {
-                            width: kfrc_body::IntegerWidth::W64,
-                            signed,
-                        },
-                        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-                    ),
+                    1 => func.types.intern_int(kfrc_body::IntegerWidth::W8, signed),
+                    2 => func.types.intern_int(kfrc_body::IntegerWidth::W16, signed),
+                    4 => func.types.intern_int(kfrc_body::IntegerWidth::W32, signed),
+                    8 => func.types.intern_int(kfrc_body::IntegerWidth::W64, signed),
                     _ => slot_ty,
                 };
                 (neutral, ValueFact::Unknown)

@@ -198,11 +198,7 @@ impl RuntimeComparison {
     }
 
     pub fn abi(self) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; 3],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        }
+        FunctionAbi::direct(3)
     }
 }
 
@@ -212,6 +208,17 @@ pub struct FunctionAbi {
     pub args: Vec<PassMode>,
     pub ret: PassMode,
     pub c_variadic: bool,
+}
+
+impl FunctionAbi {
+    pub fn fixed(args: Vec<PassMode>, ret: PassMode) -> Self {
+        Self { args, ret, c_variadic: false }
+    }
+
+    /// Synthetic signature with one direct lane per argument and one for the result.
+    pub fn direct(arity: usize) -> Self {
+        Self::fixed(vec![PassMode::Direct; arity], PassMode::Direct)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

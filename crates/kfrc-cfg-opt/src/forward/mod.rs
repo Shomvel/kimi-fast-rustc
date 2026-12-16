@@ -342,11 +342,7 @@ fn fused_forward_reduce_impl(
         None
     };
 
-    let abi_empty = kfrc_body::FunctionAbi {
-        args: Vec::new(),
-        ret: kfrc_body::PassMode::Ignore,
-        c_variadic: false,
-    };
+    let abi_empty = kfrc_body::FunctionAbi::fixed(Vec::new(), kfrc_body::PassMode::Ignore);
     let mut out = Function::new(
         std::mem::take(&mut input.symbol),
         std::mem::replace(&mut input.abi, abi_empty),
@@ -1104,10 +1100,7 @@ fn fused_forward_reduce_impl(
                         None
                     };
                     let final_cond = if let Some((ca, cb, csigned)) = three_way_branch {
-                        let bool_ty = out.types.intern(
-                            kfrc_body::TypeShape::Bool,
-                            Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-                        );
+                        let bool_ty = out.types.intern_bool();
                         let mut nrec = InstRec::new(
                             Opcode::BinOp,
                             AliasDomain::NONE,
@@ -1360,10 +1353,7 @@ fn fused_forward_reduce_impl(
                         stats.branches_folded += 1;
                         Terminator::Goto(mo)
                     } else if let Some((cmp_op, ca, cb, csigned, then_t)) = direct_3way_branch {
-                        let bool_ty = out.types.intern(
-                            kfrc_body::TypeShape::Bool,
-                            Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-                        );
+                        let bool_ty = out.types.intern_bool();
                         let mut nrec = InstRec::new(
                             Opcode::BinOp,
                             AliasDomain::NONE,

@@ -361,34 +361,10 @@ fn emit_slot_zero_init(
     slot_alias: AliasDomain,
     size: u32,
 ) {
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let u32_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let u16_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W16,
-            signed: false,
-        },
-        Some(SizeAlign { size: 2, align: 2 }),
-    );
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let u64_ty = func.types.intern_int(IntegerWidth::W64, false);
+    let u32_ty = func.types.intern_int(IntegerWidth::W32, false);
+    let u16_ty = func.types.intern_int(IntegerWidth::W16, false);
+    let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
 
     let mut added = Vec::new();
     let mut off = 0u32;
@@ -403,13 +379,7 @@ fn emit_slot_zero_init(
         } else {
             (1u32, u8_ty)
         };
-        let ptr_ty = func.types.intern(
-            TypeShape::RawPointer {
-                pointee: chunk_ty,
-                mutability: Mutability::Mut,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let ptr_ty = func.types.intern_thin_ptr(chunk_ty, Mutability::Mut);
         let addr_v = if off == 0 {
             let v = func.alloc_inst(
                 InstRec::new(
@@ -1233,13 +1203,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             let mut sorted_fields = fields;
             sorted_fields.sort_by_key(|f| f.off);
             for f in sorted_fields {
-                let ptr_ty = func.types.intern(
-                    TypeShape::RawPointer {
-                        pointee: f.ty,
-                        mutability: Mutability::Mut,
-                    },
-                    Some(SizeAlign { size: 8, align: 8 }),
-                );
+                let ptr_ty = func.types.intern_thin_ptr(f.ty, Mutability::Mut);
                 let dst_ptr = if f.off == 0 {
                     let v = func.alloc_inst(
                         InstRec::new(
@@ -1454,9 +1418,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             // If an OOM trap block existed on the original allocation, split `eb` right after
             // `new_alloc` so `if new_alloc == 0 { goto oom_bb }` preserves exact OOM semantics!
             if let Some(oom_bb) = oom_guard_target {
-                let bool_ty = func
-                    .types
-                    .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+                let bool_ty = func.types.intern_bool();
                 let c0_id = func.add_const(ConstData::Scalar(0));
                 let zero_ptr = func.alloc_inst(
                     InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0),

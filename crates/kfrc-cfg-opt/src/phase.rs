@@ -16,7 +16,7 @@ use kfrc_cfg_ir::ir::{
     Terminator, ValueFact, ValueId, encode_binop, encode_cast,
 };
 
-use crate::reducers::switch_lut;
+use crate::reducers::{intern_bool, intern_u8, intern_u32, intern_u64, plain_target, switch_lut};
 
 mod short_equality;
 mod length_dispatch;
@@ -491,64 +491,6 @@ impl Reducer for CopyChainReducer {
     }
 }
 
-#[inline]
-fn plain_target(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    }
-}
-
-#[inline]
-fn intern_u8(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    )
-}
-
-#[inline]
-fn intern_u32(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    )
-}
-
-#[inline]
-fn intern_i32(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: true,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    )
-}
-
-#[inline]
-fn intern_u64(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    )
-}
-
-#[inline]
-fn intern_bool(func: &mut Function) -> kfrc_body::TyId {
-    func.types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }))
-}
-
 /// Phase 3 `SliceCmpReducer`: inline first-byte fast path before `memcmp`/`bcmp` calls on
 /// unknown lengths directly inside [`CopyingPhase`] with **zero `rewrite_val_everywhere`**!
 pub struct SliceCmpReducer {
@@ -600,7 +542,7 @@ impl Reducer for SliceCmpReducer {
         }
 
         let u8_ty = intern_u8(&mut ctx.output);
-        let i32_ty = intern_i32(&mut ctx.output);
+        let i32_ty = ctx.output.types.intern_int(IntegerWidth::W32, true);
         let u64_ty = intern_u64(&mut ctx.output);
         let bool_ty = intern_bool(&mut ctx.output);
 

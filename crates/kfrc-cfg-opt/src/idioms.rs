@@ -219,8 +219,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
     };
     let get_unit_ty = |f: &mut Function, cache: &mut [Option<kfrc_body::TyId>; 4]| {
         *cache[3].get_or_insert_with(|| {
-            f.types
-                .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }))
+            f.types.intern_unit()
         })
     };
 

@@ -666,7 +666,7 @@ pub fn run_loop_carried_perceus(
         let dealloc_aux = free_rec.aux;
         let alloc_ty = func.ty(alloc_v);
         let usize_ty = func.ty(sz_v);
-        let bool_ty = func.types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let bool_ty = func.types.intern_bool();
         let al_cid = func.add_const(ConstData::Scalar(u128::from(al)));
         let al_const = func.append_inst(
             preheader,
@@ -780,13 +780,7 @@ pub fn run_loop_carried_perceus(
             );
             (seeded_ptr, owned_sz, null_sentinel)
         } else {
-            let u8_ty = func.types.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W8,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 1, align: 1 }),
-            );
+            let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
             let scratch_arr_ty = func.types.intern(
                 TypeShape::Array {
                     element: u8_ty,
@@ -919,9 +913,7 @@ pub fn run_loop_carried_perceus(
         };
 
         let (fo_s, fo_l) = func.push_extra(&[bp_ptr.0, bp_cap.0, al_const.0]);
-        let unit_ty_pre = func
-            .types
-            .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let unit_ty_pre = func.types.intern_unit();
         func.append_inst(
             bb_free_old,
             InstRec::new(
@@ -990,9 +982,7 @@ pub fn run_loop_carried_perceus(
         full_loop_set.insert(bb_do_alloc);
         full_loop_set.insert(bb_cont);
 
-        let unit_ty = func
-            .types
-            .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let unit_ty = func.types.intern_unit();
         let _ = encode_cast(CastKind::PtrToPtr);
 
         for src_bb in exit_sources {

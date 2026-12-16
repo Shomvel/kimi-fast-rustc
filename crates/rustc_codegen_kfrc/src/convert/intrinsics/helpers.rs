@@ -145,15 +145,10 @@ impl<'tcx> Converter<'tcx> {
                 "bcmp" => Callee::RuntimeComparison(kfrc_body::RuntimeComparison::Bcmp),
                 _ => Callee::Function {
                     symbol: symbol.to_owned(),
-                    abi: FunctionAbi {
-                        args: vec![PassMode::Direct; args.len()],
-                        ret: if result.is_unit() {
-                            PassMode::Ignore
-                        } else {
-                            PassMode::Direct
-                        },
-                        c_variadic: false,
-                    },
+                    abi: FunctionAbi::fixed(
+                        vec![PassMode::Direct; args.len()],
+                        if result.is_unit() { PassMode::Ignore } else { PassMode::Direct },
+                    ),
                 },
             }),
         });

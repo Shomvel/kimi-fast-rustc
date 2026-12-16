@@ -2291,11 +2291,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     };
                     let callee_id = func.add_callee(CalleeDecl {
                         symbol,
-                        abi: FunctionAbi {
-                            args: vec![PassMode::Direct, PassMode::Direct],
-                            ret: PassMode::Direct,
-                            c_variadic: false,
-                        },
+                        abi: FunctionAbi::direct(2),
                         calling_conv: CallingConv::SysV,
                         atomic_kind: None,
                     });
@@ -2341,11 +2337,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     };
                     let callee_id = func.add_callee(CalleeDecl {
                         symbol: dealloc_symbol,
-                        abi: FunctionAbi {
-                            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-                            ret: PassMode::Ignore,
-                            c_variadic: false,
-                        },
+                        abi: FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore),
                         calling_conv: CallingConv::SysV,
                         atomic_kind: None,
                     });

@@ -362,11 +362,7 @@ impl<'tcx> Converter<'tcx> {
             ty: unit_ty,
             kind: ConstantKind::Function(Callee::Function {
                 symbol: clmul_sym,
-                abi: FunctionAbi {
-                    args: vec![PassMode::Direct, PassMode::Direct],
-                    ret: PassMode::Direct,
-                    c_variadic: false,
-                },
+                abi: FunctionAbi::direct(2),
             }),
         }));
 

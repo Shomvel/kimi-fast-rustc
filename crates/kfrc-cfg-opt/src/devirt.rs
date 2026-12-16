@@ -731,9 +731,7 @@ pub fn run_devirt_with_cha(
     // Apply Tier 2 speculative direct-call guards (`SmallImplSet` / Stock 2..=3 target fallback).
     // Processed in reverse block/position order so block splits never invalidate earlier indices.
     if !spec_sites.is_empty() {
-        let bool_ty = func
-            .types
-            .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let bool_ty = func.types.intern_bool();
         for (bb, _orig_pos, call_v, cmp_val, pairs) in spec_sites.into_iter().rev() {
             let rec = func.inst(call_v);
             if rec.is_dead() || rec.op != Opcode::CallIndirect || rec.b < 1 {

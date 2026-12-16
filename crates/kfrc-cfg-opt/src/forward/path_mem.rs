@@ -642,10 +642,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
             d
         }
     };
-    let unit_ty = out.types.intern(
-        TypeShape::Unit,
-        Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
-    );
+    let unit_ty = out.types.intern_unit();
     let intern_uint = |out: &mut Function, w: u32| -> TyId {
         let width = match w {
             1 => kfrc_body::IntegerWidth::W8,

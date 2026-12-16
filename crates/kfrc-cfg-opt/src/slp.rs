@@ -354,13 +354,7 @@ fn emit_tree(
             v
         }
         SlpNode::Const(raw) => {
-            let u128_ty = func.types.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W128,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 16, align: 16 }),
-            );
+            let u128_ty = func.types.intern_int(IntegerWidth::W128, false);
             let cid = func.add_const(ConstData::Scalar(*raw));
             let cv = func.alloc_inst(
                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
@@ -458,13 +452,7 @@ fn simd(
 }
 
 fn intern_vec16(func: &mut Function) -> kfrc_body::TyId {
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
     func.intern_simd_ty(u8_ty, 16)
 }
 

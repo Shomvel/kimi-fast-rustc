@@ -28,26 +28,10 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
         return stats;
     }
 
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let i64_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: true,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = func
-        .types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = func
-        .types
-        .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = func.types.intern_int(IntegerWidth::W64, false);
+    let i64_ty = func.types.intern_int(IntegerWidth::W64, true);
+    let bool_ty = func.types.intern_bool();
+    let unit_ty = func.types.intern_unit();
 
     let is_128 = |f: &Function, v: ValueId| -> bool {
         v.is_valid()

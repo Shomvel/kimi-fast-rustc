@@ -320,16 +320,6 @@ pub(super) fn natural_loop_blocks(_func: &Function, dom: &DomTree, preds: &[Vec<
     in_loop
 }
 
-pub(super) fn intern_u64(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    )
-}
-
 
 /// 1. `bump`: Rewrite uses of loop header pointer/IV params that are dominated by their
 ///    constant-step increment `n = p + c` to address off `n` (with negative-offset `[n - c]`
@@ -528,7 +518,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
             }
 
             // Apply memory & `FieldAddr` rewrites first!
-            let u64_ty = intern_u64(func);
+            let u64_ty = func.types.intern_int(IntegerWidth::W64, false);
             let n_ty = func.ty(n);
             for (u, ub) in after_mem {
                 let urec = func.inst(u);

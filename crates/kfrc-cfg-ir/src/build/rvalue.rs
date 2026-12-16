@@ -537,13 +537,7 @@ impl<'a> BlockLowerCtx<'a> {
                 && self.can_place_address(*p)
             {
                 let (addr, alias) = self.place_address(*p)?;
-                let u8_ty = self.func.types.intern(
-                    TypeShape::Int {
-                        width: kfrc_body::IntegerWidth::W8,
-                        signed: false,
-                    },
-                    Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-                );
+                let u8_ty = self.func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
                 let vec_ty = self.func.intern_simd_ty(u8_ty, op_bits / 8);
                 self.func.append_inst(
                     self.bb,
@@ -564,13 +558,7 @@ impl<'a> BlockLowerCtx<'a> {
         let res_ty = if op.is_scalar_result() || self.func.vec_width_bits(dst_ty).is_some() {
             dst_ty
         } else {
-            let u8_ty = self.func.types.intern(
-                TypeShape::Int {
-                    width: kfrc_body::IntegerWidth::W8,
-                    signed: false,
-                },
-                Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-            );
+            let u8_ty = self.func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
             self.func.intern_simd_ty(u8_ty, res_bits / 8)
         };
         let payload = crate::ir::encode_simd_op(op);

@@ -688,11 +688,7 @@ impl<'tcx> Converter<'tcx> {
                     ty: unit_ty,
                     kind: ConstantKind::Function(Callee::Function {
                         symbol: symbol.to_owned(),
-                        abi: FunctionAbi {
-                            args: arg_modes,
-                            ret: f_mode,
-                            c_variadic: false,
-                        },
+                        abi: FunctionAbi::fixed(arg_modes, f_mode),
                     }),
                 });
                 return Ok(Terminator::Call {
@@ -722,11 +718,7 @@ impl<'tcx> Converter<'tcx> {
                 ));
                 return Ok(Terminator::CallIndirect {
                     function: args[0],
-                    abi: FunctionAbi {
-                        args: vec![PassMode::Direct],
-                        ret: PassMode::Ignore,
-                        c_variadic: false,
-                    },
+                    abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
                     args: vec![args[1]],
                     destination: Place::local(unit_local),
                     target: Some(after),

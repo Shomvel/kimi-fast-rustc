@@ -481,23 +481,9 @@ pub(super) fn run_narrow_and_inplace_copies(
         return;
     }
 
-    let unit_ty = func
-        .types
-        .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let ptr_u8_ty = func.types.intern(
-        TypeShape::RawPointer {
-            pointee: u8_ty,
-            mutability: kfrc_body::Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = func.types.intern_unit();
+    let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
+    let ptr_u8_ty = func.types.intern_thin_ptr(u8_ty, kfrc_body::Mutability::Mut);
 
     // 4. Apply rewrites in deterministic block order: replace `CopyBytes` with direct
     //    `CopyBytes(dst + sub_off, inner_src, sub_len)` + `Store(dst + off, val)` at the exact

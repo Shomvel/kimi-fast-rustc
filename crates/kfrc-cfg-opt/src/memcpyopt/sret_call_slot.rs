@@ -721,23 +721,9 @@ fn run_one_round(
     }
 
     // 4. Apply all planned rewrites grouped by `bb_call`.
-    let unit_ty = func
-        .types
-        .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let ptr_u8_ty = func.types.intern(
-        TypeShape::RawPointer {
-            pointee: u8_ty,
-            mutability: kfrc_body::Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = func.types.intern_unit();
+    let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
+    let ptr_u8_ty = func.types.intern_thin_ptr(u8_ty, kfrc_body::Mutability::Mut);
 
     let mut by_block: HashMap<BlockId, Vec<PlannedRewrite>> = HashMap::default();
     let mut kill_sl: HashSet<ValueId> = HashSet::default();

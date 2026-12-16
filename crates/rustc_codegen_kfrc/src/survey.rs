@@ -135,11 +135,7 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
                     }
                     let mut builder = kfrc_body::BodyBuilder::new(
                         &symbol,
-                        kfrc_body::FunctionAbi {
-                            args: Vec::new(),
-                            ret: kfrc_body::PassMode::Ignore,
-                            c_variadic: false,
-                        },
+                        kfrc_body::FunctionAbi::fixed(Vec::new(), kfrc_body::PassMode::Ignore),
                         kfrc_body::RecordedTypes::new(),
                     );
                     let result = constants::ConstantCx::new(tcx, &symbol)

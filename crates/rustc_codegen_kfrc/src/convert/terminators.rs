@@ -198,11 +198,10 @@ impl<'tcx> Converter<'tcx> {
                                 64,
                                 false,
                             ),
-                            abi: kfrc_body::FunctionAbi {
-                                args: Vec::new(),
-                                ret: kfrc_body::PassMode::Ignore,
-                                c_variadic: false,
-                            },
+                            abi: kfrc_body::FunctionAbi::fixed(
+                                Vec::new(),
+                                kfrc_body::PassMode::Ignore,
+                            ),
                         }),
                     });
                     return Ok(Terminator::Call {

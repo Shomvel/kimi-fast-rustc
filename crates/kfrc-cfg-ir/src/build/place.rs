@@ -927,13 +927,7 @@ impl<'a> BlockLowerCtx<'a> {
         dst_addr: ValueId,
         dst_alias: AliasDomain,
     ) {
-        let u64_ty = self.func.types.intern(
-            TypeShape::Int {
-                width: kfrc_body::IntegerWidth::W64,
-                signed: false,
-            },
-            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-        );
+        let u64_ty = self.func.types.intern_int(kfrc_body::IntegerWidth::W64, false);
         let widened = self.func.append_inst(
             self.bb,
             InstRec::new(

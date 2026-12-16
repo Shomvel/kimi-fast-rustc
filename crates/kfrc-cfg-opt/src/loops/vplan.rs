@@ -466,9 +466,7 @@ fn try_vectorize_loop(
     };
 
     let usize_ty = func.ty(iv_bp);
-    let bool_ty = func
-        .types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let bool_ty = func.types.intern_bool();
     let orig_depth = func.blocks[bb.index()].loop_depth;
     let final_exit_args = get_single_edge_args(func, bb, exit_bb).unwrap_or_default();
 
@@ -735,20 +733,8 @@ fn emit_vplan_loop(
     };
     let lanes = width_bytes / elem_bytes;
     let vec_ty = func.intern_simd_ty(elem_ty, lanes as u16);
-    let vec_ptr_mut = func.types.intern(
-        TypeShape::RawPointer {
-            pointee: vec_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let vec_ptr_const = func.types.intern(
-        TypeShape::RawPointer {
-            pointee: vec_ty,
-            mutability: Mutability::Not,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let vec_ptr_mut = func.types.intern_thin_ptr(vec_ty, Mutability::Mut);
+    let vec_ptr_const = func.types.intern_thin_ptr(vec_ty, Mutability::Not);
 
     let bb_pre = func.new_block();
     let bb_hdr = func.new_block();
@@ -845,9 +831,7 @@ fn emit_vplan_loop(
                 ValueFact::Unknown,
             );
             let pd = emit_vec_elem_ptr(func, bb_hdr, dst.base_ptr, viv, elem_bytes, dst.alias, vec_ptr_mut);
-            let unit_ty = func
-                .types
-                .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+            let unit_ty = func.types.intern_unit();
             func.append_inst(
                 bb_hdr,
                 InstRec::new(Opcode::Store, dst.alias, 0, pd.0, vres.0),

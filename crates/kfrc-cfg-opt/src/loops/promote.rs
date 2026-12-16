@@ -19,10 +19,7 @@ pub(super) fn run_loop_scalar_promote(
         return;
     }
     let mut promoted_loops: HashSet<BlockId> = HashSet::default();
-    let unit_ty = func.types.intern(
-        TypeShape::Unit,
-        Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
-    );
+    let unit_ty = func.types.intern_unit();
 
     // Recompute DomTree/predecessors/def_block after each promoted loop so inserted writeback
     // blocks never leave stale dominator or predecessor info for outer/subsequent loops!

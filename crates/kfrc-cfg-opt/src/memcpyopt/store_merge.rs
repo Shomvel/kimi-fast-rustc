@@ -9,13 +9,7 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
     let mut u64_ty_cache = None;
     let get_u64_ty = |f: &mut Function, cache: &mut Option<kfrc_body::TyId>| {
         *cache.get_or_insert_with(|| {
-            f.types.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W64,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 8, align: 8 }),
-            )
+            f.types.intern_int(IntegerWidth::W64, false)
         })
     };
 
@@ -42,16 +36,8 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
 
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let u64_ty = get_u64_ty(func, &mut u64_ty_cache);
-        let u8_ty = func.types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W8,
-                signed: false,
-            },
-            Some(SizeAlign { size: 1, align: 1 }),
-        );
-        let unit_ty = func
-            .types
-            .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
+        let unit_ty = func.types.intern_unit();
         let has_avx2 = func.target_features.has_avx2();
         let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
         for (last_pos, base_ptr, val, alias, chunks, dead_stores) in plans {
@@ -201,8 +187,7 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
     };
     let get_unit_ty = |f: &mut Function, cache: &mut [Option<kfrc_body::TyId>; 4]| {
         *cache[3].get_or_insert_with(|| {
-            f.types
-                .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }))
+            f.types.intern_unit()
         })
     };
 
@@ -835,17 +820,10 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
 
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let u8_ty = *u8_ty_cache.get_or_insert_with(|| {
-            func.types.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W8,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 1, align: 1 }),
-            )
+            func.types.intern_int(IntegerWidth::W8, false)
         });
         let unit_ty = *unit_ty_cache.get_or_insert_with(|| {
-            func.types
-                .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }))
+            func.types.intern_unit()
         });
 
         let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
@@ -1157,17 +1135,10 @@ fn run_simd_lane0_and_const_vec_promote(func: &mut Function) -> u32 {
         }
 
         let u8_ty = *u8_ty_cache.get_or_insert_with(|| {
-            func.types.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W8,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 1, align: 1 }),
-            )
+            func.types.intern_int(IntegerWidth::W8, false)
         });
         let unit_ty = *unit_ty_cache.get_or_insert_with(|| {
-            func.types
-                .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }))
+            func.types.intern_unit()
         });
         let vec_ty = func.intern_simd_ty(u8_ty, 16);
 

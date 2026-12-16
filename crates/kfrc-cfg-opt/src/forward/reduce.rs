@@ -2530,10 +2530,7 @@ pub(super) fn reduce_single_inst(
                             _ => None,
                         }
                     {
-                        let bool_ty = out.types.intern(
-                            kfrc_body::TypeShape::Bool,
-                            Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-                        );
+                        let bool_ty = out.types.intern_bool();
                         let mut inv = InstRec::new(
                             Opcode::BinOp,
                             AliasDomain::NONE,
@@ -2829,13 +2826,7 @@ pub(super) fn reduce_single_inst(
                     let shifted = if shift == 0 {
                         wval
                     } else {
-                        let u64_ty = out.types.intern(
-                            TypeShape::Int {
-                                width: kfrc_body::IntegerWidth::W64,
-                                signed: false,
-                            },
-                            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-                        );
+                        let u64_ty = out.types.intern_int(kfrc_body::IntegerWidth::W64, false);
                         let src_u64 = if out.scalar_int_info(out.ty(wval)) == Some((64, false)) {
                             wval
                         } else {
@@ -2887,20 +2878,8 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     if let (Some(l4), Some(h4)) = (lo4, hi4) {
-                        let u32_ty = out.types.intern(
-                            TypeShape::Int {
-                                width: kfrc_body::IntegerWidth::W32,
-                                signed: false,
-                            },
-                            Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-                        );
-                        let u64_ty = out.types.intern(
-                            TypeShape::Int {
-                                width: kfrc_body::IntegerWidth::W64,
-                                signed: false,
-                            },
-                            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-                        );
+                        let u32_ty = out.types.intern_int(kfrc_body::IntegerWidth::W32, false);
+                        let u64_ty = out.types.intern_int(kfrc_body::IntegerWidth::W64, false);
                         let lu32 = if out.scalar_int_info(out.ty(l4)) == Some((32, false)) {
                             l4
                         } else {

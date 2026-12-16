@@ -5,7 +5,7 @@
 //! product implements it on kfrc's front end.
 
 use crate::fx_hash::{HashMap, HashSet};
-use crate::types::{TyId, TypeShape, TypeTable};
+use crate::types::{IntegerWidth, Mutability, TyId, TypeShape, TypeTable};
 use crate::{ScalarValidRange, ScalarValidity};
 
 /// How one argument or the return value crosses a call, named after
@@ -1105,6 +1105,41 @@ impl RecordedTypes {
             None => &layout.fields,
         };
         fields.get(index as usize).copied()
+    }
+
+    // Layouts for synthetic types on the x86-64 target. Keep front-end supplied
+    // layouts, unsized pointees and layout-free shapes on their explicit paths.
+    fn intern_scalar(&mut self, shape: TypeShape, size: u64) -> TyId {
+        self.intern(shape, Some(SizeAlign { size, align: size }))
+    }
+
+    pub fn intern_int(&mut self, width: IntegerWidth, signed: bool) -> TyId {
+        self.intern_scalar(TypeShape::Int { width, signed }, u64::from(width.bits(64)) / 8)
+    }
+
+    pub fn intern_float(&mut self, bits: u8) -> TyId {
+        assert!(matches!(bits, 32 | 64));
+        self.intern_scalar(TypeShape::Float { bits }, u64::from(bits) / 8)
+    }
+
+    pub fn intern_bool(&mut self) -> TyId {
+        self.intern_scalar(TypeShape::Bool, 1)
+    }
+
+    pub fn intern_unit(&mut self) -> TyId {
+        self.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }))
+    }
+
+    pub fn intern_thin_ptr(&mut self, pointee: TyId, mutability: Mutability) -> TyId {
+        self.intern_scalar(TypeShape::RawPointer { pointee, mutability }, 8)
+    }
+
+    pub fn intern_thin_ref(&mut self, pointee: TyId, mutability: Mutability) -> TyId {
+        self.intern_scalar(TypeShape::Reference { pointee, mutability }, 8)
+    }
+
+    pub fn intern_adt(&mut self, name: &str, size: u64, align: u64) -> TyId {
+        self.intern(TypeShape::Adt { name: name.into() }, Some(SizeAlign { size, align }))
     }
 
     pub fn intern(&mut self, shape: TypeShape, layout: Option<SizeAlign>) -> TyId {

@@ -275,10 +275,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             continue;
         };
 
-        let unit_ty = func.types.intern(
-            TypeShape::Unit,
-            Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
-        );
+        let unit_ty = func.types.intern_unit();
 
         // Pattern A: Element Copy (`dst[i] = src[i]`, disjoint AliasDomains -> `CopyBytes`).
         if loads.len() == 1 {
@@ -354,13 +351,7 @@ pub(super) fn emit_fill(
     limit: ValueId,
     alias: AliasDomain,
 ) {
-    let u32_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W32,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-    );
+    let u32_ty = func.types.intern_int(kfrc_body::IntegerWidth::W32, false);
     let dst_ty = func.ty(dst_base);
     let val_u32 = func.append_inst(
         bb,
