@@ -252,6 +252,58 @@ fn check(f: &Function, x: u64, y: u64, expected: u64) {
 }
 
 #[test]
+fn mixed_integer_contracts_reuse_only_a_total_result() {
+    use BinaryOp::*;
+    for (plain, strong, result) in [
+        (Add, AddUnchecked, 14),
+        (Sub, SubUnchecked, 10),
+        (Mul, MulUnchecked, 24),
+        (Shl, ShlUnchecked, 48),
+        (Shr, ShrUnchecked, 3),
+        (BitOr, BitOrDisjoint, 14),
+    ] {
+        for (first, last) in [(plain, strong), (strong, plain), (strong, strong)] {
+            let (mut f, bb, x, y) = pair(IntegerWidth::W64, IntegerWidth::W64);
+            let a = bin(&mut f, bb, first, x, y);
+            let b = if matches!(plain, Add | Mul | BitOr) {
+                bin(&mut f, bb, last, y, x)
+            } else {
+                bin(&mut f, bb, last, x, y)
+            };
+            let sum = bin(&mut f, bb, Add, a, b);
+            let after = reduced(f, bb, sum);
+            let expected = if first == last { strong } else { plain };
+            assert!(after.insts().iter().any(|r| !r.is_dead()
+                && r.op == Opcode::BinOp && r.a == r.b && decode_binop(r.aux) == Add
+                && decode_binop(after.inst(ValueId(r.a)).aux) == expected),
+                "{first:?} then {last:?}");
+            check(&after, 12, 2, 2 * result);
+        }
+    }
+}
+
+#[test]
+fn gvn_preserves_shift_flags_pins_and_result_facts() {
+    use kfrc_cfg_ir::ir::inst_flags;
+    for flags in [inst_flags::SIGNED, inst_flags::PINNED, inst_flags::NONE] {
+        let (mut f, bb, x, y) = pair(IntegerWidth::W64, IntegerWidth::W64);
+        let a = bin(&mut f, bb, BinaryOp::ShrUnchecked, x, y);
+        f.inst_mut(a).flags |= flags;
+        if flags == inst_flags::NONE {
+            f.set_fact(a, ValueFact::UnsignedRange { min: 0, max: 255 });
+        }
+        let b = bin(&mut f, bb, BinaryOp::Shr, x, y);
+        let sum = bin(&mut f, bb, BinaryOp::Add, a, b);
+        let after = reduced(f, bb, sum);
+        for op in [BinaryOp::ShrUnchecked, BinaryOp::Shr] {
+            assert!(after.insts().iter().any(|r| !r.is_dead()
+                && r.op == Opcode::BinOp && decode_binop(r.aux) == op));
+        }
+        check(&after, 99, 3, 24);
+    }
+}
+
+#[test]
 fn shift_proofs_use_the_operand_width() {
     for (width, bits) in [
         (IntegerWidth::W8, 8u64),

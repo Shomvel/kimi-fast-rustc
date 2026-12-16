@@ -3,6 +3,40 @@ use crate::forward::NoCallees;
 use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::{ir::inst_flags, verify::verify_function};
 
+#[test]
+fn zero_trip_loop_may_skip_the_disjoint_or_precondition() {
+    let mut types = RecordedTypes::new();
+    let word = types.intern_shape(TypeShape::Int {
+        width: IntegerWidth::W64,
+        signed: false,
+    });
+    let bit = types.intern_shape(TypeShape::Bool);
+    let abi = FunctionAbi {
+        args: vec![PassMode::Direct; 3],
+        ret: PassMode::Direct,
+        c_variadic: false,
+    };
+    let mut f = Function::new("conditional_or", abi, word, types);
+    let [x, y, go] = [word, word, bit].map(|t| f.add_param(t, ValueFact::Unknown, 0));
+    let [pre, head, body, done] = [(); 4].map(|_| f.new_block());
+    let edge = |block| JumpTarget { block, args: RangeU32::EMPTY };
+    f.set_term(pre, Terminator::Goto(edge(head)));
+    f.set_term(head, Terminator::Branch {
+        cond: go, then_target: edge(body), else_target: edge(done),
+    });
+    let [plain, disjoint] = [BinaryOp::BitOr, BinaryOp::BitOrDisjoint].map(|op| {
+        f.append_inst(body, InstRec::binop(op, false, x.0, y.0), word, ValueFact::Unknown)
+    });
+    f.set_term(body, Terminator::Goto(edge(head)));
+    f.set_term(done, Terminator::Return(Some(x)));
+    f.analyze_cfg_and_uses();
+    let dom = DomTree::build(&f);
+    run_alias_licm(&mut f, &dom, &NoCallees, &[], &mut LoopOptStats::default());
+    verify_function(&f).unwrap();
+    assert!(f.blocks[pre.index()].insts.contains(&plain));
+    assert!(f.blocks[body.index()].insts.contains(&disjoint));
+}
+
 // A branch can end a lifetime even though it does not dominate the preheader.
 // Keep one positive case so this check cannot disable speculative LICM entirely.
 #[test]

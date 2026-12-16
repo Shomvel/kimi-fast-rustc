@@ -40,6 +40,7 @@ use self::path_mem::*;
 use self::reduce::*;
 
 use kfrc_body::fx_hash::HashMap;
+use std::collections::hash_map::Entry;
 use kfrc_body::{
     BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp,
 };
@@ -1717,12 +1718,7 @@ fn emit_const_scalar(
         c: 0,
         ty: ty.0,
     };
-    if let Some(&existing) = gvn.get(&key) {
-        return existing;
-    }
-    let id = out.append_inst(bb, rec, ty, ValueFact::Const(val));
-    gvn.insert(key, id);
-    id
+    *gvn.entry(key).or_insert_with(|| out.append_inst(bb, rec, ty, ValueFact::Const(val)))
 }
 
 fn emit_gvn_inst(
@@ -1734,22 +1730,43 @@ fn emit_gvn_inst(
     gvn: &mut HashMap<GvnKey, ValueId>,
     stats: &mut ForwardStats,
 ) -> ValueId {
+    if rec.is_pinned() {
+        return out.append_inst(bb, rec, ty, fact);
+    }
+    // Only an unconstrained definition can be weakened later. A value
+    // fact on an unchecked result may rely on its precondition.
+    let aux = if rec.op == Opcode::BinOp
+        && fact == ValueFact::Unknown
+        && let Some(base) = decode_binop(rec.aux).without_precondition()
+        && matches!(out.types.shape(ty), TypeShape::Int { .. })
+    {
+        encode_binop(base)
+    } else {
+        rec.aux
+    };
     let key = GvnKey {
         op: rec.op as u8,
         flags: rec.flags,
-        aux: rec.aux,
+        aux,
         a: rec.a,
         b: rec.b,
         c: 0,
         ty: ty.0,
     };
-    if let Some(&existing) = gvn.get(&key) {
-        stats.gvn_hits += 1;
-        return existing;
+    match gvn.entry(key) {
+        Entry::Occupied(entry) => {
+            let existing = *entry.get();
+            // Preserve the stronger instruction until a wrapping use
+            // actually appears. Never give that use a new precondition.
+            if rec.op == Opcode::BinOp && rec.aux == aux && out.inst(existing).aux != aux {
+                debug_assert_eq!(out.fact(existing), ValueFact::Unknown);
+                out.inst_mut(existing).aux = aux;
+            }
+            stats.gvn_hits += 1;
+            existing
+        }
+        Entry::Vacant(entry) => *entry.insert(out.append_inst(bb, rec, ty, fact)),
     }
-    let id = out.append_inst(bb, rec, ty, fact);
-    gvn.insert(key, id);
-    id
 }
 
 fn is_commutative(op: BinaryOp) -> bool {

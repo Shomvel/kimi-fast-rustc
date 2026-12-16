@@ -251,6 +251,20 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// The total integer operation with the same result wherever this
+    /// operation's extra precondition holds. Excludes trapping operations.
+    pub const fn without_precondition(self) -> Option<Self> {
+        Some(match self {
+            Self::AddUnchecked => Self::Add,
+            Self::SubUnchecked => Self::Sub,
+            Self::MulUnchecked => Self::Mul,
+            Self::ShlUnchecked => Self::Shl,
+            Self::ShrUnchecked => Self::Shr,
+            Self::BitOrDisjoint => Self::BitOr,
+            _ => return None,
+        })
+    }
+
     /// Returns true if this binary operation can trap (e.g. `#DE` on divide-by-zero or overflow).
     #[inline]
     pub const fn may_trap(self) -> bool {
