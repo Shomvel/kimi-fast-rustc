@@ -13,6 +13,7 @@
 //! Strict alias/memory-window safety and a profitability cost model ensure SLP only fires
 //! when vectorization is 100% sound and strictly reduces instruction count.
 
+pub(crate) mod lookup;
 pub(crate) mod recurrence;
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
@@ -428,6 +429,32 @@ fn emit_tree(
             v
         }
     }
+}
+
+fn simd(
+    f: &mut Function,
+    b: BlockId,
+    ty: kfrc_body::TyId,
+    op: Simd128Op,
+    a: ValueId,
+    rhs: Option<ValueId>,
+) -> ValueId {
+    f.append_inst(
+        b,
+        InstRec::new(
+            if rhs.is_some() {
+                Opcode::VecBinOp
+            } else {
+                Opcode::VecUnary
+            },
+            AliasDomain::NONE,
+            encode_simd128(op),
+            a.0,
+            rhs.map_or(0, |v| v.0),
+        ),
+        ty,
+        ValueFact::Unknown,
+    )
 }
 
 fn intern_vec16(func: &mut Function) -> kfrc_body::TyId {

@@ -8,6 +8,8 @@ use kfrc_cfg_ir::ir::{
     decode_binop, decode_cast, encode_simd_op,
 };
 
+use super::simd;
+
 mod wide;
 
 const LANES: usize = 4;
@@ -214,32 +216,6 @@ fn match_pack(f: &Function, head: BlockId, preds: &[Vec<BlockId>]) -> Option<Pac
         });
     }
     None
-}
-
-fn simd(
-    f: &mut Function,
-    b: BlockId,
-    ty: TyId,
-    op: S,
-    a: ValueId,
-    rhs: Option<ValueId>,
-) -> ValueId {
-    f.append_inst(
-        b,
-        InstRec::new(
-            if rhs.is_some() {
-                Opcode::VecBinOp
-            } else {
-                Opcode::VecUnary
-            },
-            AliasDomain::NONE,
-            encode_simd_op(op),
-            a.0,
-            rhs.map_or(0, |v| v.0),
-        ),
-        ty,
-        ValueFact::Unknown,
-    )
 }
 
 fn pack_initial(f: &mut Function, b: BlockId, ty: TyId, vs: [ValueId; LANES]) -> ValueId {

@@ -1464,6 +1464,17 @@ fn eval_simd_op(
             }
             res
         }
+        Simd128Op::Perm2x128(imm) if width_bytes == 32 => {
+            let mut res = vec![0; 32];
+            for (dst, sel) in res.chunks_exact_mut(16).zip([imm, imm >> 4]) {
+                if sel & 8 == 0 {
+                    let src = if sel & 2 == 0 { &ab } else { &bb };
+                    let start = usize::from(sel & 1) * 16;
+                    dst.copy_from_slice(&src[start..start + 16]);
+                }
+            }
+            res
+        }
         Simd128Op::Pshufb => {
             let mut res = vec![0u8; width_bytes];
             for lane_base in (0..width_bytes).step_by(16) {

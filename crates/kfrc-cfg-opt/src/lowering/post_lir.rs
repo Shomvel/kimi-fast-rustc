@@ -1287,6 +1287,11 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && !env.is_disabled("scaled_iv") && crate::loops::scaled_iv::reduce(func) {
         lir_cleanup(func);
     }
+    if optimize && !env.is_disabled("slp") && !env.is_disabled("slp_lookup")
+        && crate::slp::lookup::run(func)
+    {
+        lir_cleanup(func);
+    }
     // Widen related loop-carried lanes exposed by ABI lowering and CFG cleanup.
     if optimize && !env.is_disabled("slp") && crate::slp::recurrence::run(func) {
         lir_cleanup(func);
