@@ -54,7 +54,6 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         local_frame_bytes: 0,
         max_local_slot_align: 8,
         has_calls: false,
-        has_simd: flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD),
         narrow_written_slots: HashSet::default(),
         cur_block_is_cold: false,
         const_div_cache: HashMap::default(),
@@ -286,7 +285,8 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         &isel.wide_edges.dead_addrs,
         &mut isel.slot_offsets,
         &mut isel.local_frame_bytes,
-        (isel.has_simd || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
+        (flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD)
+            || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
             .then_some(&mut isel.narrow_written_slots),
     );
 
@@ -432,7 +432,6 @@ struct IselCtx<'a> {
     local_frame_bytes: u32,
     max_local_slot_align: u32,
     has_calls: bool,
-    has_simd: bool,
     narrow_written_slots: HashSet<usize>,
     cur_block_is_cold: bool,
     /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits, signed) -> q_vreg` so adjacent

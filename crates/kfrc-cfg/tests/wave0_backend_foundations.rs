@@ -221,31 +221,37 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
         ValueFact::Unknown,
     );
 
-    // Reverse the direction: only the destination now has narrow stores.
-    // Include a scalar tail next to each full vector.
-    for n in [15u64, 16, 17, 24, 31, 32, 33, 47] {
-        let mut g = f.clone();
-        let count = g.add_const(ConstData::Scalar(n.into()));
-        let len = g.append_inst(
-            bb, InstRec::new(Opcode::Const, AliasDomain::NONE, count.0, 0, 0),
-            u64_ty, ValueFact::Const(n),
-        );
-        let (start, size) = g.push_extra(&[a0.0, a1.0, len.0]);
-        g.append_inst(
-            bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, start, size),
-            unit_ty, ValueFact::Unknown,
-        );
-        let result = g.append_inst(
-            bb, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a0.0, 0),
-            u64_ty, ValueFact::Unknown,
-        );
-        g.set_term(bb, Terminator::Return(Some(result)));
-        g.analyze_cfg_and_uses();
-        let lir = LirFunction::try_seal(g).unwrap();
-        let m = kfrc_cfg_x64::isel::select_instructions(&lir);
-        let stores = m.blocks.iter().flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, MInst::StoreXmm128 { .. })).count();
-        assert_eq!(stores as u64, n / 16, "copy length {n}");
+    // An external source can be read wide even though the destination
+    // has narrow stores. The reverse copy from s1, however, immediately
+    // follows the scalar expansion of the 64-byte copy above.
+    let mut external = no_copy.clone();
+    external.abi.args.push(PassMode::Direct);
+    let param = external.add_param(ptr_ty, ValueFact::NonNull, 64);
+    for (base, src, wide) in [(&external, param, true), (&f, a1, false)] {
+        for n in [15u64, 16, 17, 24, 31, 32, 33, 47] {
+            let mut g = base.clone();
+            let count = g.add_const(ConstData::Scalar(n.into()));
+            let len = g.append_inst(
+                bb, InstRec::new(Opcode::Const, AliasDomain::NONE, count.0, 0, 0),
+                u64_ty, ValueFact::Const(n),
+            );
+            let (start, size) = g.push_extra(&[a0.0, src.0, len.0]);
+            g.append_inst(
+                bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, start, size),
+                unit_ty, ValueFact::Unknown,
+            );
+            let result = g.append_inst(
+                bb, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a0.0, 0),
+                u64_ty, ValueFact::Unknown,
+            );
+            g.set_term(bb, Terminator::Return(Some(result)));
+            g.analyze_cfg_and_uses();
+            let lir = LirFunction::try_seal(g).unwrap();
+            let m = kfrc_cfg_x64::isel::select_instructions(&lir);
+            let stores = m.blocks.iter().flat_map(|b| &b.insts)
+                .filter(|i| matches!(i, MInst::StoreXmm128 { .. })).count();
+            assert_eq!(stores as u64, if wide { n / 16 } else { 0 }, "copy length {n}, wide={wide}");
+        }
     }
 
     // A 16-byte vector copied eight bytes forward over its own source must

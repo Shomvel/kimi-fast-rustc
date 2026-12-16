@@ -501,7 +501,8 @@ fn wave21_inline_fixed_copy_wide_128b_avx2_and_avx512() {
             ValueFact::Const(128),
         );
         // Copy 1: narrow-written `s_src` -> `s_mid` (scalar STLF-safe), then
-        // Copy 2: non-narrow-written `s_mid` -> `s_dst` (must use wide YMM/ZMM!).
+        // Copy 2: the first cache line of `s_mid` is outside the recent
+        // store window. Keep the wide YMM/ZMM path for this long transfer.
         let (es1, el1) = f.push_extra(&[mid.0, src.0, len_v.0]);
         f.append_inst(
             bb0,
