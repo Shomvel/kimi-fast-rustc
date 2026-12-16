@@ -707,7 +707,9 @@ fn a_mask_miss_falls_into_the_scan_step_only_for_the_tested_register() {
             let mut blocks = vec![
                 bb(0, 1, vec![cmp(), je(4)]),
                 bb(1, 1, check),
-                bb(2, 2, vec![mov(PReg::Rax, 9), j(4)]),
+                // The hit arm really is a nested verification loop. A
+                // plain exit would prefer the scan step even without a mask.
+                bb(2, 2, vec![cmp(), je(2), j(0)]),
                 bb(
                     3,
                     1,
@@ -722,7 +724,11 @@ fn a_mask_miss_falls_into_the_scan_step_only_for_the_tested_register() {
                 bb(4, 0, vec![ret()]),
             ];
             super::layout::place(&mut blocks);
-            assert_eq!(blocks[2].label, if should_place { 3 } else { 2 });
+            assert_eq!(
+                blocks[2].label,
+                if should_place { 3 } else { 2 },
+                "{cc:?}, {tester:?}, advance={advance}"
+            );
         }
     }
 }
@@ -853,6 +859,45 @@ fn a_split_exit_keeps_its_destination_and_flags() {
 }
 
 #[test]
+fn a_backward_join_is_not_a_loop_latch_and_a_forward_latch_is() {
+    let blocks = [
+        bb(0, 0, vec![j(10)]),
+        bb(20, 1, vec![cmp(), je(10), j(40)]),
+        bb(10, 1, vec![cmp(), je(20), j(30)]),
+        bb(30, 1, vec![j(20)]),
+        bb(40, 0, vec![ret()]),
+    ];
+    let labels = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label, i))
+        .collect();
+    let edges = crate::flow::physical_successors(&blocks, &labels);
+    let tree = crate::flow::compute_idom(&crate::flow::predecessors(&edges), &edges);
+    assert!(tree.dominates(2, 1));
+    assert!(!tree.dominates(1, 3));
+}
+
+#[test]
+fn natural_loops_count_headers_once_and_ignore_unreachable_predecessors() {
+    // Outer 1 has latches 3 and 4. Inner 2 has a self-edge.
+    // 5 is dead, and 6/7 form a two-entry irreducible cycle.
+    let edges = [
+        vec![1, 6, 7],
+        vec![2, 4],
+        vec![2, 3],
+        vec![1],
+        vec![1],
+        vec![3],
+        vec![7],
+        vec![6],
+    ];
+    let preds = crate::flow::predecessors(&edges);
+    let tree = crate::flow::compute_idom(&preds, &edges);
+    assert_eq!(tree.loop_depths(&preds), [0, 1, 2, 1, 1, 0, 0, 0]);
+}
+
+#[test]
 fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
     let n = Reg::Phys(PReg::Rdi);
     let step = || MInst::AluRI {
@@ -873,26 +918,57 @@ fn scattered_loop_keeps_its_exits_and_falls_through_in_execution_order() {
     };
     // Two implicit exits. Half the loop precedes its header in physical
     // order, so the first hop to label 20 is not the backedge.
-    let mut m = machine(vec![
+    let m = machine(vec![
         bb(0, 0, vec![j(10)]),
-        bb(20, 2, vec![lookup(), step(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 30}]),
+        bb(
+            20,
+            2,
+            vec![
+                lookup(),
+                step(),
+                cmp(),
+                MInst::Jcc {
+                    cc: CondCode::Ne,
+                    target: 30,
+                },
+            ],
+        ),
         // The exit edge inherits the same depth; the copied result is
         // live and must still reach the common epilogue.
         bb(21, 2, vec![mov(PReg::Rax, 1), j(40)]),
-        bb(10, 2, vec![lookup(), cmp(), MInst::Jcc {cc: CondCode::Ne, target: 20}]),
+        bb(
+            10,
+            2,
+            vec![
+                lookup(),
+                cmp(),
+                MInst::Jcc {
+                    cc: CondCode::Ne,
+                    target: 20,
+                },
+            ],
+        ),
         bb(11, 1, vec![mov(PReg::Rax, 0), ret()]),
         bb(30, 2, vec![step(), j(10)]),
         bb(40, 1, vec![ret()]),
     ]);
-    let original = m.clone();
-    super::layout::place(&mut m.blocks);
-    let order: Vec<_> = m.blocks.iter().map(|b| b.label).collect();
-    assert!(order.windows(3).any(|w| w == [10, 20, 30]), "{order:?}");
-    assert_eq!(order[0], 0);
-    for arg in 0..=127 {
-        let old = crate::eval::eval_machine(&original, &[arg]).unwrap().0;
-        assert_eq!(old, arg % 2);
-        assert_eq!(crate::eval::eval_machine(&m, &[arg]).unwrap().0, old);
+    for indexed in [false, true] {
+        let mut m = m.clone();
+        if !indexed {
+            for b in &mut m.blocks {
+                b.insts.retain(|i| !matches!(i, MInst::Load { .. }));
+            }
+        }
+        let original = m.clone();
+        super::layout::place(&mut m.blocks);
+        let order: Vec<_> = m.blocks.iter().map(|b| b.label).collect();
+        assert!(order.windows(3).any(|w| w == [10, 20, 30]), "{order:?}");
+        assert_eq!(order[0], 0);
+        for arg in 0..=127 {
+            let old = crate::eval::eval_machine(&original, &[arg]).unwrap().0;
+            assert_eq!(old, arg % 2);
+            assert_eq!(crate::eval::eval_machine(&m, &[arg]).unwrap().0, old);
+        }
     }
 }
 

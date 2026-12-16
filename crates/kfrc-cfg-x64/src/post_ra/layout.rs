@@ -5,7 +5,6 @@ use kfrc_body::fx_hash::HashMap;
 use crate::mir::{CondCode, MBlock, MInst};
 
 mod score;
-mod traces;
 
 // If no lanes matched, a vector scan often just advances to its next chunk.
 // Keep this common outer-loop edge adjacent rather than falling through into
@@ -150,15 +149,12 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
         is_latch.then_some(zero)
     };
 
-    let mut order = if n <= 1024 && !kfrc_cfg_ir::PassEnv::get().is_disabled("ext_tsp_layout") {
+    let order = if n <= 1024 && !kfrc_cfg_ir::PassEnv::get().is_disabled("ext_tsp_layout") {
         place_ext_tsp(blocks, &labels, &next, &slow, &detect_scan_latch)
     } else {
         place_greedy_legacy(blocks, &next, &slow, &detect_scan_latch)
     };
 
-    if !kfrc_cfg_ir::PassEnv::get().is_disabled("scan_trace") {
-        traces::compact(blocks, &slow, &next, &mut order);
-    }
     if order.iter().copied().eq(0..n) {
         return;
     }
@@ -224,6 +220,21 @@ fn place_ext_tsp(
     detect_scan_latch: &impl Fn(usize, Option<usize>, Option<usize>) -> Option<usize>,
 ) -> Vec<usize> {
     let n = blocks.len();
+    // Critical edge splitting can place the middle of a loop before
+    // its header. A latch targets a dominator, not a smaller block ID.
+    let loops = blocks.iter().any(|b| b.loop_depth != 0).then(|| {
+        let succs = crate::flow::physical_successors(blocks, labels);
+        let preds = crate::flow::predecessors(&succs);
+        let tree = crate::flow::compute_idom(&preds, &succs);
+        let depths = tree.loop_depths(&preds);
+        (tree, depths)
+    });
+    let depth = |i: usize| loops.as_ref().map_or(0, |(_, d)| d[i]);
+    let backedge = |src: usize, dst: usize| {
+        loops
+            .as_ref()
+            .is_some_and(|(tree, _)| tree.dominates(dst, src))
+    };
     let has_call_or_ret = |j: usize| {
         blocks[j].insts.iter().any(|inst| {
             matches!(
@@ -241,27 +252,31 @@ fn place_ext_tsp(
         let freq: i64 = if slow[i] {
             1
         } else {
-            100i64 << (3 * blocks[i].loop_depth.min(4))
+            100i64 << (3 * depth(i).min(4))
         };
         let [ft, other] = next(i);
         match (ft, other) {
             (Some(a), Some(b)) if a != b => {
                 let (wa, wb) = if let Some(zero) = detect_scan_latch(i, Some(a), Some(b)) {
-                    if zero == a { (90i64, 10i64) } else { (10i64, 90i64) }
+                    if zero == a {
+                        (90i64, 10i64)
+                    } else {
+                        (10i64, 90i64)
+                    }
                 } else {
                     let score_edge = |dst: usize, is_ft: bool| -> i64 {
                         if slow[dst] {
                             return 2;
                         }
-                        let di = blocks[i].loop_depth;
-                        let dj = blocks[dst].loop_depth;
+                        let di = depth(i);
+                        let dj = depth(dst);
                         if dj > di {
                             // Entering an inner loop: keep loop entry contiguous.
                             80
                         } else if dj < di {
                             // Loop exit: lower probability than staying in loop.
                             10
-                        } else if di > 0 && dst <= i {
+                        } else if backedge(i, dst) {
                             // Loop back-edge.
                             90
                         } else {
@@ -311,11 +326,7 @@ fn place_ext_tsp(
     let mut merge_edges: Vec<(usize, usize, i64)> = edges
         .iter()
         .copied()
-        .filter(|&(a, b, _)| {
-            b != 0
-                && slow[a] == slow[b]
-                && !(b < a && blocks[b].loop_depth > 0 && blocks[a].loop_depth >= blocks[b].loop_depth)
-        })
+        .filter(|&(a, b, _)| b != 0 && slow[a] == slow[b] && !backedge(a, b))
         .collect();
     merge_edges.sort_by_key(|&(a, b, w)| (std::cmp::Reverse(w), a, b));
 
