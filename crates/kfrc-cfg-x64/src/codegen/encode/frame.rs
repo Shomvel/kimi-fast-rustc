@@ -57,44 +57,15 @@ impl FrameLayout {
             ) {
                 return true;
             }
-            let mut found = false;
-            inst.for_each_mem_op(|mem| {
-                if mem.base == Reg::Phys(PReg::Rbp)
+            inst.mem_op().is_some_and(|mem| {
+                mem.base == Reg::Phys(PReg::Rbp)
                     || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp))
-                {
-                    found = true;
-                }
-            });
-            found
+            })
         })
     });
-    let uses_wide_vec = mfunc.ret_is_wide_vec
-        || mfunc.vreg_classes.iter().any(|c| {
-            matches!(
-                c,
-                kfrc_cfg_regalloc::RegClass::Vec256 | kfrc_cfg_regalloc::RegClass::Vec512
-            )
-        })
-        || mfunc.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    MInst::ZeroVecWide { .. }
-                        | MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVecWide { .. }
-                        | MInst::StoreVecWide { .. }
-                        | MInst::MovVecWide { .. }
-                        | MInst::SimdWideXmm { .. }
-                        | MInst::Vpternlogq512 { .. }
-                ) || matches!(
-                    i,
-                    MInst::InlineAsmRendered(asm)
-                        if asm.rendered.contains("ymm") || asm.rendered.contains("zmm")
-                )
-            })
-        });
+    let uses_wide_vec = mfunc.uses_wide_vectors();
     let use_vex_128 = uses_wide_vec && mfunc.func_allows_avx;
-    let emit_vzeroupper = uses_wide_vec && mfunc.func_allows_avx;
+    let emit_vzeroupper = use_vex_128;
     let use_dynamic_realign = mfunc.max_local_slot_align > 16;
     let needs_rbp_frame =
         use_dynamic_realign || (!mfunc.rbp_as_gpr && (mfunc.total_frame_bytes > 0 || uses_rbp_mem));

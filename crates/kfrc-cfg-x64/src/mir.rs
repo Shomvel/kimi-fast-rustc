@@ -642,6 +642,42 @@ impl CondCode {
     }
 }
 
+// The same patterns bind &MemOp or &mut MemOp, depending on the borrow.
+// A machine instruction has at most one explicit memory operand. SlotAddr
+// and rendered asm carry abstract stack offsets, not MemOps.
+macro_rules! memory_operand {
+    ($inst:expr) => {
+        match $inst {
+            Self::Load { mem, .. }
+            | Self::LoadSx { mem, .. }
+            | Self::AtomicLoad { mem, .. }
+            | Self::LoadFloat { mem, .. }
+            | Self::StoreFloat { mem, .. }
+            | Self::LoadXmm128 { mem, .. } | Self::LoadXmmInt { mem, .. }
+            | Self::StoreXmm128 { mem, .. }
+            | Self::LoadVecWide { mem, .. }
+            | Self::StoreVecWide { mem, .. }
+            | Self::Store { mem, .. }
+            | Self::AtomicStore { mem, .. }
+            | Self::StoreImm { mem, .. }
+            | Self::Lea { mem, .. }
+            | Self::CmpRM { mem, .. } | Self::TestRM { mem, .. }
+            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
+            | Self::AluRM { mem, .. }
+            | Self::AluMI { mem, .. }
+            | Self::AluMR { mem, .. }
+            | Self::SimdWideXmm {
+                rhs_mem: Some(mem), ..
+            }
+            | Self::Vpternlogq512 {
+                src3_mem: Some(mem),
+                ..
+            } => Some(mem),
+            _ => None,
+        }
+    };
+}
+
 impl MInst {
     /// Backward EFLAGS transfer shared by peepholes and the encoder.
     pub(crate) fn flags_before(&self, mut live_f: FlagDemand) -> FlagDemand {
@@ -717,35 +753,19 @@ impl MInst {
         self.flags_before(after) != FlagDemand::Dead
     }
 
-    /// Visit every `MemOp` operand referenced by this instruction (single source of truth).
+    #[inline]
+    pub(crate) fn mem_op(&self) -> Option<&MemOp> {
+        memory_operand!(self)
+    }
+
+    #[inline]
+    pub(crate) fn mem_op_mut(&mut self) -> Option<&mut MemOp> {
+        memory_operand!(self)
+    }
+
     pub fn for_each_mem_op(&self, mut f: impl FnMut(&MemOp)) {
-        match self {
-            Self::Load { mem, .. }
-            | Self::LoadSx { mem, .. }
-            | Self::AtomicLoad { mem, .. }
-            | Self::LoadFloat { mem, .. }
-            | Self::StoreFloat { mem, .. }
-            | Self::LoadXmm128 { mem, .. } | Self::LoadXmmInt { mem, .. }
-            | Self::StoreXmm128 { mem, .. }
-            | Self::LoadVecWide { mem, .. }
-            | Self::StoreVecWide { mem, .. }
-            | Self::Store { mem, .. }
-            | Self::AtomicStore { mem, .. }
-            | Self::StoreImm { mem, .. }
-            | Self::Lea { mem, .. }
-            | Self::CmpRM { mem, .. } | Self::TestRM { mem, .. }
-            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
-            | Self::AluRM { mem, .. }
-            | Self::AluMI { mem, .. }
-            | Self::AluMR { mem, .. }
-            | Self::SimdWideXmm {
-                rhs_mem: Some(mem), ..
-            }
-            | Self::Vpternlogq512 {
-                src3_mem: Some(mem),
-                ..
-            } => f(mem),
-            _ => {}
+        if let Some(mem) = self.mem_op() {
+            f(mem);
         }
     }
 
@@ -1317,4 +1337,24 @@ pub struct MFunc {
     pub is_nounwind: bool,
     /// ELF text section placement tier (`.text.hot.<sym>` / `.text.<sym>` / `.text.cold.<sym>`).
     pub section_tier: kfrc_body::CodeSectionTier,
+}
+
+impl MFunc {
+    /// Allocation and encoding must agree on when 128-bit ops may use VEX.
+    pub(crate) fn uses_wide_vectors(&self) -> bool {
+        use kfrc_cfg_regalloc::RegClass;
+        self.ret_is_wide_vec
+            || self.vreg_classes.iter().any(|c| matches!(c, RegClass::Vec256 | RegClass::Vec512))
+            || self.blocks.iter().flat_map(|b| &b.insts).any(|inst| match inst {
+                MInst::ZeroVecWide { .. }
+                | MInst::LoadVecWide { .. }
+                | MInst::StoreVecWide { .. }
+                | MInst::MovVecWide { .. }
+                | MInst::BroadcastVecWide { .. }
+                | MInst::SimdWideXmm { .. }
+                | MInst::Vpternlogq512 { .. } => true,
+                MInst::InlineAsmRendered(asm) => asm.rendered.contains("ymm") || asm.rendered.contains("zmm"),
+                _ => false,
+            })
+    }
 }

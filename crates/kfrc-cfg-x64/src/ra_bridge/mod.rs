@@ -250,63 +250,6 @@ pub fn allocate_registers_wimmer_with_ipra(
                 } => {
                     has_rsp_adjust = true;
                 }
-                MInst::Load { mem, .. }
-                | MInst::LoadSx { mem, .. }
-                | MInst::AtomicLoad { mem, .. }
-                | MInst::LoadFloat { mem, .. }
-                | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
-                | MInst::LoadVecWide { mem, .. }
-                | MInst::Store { mem, .. }
-                | MInst::AtomicStore { mem, .. }
-                | MInst::StoreFloat { mem, .. }
-                | MInst::StoreXmm128 { mem, .. }
-                | MInst::StoreVecWide { mem, .. }
-                | MInst::StoreImm { mem, .. }
-                | MInst::Lea { mem, .. }
-                | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
-                | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
-                | MInst::AluRM { mem, .. }
-                | MInst::AluMI { mem, .. }
-                | MInst::AluMR { mem, .. } => {
-                    if (mem.base == Reg::Phys(PReg::Rsp)
-                        && !(mem.index.is_none() && (0..mfunc.outgoing_stack_bytes as i32).contains(&mem.disp)))
-                        || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rsp))
-                    {
-                        has_rsp_adjust = true;
-                    }
-                    if mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp)) {
-                        uses_pos_rbp_mem = true;
-                    }
-                    if mem.base == Reg::Phys(PReg::Rbp) {
-                        rbp_mem_refs += 1;
-                        if mem.disp >= 0 {
-                            uses_pos_rbp_mem = true;
-                        }
-                    }
-                }
-                MInst::SimdWideXmm {
-                    rhs_mem: Some(mem), ..
-                }
-                | MInst::Vpternlogq512 {
-                    src3_mem: Some(mem),
-                    ..
-                } => {
-                    if (mem.base == Reg::Phys(PReg::Rsp)
-                        && !(mem.index.is_none() && (0..mfunc.outgoing_stack_bytes as i32).contains(&mem.disp)))
-                        || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rsp))
-                    {
-                        has_rsp_adjust = true;
-                    }
-                    if mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp)) {
-                        uses_pos_rbp_mem = true;
-                    }
-                    if mem.base == Reg::Phys(PReg::Rbp) {
-                        rbp_mem_refs += 1;
-                        if mem.disp >= 0 {
-                            uses_pos_rbp_mem = true;
-                        }
-                    }
-                }
                 MInst::SlotAddr { slot_offset, .. } => {
                     rbp_mem_refs += 1;
                     if *slot_offset >= 0 {
@@ -314,16 +257,28 @@ pub fn allocate_registers_wimmer_with_ipra(
                     }
                 }
                 other => {
-                    visit_inst_defs(other, |r| {
-                        if matches!(r, Reg::Phys(PReg::Rsp | PReg::Rbp)) {
+                    if let Some(mem) = other.mem_op() {
+                        let outgoing = mem.index.is_none()
+                            && (0..mfunc.outgoing_stack_bytes as i32).contains(&mem.disp);
+                        if (mem.base == Reg::Phys(PReg::Rsp) && !outgoing)
+                            || mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rsp))
+                        {
                             has_rsp_adjust = true;
                         }
-                    });
-                    visit_inst_uses(other, |r| {
-                        if matches!(r, Reg::Phys(PReg::Rsp | PReg::Rbp)) {
-                            has_rsp_adjust = true;
+                        if mem.index.is_some_and(|(r, _)| r == Reg::Phys(PReg::Rbp)) {
+                            uses_pos_rbp_mem = true;
                         }
-                    });
+                        if mem.base == Reg::Phys(PReg::Rbp) {
+                            rbp_mem_refs += 1;
+                            uses_pos_rbp_mem |= mem.disp >= 0;
+                        }
+                    } else {
+                        let mut check = |r| {
+                            has_rsp_adjust |= matches!(r, Reg::Phys(PReg::Rsp | PReg::Rbp));
+                        };
+                        visit_inst_defs(other, &mut check);
+                        visit_inst_uses(other, check);
+                    }
                 }
             }
         }
@@ -350,30 +305,7 @@ pub fn allocate_registers_wimmer_with_ipra(
     let div_clobber_id = ra.add_clobber_set(div_clobber_set());
     // Compute exact `use_vex_128` matching `encode.rs` so `push_inst_operands` knows whether
     // non-commutative 128-bit SSE2 ops need `EarlyDef` (`!use_vex_128`) or have 3-operand VEX.
-    let uses_wide_vec = mfunc.ret_is_wide_vec
-        || mfunc
-            .vreg_classes
-            .iter()
-            .any(|c| matches!(c, RegClass::Vec256 | RegClass::Vec512))
-        || mfunc.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    MInst::ZeroVecWide { .. }
-                        | MInst::LoadVecWide { .. }
-                        | MInst::StoreVecWide { .. }
-                        | MInst::MovVecWide { .. }
-                        | MInst::BroadcastVecWide { .. }
-                        | MInst::SimdWideXmm { .. }
-                        | MInst::Vpternlogq512 { .. }
-                ) || matches!(
-                    i,
-                    MInst::InlineAsmRendered(asm)
-                        if asm.rendered.contains("ymm") || asm.rendered.contains("zmm")
-                )
-            })
-        });
-    let use_vex_128 = uses_wide_vec && mfunc.func_allows_avx;
+    let use_vex_128 = mfunc.func_allows_avx && mfunc.uses_wide_vectors();
     // Track the deepest loop depth at which each GPR VReg is used so 10-byte 64-bit `movabs`
     // constants hoisted outside a loop are NOT unconditionally rematerialized inside the loop.
     let no_loop_movabs_remat =
