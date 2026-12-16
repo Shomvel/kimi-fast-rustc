@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use kfrc_cfg::ir::BlockId;
+use kfrc_cfg::ir::{BlockId, ValueId};
 use kfrc_cfg::opt::forward::{ForwardStats, promote_local_slots};
 use kfrc_cfg::verify::verify_function_strict;
 
@@ -311,6 +311,10 @@ fn terminal_call_observes_last_word_including_zero_trips() {
     let mut f = original.clone();
     // Forward reduction rebuilds blocks before refreshing summary flags.
     f.has_loops = false;
+    let store = *f.blocks[2].insts.last().unwrap();
+    let cast = ValueId(f.inst(store).a);
+    assert_eq!(f.inst(cast).op, Opcode::Cast);
+    f.inst_mut(cast).uses = 0;
     promote_local_slots(&mut f, &mut ForwardStats::default());
     f.analyze_cfg_and_uses();
     verify_function_strict(&f).unwrap();

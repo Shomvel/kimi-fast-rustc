@@ -111,6 +111,12 @@ fn lexicographic_order_survives_signed_boundaries_and_ties() {
             let before = sample(signed, op);
             let mut after = before.clone();
             assert!(fold(&mut after));
+            let join = after.blocks.last().unwrap();
+            assert!(join.insts.iter().all(|&v| {
+                let r = after.inst(v);
+                r.is_dead() || !matches!(r.op, Opcode::ExtractWord | Opcode::Cast)
+            }));
+            verify_function(&after).unwrap();
             super::super::post_lir::lir_cleanup(&mut after);
             after.analyze_cfg_and_uses();
             verify_function(&before).unwrap();

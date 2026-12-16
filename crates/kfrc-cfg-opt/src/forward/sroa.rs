@@ -1817,6 +1817,12 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
         let has_cold_escapes = !cold_escape_blocks[si].is_empty();
         let publication = publish.get(&si).copied();
         if let Some((bb, inst)) = publication {
+            // Copy splitting and earlier promotions can change the users
+            // of a raw cast. Only call publication uses its count to
+            // discharge an Escape; ordinary slots need no extra traversal.
+            if func.inst(inst).op == Opcode::Call {
+                func.recompute_uses_in(&dom.rpo);
+            }
             let slot = &func.slots[si];
             let stores = &stores_of_slot[si];
             let loads = &loads_of_slot[si];

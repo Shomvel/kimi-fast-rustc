@@ -134,6 +134,14 @@ fn project(
         f.set_ty(v, ty);
         f.set_fact(v, fact);
     }
+    // The test was the sole consumer of this chain. Retire it while
+    // the parameter still has its original type.
+    let mut old = ValueId(f.inst(test).a);
+    while old != param {
+        let next = ValueId(f.inst(old).a);
+        f.mark_dead(old);
+        old = next;
+    }
     f.set_ty(param, ty);
     f.set_fact(param, fact);
     *f.inst_mut(test) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, param.0, 0);

@@ -111,6 +111,11 @@ fn same_distance_across_word_boundaries() {
         let before = sample(unchecked);
         let mut after = before.clone();
         assert!(fold(&mut after));
+        assert!(after.blocks[5].insts.iter().all(|&v| {
+            let r = after.inst(v);
+            r.is_dead() || r.op == Opcode::Copy
+        }));
+        verify_function(&after).unwrap();
         super::super::post_lir::lir_cleanup(&mut after);
         after.analyze_cfg_and_uses();
         assert!(

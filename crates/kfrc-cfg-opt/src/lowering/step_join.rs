@@ -43,6 +43,7 @@ fn origin(f: &Function, mut v: ValueId) -> Option<ValueId> {
 
 struct Step {
     sum: ValueId,
+    consumed: [ValueId; 3],
     index: ValueId,
     param: ValueId,
     lane: usize,
@@ -81,6 +82,7 @@ fn candidate(f: &Function, bb: BlockId, sum: ValueId) -> Option<Step> {
     let base = origin(f, ValueId(end.a))?;
     Some(Step {
         sum,
+        consumed: [delta, rest, next],
         index,
         param,
         lane,
@@ -154,6 +156,13 @@ fn apply(f: &mut Function, bb: BlockId, s: Step) -> Option<()> {
             }
         });
         f.set_term(p, term);
+    }
+    // All uses of the old distance expression were proven unique. Its
+    // optional pointer cast is invalid once the phi becomes an index.
+    for v in s.consumed {
+        if v != s.param {
+            f.mark_dead(v);
+        }
     }
     f.set_ty(s.param, ty);
     f.set_fact(s.param, ValueFact::Unknown);

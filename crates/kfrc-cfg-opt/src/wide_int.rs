@@ -1,4 +1,6 @@
 //! Keep comparisons and product projections exact across the u128 legalization boundary.
+#[cfg(test)]
+mod tests;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape, fx_hash::HashMap};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
@@ -113,6 +115,7 @@ fn low_input(f: &Function, v: ValueId) -> Option<Word> {
 /// duplication, cross-branch speculation or loop-carried extra live ranges.
 pub(crate) fn reuse_low_products(f: &mut Function) -> bool {
     let mut changed = false;
+    let mut counted = false;
     for bi in 0..f.blocks.len() {
         let mut products = HashMap::default();
         for i in 0..f.blocks[bi].insts.len() {
@@ -131,12 +134,21 @@ pub(crate) fn reuse_low_products(f: &mut Function) -> bool {
                     width: IntegerWidth::W128,
                     ..
                 }
-            ) && r.uses != 0
+            )
             {
+                // Edge threading can remove the last use of a product.
+                // Refresh lazily so ordinary functions pay no extra scan.
+                if !counted {
+                    f.recompute_uses();
+                    counted = true;
+                }
+                if f.inst(v).uses == 0 || r.is_pinned() {
+                    continue;
+                }
                 if let (Some(x), Some(y)) = (low_input(f, a), low_input(f, b)) {
                     products.insert((x.min(y), x.max(y)), v);
                 }
-            } else if !products.is_empty()
+            } else if !r.is_pinned() && !products.is_empty()
                 && matches!(
                     f.types.shape(f.ty(v)),
                     TypeShape::Int {
