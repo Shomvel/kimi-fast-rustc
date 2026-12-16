@@ -152,3 +152,187 @@ fn implicit_early_exit_live_out_prevents_unroll() {
     run_full_unroll(&mut f, FullUnrollBudget::HOT_LOOP, false, &mut stats);
     assert_eq!(stats.loops_unrolled, 0);
 }
+
+// A latch predicate is not necessarily dead after the unroller replaces
+// the branch. Exercise each kind of non-branch use independently.
+#[test]
+fn runtime_unroll_preserves_latch_values() {
+    use kfrc_body::Simd128Op;
+    use kfrc_cfg::ir::{DomTree, encode_simd_op};
+    use kfrc_cfg::opt::loops::run_runtime_unroll;
+    #[derive(Clone, Copy, Debug)]
+    enum Use {
+        Body,
+        Back,
+        Exit,
+        LiveOut,
+        PreviousSum,
+    }
+    for usage in [
+        Use::Body,
+        Use::Back,
+        Use::Exit,
+        Use::LiveOut,
+        Use::PreviousSum,
+    ] {
+        for vector in [false, true] {
+            let (types, word, boolean, unit) = make_u64_types();
+            let abi = FunctionAbi {
+                args: vec![PassMode::Direct; 2],
+                ret: PassMode::Direct,
+                c_variadic: false,
+            };
+            let ret = if matches!(usage, Use::PreviousSum) {
+                word
+            } else {
+                boolean
+            };
+            let mut f = Function::new("observe_latch", abi, ret, types);
+            let n = f.add_param(word, ValueFact::Unknown, 0);
+            let base = f.add_param(word, ValueFact::Unknown, 0);
+            let [pre, head, exit] = std::array::from_fn(|_| f.new_block());
+            let mut literal = |ty, k: u64| {
+                let id = f.add_const(ConstData::Scalar(k.into()));
+                f.append_inst(
+                    pre,
+                    InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+                    ty,
+                    ValueFact::Const(k),
+                )
+            };
+            let zero = literal(word, 0);
+            let one = literal(word, 1);
+            let no = literal(boolean, 0);
+            let iv = f.add_block_param(head, word);
+            let prev = f.add_block_param(head, boolean);
+            let acc = f.add_block_param(head, word);
+            let enter = edge(&mut f, head, &[zero, no, zero]);
+            f.set_term(pre, Terminator::Goto(enter));
+            let next = f.append_inst(
+                head,
+                InstRec::binop(BinaryOp::Add, false, iv.0, one.0),
+                word,
+                ValueFact::Unknown,
+            );
+            let cond = f.append_inst(
+                head,
+                InstRec::binop(BinaryOp::Lt, false, next.0, n.0),
+                boolean,
+                ValueFact::Unknown,
+            );
+            let index = if vector {
+                let ty = f.intern_simd_ty(word, 2);
+                let vec = f.append_inst(
+                    head,
+                    InstRec::new(
+                        Opcode::VecUnary,
+                        AliasDomain::NONE,
+                        encode_simd_op(Simd128Op::Splat64),
+                        iv.0,
+                        0,
+                    ),
+                    ty,
+                    ValueFact::Unknown,
+                );
+                f.append_inst(
+                    head,
+                    InstRec::new(
+                        Opcode::VecUnary,
+                        AliasDomain::NONE,
+                        encode_simd_op(Simd128Op::ExtractLane0),
+                        vec.0,
+                        0,
+                    ),
+                    word,
+                    ValueFact::Unknown,
+                )
+            } else {
+                iv
+            };
+            let dst = f.append_inst(
+                head,
+                InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, base.0, index.0),
+                word,
+                ValueFact::Unknown,
+            );
+            let flag = if matches!(usage, Use::Body) {
+                cond
+            } else {
+                prev
+            };
+            f.append_inst(
+                head,
+                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, flag.0),
+                unit,
+                ValueFact::Unknown,
+            );
+            let arg = if matches!(usage, Use::Back) { cond } else { no };
+            let sum = f.append_inst(
+                head,
+                InstRec::binop(BinaryOp::Add, false, acc.0, next.0),
+                word,
+                ValueFact::Unknown,
+            );
+            let back = edge(&mut f, head, &[next, arg, sum]);
+            let (leave, result) = match usage {
+                Use::Exit => (
+                    edge(&mut f, exit, &[cond]),
+                    f.add_block_param(exit, boolean),
+                ),
+                Use::PreviousSum => (edge(&mut f, exit, &[acc]), f.add_block_param(exit, word)),
+                Use::LiveOut => (edge(&mut f, exit, &[]), cond),
+                _ => (edge(&mut f, exit, &[]), no),
+            };
+            f.set_term(
+                head,
+                Terminator::Branch {
+                    cond,
+                    then_target: back,
+                    else_target: leave,
+                },
+            );
+            f.set_term(exit, Terminator::Return(Some(result)));
+            f.analyze_cfg_and_escapes();
+            verify_function(&f).unwrap();
+            let dom = DomTree::build(&f);
+            let mut stats = LoopOptStats::default();
+            run_runtime_unroll(
+                &mut f,
+                &dom,
+                true,
+                false,
+                &mut HashSet::default(),
+                &mut stats,
+            );
+            assert_eq!(stats.loops_runrolled, 1);
+            verify_function(&f).unwrap();
+            for n in 1..=17 {
+                let mut mem = Memory::new();
+                let ptr = mem.alloc(n, 1);
+                let args = [n as u64, ptr].map(EvalValue::Scalar);
+                let out =
+                    eval_function_with_memory(&f, &args, &HashMap::default(), &mut mem).unwrap();
+                let expected = if matches!(usage, Use::PreviousSum) {
+                    n * (n - 1) / 2
+                } else {
+                    0
+                };
+                assert_eq!(out.value, EvalValue::Scalar(expected as u64));
+                let expected: Vec<_> = (0..n)
+                    .map(|i| {
+                        u8::from(match usage {
+                            Use::Body => i + 1 < n,
+                            Use::Back => i > 0,
+                            _ => false,
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    mem.read_bytes(ptr, n).unwrap(),
+                    expected,
+                    "{usage:?}, vector={vector}, n={n}"
+                );
+            }
+        }
+    }
+}
