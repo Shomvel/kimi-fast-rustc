@@ -1811,14 +1811,27 @@ impl Function {
         }
     }
 
+    /// Reconcile an access with its rewritten pointer. A load's tag describes
+    /// its container, never the pointer it returned. An unstamped parameter
+    /// (NONE) alone is not evidence against an explicit access annotation.
+    #[inline]
+    pub fn access_alias_at(&self, recorded: AliasDomain, addr: ValueId) -> AliasDomain {
+        let address = self.value_ptr_alias(addr);
+        if recorded.is_local() {
+            if address.is_local() || address.unique_index().is_some() {
+                return address;
+            }
+            if !address.is_none() || addr.index() >= self.num_insts() || self.inst(addr).op == Opcode::Load {
+                return AliasDomain::SHARED_UNKNOWN;
+            }
+        }
+        recorded.through(address)
+    }
+
     /// Effective read or destination domain after operand substitution.
-    /// Some late rewrites replace addresses without rebuilding the access.
     #[inline]
     pub fn memory_access_alias(&self, rec: InstRec) -> AliasDomain {
         debug_assert!(matches!(rec.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes));
-        if !rec.alias.is_shared_unknown() && !rec.alias.is_none() {
-            return rec.alias;
-        }
         let addr = if rec.op == Opcode::CopyBytes {
             let Some(&dst) = self.extra_slice(rec.a, rec.b).first() else {
                 return AliasDomain::SHARED_UNKNOWN;
@@ -1827,7 +1840,7 @@ impl Function {
         } else {
             rec.a
         };
-        rec.alias.through(self.value_ptr_alias(ValueId(addr)))
+        self.access_alias_at(rec.alias, ValueId(addr))
     }
 
     /// Single source of truth for flow-sensitive escape transitions:

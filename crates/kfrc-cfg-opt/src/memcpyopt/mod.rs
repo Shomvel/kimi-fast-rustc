@@ -138,6 +138,23 @@ pub(crate) fn run_memcpyopt_stage_cached(
     stats
 }
 
+/// Two independent non-overlapping copies through a temporary do not prove
+/// that the endpoints themselves are disjoint. In particular, two distinct
+/// raw parameters can point into overlapping ranges of the same allocation.
+fn disjoint_copy_endpoints(
+    dst: (Option<(SlotId, u64)>, AliasDomain),
+    src: (Option<(SlotId, u64)>, AliasDomain),
+    escape: kfrc_cfg_ir::alias::EscapeState,
+) -> bool {
+    match (dst, src) {
+        ((Some((d, _)), _), (Some((s, _)), _)) => d != s,
+        ((ds, d), (ss, s)) => {
+            (ds.is_some() || ss.is_some() || (!d.is_shared_unknown() && !s.is_shared_unknown()))
+                && !kfrc_cfg_ir::alias::may_alias(d, s, escape)
+        }
+    }
+}
+
 /// Map a projection only after its base has been visited. Inlining can put
 /// the SlotAddr in a higher-numbered dominator than the FieldAddr. Missing
 /// even one such projection can turn a full copy into a partial write.

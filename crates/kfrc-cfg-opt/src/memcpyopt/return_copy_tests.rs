@@ -191,6 +191,77 @@ fn partially_overlapping_caller_source_keeps_a_disjoint_snapshot() {
     f.inst_mut(first).b = b;
     assert!(!forward_final_return(&mut f));
     assert_eq!(output(&f, 23), [97, 101, 101]);
+    // A private staging slot is also eligible for general copy forwarding.
+    f.slots[1].is_indirect_ret = false;
+    f.analyze_cfg_and_escapes();
+    let mut stats = crate::memcpyopt::MemcpyOptStats::default();
+    crate::memcpyopt::run_copy_forwarding(&mut f, &mut stats);
+    assert_eq!(stats.copies_forwarded, 0);
+    assert_eq!(copies(&f, ret), 2);
+    assert_eq!(output(&f, 23), [97, 101, 101]);
+}
+
+#[test]
+fn a_subcopy_needs_distinct_endpoints_and_an_unchanged_source() {
+    for raw in [AliasDomain::SHARED_UNKNOWN, AliasDomain::NONE] {
+        for gap in [None, Some(Opcode::Store), Some(Opcode::CopyBytes), Some(Opcode::Opaque)] {
+            let Chain { mut f, ret, dst, first, last, count, .. } = chain();
+            f.slots[1].is_indirect_ret = false;
+            f.abi.args.push(PassMode::Direct);
+            let src = f.add_param(f.ty(dst), ValueFact::NonNull, 16);
+            f.inst_mut(dst).alias = AliasDomain::unique(0);
+            f.inst_mut(src).alias = AliasDomain::unique(1);
+            let source_index = f.inst(first).a as usize + 1;
+            f.extra[source_index] = src.0;
+            f.inst_mut(last).alias = raw;
+            if let Some(op) = gap {
+                let (aux, a, b) = if op == Opcode::CopyBytes {
+                    let (a, b) = f.push_extra(&[src.0, dst.0, count.0]);
+                    (1, a, b)
+                } else if op == Opcode::Store {
+                    (0, src.0, count.0)
+                } else {
+                    (0, count.0, 0)
+                };
+                let v = f.alloc_inst(InstRec::new(op, raw, aux, a, b), f.ty(count), ValueFact::Unknown);
+                let block = &mut f.blocks[ret.index()].insts;
+                block.insert(block.len() - 1, v);
+            }
+            let rewrite = |mut f: Function| {
+                let mut stats = crate::memcpyopt::MemcpyOptStats::default();
+                let rpo = f.compute_rpo();
+                crate::memcpyopt::run_narrow_and_inplace_copies(&mut f, &mut stats, &rpo);
+                f
+            };
+            let after = rewrite(f.clone());
+            assert_eq!(after.inst(last).is_dead(), gap.is_none(), "{raw:?}, {gap:?}");
+            if gap != Some(Opcode::Opaque) {
+                for candidate in [&f, &after] {
+                    kfrc_cfg_ir::verify::verify_function(candidate).unwrap();
+                    let mut mem = Memory::new();
+                    let to = mem.alloc(24, 8);
+                    let from = mem.alloc(24, 8);
+                    let data: Vec<u8> = (1..=24).collect();
+                    mem.write_bytes(from, &data).unwrap();
+                    mem.write_bytes(to, &[0xaa; 24]).unwrap();
+                    eval_function_with_memory(
+                        candidate,
+                        &[EvalValue::Scalar(to), EvalValue::Scalar(from)],
+                        &HashMap::default(),
+                        &mut mem,
+                    ).unwrap();
+                    assert_eq!(mem.read_bytes(to, 16).unwrap(), &data[..16]);
+                    assert_eq!(mem.read_bytes(to + 16, 8).unwrap(), &[0xaa; 8]);
+                }
+            }
+            if gap.is_none() {
+                let copy = *after.blocks[ret.index()].insts.last().unwrap();
+                assert_eq!(after.inst(copy).alias, AliasDomain::unique(0));
+                f.extra[source_index] = dst.0;
+                assert!(!rewrite(f).inst(last).is_dead());
+            }
+        }
+    }
 }
 
 #[test]

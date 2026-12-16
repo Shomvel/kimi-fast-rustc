@@ -305,6 +305,30 @@ fn only_private_typed_copies_can_drop_demand_free_bytes() {
 }
 
 #[test]
+fn a_split_copy_keeps_the_source_and_destination_domains_separate() {
+    for source in [AliasDomain::unique(1), AliasDomain::NONE, AliasDomain::frozen(0)] {
+        let (mut f, first) = copy_through_tagged_slot(32, true, false);
+        let src = f.param_values[0];
+        f.inst_mut(src).alias = source;
+        f.inst_mut(first).flags |= kfrc_cfg_ir::ir::inst_flags::TYPED_COPY;
+        f.inst_mut(first).alias = AliasDomain::SHARED_UNKNOWN;
+        let raw = *f.blocks[0].insts.last().unwrap();
+        f.mark_dead(raw);
+        let field = *f.blocks[0].insts.iter().find(|&&v| f.inst(v).op == Opcode::Load).unwrap();
+        f.inst_mut(field).alias = AliasDomain::SHARED_UNKNOWN;
+        let rpo = f.compute_rpo();
+        super::super::byte_demand::narrow_private_copies(&mut f, &rpo);
+        assert!(f.inst(first).is_dead());
+        let store = f.blocks[0].insts.iter().map(|&v| f.inst(v))
+            .find(|r| r.op == Opcode::Store).unwrap();
+        let load = f.inst(ValueId(store.b));
+        assert_eq!(store.alias, AliasDomain::local(0));
+        assert_eq!((load.op, load.a), (Opcode::Load, src.0));
+        assert_eq!(load.alias, if source.is_none() { AliasDomain::SHARED_UNKNOWN } else { source });
+    }
+}
+
+#[test]
 fn a_move_reader_stops_at_source_reinitialization() {
     for boundary in 0..=5 {
         let (mut f,site)=copy_through_tagged_slot(32,false,false);

@@ -141,20 +141,6 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
         }
     }
 
-    let eff_dom = |f: &Function, rec_alias: AliasDomain, ptr_v: ValueId| -> (AliasDomain, AliasDomain) {
-        let d1 = if rec_alias.is_none() {
-            AliasDomain::SHARED_UNKNOWN
-        } else {
-            rec_alias
-        };
-        let d2 = if ptr_v.is_valid() && ptr_v.index() < f.num_insts() {
-            f.ptr_access_alias(ptr_v)
-        } else {
-            AliasDomain::SHARED_UNKNOWN
-        };
-        (d1, d2)
-    };
-
     let ranges_overlap = |a_off: u64, a_len: u64, b_off: u64, b_len: u64| -> bool {
         let a_end = a_off.saturating_add(a_len);
         let b_end = b_off.saturating_add(b_len);
@@ -209,8 +195,10 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
     let mut active_out: Vec<Option<HashMap<(SlotId, u64), ActiveCopy>>> =
         vec![None; func.blocks.len()];
 
-    // Lookup any active copy into `sid` covering `[op_off, op_off + req_bytes)`, following
-    // chained local-slot copies up to depth 4 (e.g. `s_out -> s_cf -> s0`).
+    // Prefer the first private snapshot over another read from an unknown
+    // external pointer. Multiple consumers can share that snapshot, including
+    // an eventual copy to a potentially overlapping external destination.
+    // Direct loads can still read the original source.
     let lookup_subslice = |active: &HashMap<(SlotId, u64), ActiveCopy>,
                            sid: SlotId,
                            op_off: u64,
@@ -250,6 +238,9 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                 let Some((next_ac, next_delta)) = lookup_one(next_sid, next_off, req_bytes) else {
                     break;
                 };
+                if next_ac.src_dom.is_shared_unknown() {
+                    break;
+                }
                 cur_ac = next_ac;
                 cur_delta = next_delta;
             }
@@ -311,7 +302,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                     // sub-range of an active `CopyBytes(mid_slot, src, N)` directly to `src + delta`!
                     let src_v = ValueId(rec.a);
                     let req_bytes = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v)));
-                    if req_bytes > 0
+                    if !rec.is_pinned() && req_bytes > 0
                         && let Some((ss_sid, base_off)) = trace_slot_offset(func, src_v)
                         && let Some(load_off) = base_off.checked_add(u64::from(rec.aux))
                         && let Some((ac, delta)) =
@@ -352,7 +343,12 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         if let (Some(total), Some((ss_sid, ss_off))) = (bytes_opt, src_slot)
                             && let Some((ac, delta)) = lookup_subslice(&active, ss_sid, ss_off, total)
                             && dst_v != ac.src_ptr
-                            && dst_slot.is_none_or(|ds| ac.src_slot.map(|s| s.0) != Some(ds.0))
+                            && !(ac.src_dom.is_shared_unknown() && dst_slot.is_some())
+                            && disjoint_copy_endpoints(
+                                (dst_slot, func.memory_access_alias(rec)),
+                                (ac.src_slot, ac.src_dom),
+                                global_esc,
+                            )
                         {
                             let new_src = if delta == 0 {
                                 ac.src_ptr
@@ -415,7 +411,8 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         }
 
                         // Invalidate active entries whose `mid` or `src` may be clobbered by `dst_v`.
-                        let (w1, w2) = eff_dom(func, rec.alias, dst_v);
+                        let w1 = func.memory_access_alias(rec);
+                        let w2 = func.ptr_access_alias(dst_v);
                         let dst_is_unescaped_local = dst_slot
                             .is_some_and(|(ds, _)| ds.index() < n_slots && !slot_escaped[ds.index()]);
                         active.retain(|&(mid_slot, mid_off), ac| {
@@ -479,7 +476,8 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                 }
                 Opcode::Store => {
                     let dst_v = ValueId(rec.a);
-                    let (w1, w2) = eff_dom(func, rec.alias, dst_v);
+                    let w1 = func.memory_access_alias(rec);
+                    let w2 = func.ptr_access_alias(dst_v);
                     let store_bytes = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(
                         func,
                         func.ty(ValueId(rec.b)),
@@ -618,6 +616,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
                         mid_slot != sid && ac.src_slot.map(|s| s.0) != Some(sid)
                     });
                 }
+                Opcode::BoundsCheck => active.clear(),
                 Opcode::BinOp
                     if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() || rec.is_pinned() =>
                 {

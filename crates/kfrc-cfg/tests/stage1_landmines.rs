@@ -334,7 +334,23 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
     for container in [AliasDomain::local(0), AliasDomain::unique(0)] {
         let mut variant = caller.clone();
         variant.inst_mut(loaded_ptr).alias = container;
-        assert_eq!(variant.memory_access_alias(variant.inst(through_ptr)), AliasDomain::SHARED_UNKNOWN);
+        for old in [AliasDomain::SHARED_UNKNOWN, AliasDomain::NONE, AliasDomain::local(1)] {
+            let mut store = variant.inst(through_ptr);
+            store.alias = old;
+            let (a, b) = variant.push_extra(&[loaded_ptr.0, p_cont.0, c99.0]);
+            for access in [
+                store,
+                InstRec::new(Opcode::Load, old, 0, loaded_ptr.0, 0),
+                InstRec::new(Opcode::CopyBytes, old, 1, a, b),
+            ] {
+                assert_eq!(variant.memory_access_alias(access), AliasDomain::SHARED_UNKNOWN);
+            }
+        }
+        let stale = AliasDomain::local(1);
+        for domain in [AliasDomain::SHARED_UNKNOWN, AliasDomain::unique(2), AliasDomain::local(0)] {
+            variant.inst_mut(p_cont).alias = domain;
+            assert_eq!(variant.access_alias_at(stale, p_cont), domain);
+        }
     }
     let (s2, l2) = caller.push_extra(&[loaded_ptr.0]);
     let v_after = caller.append_inst(

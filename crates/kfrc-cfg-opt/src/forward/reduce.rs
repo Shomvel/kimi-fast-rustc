@@ -3015,7 +3015,7 @@ pub(super) fn reduce_single_inst(
                 } else if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
                     AliasDomain::SHARED_UNKNOWN
                 } else {
-                    rec.alias.through(addr_dom)
+                    out.access_alias_at(rec.alias, addr)
                 };
             let load_fact = if fact != ValueFact::Unknown {
                 fact
@@ -3043,7 +3043,7 @@ pub(super) fn reduce_single_inst(
             let writer_dom = if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
                 AliasDomain::SHARED_UNKNOWN
             } else {
-                rec.alias.through(addr_dom)
+                out.access_alias_at(rec.alias, addr)
             };
             let (norm_base, norm_off) = normalize_mem_base_off(out, addr, rec.aux);
             let w_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, out.ty(val));
@@ -3537,16 +3537,14 @@ pub(super) fn reduce_single_inst(
                         )
                     });
                 } else if rec.op == Opcode::CopyBytes {
-                    let dst_dom = mapped
-                        .first()
-                        .map(|&r| out.ptr_access_alias(ValueId(r)))
-                        .unwrap_or(AliasDomain::SHARED_UNKNOWN);
+                    let dst = mapped.first().copied().map(ValueId);
+                    let dst_dom = dst.map_or(AliasDomain::SHARED_UNKNOWN, |v| out.ptr_access_alias(v));
                     let unescaped_local_dst =
                         dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
                     nrec.alias = if unescaped_local_dst {
                         dst_dom
                     } else {
-                        rec.alias.through(dst_dom)
+                        dst.map_or(AliasDomain::SHARED_UNKNOWN, |v| out.access_alias_at(rec.alias, v))
                     };
                     mem_cache.retain(|_, cached| {
                         !write_may_clobber_read(nrec.alias, cached.domain, *cur_escape)

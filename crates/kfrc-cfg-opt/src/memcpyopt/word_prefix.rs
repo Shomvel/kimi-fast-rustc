@@ -52,7 +52,7 @@ fn producer(f: &Function, insts: &[ValueId], copy: ValueId) -> Option<(ValueId, 
 }
 
 pub(crate) fn forward_word_prefixes(f: &mut Function) {
-    if f.slots.is_empty() {
+    if !cfg!(target_endian = "little") || f.slots.is_empty() {
         return;
     }
     for bi in 0..f.blocks.len() {
@@ -77,7 +77,7 @@ pub(crate) fn forward_word_prefixes(f: &mut Function) {
             };
             let ty = f.ty(value);
             let unit = f.ty(v);
-            let domain = f.ptr_access_alias(dst);
+            let domain = f.memory_access_alias(r);
             let mut off = 0;
             // x86-64 is little endian. Each store covers exactly its share of
             // [0, n), including unaligned destinations and page-end prefixes.
