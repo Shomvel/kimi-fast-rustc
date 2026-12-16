@@ -303,93 +303,40 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
             BodyTerm::SwitchInt { discriminant, .. } => {
                 check_operand(body, discriminant, &mut needs)
             }
-            BodyTerm::Call {
-                callee,
-                args,
-                destination,
-                ..
-            } => {
+            BodyTerm::Call { callee, args, destination, .. }
+            | BodyTerm::CallIndirect { function: callee, args, destination, .. } => {
                 check_operand(body, callee, &mut needs);
-                for a in args {
-                    check_operand(body, a, &mut needs);
+                for arg in args {
+                    check_operand(body, arg, &mut needs);
                 }
                 check_place_write(body, *destination, &mut needs);
-                if let Operand::Constant(cid) = callee
-                    && let ConstantKind::Function(Callee::Function { abi, .. }) =
-                        &body.constant(*cid).kind
-                {
-                    if abi.ret == PassMode::Indirect {
-                        let dproj = body.projection(destination.projection);
-                        let is_pure_vec = dproj.is_empty()
-                            && crate::ir::Function::vec_width_bits_in(
-                                &body.types,
-                                body.locals[destination.local.index()].ty,
-                            )
-                            .is_some();
-                        if !is_pure_vec && !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
-                            needs[destination.local.index()] = true;
-                        }
+                let abi = match (&block.terminator, callee) {
+                    (BodyTerm::CallIndirect { abi, .. }, _) => abi,
+                    (_, Operand::Constant(id)) => match &body.constant(*id).kind {
+                        ConstantKind::Function(Callee::Function { abi, .. }) => abi,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                // A dereference already supplies its own address. Whole SIMD
+                // values use a temporary only at the ABI boundary.
+                let mut indirect = |p: Place| {
+                    let proj = body.projection(p.projection);
+                    let local = p.local.index();
+                    let vector = proj.is_empty()
+                        && crate::ir::Function::vec_width_bits_in(&body.types, body.locals[local].ty).is_some();
+                    if !vector && !matches!(proj.first(), Some(ProjectionElem::Deref)) {
+                        needs[local] = true;
                     }
-                    for (i, a) in args.iter().enumerate() {
-                        if matches!(
-                            abi.args.get(i),
-                            Some(PassMode::Indirect | PassMode::IndirectOnStack)
-                        ) && let Operand::Copy(p) | Operand::Move(p) = a
-                        {
-                            let pproj = body.projection(p.projection);
-                            let is_pure_vec = pproj.is_empty()
-                                && crate::ir::Function::vec_width_bits_in(
-                                    &body.types,
-                                    body.locals[p.local.index()].ty,
-                                )
-                                .is_some();
-                            if !is_pure_vec && !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
-                                needs[p.local.index()] = true;
-                            }
-                        }
-                    }
-                }
-            }
-            BodyTerm::CallIndirect {
-                function,
-                abi,
-                args,
-                destination,
-                ..
-            } => {
-                check_operand(body, function, &mut needs);
-                for a in args {
-                    check_operand(body, a, &mut needs);
-                }
-                check_place_write(body, *destination, &mut needs);
+                };
                 if abi.ret == PassMode::Indirect {
-                    let dproj = body.projection(destination.projection);
-                    let is_pure_vec = dproj.is_empty()
-                        && crate::ir::Function::vec_width_bits_in(
-                            &body.types,
-                            body.locals[destination.local.index()].ty,
-                        )
-                        .is_some();
-                    if !is_pure_vec && !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
-                        needs[destination.local.index()] = true;
-                    }
+                    indirect(*destination);
                 }
-                for (i, a) in args.iter().enumerate() {
-                    if matches!(
-                        abi.args.get(i),
-                        Some(PassMode::Indirect | PassMode::IndirectOnStack)
-                    ) && let Operand::Copy(p) | Operand::Move(p) = a
+                for (mode, arg) in abi.args.iter().zip(args) {
+                    if matches!(mode, PassMode::Indirect | PassMode::IndirectOnStack)
+                        && let Operand::Copy(p) | Operand::Move(p) = arg
                     {
-                        let pproj = body.projection(p.projection);
-                        let is_pure_vec = pproj.is_empty()
-                            && crate::ir::Function::vec_width_bits_in(
-                                &body.types,
-                                body.locals[p.local.index()].ty,
-                            )
-                            .is_some();
-                        if !is_pure_vec && !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
-                            needs[p.local.index()] = true;
-                        }
+                        indirect(*p);
                     }
                 }
             }

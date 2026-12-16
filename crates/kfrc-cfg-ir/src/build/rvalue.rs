@@ -263,20 +263,7 @@ impl<'a> BlockLowerCtx<'a> {
                     // Non-uniform SIMD literal (e.g. `_mm256_setr_epi8`): materialize lanes into
                     // a temp slot and emit one aligned vector `Load`.
                     let vec_bytes = u32::from(vec_bits / 8);
-                    let slot_idx = self.func.slots.len() as u32;
-                    let alias = AliasDomain::local(slot_idx);
-                    let slot = self.func.add_slot(StackSlotDecl {
-                        ty: dst_ty,
-                        size: vec_bytes,
-                        align: vec_bytes,
-                        alias,
-                        is_indirect_ret: false,
-                    });
-                    let pty = self
-                        .func
-                        .types
-                        .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty });
-                    let dst_addr = self.func.emit_slot_addr(self.bb, slot, alias, pty);
+                    let (dst_addr, alias) = self.temporary(dst_ty, vec_bytes, vec_bytes);
                     let lane_stride = ops
                         .first()
                         .and_then(|o| self.func.types.size_align(self.operand_ty(o)))

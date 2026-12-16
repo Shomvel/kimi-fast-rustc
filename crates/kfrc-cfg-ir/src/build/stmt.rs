@@ -1,6 +1,18 @@
 use super::*;
 
+enum CallTarget<'a> {
+    Direct(&'a str),
+    Indirect(ValueId),
+}
+
 impl<'a> BlockLowerCtx<'a> {
+    pub(super) fn temporary(&mut self, ty: TyId, size: u32, align: u32) -> (ValueId, AliasDomain) {
+        let alias = AliasDomain::local(self.func.slots.len() as u32);
+        let slot = self.func.add_slot(StackSlotDecl { ty, size, align, alias, is_indirect_ret: false });
+        let ptr = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: ty });
+        (self.func.emit_slot_addr(self.bb, slot, alias, ptr), alias)
+    }
+
     pub(super) fn load_abi_arg(&mut self, op: &Operand, orig_mode: PassMode) -> Result<ValueId, BuildError> {
         let ty = self.operand_ty(op);
         match orig_mode {
@@ -14,20 +26,7 @@ impl<'a> BlockLowerCtx<'a> {
                     .types
                     .size_align(ty)
                     .unwrap_or(kfrc_body::SizeAlign { size: 8, align: 8 });
-                let slot_idx = self.func.slots.len() as u32;
-                let alias = AliasDomain::local(slot_idx);
-                let slot = self.func.add_slot(StackSlotDecl {
-                    ty,
-                    size: sa.size as u32,
-                    align: sa.align.max(1) as u32,
-                    alias,
-                    is_indirect_ret: false,
-                });
-                let addr_ty = self
-                    .func
-                    .types
-                    .intern_shape(TypeShape::PlaceAddress { pointee: ty });
-                let tmp_addr = self.func.emit_slot_addr(self.bb, slot, alias, addr_ty);
+                let (tmp_addr, alias) = self.temporary(ty, sa.size as u32, sa.align.max(1) as u32);
                 self.store_operand_to_addr(op, tmp_addr, ty, alias)?;
                 Ok(tmp_addr)
             }
@@ -354,6 +353,70 @@ impl<'a> BlockLowerCtx<'a> {
         Ok(())
     }
 
+    fn lower_abi_call(
+        &mut self,
+        target: CallTarget<'_>,
+        abi: &FunctionAbi,
+        args: &[Operand],
+        dst: Place,
+        dst_ty: TyId,
+    ) -> Result<(), BuildError> {
+        // CallIndirect stores the function pointer before the ABI arguments.
+        // The hidden return pointer, if present, is always the first ABI argument.
+        let indirect = matches!(target, CallTarget::Indirect(_));
+        let sret = abi.ret == PassMode::Indirect;
+        let mut raw = Vec::with_capacity(args.len() + usize::from(indirect) + usize::from(sret));
+        if let CallTarget::Indirect(ptr) = target {
+            raw.push(ptr.0);
+        }
+        let mut temporary = None;
+        let ret_ty = if sret {
+            let addr = if self.can_place_address(dst) {
+                self.place_address(dst)?.0
+            } else {
+                let sa = self.func.types.size_align(dst_ty)
+                    .unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
+                let place = self.temporary(dst_ty, sa.size as u32, sa.align.max(1) as u32);
+                temporary = Some(place);
+                place.0
+            };
+            raw.push(addr.0);
+            self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: dst_ty })
+        } else {
+            dst_ty
+        };
+        for (i, arg) in args.iter().enumerate() {
+            let mode = abi.args.get(i).copied().unwrap_or(PassMode::Direct);
+            raw.push(self.load_abi_arg(arg, mode)?.0);
+        }
+        let normalized = normalize_abi(abi);
+        let (op, index) = match target {
+            CallTarget::Direct(symbol) => {
+                let id = self.func.add_callee(CalleeDecl {
+                    symbol: symbol.to_owned(),
+                    abi: normalized,
+                    calling_conv: CallingConv::SysV,
+                    atomic_kind: None,
+                });
+                (Opcode::Call, id.0)
+            }
+            CallTarget::Indirect(_) => {
+                let index = self.func.indirect_abis.len() as u32;
+                self.func.indirect_abis.push(normalized);
+                (Opcode::CallIndirect, index)
+            }
+        };
+        let (start, len) = self.func.push_extra(&raw);
+        let rec = InstRec::new(op, AliasDomain::SHARED_UNKNOWN, index, start, len);
+        let result = self.func.emit(self.bb, rec, ret_ty);
+        if let Some((addr, alias)) = temporary {
+            let loaded = self.func.emit_load(self.bb, alias, addr, 0, dst_ty);
+            self.write_place(dst, loaded)
+        } else {
+            self.store_abi_call_result(result, dst, abi.ret)
+        }
+    }
+
     pub(super) fn lower_terminator_prefix(&mut self, term: &BodyTerm) -> Result<(), BuildError> {
         match term {
             BodyTerm::Call {
@@ -473,72 +536,9 @@ impl<'a> BlockLowerCtx<'a> {
                                 );
                                 return Ok(());
                             }
-                            let orig_abi = abi.clone();
-                            let norm_abi = normalize_abi(&orig_abi);
-                            let mut call_args = Vec::with_capacity(
-                                args.len() + usize::from(orig_abi.ret == PassMode::Indirect),
+                            return self.lower_abi_call(
+                                CallTarget::Direct(symbol), abi, args, *destination, dst_ty,
                             );
-                            let mut temp_sret: Option<(ValueId, AliasDomain)> = None;
-                            let call_ret_ty = if orig_abi.ret == PassMode::Indirect {
-                                let dst_addr = if self.can_place_address(*destination) {
-                                    self.place_address(*destination)?.0
-                                } else {
-                                    let sa = self
-                                        .func
-                                        .types
-                                        .size_align(dst_ty)
-                                        .unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
-                                    let slot_idx = self.func.slots.len() as u32;
-                                    let alias = AliasDomain::local(slot_idx);
-                                    let slot = self.func.add_slot(StackSlotDecl {
-                                        ty: dst_ty,
-                                        size: sa.size as u32,
-                                        align: sa.align.max(1) as u32,
-                                        alias,
-                                        is_indirect_ret: false,
-                                    });
-                                    let pty = self.func.types.intern_shape(
-                                        TypeShape::PlaceAddress { pointee: dst_ty },
-                                    );
-                                    let a = self.func.emit_slot_addr(self.bb, slot, alias, pty);
-                                    temp_sret = Some((a, alias));
-                                    a
-                                };
-                                call_args.push(dst_addr);
-                                self.func
-                                    .types
-                                    .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty })
-                            } else {
-                                dst_ty
-                            };
-                            for (i, a) in args.iter().enumerate() {
-                                let mode = orig_abi
-                                    .args
-                                    .get(i)
-                                    .copied()
-                                    .unwrap_or(PassMode::Direct);
-                                call_args.push(self.load_abi_arg(a, mode)?);
-                            }
-                            let callee_id = self.func.add_callee(CalleeDecl {
-                                symbol: symbol.clone(),
-                                abi: norm_abi,
-                                calling_conv: CallingConv::SysV,
-                                atomic_kind: None,
-                            });
-                            let raw: Vec<u32> = call_args.iter().map(|v| v.0).collect();
-                            let (start, len) = self.func.push_extra(&raw);
-                            let res = self.func.emit(
-                                self.bb,
-                                InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, start, len),
-                                call_ret_ty,
-                            );
-                            if let Some((addr, alias)) = temp_sret {
-                                let loaded = self.func.emit_load(self.bb, alias, addr, 0, dst_ty);
-                                self.write_place(*destination, loaded)?;
-                            } else {
-                                self.store_abi_call_result(res, *destination, orig_abi.ret)?;
-                            }
-                            return Ok(());
                         }
                         ConstantKind::Function(Callee::RuntimeComparison(cmp)) => {
                             let mut arg_vals = Vec::with_capacity(args.len());
@@ -565,94 +565,14 @@ impl<'a> BlockLowerCtx<'a> {
                     }
                 }
 
-                // Fallback: indirect call through operand.
-                let fn_val = self.lower_operand(callee)?;
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_vals.push(self.lower_operand(a)?);
-                }
-                let mut raw = Vec::with_capacity(arg_vals.len() + 1);
-                raw.push(fn_val.0);
-                raw.extend(arg_vals.iter().map(|v| v.0));
-                let (start, len) = self.func.push_extra(&raw);
-                let abi_idx = self.func.indirect_abis.len() as u32;
-                self.func.indirect_abis.push(kfrc_body::FunctionAbi::direct(arg_vals.len()));
-                let res = self.func.emit(
-                    self.bb,
-                    InstRec::new(Opcode::CallIndirect, AliasDomain::SHARED_UNKNOWN, abi_idx, start, len),
-                    dst_ty,
-                );
-                self.write_place(*destination, res)?;
+                // Without a declared ABI the fallback passes every value directly.
+                let target = CallTarget::Indirect(self.lower_operand(callee)?);
+                self.lower_abi_call(target, &FunctionAbi::direct(args.len()), args, *destination, dst_ty)?;
             }
-            BodyTerm::CallIndirect {
-                function,
-                abi,
-                args,
-                destination,
-                ..
-            } => {
+            BodyTerm::CallIndirect { function, abi, args, destination, .. } => {
                 let dst_ty = self.place_ty(*destination);
-                let orig_abi = abi.clone();
-                let norm_abi = normalize_abi(&orig_abi);
-                let fn_val = self.lower_operand(function)?;
-                let mut call_args = Vec::with_capacity(
-                    args.len() + usize::from(orig_abi.ret == PassMode::Indirect),
-                );
-                let mut temp_sret: Option<(ValueId, AliasDomain)> = None;
-                let call_ret_ty = if orig_abi.ret == PassMode::Indirect {
-                    let dst_addr = if self.can_place_address(*destination) {
-                        self.place_address(*destination)?.0
-                    } else {
-                        let sa = self
-                            .func
-                            .types
-                            .size_align(dst_ty)
-                            .unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
-                        let slot_idx = self.func.slots.len() as u32;
-                        let alias = AliasDomain::local(slot_idx);
-                        let slot = self.func.add_slot(StackSlotDecl {
-                            ty: dst_ty,
-                            size: sa.size as u32,
-                            align: sa.align.max(1) as u32,
-                            alias,
-                            is_indirect_ret: false,
-                        });
-                        let pty = self
-                            .func
-                            .types
-                            .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty });
-                        let a = self.func.emit_slot_addr(self.bb, slot, alias, pty);
-                        temp_sret = Some((a, alias));
-                        a
-                    };
-                    call_args.push(dst_addr);
-                    self.func
-                        .types
-                        .intern_shape(TypeShape::PlaceAddress { pointee: dst_ty })
-                } else {
-                    dst_ty
-                };
-                for (i, a) in args.iter().enumerate() {
-                    let mode = orig_abi.args.get(i).copied().unwrap_or(PassMode::Direct);
-                    call_args.push(self.load_abi_arg(a, mode)?);
-                }
-                let mut raw = Vec::with_capacity(call_args.len() + 1);
-                raw.push(fn_val.0);
-                raw.extend(call_args.iter().map(|v| v.0));
-                let (start, len) = self.func.push_extra(&raw);
-                let abi_idx = self.func.indirect_abis.len() as u32;
-                self.func.indirect_abis.push(norm_abi);
-                let res = self.func.emit(
-                    self.bb,
-                    InstRec::new(Opcode::CallIndirect, AliasDomain::SHARED_UNKNOWN, abi_idx, start, len),
-                    call_ret_ty,
-                );
-                if let Some((addr, alias)) = temp_sret {
-                    let loaded = self.func.emit_load(self.bb, alias, addr, 0, dst_ty);
-                    self.write_place(*destination, loaded)?;
-                } else {
-                    self.store_abi_call_result(res, *destination, orig_abi.ret)?;
-                }
+                let target = CallTarget::Indirect(self.lower_operand(function)?);
+                self.lower_abi_call(target, abi, args, *destination, dst_ty)?;
             }
             BodyTerm::InlineAsm(asm) => {
                 self.lower_inline_asm(asm)?;
@@ -695,26 +615,8 @@ impl<'a> BlockLowerCtx<'a> {
                 extra_vals.push(v.0);
                 Ok((idx, bytes, is_float, false))
             } else {
-                let slot_id = this.func.slots.len() as u32;
-                let alias = AliasDomain::local(slot_id);
-                let align = u32::from(bytes).clamp(8, 64);
-                this.func.add_slot(StackSlotDecl {
-                    ty,
-                    size: u32::from(bytes),
-                    align,
-                    alias,
-                    is_indirect_ret: false,
-                });
-                let pty = this
-                    .func
-                    .types
-                    .intern_shape(TypeShape::PlaceAddress { pointee: ty });
-                let slot_addr = this.func.append_inst(
-                    this.bb,
-                    InstRec::new(Opcode::SlotAddr, alias, slot_id, 0, 0),
-                    pty,
-                    ValueFact::NonNull,
-                );
+                let size = u32::from(bytes);
+                let (slot_addr, alias) = this.temporary(ty, size, size.clamp(8, 64));
                 if is_ssa_wide {
                     let v = this.lower_operand(val)?;
                     this.func.emit_store(this.bb, alias, slot_addr, 0, v, this.unit_ty);
@@ -743,27 +645,8 @@ impl<'a> BlockLowerCtx<'a> {
          -> (Option<u16>, u8, bool) {
             if let (Some(p), Some(out_ty)) = (place, ty) {
                 let (bytes, is_float, is_ssa_wide) = ty_info(this.func, out_ty);
-                let slot_id = this.func.slots.len() as u32;
-                let alias = AliasDomain::local(slot_id);
-                let slot_size = u32::from(bytes).max(8);
-                let align = u32::from(bytes).clamp(8, 64);
-                this.func.add_slot(StackSlotDecl {
-                    ty: out_ty,
-                    size: slot_size,
-                    align,
-                    alias,
-                    is_indirect_ret: false,
-                });
-                let pty = this
-                    .func
-                    .types
-                    .intern_shape(TypeShape::PlaceAddress { pointee: out_ty });
-                let slot_addr = this.func.append_inst(
-                    this.bb,
-                    InstRec::new(Opcode::SlotAddr, alias, slot_id, 0, 0),
-                    pty,
-                    ValueFact::NonNull,
-                );
+                let size = u32::from(bytes).max(8);
+                let (slot_addr, alias) = this.temporary(out_ty, size, size.min(64));
                 let idx = extra_vals.len() as u16;
                 extra_vals.push(slot_addr.0);
                 pending_outs.push((p, out_ty, slot_addr, alias, bytes, is_ssa_wide));
