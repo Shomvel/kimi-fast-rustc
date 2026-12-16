@@ -36,13 +36,7 @@ fn fixture() -> Function {
     let y = f.add_param(byte, ValueFact::Unknown, 0);
     let [entry, full, empty, join, ok, fail] = [(); 6].map(|_| f.new_block());
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: record,
-        size: 24,
-        align: 8,
-        alias,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(record, 24, 8, alias));
     let tag = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
     let [first, second] = [8, 16].map(|off| {
         f.emit(entry, InstRec::field_addr(alias, tag, off), ptr)

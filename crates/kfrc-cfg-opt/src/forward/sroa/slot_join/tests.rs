@@ -40,13 +40,7 @@ fn counters(select: bool) -> (Function, ValueId, ValueId, BlockId) {
     let [entry, head, join, step, exit] = [(); 5].map(|_| f.new_block());
     let [a, b] = [x, y].map(|v| {
         let alias = AliasDomain::local(f.slots.len() as u32);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: word,
-            size: 8,
-            align: 8,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
         let p = f.emit_slot_addr(entry, slot, alias, addr);
         f.emit_store(entry, alias, p, 0, v, unit);
         p

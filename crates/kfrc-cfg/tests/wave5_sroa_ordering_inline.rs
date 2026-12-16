@@ -57,20 +57,8 @@ fn wave5a_aligned_copy_bytes_gaps_promote_24byte_result_to_registers() {
     let bb_err = f.new_block();
     let bb_join = f.new_block();
 
-    let s_src = f.add_slot(StackSlotDecl {
-        size: 24,
-        align: 8,
-        ty: res24_ty,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s_dst = f.add_slot(StackSlotDecl {
-        size: 24,
-        align: 8,
-        ty: res24_ty,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s_src = f.add_slot(StackSlotDecl::new(res24_ty, 24, 8, AliasDomain::local(0)));
+    let s_dst = f.add_slot(StackSlotDecl::new(res24_ty, 24, 8, AliasDomain::local(1)));
 
     f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s_src.0, 0, 0), unit_ty);
     f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s_dst.0, 0, 0), unit_ty);

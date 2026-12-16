@@ -70,13 +70,7 @@ fn packet(shape: Shape) -> Function {
     let append = |f: &mut Function, rec, ty: TyId| f.emit(bb, rec, ty);
     let mut slot = |index, (ty, ptr), size| {
         let alias = AliasDomain::local(index);
-        let id = f.add_slot(StackSlotDecl {
-            ty,
-            size,
-            align: 8,
-            alias,
-            is_indirect_ret: false,
-        });
+        let id = f.add_slot(StackSlotDecl::new(ty, size, 8, alias));
         append(
             &mut f,
             InstRec::new(Opcode::SlotAddr, alias, id.0, 0, 0),

@@ -52,13 +52,7 @@ fn check(case: Case, op: BinaryOp) {
     let payload = f.add_param(byte, ValueFact::Unknown, 0);
     let [entry, success, failure, join, hit, miss] = std::array::from_fn(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: buf,
-        size: 2,
-        align: 1,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(buf, 2, 1, local));
     let none = AliasDomain::NONE;
     let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0), ptr);
     let [k, z] = [4, 0].map(|x| {
@@ -242,13 +236,7 @@ fn check_arguments(case: Case, op: BinaryOp) {
             Some(SizeAlign { size: 8, align: 8 }),
         );
         let local = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: word,
-            size: 8,
-            align: 8,
-            alias: local,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, local));
         let addr = f.emit_slot_addr(entry, slot, local, ty);
         let write = |f: &mut Function, bb, v: ValueId| {
             f.emit_store(bb, local, addr, 0, v, word)

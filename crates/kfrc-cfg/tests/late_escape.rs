@@ -27,13 +27,7 @@ fn accumulator() -> Function {
     let local = AliasDomain::local(0);
     let none = AliasDomain::NONE;
     let shared = AliasDomain::SHARED_UNKNOWN;
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, local));
     let entry = f.new_block();
     let header = f.new_block();
     let body = f.new_block();
@@ -170,12 +164,7 @@ fn call_accumulator() -> (Function, Function) {
     let v = read.emit_load(entry, AliasDomain::SHARED_UNKNOWN, p, 0, word);
     read.set_term(entry, Terminator::Return(Some(v)));
 
-    let callee = f.add_callee(CalleeDecl {
-        symbol: "observe".into(),
-        abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let callee = f.add_callee(CalleeDecl::sysv("observe".into(), abi));
     let (a, b) = f.push_extra(&[ptr.0]);
     let publish = f.blocks[3].insts[0];
     *f.inst_mut(publish) = InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, a, b);

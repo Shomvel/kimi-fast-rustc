@@ -19,7 +19,7 @@ use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::cha::{ChaResolution, ClosedChaTable, LtoScope};
 use kfrc_cfg::codegen::lower_to_x86_64;
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact,
+    CalleeDecl, CompileTier, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact,
 };
 use kfrc_cfg::opt::devirt::run_devirt_with_cha;
 use kfrc_cfg::opt::lowering::lower_sir_to_lir;
@@ -97,12 +97,7 @@ fn test_v3_m3_static_copying_phase_reducer_stack_fused_and_bit_exact() {
 
     // Unknown-length `memcmp` call (must be expanded by `SliceCmpReducer` without `rewrite_val_everywhere`).
     let memcmp_abi = FunctionAbi::direct(3);
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "memcmp".into(),
-        abi: memcmp_abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("memcmp".into(), memcmp_abi));
     let (es, el) = f.push_extra(&[p_a.0, p_b.0, len.0]);
     let cmp_res =
         f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), i32_ty);
@@ -357,12 +352,7 @@ fn test_v3_m3_ipsccp_fat_pointer_slice_stride_range_and_return_const() {
         root.emit(rbb, InstRec::new(Opcode::MakeSlice, AliasDomain::NONE, 0, p.0, c16.0), slice_u8);
     let c4 = root.emit_scalar(rbb, 4, u64_ty);
     let c12 = root.emit_scalar(rbb, 12, u64_ty);
-    let w_cid = root.add_callee(CalleeDecl {
-        symbol: "internal_worker".into(),
-        abi: worker_abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let w_cid = root.add_callee(CalleeDecl::sysv("internal_worker".into(), worker_abi));
     let (e1s, e1l) = root.push_extra(&[slice_val.0, c4.0]);
     let r1 = root.emit(
         rbb,
@@ -375,12 +365,7 @@ fn test_v3_m3_ipsccp_fat_pointer_slice_stride_range_and_return_const() {
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, w_cid.0, e2s, e2l),
         u64_ty,
     );
-    let t_cid = root.add_callee(CalleeDecl {
-        symbol: "always_ok_tag".into(),
-        abi: tag_abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let t_cid = root.add_callee(CalleeDecl::sysv("always_ok_tag".into(), tag_abi));
     let rtag =
         root.emit(rbb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, t_cid.0, 0, 0), u64_ty);
     let s1 = root.emit_binop(rbb, BinaryOp::Add, r1, r2, u64_ty);
@@ -501,12 +486,7 @@ fn test_v3_m3_ipsccp_stock_rustc_vtable_fallback_discovers_cha_and_devirtualizes
         ValueFact::NonNull,
     );
     let fat_b = root.emit(rbb, InstRec::pack_words(dp, vtb), dyn_pair_ty);
-    let d_cid = root.add_callee(CalleeDecl {
-        symbol: "dyn_dispatch".into(),
-        abi: disp_abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let d_cid = root.add_callee(CalleeDecl::sysv("dyn_dispatch".into(), disp_abi));
     let (e1s, e1l) = root.push_extra(&[fat_a.0, xv.0]);
     let r1 = root.emit(
         rbb,
@@ -623,12 +603,7 @@ fn test_v3_tier0_excludes_alloc_raw_vec_and_display_drop() {
     let p0 = f_res.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = f_res.new_block();
     f_res.blocks[bb0.index()].is_cold = true;
-    let cid = f_res.add_callee(CalleeDecl {
-        symbol: grow_sym.into(),
-        abi: abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f_res.add_callee(CalleeDecl::sysv(grow_sym.into(), abi.clone()));
     let (as0, al0) = f_res.push_extra(&[p0.0]);
     let r0 = f_res.emit(
         bb0,
@@ -704,12 +679,7 @@ fn test_v3_propagate_noreturn_cold_calls_truncates_caller() {
     let else_args = caller.push_edge_args(&[x]);
     caller.blocks[bb0.index()].term =
         Terminator::branch(cond, JumpTarget::empty(bb_cold), JumpTarget::new(bb_join, else_args));
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "panic_closure".into(),
-        abi: abi_panic,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("panic_closure".into(), abi_panic));
     let r = caller.emit(
         bb_cold,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, 0, 0),
@@ -757,13 +727,7 @@ fn test_v3_mem_cache_store_to_loadsx_stlf_forwarding() {
     let abi = FunctionAbi::direct(1);
     let mut f = Function::new("stlf_loadsx_forward", abi, u64_ty, types);
     let p = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
     let saddr =
         f.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0), ptr_u64);
@@ -826,12 +790,7 @@ fn ipsccp_preserves_callers_outside_the_sir_snapshot() {
         );
         let bb = f.new_block();
         let arg = f.emit_scalar(bb, value.into(), boolean);
-        let target = f.add_callee(CalleeDecl {
-            symbol: helper.symbol.clone(),
-            abi: abi.clone(),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let target = f.add_callee(CalleeDecl::sysv(helper.symbol.clone(), abi.clone()));
         let (a, n) = f.push_extra(&[arg.0]);
         let result = f.emit(bb, InstRec::new(Opcode::Call, AliasDomain::NONE, target.0, a, n), boolean);
         f.set_term(bb, Terminator::Return(Some(result)));

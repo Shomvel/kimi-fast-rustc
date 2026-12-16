@@ -45,13 +45,7 @@ fn build(niche_start: u128, initialize: bool) -> Function {
     let done = f.new_block();
     let edge = |block| JumpTarget::empty(block);
     let d = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: option,
-        size: 8,
-        align: 8,
-        alias: d,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(option, 8, 8, d));
     let place = f.emit_slot_addr(entry, slot, d, addr);
     let zero = f.emit_scalar(entry, 0, word);
     f.blocks[entry.index()].term = Terminator::branch(yes, edge(some), edge(absent));

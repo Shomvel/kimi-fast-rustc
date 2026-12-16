@@ -32,7 +32,7 @@ use kfrc_cfg::runtime::{AtomicOperation, VolatileOperation};
 use kfrc_cfg_ir::TargetFeatureSet;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, Function, InstRec, Opcode, Terminator, ValueFact,
+    CalleeDecl, Function, InstRec, Opcode, Terminator, ValueFact,
 };
 use kfrc_cfg_ir::summary::{FunctionSummary, compute_module_fnattrs};
 use kfrc_object::{
@@ -236,12 +236,10 @@ fn wave10_elf_kfrc_ir_section_embed_extract_and_cross_process_lto() {
     let u64_ty = types.intern_int(IntegerWidth::W64, false);
     let abi_main = FunctionAbi::direct(0);
     let mut main_fn = Function::new("caller_main", abi_main, u64_ty, types);
-    let callee_id = main_fn.add_callee(CalleeDecl {
-        symbol: "dep_add_mul".to_owned(),
-        abi: FunctionAbi::direct(1),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let callee_id = main_fn.add_callee(CalleeDecl::sysv(
+        "dep_add_mul".to_owned(),
+        FunctionAbi::direct(1),
+    ));
     let bb0 = main_fn.new_block();
     let v10 = main_fn.emit_scalar(bb0, 10, u64_ty);
     let (ea, eb) = main_fn.push_extra(&[v10.0]);

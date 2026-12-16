@@ -8,7 +8,7 @@ use kfrc_body::{
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, Function, InstRec, JumpTarget, Opcode,
+    BlockId, CalleeDecl, Function, InstRec, JumpTarget, Opcode,
     Terminator, ValueFact,
 };
 use kfrc_cfg_ir::summary::{FunctionSummary, compute_module_fnattrs};
@@ -40,12 +40,7 @@ fn wave11_ipa_return_fact_propagates_across_tail_wrappers_and_guards_mixed_retur
     let mut mid = Function::new("mid_wrap", abi.clone(), res_ty, types.clone());
     let mb0 = mid.new_block();
     let mx = mid.add_param(u64_ty, ValueFact::Unknown, 0);
-    let cid = mid.add_callee(CalleeDecl {
-        symbol: "inner_ok".to_owned(),
-        abi: abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = mid.add_callee(CalleeDecl::sysv("inner_ok".to_owned(), abi.clone()));
     let (es, el) = mid.push_extra(&[mx.0]);
     let call_v = mid.emit(mb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), res_ty);
     mid.set_term(mb0, Terminator::Return(Some(call_v)));
@@ -59,12 +54,7 @@ fn wave11_ipa_return_fact_propagates_across_tail_wrappers_and_guards_mixed_retur
     let v0 = mixed.emit_scalar(xb0, 0, u64_ty);
     let cmp = mixed.emit_binop(xb0, BinaryOp::Eq, xx, v0, bool_ty);
     mixed.set_term(xb0, Terminator::branch(cmp, JumpTarget::empty(xb_ok), JumpTarget::empty(xb_err)));
-    let xcid = mixed.add_callee(CalleeDecl {
-        symbol: "inner_ok".to_owned(),
-        abi: abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let xcid = mixed.add_callee(CalleeDecl::sysv("inner_ok".to_owned(), abi.clone()));
     let (xes, xel) = mixed.push_extra(&[xx.0]);
     let xcall =
         mixed.emit(xb_ok, InstRec::new(Opcode::Call, AliasDomain::NONE, xcid.0, xes, xel), res_ty);

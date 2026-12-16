@@ -7,14 +7,12 @@
 //! - Block-local `Opcode::Assume` narrowing `Terminator::Switch` in `lattice`.
 
 use kfrc_body::{
-    BinaryOp, BodyBuilder, Callee, CalleeHints, Constant, ConstantKind, FunctionAbi, IntegerWidth,
-    LocalDecl, Mutability, Operand, PassMode, Place, RecordedTypes, Rvalue,
-    StatementKind, Terminator as BodyTerm, UnwindAction,
+    BinaryOp, BodyBuilder, CalleeHints, FunctionAbi, IntegerWidth, Mutability, Operand, PassMode, Place, RecordedTypes, Rvalue, Terminator as BodyTerm, UnwindAction,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::build::build_function;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
     Terminator, ValueFact, ValueId,
 };
 use kfrc_cfg_ir::LirFunction;
@@ -49,12 +47,10 @@ fn scev_bce_eliminates_rustc_mir_branch_bounds_check_without_bounds_check_opcode
     );
     let base_ptr = f.add_param(ptr_ty, ValueFact::NonNull, 0);
     let len = f.add_param(u64_ty, ValueFact::Unknown, 1);
-    let panic_cid = f.add_callee(CalleeDecl {
-        symbol: "panic_bounds_check".into(),
-        abi: FunctionAbi::fixed(vec![PassMode::Direct, PassMode::Direct], PassMode::Ignore),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let panic_cid = f.add_callee(CalleeDecl::sysv(
+        "panic_bounds_check".into(),
+        FunctionAbi::fixed(vec![PassMode::Direct, PassMode::Direct], PassMode::Ignore),
+    ));
 
     let bb_pre = f.new_block();
     let bb_hdr = f.new_block();
@@ -147,12 +143,10 @@ fn scev_branch_bce_refuses_wrapping_sub_underflow_on_unknown_len() {
         types,
     );
     let len = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let panic_cid = f.add_callee(CalleeDecl {
-        symbol: "panic_bounds_check".into(),
-        abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let panic_cid = f.add_callee(CalleeDecl::sysv(
+        "panic_bounds_check".into(),
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+    ));
 
     let bb_pre = f.new_block();
     let bb_hdr = f.new_block();
@@ -329,21 +323,9 @@ fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
         FunctionAbi::direct(1),
         types,
     );
-    let ret_local = builder.add_local(LocalDecl {
-        ty: u64_ty,
-        mutability: Mutability::Mut,
-        name: None,
-    });
-    let _arg0 = builder.add_local(LocalDecl {
-        ty: u64_ty,
-        mutability: Mutability::Not,
-        name: None,
-    });
-    let call_ret = builder.add_local(LocalDecl {
-        ty: unit_ty,
-        mutability: Mutability::Mut,
-        name: None,
-    });
+    let ret_local = builder.add_unnamed(u64_ty, Mutability::Mut);
+    let _arg0 = builder.add_unnamed(u64_ty, Mutability::Not);
+    let call_ret = builder.add_unnamed(unit_ty, Mutability::Mut);
     builder.set_arg_count(1);
     builder.record_callee_hints(
         "my_diverging_abort".into(),
@@ -354,17 +336,12 @@ fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
         },
     );
 
-    let callee_const = builder.add_constant(Constant {
-        ty: unit_ty,
-        kind: ConstantKind::Function(Callee::Function {
-            symbol: "my_diverging_abort".into(),
-            abi: FunctionAbi::fixed(vec![], PassMode::Ignore),
-        }),
-    });
-    let val42 = builder.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(42),
-    });
+    let callee_const = builder.add_function(
+        unit_ty,
+        "my_diverging_abort".into(),
+        FunctionAbi::fixed(vec![], PassMode::Ignore),
+    );
+    let val42 = builder.add_scalar(u64_ty, 42);
 
     // Block 0: calls `my_diverging_abort` with a dummy normal continuation target bb1!
     builder.finish_block(
@@ -378,10 +355,7 @@ fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
         false,
     );
     // Block 1 (unreachable continuation): returns 42
-    builder.push_statement(StatementKind::Assign(
-        Place::local(ret_local),
-        Rvalue::Use(Operand::Constant(val42)),
-    ));
+    builder.assign(Place::local(ret_local), Rvalue::Use(Operand::Constant(val42)));
     builder.finish_block(BodyTerm::Return, false);
 
     let body = builder.finish();

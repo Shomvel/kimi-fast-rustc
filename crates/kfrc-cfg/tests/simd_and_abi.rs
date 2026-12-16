@@ -210,13 +210,7 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
         f.param_values.push(p_b);
         f.param_tys.push(u8_ty);
         let bb0 = f.new_block();
-        let s_tmp = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
-            ty: arr16,
-            size: 16,
-            align: 16,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let s_tmp = f.add_slot(kfrc_cfg::ir::StackSlotDecl::new(arr16, 16, 16, AliasDomain::local(0)));
         let a_tmp = f.emit_slot_addr(bb0, s_tmp, AliasDomain::local(0), ptr_u8);
         for off in 0..16u32 {
             f.emit_store(bb0, AliasDomain::local(0), a_tmp, off, p_b, unit_ty);
@@ -262,20 +256,10 @@ fn test_wave3_splat_coalesce_and_simd_wide_copy_dse_vex_evex() {
         f.param_values.extend([p_dst, p_src, p_key]);
         f.param_tys.extend([ptr_u8, ptr_u8, ptr_u8]);
         let bb0 = f.new_block();
-        let s_mid = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
-            ty: vec512_ty,
-            size: 64,
-            align: 64,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_tmp = f.add_slot(kfrc_cfg::ir::StackSlotDecl {
-            ty: vec512_ty,
-            size: 64,
-            align: 64,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
+        let s_mid =
+            f.add_slot(kfrc_cfg::ir::StackSlotDecl::new(vec512_ty, 64, 64, AliasDomain::local(0)));
+        let s_tmp =
+            f.add_slot(kfrc_cfg::ir::StackSlotDecl::new(vec512_ty, 64, 64, AliasDomain::local(1)));
         let a_mid = f.emit_slot_addr(bb0, s_mid, AliasDomain::local(0), ptr_u8);
         let a_tmp = f.emit_slot_addr(bb0, s_tmp, AliasDomain::local(1), ptr_u8);
         let c64 = f.emit_scalar(bb0, 64, u64_ty);
@@ -331,13 +315,7 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
         f.param_values.push(p_x);
         f.param_tys.push(u64_ty);
         let bb0 = f.new_block();
-        let slot = f.add_slot(StackSlotDecl {
-            ty: arr24,
-            size: 24,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(arr24, 24, 8, AliasDomain::local(0)));
         let base = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_u8);
         // Zero first 16 bytes via `memset(base, 0, 16)`, store `p_x` at +0, then overlapping
         // `memmove(base + 4, base, 8)` (shifts low 32 bits into +4..+8, high 32 into +8..+12)!
@@ -348,18 +326,8 @@ fn test_phase_abcd_rodata_memmove_simd_jumptable_unroll_regalloc() {
         let c8 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c8_id.0, 0, 0), u64_ty, ValueFact::Const(8));
         let c16 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c16_id.0, 0, 0), u64_ty, ValueFact::Const(16));
         let call_abi = FunctionAbi::direct(3);
-        let memset_id = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-            symbol: "memset".into(),
-            abi: call_abi.clone(),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
-        let memmove_id = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-            symbol: "memmove".into(),
-            abi: call_abi,
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let memset_id = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv("memset".into(), call_abi.clone()));
+        let memmove_id = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv("memmove".into(), call_abi));
         let (e1, l1) = f.push_extra(&[base.0, c0.0, c16.0]);
         f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, memset_id.0, e1, l1), u64_ty);
         f.emit_store(bb0, AliasDomain::local(0), base, 0, p_x, unit_ty);
@@ -636,7 +604,7 @@ fn test_wave_e_shrd_adc_nonzero_bitop_store_merge_and_guardless_autovec() {
         let p_n = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::UnsignedRange { min: 0, max: 40 });
         f.param_values.push(p_n);
         f.param_tys.push(u64_ty);
-        let slot = f.add_slot(StackSlotDecl { ty: arr_ty, size: 40, align: 1, alias: AliasDomain::local(0), is_indirect_ret: false });
+        let slot = f.add_slot(StackSlotDecl::new(arr_ty, 40, 1, AliasDomain::local(0)));
         let bb0 = f.new_block();
         let bb_fill = f.new_block();
         let bb_sum_guard = f.new_block();

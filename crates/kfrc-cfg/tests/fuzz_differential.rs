@@ -43,13 +43,7 @@ fn test_structured_differential_fuzzer_100_random_programs() {
         let bb_join = f.new_block();
 
         // Optional local stack slot to exercise alias-domain store/load forwarding.
-        let slot = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
         let saddr = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), u64_ty);
 
         let mut pool = vec![p0, p1, p2];
@@ -232,9 +226,9 @@ fn test_p0_progen_differential_fuzzer_loops_slots_copies_u128_and_machine() {
         f.param_values.extend([p0, p1, p2]);
         f.param_tys.extend([u64_ty, u64_ty, u64_ty]);
 
-        let s0 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false });
-        let s1 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false });
-        let s2 = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false });
+        let s0 = f.add_slot(StackSlotDecl::new(arr16_ty, 16, 8, AliasDomain::local(0)));
+        let s1 = f.add_slot(StackSlotDecl::new(arr16_ty, 16, 8, AliasDomain::local(1)));
+        let s2 = f.add_slot(StackSlotDecl::new(arr16_ty, 16, 8, AliasDomain::local(2)));
 
         let bb_entry = f.new_block();
         let bb_loop = f.new_block();

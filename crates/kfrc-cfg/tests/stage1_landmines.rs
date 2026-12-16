@@ -13,7 +13,7 @@ use kfrc_body::{
 use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, Function, InstRec, JumpTarget, Opcode,
+    CalleeDecl, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact, ValueId,
 };
 use kfrc_cfg::opt::forward::CalleeProvider;
@@ -227,12 +227,7 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
     caller.insts_mut()[p_cont.index()].alias = AliasDomain::frozen(0);
     let bb0 = caller.new_block();
     let loaded_ptr = caller.emit_load(bb0, AliasDomain::frozen(0), p_cont, 0, mut_ptr_ty);
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "l42_read_helper".into(),
-        abi: helper.abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("l42_read_helper".into(), helper.abi.clone()));
     let (s1, l1) = caller.push_extra(&[loaded_ptr.0]);
     let v_before =
         caller.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s1, l1), u64_ty);
@@ -309,13 +304,7 @@ fn test_stage1_l23_opaque_escapes_local_slot() {
         ptr_ty,
         types,
     );
-    let sid = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let sid = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
     let addr = f.emit_slot_addr(bb0, sid, AliasDomain::local(0), ptr_ty);
     let opq = f.emit(bb0, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, addr.0, 0), ptr_ty);
@@ -644,12 +633,7 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     let p0 = add_param(&mut f_tail, u64_ty);
     let p1 = add_param(&mut f_tail, u64_ty);
     let bb0 = f_tail.new_block();
-    let cid = f_tail.add_callee(CalleeDecl {
-        symbol: "capture_varargs".into(),
-        abi: fn_abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f_tail.add_callee(CalleeDecl::sysv("capture_varargs".into(), fn_abi.clone()));
     let (s, l) = f_tail.push_extra(&[p0.0, p1.0]);
     let call_v = f_tail.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s, l), u64_ty);
     f_tail.blocks[bb0.index()].term = Terminator::Return(Some(call_v));
@@ -689,12 +673,7 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     let dp0 = add_param(&mut f_direct, u64_ty);
     let dp1 = add_param(&mut f_direct, u64_ty);
     let dbb0 = f_direct.new_block();
-    let dcid = f_direct.add_callee(CalleeDecl {
-        symbol: "capture_varargs".into(),
-        abi: fn_abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let dcid = f_direct.add_callee(CalleeDecl::sysv("capture_varargs".into(), fn_abi.clone()));
     let (ds, dl) = f_direct.push_extra(&[dp0.0, dp1.0]);
     let dcall =
         f_direct.emit(dbb0, InstRec::new(Opcode::Call, AliasDomain::NONE, dcid.0, ds, dl), u64_ty);
@@ -841,13 +820,7 @@ fn test_stage1_dynamic_realign_64_prologue_epilogue_and_eval() {
         types,
     );
     let p0 = add_param(&mut f, u64_ty);
-    let sid = f.add_slot(StackSlotDecl {
-        ty: arr64_ty,
-        size: 64,
-        align: 64,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let sid = f.add_slot(StackSlotDecl::new(arr64_ty, 64, 64, AliasDomain::local(0)));
     let bb0 = f.new_block();
     let saddr = f.emit_slot_addr(bb0, sid, AliasDomain::local(0), ptr_ty);
     f.emit_store(bb0, AliasDomain::local(0), saddr, 0, p0, unit_ty);

@@ -23,13 +23,7 @@ fn fixture(case: usize) -> (Function, Function) {
     let [first, normal, panic] = [(); 3].map(|_| read.new_block());
     let local = AliasDomain::local(0);
     let slot = |f: &mut Function, block| {
-        let s = f.add_slot(StackSlotDecl {
-            ty,
-            size: 8,
-            align: 8,
-            alias: local,
-            is_indirect_ret: false,
-        });
+        let s = f.add_slot(StackSlotDecl::new(ty, 8, 8, local));
         f.emit(block, InstRec::new(Opcode::SlotAddr, local, s.0, 0, 0), ty)
     };
     let tmp = slot(&mut read, first);

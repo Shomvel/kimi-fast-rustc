@@ -29,13 +29,7 @@ fn deep_tag_write_supersedes_the_earlier_constant() {
                 let [entry, left, right, join, yes, no] = [(); 6].map(|_| f.new_block());
                 let [tag, src] = [0, 1].map(|i| {
                     let alias = D::local(i);
-                    let sid = f.add_slot(StackSlotDecl {
-                        ty: word,
-                        size: 8,
-                        align: 8,
-                        alias,
-                        is_indirect_ret: false,
-                    });
+                    let sid = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
                     f.emit_slot_addr(entry, sid, alias, ptr)
                 });
                 let [zero, one, len] = [0, 1, 8].map(|x| {

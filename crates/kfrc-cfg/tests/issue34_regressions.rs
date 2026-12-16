@@ -16,7 +16,7 @@ use kfrc_body::{
 use kfrc_cfg_ir::SirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact, ValueId, encode_cast, inst_flags,
 };
 use kfrc_cfg_ir::target_features::TargetFeatureSet;
@@ -120,13 +120,7 @@ fn test_c3_post_fsched_slot_lifetime_erases_markers_and_tracks_transmute() {
     let abi = FunctionAbi::direct(1);
     let mut f = Function::new("test_c3", abi, u64_ty, types);
     let p = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: arr64_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
     f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), s0.0, 0, 0), unit_ty);
     let a0 = f.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_u8);
@@ -175,20 +169,8 @@ fn test_c5_copy_fwd_erases_stale_storage_dead() {
     let mut f = Function::new("test_c5", abi, u64_ty, types);
     let x = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let dst_p = f.add_param(ptr_u8, ValueFact::NonNull, 1);
-    let src_s = f.add_slot(StackSlotDecl {
-        ty: arr128_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let mid_s = f.add_slot(StackSlotDecl {
-        ty: arr128_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let src_s = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 8, AliasDomain::local(0)));
+    let mid_s = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
     f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), src_s.0, 0, 0), unit_ty);
     let a_src = f.emit_slot_addr(bb0, src_s, AliasDomain::local(0), ptr_u8);
@@ -304,12 +286,7 @@ fn test_p3_slice_cmp_len1_returns_zero_without_memcmp() {
     let b = f.add_param(ptr_u8, ValueFact::NonNull, 1);
     let len = f.add_param(u64_ty, ValueFact::Unknown, 2);
     let bb0 = f.new_block();
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "memcmp".to_owned(),
-        abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("memcmp".to_owned(), abi));
     let (es, el) = f.push_extra(&[a.0, b.0, len.0]);
     let call_v =
         f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), i32_ty);
@@ -346,20 +323,8 @@ fn test_p4_u64_splat_stores_promoted_to_avx2_vec256() {
     let mut f = Function::new("test_p4", abi, unit_ty, types);
     f.target_features = TargetFeatureSet::from_cpu_and_features(None, "+avx2");
     let b = f.add_param(u8_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: arr32_ty,
-        size: 32,
-        align: 32,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = f.add_slot(StackSlotDecl {
-        ty: arr32_ty,
-        size: 32,
-        align: 32,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(arr32_ty, 32, 32, AliasDomain::local(0)));
+    let s1 = f.add_slot(StackSlotDecl::new(arr32_ty, 32, 32, AliasDomain::local(1)));
     let bb0 = f.new_block();
     // 1. Dynamic byte splat `Mul(Cast(b), 0x0101_0101_0101_0101)` stored 4x 8B into s0
     let a0 = f.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_u8);

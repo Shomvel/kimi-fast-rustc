@@ -126,12 +126,7 @@ fn test_v3_m1_compile_tier_call_graph_propagation() {
     hot_root.blocks[bb0.index()].term = Terminator::Goto(JumpTarget::new(bb_loop, init_args));
 
     let i_param = hot_root.add_block_param(bb_loop, u64_ty);
-    let cid_hot = hot_root.add_callee(CalleeDecl {
-        symbol: "hot_helper".into(),
-        abi: abi_1.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid_hot = hot_root.add_callee(CalleeDecl::sysv("hot_helper".into(), abi_1.clone()));
     let (as1, al1) = hot_root.push_extra(&[i_param.0]);
     let next_i = hot_root.emit(
         bb_loop,
@@ -143,12 +138,7 @@ fn test_v3_m1_compile_tier_call_graph_propagation() {
     hot_root.blocks[bb_loop.index()].term =
         Terminator::branch(cond, JumpTarget::new(bb_loop, back_args), JumpTarget::empty(bb_cold));
 
-    let cid_cold = hot_root.add_callee(CalleeDecl {
-        symbol: "cold_leaf".into(),
-        abi: abi_1.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid_cold = hot_root.add_callee(CalleeDecl::sysv("cold_leaf".into(), abi_1.clone()));
     let (as2, al2) = hot_root.push_extra(&[n.0]);
     let cold_res = hot_root.emit(
         bb_cold,
@@ -167,12 +157,7 @@ fn test_v3_m1_compile_tier_call_graph_propagation() {
     let mut cold_leaf = Function::new("cold_leaf", abi_1.clone(), u64_ty, types.clone());
     let cp = cold_leaf.add_param(u64_ty, ValueFact::Unknown, 0);
     let cbb = cold_leaf.new_block();
-    let cid_sub = cold_leaf.add_callee(CalleeDecl {
-        symbol: "cold_sub_helper".into(),
-        abi: abi_1.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid_sub = cold_leaf.add_callee(CalleeDecl::sysv("cold_sub_helper".into(), abi_1.clone()));
     let (as3, al3) = cold_leaf.push_extra(&[cp.0]);
     let sub_r = cold_leaf.emit(
         cbb,
@@ -247,13 +232,7 @@ fn test_v3_m1_tier0_bypass_and_fast_lower_cold_bit_exact() {
     let a = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let b = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let flag = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
 
     let bb0 = f.new_block();
     let bb_then = f.new_block();
@@ -474,13 +453,7 @@ fn test_v3_m1_pillar2_wide_multi_reg_return_abi_and_verifier() {
     let caller_abi = FunctionAbi::direct(1);
     let mut caller = Function::new("call_wide32", caller_abi, u64_ty, types);
     let arg_x = caller.add_param(u64_ty, ValueFact::Unknown, 0);
-    let slot = caller.add_slot(StackSlotDecl {
-        ty: wide32_ty,
-        size: 32,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = caller.add_slot(StackSlotDecl::new(wide32_ty, 32, 8, AliasDomain::local(0)));
     let cbb = caller.new_block();
     let saddr = caller.emit_slot_addr(cbb, slot, AliasDomain::local(0), ptr_wide);
     let cid = caller.add_callee(CalleeDecl {
@@ -726,20 +699,8 @@ fn test_v3_m1_fast_lower_cold_slot_addr_materialization() {
     let mut f = Function::new("cold_slot_addr_indirect", abi, u64_ty, types);
     let x = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let y = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let val_slot = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let ptr_slot = f.add_slot(StackSlotDecl {
-        ty: ptr_u64,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let val_slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let ptr_slot = f.add_slot(StackSlotDecl::new(ptr_u64, 8, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
 
     // sum = x + y; *val_slot = sum; *ptr_slot = &val_slot; p = *ptr_slot; ret *p ^ x

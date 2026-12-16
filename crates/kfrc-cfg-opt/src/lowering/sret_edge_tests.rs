@@ -4,7 +4,7 @@ use kfrc_body::{
     TagEncoding, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv, ConstData, InstRec, StackSlotDecl};
+use kfrc_cfg_ir::ir::{CalleeDecl, ConstData, InstRec, StackSlotDecl};
 
 #[test]
 fn payload_read_is_delayed_only_while_the_return_slot_is_unchanged() {
@@ -39,13 +39,7 @@ fn payload_read_is_delayed_only_while_the_return_slot_is_unchanged() {
             let payload = f.add_block_param(join, byte);
             let local = AliasDomain::local(0);
             let none = AliasDomain::NONE;
-            let slot = f.add_slot(StackSlotDecl {
-                ty: result,
-                size: 2,
-                align: 1,
-                alias: local,
-                is_indirect_ret: false,
-            });
+            let slot = f.add_slot(StackSlotDecl::new(result, 2, 1, local));
             let inst = |f: &mut Function, r, t| f.emit(entry, r, t);
             let zero_id = f.add_const(ConstData::Scalar(0));
             let zero = inst(
@@ -58,12 +52,7 @@ fn payload_read_is_delayed_only_while_the_return_slot_is_unchanged() {
                 InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
                 ptr,
             );
-            let callee = f.add_callee(CalleeDecl {
-                symbol: "read_result".into(),
-                calling_conv: CallingConv::SysV,
-                abi: FunctionAbi::direct(1),
-                atomic_kind: None,
-            });
+            let callee = f.add_callee(CalleeDecl::sysv("read_result".into(), FunctionAbi::direct(1)));
             let (args, len) = f.push_extra(&[addr.0]);
             inst(
                 &mut f,

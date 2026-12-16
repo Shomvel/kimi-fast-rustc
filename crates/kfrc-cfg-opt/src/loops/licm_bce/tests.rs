@@ -59,13 +59,7 @@ fn previous_reads_require_an_unbroken_lifetime_on_every_path() {
             let branch = |yes, no| Terminator::branch(go, target(yes), target(no));
             let (alias, address) = if effect == Some(Opcode::StorageDead) {
                 let alias = AliasDomain::local(0);
-                let slot = f.add_slot(StackSlotDecl {
-                    ty: word,
-                    size: 8,
-                    align: 8,
-                    alias,
-                    is_indirect_ret: false,
-                });
+                let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
                 let addr = f.emit_slot_addr(entry, slot, alias, ptr);
                 (alias, addr)
             } else {
@@ -85,12 +79,10 @@ fn previous_reads_require_an_unbroken_lifetime_on_every_path() {
                         InstRec::new(op, alias, 0, a, b)
                     }
                     Opcode::Call => {
-                        let callee = f.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
-                            symbol: "release".into(),
-                            abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
-                            calling_conv: kfrc_cfg_ir::ir::CallingConv::SysV,
-                            atomic_kind: None,
-                        });
+                        let callee = f.add_callee(kfrc_cfg_ir::ir::CalleeDecl::sysv(
+                            "release".into(),
+                            FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+                        ));
                         let (a, b) = f.push_extra(&[arg.0]);
                         InstRec::new(op, AliasDomain::NONE, callee.0, a, b)
                     }
@@ -132,13 +124,7 @@ fn reread_a_local_updated_through_a_remapped_destination() {
         let target = |block| JumpTarget::empty(block);
         let [dst, src] = [0, 1].map(|index| {
             let alias = AliasDomain::local(index);
-            let slot = f.add_slot(StackSlotDecl {
-                ty: word,
-                size: 8,
-                align: 8,
-                alias,
-                is_indirect_ret: false,
-            });
+            let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
             let r = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
             f.emit(entry, r, ptr)
         });
@@ -216,13 +202,11 @@ fn reachable_predecessors_and_load_safety_both_gate_hoisting() {
                 let v = f.emit(body, load, word);
                 match scenario {
                     "call" => {
-                        use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv};
-                        let callee = f.add_callee(CalleeDecl {
-                            symbol: "update".into(),
-                            abi: FunctionAbi::fixed(vec![], PassMode::Ignore),
-                            calling_conv: CallingConv::SysV,
-                            atomic_kind: None,
-                        });
+                        use kfrc_cfg_ir::ir::CalleeDecl;
+                        let callee = f.add_callee(CalleeDecl::sysv(
+                            "update".into(),
+                            FunctionAbi::fixed(vec![], PassMode::Ignore),
+                        ));
                         let call = InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, 0, 0);
                         f.emit(latch, call, unit);
                     }

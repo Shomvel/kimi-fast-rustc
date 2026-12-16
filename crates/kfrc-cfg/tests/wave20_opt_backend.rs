@@ -15,7 +15,7 @@ use kfrc_body::fx_hash::HashMap as FxHashMap;
 use kfrc_body::{Mutability, UnaryOp};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, JumpTarget, StackSlotDecl,
+    CalleeDecl, JumpTarget, StackSlotDecl,
 };
 use kfrc_cfg_ir::summary::FunctionSummary;
 use kfrc_cfg_ir::LirFunction;
@@ -46,12 +46,7 @@ fn wave20_inline_recursion_and_compound_drop_guard() {
     let mut rec_fn = Function::new("median3_rec", direct_abi(1, true), u64_ty, types.clone());
     let rx = rec_fn.add_param(u64_ty, ValueFact::Unknown, 8);
     let rbb = rec_fn.new_block();
-    let rcid = rec_fn.add_callee(CalleeDecl {
-        symbol: "median3_rec".into(),
-        calling_conv: CallingConv::SysV,
-        abi: direct_abi(1, true),
-        atomic_kind: None,
-    });
+    let rcid = rec_fn.add_callee(CalleeDecl::sysv("median3_rec".into(), direct_abi(1, true)));
     let (es, el) = rec_fn.push_extra(&[rx.0]);
     let call_v = rec_fn.emit(
         rbb,
@@ -107,12 +102,10 @@ fn wave20_inline_recursion_and_compound_drop_guard() {
     );
     let dp = comp_drop.add_param(u64_ty, ValueFact::Unknown, 8);
     let dbb = comp_drop.new_block();
-    let dcid = comp_drop.add_callee(CalleeDecl {
-        symbol: "core::ptr::drop_in_place::<Box<Ast>>".into(),
-        calling_conv: CallingConv::SysV,
-        abi: direct_abi(1, false),
-        atomic_kind: None,
-    });
+    let dcid = comp_drop.add_callee(CalleeDecl::sysv(
+        "core::ptr::drop_in_place::<Box<Ast>>".into(),
+        direct_abi(1, false),
+    ));
     let mut acc = dp;
     let c1v = comp_drop.emit_scalar(dbb, 1, u64_ty);
     for _ in 0..40 {
@@ -184,12 +177,7 @@ fn wave20_fastpath_skips_hot_call_and_remats_field_addr() {
     hot_f.blocks[bb0.index()].term =
         Terminator::branch(is_empty, JumpTarget::empty(bb_empty), JumpTarget::empty(bb_parse));
     hot_f.blocks[bb_empty.index()].term = Terminator::Return(Some(c0v));
-    let pcid = hot_f.add_callee(CalleeDecl {
-        symbol: "parse_word".into(),
-        calling_conv: CallingConv::SysV,
-        abi: direct_abi(1, true),
-        atomic_kind: None,
-    });
+    let pcid = hot_f.add_callee(CalleeDecl::sysv("parse_word".into(), direct_abi(1, true)));
     let (es, el) = hot_f.push_extra(&[px.0]);
     let pv = hot_f.emit(
         bb_parse,
@@ -228,12 +216,7 @@ fn wave20_fastpath_skips_hot_call_and_remats_field_addr() {
     cold_f.blocks[cbb0.index()].term =
         Terminator::branch(cond, JumpTarget::empty(cbb_fast), JumpTarget::empty(cbb_slow));
     cold_f.blocks[cbb_fast.index()].term = Terminator::Return(Some(v0));
-    let scid = cold_f.add_callee(CalleeDecl {
-        symbol: "slow_sink".into(),
-        calling_conv: CallingConv::SysV,
-        abi: direct_abi(2, true),
-        atomic_kind: None,
-    });
+    let scid = cold_f.add_callee(CalleeDecl::sysv("slow_sink".into(), direct_abi(2, true)));
     let (ses, sel) = cold_f.push_extra(&[f1.0, f2.0]);
     let sr = cold_f.emit(
         cbb_slow,
@@ -287,13 +270,7 @@ fn wave20_promote_cold_call_flushes_and_reloads_accurately() {
 
     let mut f = Function::new("vec_push_loop", direct_abi(1, true), u64_ty, types);
     let n = f.add_param(u64_ty, ValueFact::Unknown, 8);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: buf_ty,
-        size: 16,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(buf_ty, 16, 8, AliasDomain::local(0)));
     let pre = f.new_block();
     let hdr = f.new_block();
     let check_cap = f.new_block();
@@ -321,12 +298,7 @@ fn wave20_promote_cold_call_flushes_and_reloads_accurately() {
     f.blocks[check_cap.index()].term =
         Terminator::branch(need_grow, JumpTarget::empty(cold_grow), JumpTarget::empty(merge));
 
-    let gcid = f.add_callee(CalleeDecl {
-        symbol: "grow_one".into(),
-        calling_conv: CallingConv::SysV,
-        abi: direct_abi(1, false),
-        atomic_kind: None,
-    });
+    let gcid = f.add_callee(CalleeDecl::sysv("grow_one".into(), direct_abi(1, false)));
     let (ges, gel) = f.push_extra(&[sp.0]);
     f.emit(cold_grow, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, gcid.0, ges, gel), unit_ty);
     f.blocks[cold_grow.index()].term = Terminator::Goto(JumpTarget::empty(merge));

@@ -37,13 +37,7 @@ fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
         let c = f.add_const(ConstData::Scalar(n));
         emit(&mut f, entry, word, Opcode::Const, c.0, 0, 0)
     });
-    let slot = f.add_slot(StackSlotDecl {
-        ty: result,
-        size: 32,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(result, 32, 8, AliasDomain::local(0)));
     let tmp = emit(&mut f, entry, addr, Opcode::SlotAddr, slot.0, 0, 0);
     f.set_term(entry, Terminator::branch(cond, to(err), to(ok)));
     let write = emit(&mut f, ok, unit, Opcode::Store, 8, out.0, value.0);
@@ -66,13 +60,7 @@ fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
     assert!(prove(&mut caller, &payload).unwrap().tag_only.is_none());
     // The same store is redundant only when it copies an unwritten word
     // from a different, private slot.
-    let fresh = payload.add_slot(StackSlotDecl {
-        ty: result,
-        size: 32,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let fresh = payload.add_slot(StackSlotDecl::new(result, 32, 8, AliasDomain::local(1)));
     let src = emit(&mut payload, entry, addr, Opcode::SlotAddr, fresh.0, 0, 0);
     let load = emit(&mut payload, err, word, Opcode::Load, 8, src.0, 0);
     payload.blocks[err.index()].insts[1..].rotate_right(1);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::eval::{EvalValue, eval_function};
 use crate::verify::verify_function;
-use kfrc_body::{BodyBuilder, IntegerWidth, LocalDecl, RecordedTypes, SizeAlign};
+use kfrc_body::{BodyBuilder, IntegerWidth, RecordedTypes, SizeAlign};
 
 fn compare(op: BinaryOp) -> Function {
     let mut types = RecordedTypes::new();
@@ -31,17 +31,10 @@ fn compare(op: BinaryOp) -> Function {
         types,
     );
     let [dest, a, bp] = [ret, ptr, ptr].map(|ty| {
-        Place::local(b.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        }))
+        Place::local(b.add_unnamed(ty, Mutability::Mut))
     });
     b.set_arg_count(2);
-    b.push_statement(StatementKind::Assign(
-        dest,
-        Rvalue::BinaryOp(op, Operand::Copy(a), Operand::Copy(bp)),
-    ));
+    b.assign(dest, Rvalue::BinaryOp(op, Operand::Copy(a), Operand::Copy(bp)));
     b.finish_block(BodyTerm::Return, false);
     build_function(&b.finish()).unwrap()
 }

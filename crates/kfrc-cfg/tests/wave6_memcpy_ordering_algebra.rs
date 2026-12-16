@@ -72,13 +72,7 @@ fn wave6a_slot_tag_thread_and_cross_block_copy_fwd_collapse_wide_result_diamond(
 
     let mut mk_slot = |idx: u32| {
         let alias = AliasDomain::local(idx);
-        let sid = f.add_slot(StackSlotDecl {
-            ty: buf128_ty,
-            size: 128,
-            align: 8,
-            alias,
-            is_indirect_ret: false,
-        });
+        let sid = f.add_slot(StackSlotDecl::new(buf128_ty, 128, 8, alias));
         (sid, alias)
     };
     let (s0, a0) = mk_slot(0);
@@ -281,13 +275,7 @@ fn wave6b_block_param_ordering_jump_threading_and_1b_sroa() {
     let bb_false = f.new_block();
 
     let slot_alias = AliasDomain::local(0);
-    let slot_1b = f.add_slot(StackSlotDecl {
-        ty: opt_ord_ty,
-        size: 1,
-        align: 1,
-        alias: slot_alias,
-        is_indirect_ret: false,
-    });
+    let slot_1b = f.add_slot(StackSlotDecl::new(opt_ord_ty, 1, 1, slot_alias));
 
     // bb0: c1 = Cmp(a0, b0); if a0 != b0 goto merge(c1) else second
     let c1 = f.emit_binop(bb0, BinaryOp::Cmp, a0, b0, i8_ty);

@@ -22,7 +22,7 @@ use kfrc_cfg::codegen::eval::eval_machine;
 use kfrc_cfg::codegen::isel::{AluOp, MInst, PReg};
 use kfrc_cfg::codegen::{lower_to_x86_64, lower_to_x86_64_with_ipra};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, Opcode, StackSlotDecl,
+    CalleeDecl, CompileTier, ConstData, Function, InstRec, Opcode, StackSlotDecl,
     Terminator, ValueFact, encode_cast,
 };
 use kfrc_cfg::opt::lowering::lower_sir_to_lir;
@@ -154,12 +154,7 @@ fn test_v3_m2_ipra_bottom_up_shrinks_caller_clobber_and_preserves_regs() {
     let c = caller.add_param(u64_ty, ValueFact::Unknown, 0);
     let d = caller.add_param(u64_ty, ValueFact::Unknown, 0);
     let cbb = caller.new_block();
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "leaf_inc".into(),
-        abi: abi1,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("leaf_inc".into(), abi1));
     let (es, el) = caller.push_extra(&[a.0]);
     let r0 =
         caller.emit(cbb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
@@ -274,20 +269,8 @@ fn test_v3_m2_dag_isel_rmw_alumem_loadsx_and_lea3op_bit_exact() {
     let b = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let c = f.add_param(u64_ty, ValueFact::Unknown, 0);
 
-    let slot0 = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let slot_i8 = f.add_slot(StackSlotDecl {
-        ty: i8_ty,
-        size: 1,
-        align: 1,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let slot0 = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let slot_i8 = f.add_slot(StackSlotDecl::new(i8_ty, 1, 1, AliasDomain::local(1)));
 
     let bb0 = f.new_block();
     let p0 = f.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, slot0.0, 0, 0), ptr_u64);
@@ -388,13 +371,7 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
     let mut bad = Function::new("s4_aliasing_blocks_sink", abi.clone(), u64_ty, types.clone());
     let a = bad.add_param(u64_ty, ValueFact::Unknown, 0);
     let b = bad.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = bad.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::SHARED_UNKNOWN,
-        is_indirect_ret: false,
-    });
+    let s0 = bad.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::SHARED_UNKNOWN));
     let bb0 = bad.new_block();
     let p0 = bad.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, s0.0, 0, 0), ptr_u64);
     bad.emit_store(bb0, AliasDomain::SHARED_UNKNOWN, p0, 0, b, unit_ty);
@@ -445,20 +422,8 @@ fn test_v3_m2_s4_memory_alias_epoch_blocks_unsafe_sink_and_allows_disjoint_alias
     let mut ok = Function::new("s4_disjoint_allows_sink", abi, u64_ty, types);
     let oa = ok.add_param(u64_ty, ValueFact::Unknown, 0);
     let ob = ok.add_param(u64_ty, ValueFact::Unknown, 0);
-    let os0 = ok.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let os1 = ok.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let os0 = ok.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let os1 = ok.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(1)));
     let obb = ok.new_block();
     let op0 = ok.emit(obb, InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, os0.0, 0, 0), ptr_u64);
     let op1 = ok.emit(obb, InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, os1.0, 0, 0), ptr_u64);

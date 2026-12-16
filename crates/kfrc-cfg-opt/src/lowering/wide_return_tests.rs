@@ -24,13 +24,7 @@ fn only_forward_complete_unobserved_register_results() {
     let bb = f.new_block();
     let local = |f: &mut Function| {
         let alias = AliasDomain::local(f.slots.len() as u32);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: record,
-            size: 24,
-            align: 8,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(record, 24, 8, alias));
         f.emit_slot_addr(bb, slot, alias, ptr)
     };
     let src = local(&mut f);

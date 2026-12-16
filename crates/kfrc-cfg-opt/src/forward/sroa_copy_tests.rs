@@ -33,13 +33,7 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (
     let dst = f.add_param(ptr, ValueFact::Unknown, 0);
     let bb = f.new_block();
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: record,
-        size: bytes,
-        align: 1,
-        alias,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(record, bytes, 1, alias));
     let tmp = f.emit(bb, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
     let c = f.add_const(ConstData::Scalar(bytes.into()));
     let n = f.append_inst(
@@ -170,13 +164,7 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
             let b = f.add_param(lane, ValueFact::Unknown, 0);
             let bb = f.new_block();
             let alias = AliasDomain::local(0);
-            let slot = f.add_slot(StackSlotDecl {
-                ty: aggregate,
-                size: size as u32,
-                align: (size / 2) as u32,
-                alias,
-                is_indirect_ret: false,
-            });
+            let slot = f.add_slot(StackSlotDecl::new(aggregate, size as u32, (size / 2) as u32, alias));
             let addr = f.emit(bb, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
             let (start, len) = f.push_extra(&[a.0, b.0]);
             let init = f.emit(
@@ -320,13 +308,7 @@ fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
         let payload = f.add_param(ty, ValueFact::Unknown, 0);
         let [entry, initialize, join, read, empty] = std::array::from_fn(|_| f.new_block());
         let alias = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty,
-            size: 16,
-            align: 16,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(ty, 16, 16, alias));
         let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
         let edge = |block| JumpTarget::empty(block);
         f.set_term(entry, Terminator::branch(cond, edge(initialize), edge(join)));
@@ -445,13 +427,7 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
         let input = f.add_param(word, ValueFact::Unknown, 0);
         let [entry, left, right, other, join] = std::array::from_fn(|_| f.new_block());
         let alias = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: outer,
-            size: size as u32,
-            align: size as u32,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(outer, size as u32, size as u32, alias));
         let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
         f.set_term(
             entry,

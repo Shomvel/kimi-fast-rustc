@@ -41,20 +41,8 @@ fn result_u32_u8_8byte_enum_copy_promotes_completely_to_registers() {
         types,
     );
     let ch = f.add_param(u32_ty, ValueFact::Unknown, 0);
-    let s_src = f.add_slot(StackSlotDecl {
-        ty: res_ty,
-        size: 8,
-        align: 4,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s_dst = f.add_slot(StackSlotDecl {
-        ty: res_ty,
-        size: 8,
-        align: 4,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s_src = f.add_slot(StackSlotDecl::new(res_ty, 8, 4, AliasDomain::local(0)));
+    let s_dst = f.add_slot(StackSlotDecl::new(res_ty, 8, 4, AliasDomain::local(1)));
 
     let bb0 = f.new_block();
     let bb_ok = f.new_block();
@@ -136,13 +124,7 @@ fn checked_binop_tuple_store_is_not_split_by_subword_sroa() {
         types,
     );
     let x = f.add_param(i32_ty, ValueFact::Unknown, 0);
-    let s = f.add_slot(StackSlotDecl {
-        ty: tuple_ty,
-        size: 8,
-        align: 4,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s = f.add_slot(StackSlotDecl::new(tuple_ty, 8, 4, AliasDomain::local(0)));
     let bb = f.new_block();
     f.emit(bb, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s.0, 0, 0), unit_ty);
     let a = f.emit_slot_addr(bb, s, AliasDomain::local(0), ptr_tuple);
@@ -212,13 +194,7 @@ fn projected_checked_tuple_keeps_the_overflow_flag_in_a_register() {
     let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
     let bb = f.new_block();
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: pair,
-        size: 8,
-        align: 4,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(pair, 8, 4, local));
     let mut add = |op, aux, a, b, ty| {
         let alias = if op == Opcode::CheckedBinOp {
             AliasDomain::NONE

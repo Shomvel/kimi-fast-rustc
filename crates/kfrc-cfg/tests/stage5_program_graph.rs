@@ -386,18 +386,8 @@ fn test_stage5_thin_unnamed_address_guard_blocks_named_local_static() {
 
     // Downstream caller calls both `up_get_named` and `up_get_anon`.
     let mut down = make_const_fn("down_main", 0);
-    down.callees.push(kfrc_cfg::ir::CalleeDecl {
-        symbol: "up_get_named".into(),
-        abi: FunctionAbi::direct(0),
-        calling_conv: kfrc_cfg::ir::CallingConv::SysV,
-        atomic_kind: None,
-    });
-    down.callees.push(kfrc_cfg::ir::CalleeDecl {
-        symbol: "up_get_anon".into(),
-        abi: FunctionAbi::direct(0),
-        calling_conv: kfrc_cfg::ir::CallingConv::SysV,
-        atomic_kind: None,
-    });
+    down.callees.push(kfrc_cfg::ir::CalleeDecl::sysv("up_get_named".into(), FunctionAbi::direct(0)));
+    down.callees.push(kfrc_cfg::ir::CalleeDecl::sysv("up_get_anon".into(), FunctionAbi::direct(0)));
     let mut s_irs = HashMap::default();
     let mut summaries = HashMap::default();
     summaries.insert("down_main".into(), FunctionSummary::compute(&down));

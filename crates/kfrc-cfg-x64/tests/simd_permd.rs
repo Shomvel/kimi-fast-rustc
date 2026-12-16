@@ -53,13 +53,7 @@ fn permd_crosses_halves_and_masks_indices_with_register_and_memory_data() {
     f.target_features.enable("avx2");
     let b = f.new_block();
     let mut load = |alias, lanes: [u32; 8]| {
-        let slot = f.add_slot(StackSlotDecl {
-            ty: vector,
-            size: 32,
-            align: 32,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(vector, 32, 32, alias));
         let addr = f.emit_slot_addr(b, slot, alias, ptr);
         for (i, value) in lanes.into_iter().enumerate() {
             let c = f.add_const(ConstData::Scalar(value.into()));

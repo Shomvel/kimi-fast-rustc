@@ -22,13 +22,7 @@ fn snapshot(write: Opcode, depth: usize, restart: bool, read_only: bool) -> Func
     let idx = f.add_param(word, ValueFact::Unknown, 0);
     let local = AliasDomain::local;
     let [src, tmp, dst, other] = [0, 1, 2, 3].map(|i| {
-        let slot = f.add_slot(kfrc_cfg_ir::ir::StackSlotDecl {
-            ty: word,
-            size: 8,
-            align: 8,
-            alias: local(i),
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(kfrc_cfg_ir::ir::StackSlotDecl::new(word, 8, 8, local(i)));
         f.emit_slot_addr(bb, slot, local(i), ptr)
     });
     let [len, old, new] =

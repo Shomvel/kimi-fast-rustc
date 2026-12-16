@@ -83,39 +83,24 @@ pub fn build_sum_loop_body(symbol: &str) -> Body {
         });
     }
     b.set_arg_count(1);
-    let c0 = b.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(0),
-    });
-    let c1 = b.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(1),
-    });
-    let c2 = b.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(2),
-    });
+    let c0 = b.add_scalar(u64_ty, 0);
+    let c1 = b.add_scalar(u64_ty, 1);
+    let c2 = b.add_scalar(u64_ty, 2);
 
     // bb0: acc = 0; i = 0; goto bb1
-    b.push_statement(StatementKind::Assign(
-        Place::local(LocalId(0)),
-        Rvalue::Use(Operand::Constant(c0)),
-    ));
-    b.push_statement(StatementKind::Assign(
-        Place::local(LocalId(2)),
-        Rvalue::Use(Operand::Constant(c0)),
-    ));
+    b.assign(Place::local(LocalId(0)), Rvalue::Use(Operand::Constant(c0)));
+    b.assign(Place::local(LocalId(2)), Rvalue::Use(Operand::Constant(c0)));
     b.finish_block(BodyTerm::Goto(BodyBlockId(1)), false);
 
     // bb1: cond = i < n; switch cond { 0 => bb3, _ => bb2 }
-    b.push_statement(StatementKind::Assign(
+    b.assign(
         Place::local(LocalId(3)),
         Rvalue::BinaryOp(
             BinaryOp::Lt,
             Operand::Copy(Place::local(LocalId(2))),
             Operand::Copy(Place::local(LocalId(1))),
         ),
-    ));
+    );
     b.finish_block(BodyTerm::SwitchInt {
         discriminant: Operand::Move(Place::local(LocalId(3))),
         targets: SwitchTargets {
@@ -125,38 +110,26 @@ pub fn build_sum_loop_body(symbol: &str) -> Body {
     }, false);
 
     // bb2: t1 = i * 2; t2 = t1 + 1; acc = acc + t2; i = i + 1; goto bb1
-    b.push_statement(StatementKind::Assign(
+    b.assign(
         Place::local(LocalId(4)),
-        Rvalue::BinaryOp(
-            BinaryOp::Mul,
-            Operand::Copy(Place::local(LocalId(2))),
-            Operand::Constant(c2),
-        ),
-    ));
-    b.push_statement(StatementKind::Assign(
+        Rvalue::BinaryOp(BinaryOp::Mul, Operand::Copy(Place::local(LocalId(2))), Operand::Constant(c2)),
+    );
+    b.assign(
         Place::local(LocalId(5)),
-        Rvalue::BinaryOp(
-            BinaryOp::Add,
-            Operand::Move(Place::local(LocalId(4))),
-            Operand::Constant(c1),
-        ),
-    ));
-    b.push_statement(StatementKind::Assign(
+        Rvalue::BinaryOp(BinaryOp::Add, Operand::Move(Place::local(LocalId(4))), Operand::Constant(c1)),
+    );
+    b.assign(
         Place::local(LocalId(0)),
         Rvalue::BinaryOp(
             BinaryOp::Add,
             Operand::Copy(Place::local(LocalId(0))),
             Operand::Move(Place::local(LocalId(5))),
         ),
-    ));
-    b.push_statement(StatementKind::Assign(
+    );
+    b.assign(
         Place::local(LocalId(2)),
-        Rvalue::BinaryOp(
-            BinaryOp::Add,
-            Operand::Copy(Place::local(LocalId(2))),
-            Operand::Constant(c1),
-        ),
-    ));
+        Rvalue::BinaryOp(BinaryOp::Add, Operand::Copy(Place::local(LocalId(2))), Operand::Constant(c1)),
+    );
     b.finish_block(BodyTerm::Goto(BodyBlockId(1)), false);
 
     // bb3: return

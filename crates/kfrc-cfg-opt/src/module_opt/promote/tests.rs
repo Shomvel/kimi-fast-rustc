@@ -53,13 +53,7 @@ fn caller(name: &str, reader: &Function, case: Case) -> Function {
     let pred = f.add_param(cond, ValueFact::Unknown, 0);
     let [entry, left, join] = [(); 3].map(|_| f.new_block());
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
 
     let unit = f.types.intern_shape(TypeShape::Unit);
     let address = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
@@ -82,12 +76,7 @@ fn caller(name: &str, reader: &Function, case: Case) -> Function {
     if case == Case::UnknownAbi {
         abi.ret = PassMode::Ignore;
     }
-    let target = f.add_callee(CalleeDecl {
-        symbol: reader.symbol.clone(),
-        abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let target = f.add_callee(CalleeDecl::sysv(reader.symbol.clone(), abi));
     let (start, len) = f.push_extra(&[p.0, pred.0]);
     let v = f.emit(join, InstRec::new(Opcode::Call, AliasDomain::NONE, target.0, start, len), word);
     let result = if case == Case::ReadBack {
@@ -118,12 +107,10 @@ fn promote_only_when_all_callers_supply_the_exact_scalar() {
         g.frozen_ref_params = 1;
         g.protected_frozen_mask = 1;
         if case == Case::NonLeaf {
-            let id = g.add_callee(CalleeDecl {
-                symbol: "callback".into(),
-                abi: FunctionAbi::fixed(vec![], PassMode::Ignore),
-                calling_conv: CallingConv::SysV,
-                atomic_kind: None,
-            });
+            let id = g.add_callee(CalleeDecl::sysv(
+                "callback".into(),
+                FunctionAbi::fixed(vec![], PassMode::Ignore),
+            ));
             let unit = g.types.intern_shape(TypeShape::Unit);
             g.emit(BlockId(1), InstRec::new(Opcode::Call, AliasDomain::NONE, id.0, 0, 0), unit);
         }

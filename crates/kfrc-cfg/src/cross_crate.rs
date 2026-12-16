@@ -1219,12 +1219,7 @@ mod tests {
         let p0 = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty);
         f.param_values.push(p0);
         f.param_tys.push(u64_ty);
-        let cid = f.add_callee(CalleeDecl {
-            symbol: callee_sym.to_owned(),
-            abi,
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(CalleeDecl::sysv(callee_sym.to_owned(), abi));
         let (es, el) = f.push_extra(&[p0.0]);
         let res = f.emit(bb, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), u64_ty);
         f.blocks[bb.index()].term = Terminator::Return(Some(res));

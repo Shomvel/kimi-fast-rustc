@@ -4,7 +4,7 @@ use kfrc_body::{
     BinaryOp, FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{BlockId, CalleeDecl, CallingConv, InstRec, JumpTarget, Terminator, ValueFact};
+use kfrc_cfg_ir::ir::{BlockId, CalleeDecl, InstRec, JumpTarget, Terminator, ValueFact};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::StackSlotDecl;
 use kfrc_cfg_ir::verify::verify_function;
@@ -51,12 +51,7 @@ fn ipcp_propagates_uniform_const_arg_into_internal_callee() {
     let x = add_param(&mut caller, u64_ty);
     let bb0 = caller.new_block();
     let c42 = emit_const(&mut caller, bb0, 42, u64_ty);
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "helper_internal".into(),
-        calling_conv: CallingConv::SysV,
-        abi: test_abi(2, true),
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("helper_internal".into(), test_abi(2, true)));
     let (es, el) = caller.push_extra(&[x.0, c42.0]);
     let r = caller.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
     caller.blocks[bb0.index()].term = Terminator::Return(Some(r));
@@ -95,20 +90,9 @@ fn argfacts_upgrades_deref_and_unique_domain_from_private_slot() {
 
     let mut caller = Function::new("pass_slot", test_abi(0, true), u64_ty, types);
     let bb0 = caller.new_block();
-    let slot = caller.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 16,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = caller.add_slot(StackSlotDecl::new(u64_ty, 16, 8, AliasDomain::local(0)));
     let sp = caller.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_ty);
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "read_slot".into(),
-        calling_conv: CallingConv::SysV,
-        abi: test_abi(1, true),
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("read_slot".into(), test_abi(1, true)));
     let (es, el) = caller.push_extra(&[sp.0]);
     let r = caller.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
     caller.blocks[bb0.index()].term = Terminator::Return(Some(r));
@@ -159,12 +143,7 @@ fn fastpath_splits_leaf_fast_return_from_calling_slow_path_and_matches_eval() {
     let fast_r = f.emit_binop(bb_fast, BinaryOp::Add, x, c1, u64_ty);
     f.blocks[bb_fast.index()].term = Terminator::Return(Some(fast_r));
 
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "slow_work".into(),
-        calling_conv: CallingConv::SysV,
-        abi: test_abi(1, true),
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("slow_work".into(), test_abi(1, true)));
     let (es, el) = f.push_extra(&[x.0]);
     let called = f.emit(bb_slow, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
     let c5 = emit_const(&mut f, bb_slow, 5, u64_ty);
@@ -213,13 +192,7 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
     // else -> call slow_h(x) + 100!
     let mut f = Function::new("multi", test_abi(1, true), u64_ty, types);
     let x = add_param(&mut f, u64_ty);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
     let bb_fast = f.new_block();
     let bb_check1 = f.new_block();
@@ -241,12 +214,7 @@ fn fastpath_moves_slow_only_slot_and_splits_two_slow_targets() {
 
     // `bb_s1`: uses slow-only stack slot + calls `slow_h(x)`
     let sp = f.emit_slot_addr(bb_s1, slot, AliasDomain::local(0), ptr_ty);
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "slow_h".into(),
-        calling_conv: CallingConv::SysV,
-        abi: test_abi(1, true),
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("slow_h".into(), test_abi(1, true)));
     let (es1, el1) = f.push_extra(&[x.0]);
     let r1 = f.emit(bb_s1, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es1, el1), u64_ty);
     f.emit_store(bb_s1, AliasDomain::local(0), sp, 0, r1, u64_ty);
@@ -337,12 +305,7 @@ fn cold_calls_share_setup_without_changing_site_arguments() {
         f.blocks[cold.index()].is_cold = true;
         let args = [9, 33, i as u64].map(|x| emit_const(&mut f, cold, x, ty).0);
         let (a, b) = f.push_extra(&args);
-        let c = f.add_callee(CalleeDecl {
-            symbol: work.symbol.clone(),
-            abi: work.abi.clone(),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let c = f.add_callee(CalleeDecl::sysv(work.symbol.clone(), work.abi.clone()));
         let v = f.emit(cold, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, c.0, a, b), ty);
         f.blocks[cold.index()].term = Terminator::Return(Some(v));
         f.recompute_uses();

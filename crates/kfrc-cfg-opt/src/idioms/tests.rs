@@ -31,13 +31,7 @@ fn sample(reader: AliasDomain, writer: AliasDomain, same_slot: bool) -> Function
     let bb = f.new_block();
     let [src, other] = [0, 1].map(|i| {
         let alias = AliasDomain::local(i);
-        let s = f.add_slot(StackSlotDecl {
-            ty: word,
-            size: 2,
-            align: 2,
-            alias,
-            is_indirect_ret: false,
-        });
+        let s = f.add_slot(StackSlotDecl::new(word, 2, 2, alias));
         f.emit_slot_addr(bb, s, alias, ptr)
     });
     let two = emit_scalar_const(&mut f, bb, 2, byte);

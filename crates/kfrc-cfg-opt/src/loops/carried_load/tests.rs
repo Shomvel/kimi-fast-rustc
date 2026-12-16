@@ -33,13 +33,7 @@ fn only_forward_fields_unchanged_since_the_preheader_read() {
         let k = f.add_param(word, ValueFact::Unknown, 0);
         let [pre, header, body, tail, exit] = std::array::from_fn(|_| f.new_block());
         let dom = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: pair,
-            size: 16,
-            align: 8,
-            is_indirect_ret: false,
-            alias: dom,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(pair, 16, 8, dom));
         let ptr = f.emit_slot_addr(pre, slot, dom, addr);
         let other = f.append_inst(pre, InstRec::field_addr(dom, ptr, off), word_ptr, ValueFact::NonNull);
         let store = |f: &mut Function, bb, v: ValueId, value: ValueId| {

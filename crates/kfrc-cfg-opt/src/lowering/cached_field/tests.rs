@@ -58,13 +58,7 @@ fn check(case: Case, op: BinaryOp) {
     );
     let [entry, from, init, join, hit, fail] = std::array::from_fn(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: buf,
-        size: 2,
-        align: 1,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(buf, 2, 1, local));
     let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0), ptr);
     let k = crate::reducers::emit_scalar_const(&mut f, entry, 16, word);
     let err = crate::reducers::emit_scalar_const(&mut f, entry, 99, word);

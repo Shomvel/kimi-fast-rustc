@@ -10,7 +10,7 @@ use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::codegen::encode::encode_x86_64;
 use kfrc_cfg::eval::{EvalValue, eval_function};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact,
 };
 use kfrc_cfg::opt::forward::NoCallees;
@@ -89,13 +89,7 @@ fn test_stage2b_diff_eval_256_and_512_ops_and_branchless_select() {
     let p_sel = f.add_param(u64_ty, ValueFact::Unknown, 0);
 
     let bb0 = f.new_block();
-    let s_buf = f.add_slot(StackSlotDecl {
-        ty: v256_ty,
-        size: 32,
-        align: 32,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s_buf = f.add_slot(StackSlotDecl::new(v256_ty, 32, 32, AliasDomain::local(0)));
     let a_buf = f.emit_slot_addr(bb0, s_buf, AliasDomain::local(0), ptr_u8);
     let c0 = f.emit_scalar(bb0, 0, u64_ty);
     let vz_id = f.add_const(ConstData::VecZero);
@@ -289,13 +283,7 @@ fn test_stage2b_wide_rhs_mem_folding_soundness_positive_and_negative() {
         f.target_features.enable("avx2");
         let p_x = f.add_param(u64_ty, ValueFact::Unknown, 0);
         let bb0 = f.new_block();
-        let s = f.add_slot(StackSlotDecl {
-            ty: v256_ty,
-            size: 32,
-            align: 32,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let s = f.add_slot(StackSlotDecl::new(v256_ty, 32, 32, AliasDomain::local(0)));
         let a_s = f.emit_slot_addr(bb0, s, AliasDomain::local(0), ptr_v);
         let c_ff = f.emit_scalar(bb0, 0x80, u8_ty);
         let c_0 = f.emit_scalar(bb0, 0, u8_ty);
@@ -407,20 +395,8 @@ fn test_stage2b_slim_avx2_192b_sroa_and_wimmer_zero_loop_spills() {
     let p_hay = f.add_param(ptr_u8, ValueFact::NonNull, 0);
     let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
 
-    let s_masks = f.add_slot(StackSlotDecl {
-        ty: masks3_ty,
-        size: 192,
-        align: 32,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s_acc = f.add_slot(StackSlotDecl {
-        ty: acc3_ty,
-        size: 96,
-        align: 32,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s_masks = f.add_slot(StackSlotDecl::new(masks3_ty, 192, 32, AliasDomain::local(0)));
+    let s_acc = f.add_slot(StackSlotDecl::new(acc3_ty, 96, 32, AliasDomain::local(1)));
 
     let bb0 = f.new_block();
     let bb_loop = f.new_block();
@@ -531,12 +507,7 @@ fn test_stage2b_l44_nine_wide_vec_args_triggers_dynamic_realign() {
     );
     f.target_features.enable("avx2");
     let p0 = f.add_param(v256_ty, ValueFact::Unknown, 0);
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "callee_9_ymm".into(),
-        abi: callee_abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("callee_9_ymm".into(), callee_abi));
     let bb0 = f.new_block();
     let (es, el) = f.push_extra(&[p0.0; 9]);
     let res = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), v256_ty);
@@ -643,21 +614,13 @@ fn test_stage2b_dynamic_realign_slot_addr_uses_rsp() {
     f.target_features.enable("avx2");
     let p_v = f.add_param(v256_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
-    let slot = f.add_slot(StackSlotDecl {
-        ty: v256_ty,
-        size: 32,
-        align: 32,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(v256_ty, 32, 32, AliasDomain::local(0)));
     let addr = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_v);
     f.emit_store(bb0, AliasDomain::local(0), addr, 0, p_v, unit_ty);
-    let callee = f.add_callee(CalleeDecl {
-        symbol: "ext_mutate_vec256".to_owned(),
-        abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let callee = f.add_callee(CalleeDecl::sysv(
+        "ext_mutate_vec256".to_owned(),
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+    ));
     let (s, l) = f.push_extra(&[addr.0]);
     f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, s, l), unit_ty);
     let loaded = f.emit_load(bb0, AliasDomain::local(0), addr, 0, v256_ty);
@@ -694,7 +657,7 @@ fn test_stage2b_dynamic_realign_slot_addr_uses_rsp() {
 #[test]
 fn test_stage2b_sret_simd_return_ty_normalized() {
     use kfrc_body::{
-        BodyBuilder, LocalDecl, LocalId, Operand, Place, Rvalue, StatementKind,
+        BodyBuilder, LocalDecl, LocalId, Operand, Place, Rvalue,
         Terminator as BTerm,
     };
 
@@ -727,10 +690,7 @@ fn test_stage2b_sret_simd_return_ty_normalized() {
         name: Some("arg".into()),
     });
     b.set_arg_count(1);
-    b.push_statement(StatementKind::Assign(
-        Place::local(LocalId(0)),
-        Rvalue::Use(Operand::Copy(Place::local(LocalId(1)))),
-    ));
+    b.assign(Place::local(LocalId(0)), Rvalue::Use(Operand::Copy(Place::local(LocalId(1)))));
     b.finish_block(BTerm::Return, false);
     let body = b.finish();
     let func = kfrc_cfg::build::build_function(&body).expect("build_function should succeed");

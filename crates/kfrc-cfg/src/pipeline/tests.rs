@@ -1,6 +1,6 @@
 use super::*;
 use crate::alias::AliasDomain;
-use crate::ir::{CalleeDecl, CallingConv, InstRec, Terminator};
+use crate::ir::{CalleeDecl, InstRec, Terminator};
 use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
 
 #[test]
@@ -34,12 +34,7 @@ fn wrapper_specialization_needs_a_common_constant_position_in_reachable_calls() 
         };
         for (target, lhs, rhs) in edges {
             let id = f.callees.len() as u32;
-            f.callees.push(CalleeDecl {
-                symbol: target.into(),
-                abi: abi.clone(),
-                calling_conv: CallingConv::SysV,
-                atomic_kind: None,
-            });
+            f.callees.push(CalleeDecl::sysv(target.into(), abi.clone()));
             let (args, len) = f.push_extra(&[lhs.0, rhs.0]);
             f.emit(b, InstRec::new(Opcode::Call, AliasDomain::NONE, id, args, len), ty);
         }

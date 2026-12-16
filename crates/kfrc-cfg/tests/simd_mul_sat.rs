@@ -74,9 +74,7 @@ fn fixture(op: Simd128Op, bytes: u16) -> Function {
     let idx = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb = f.new_block();
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: vec_ty, size: bytes.into(), align: bytes.into(), alias, is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(vec_ty, bytes.into(), bytes.into(), alias));
     let mut emit = |opcode, domain, aux, x, y, ty| {
         f.emit(bb, InstRec::new(opcode, domain, aux, x, y), ty)
     };

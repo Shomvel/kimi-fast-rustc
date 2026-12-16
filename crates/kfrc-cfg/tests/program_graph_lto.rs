@@ -43,16 +43,16 @@ fn test_shape_polymorphism_dedup_dual_channel_abi_and_f14_cache_key() {
         FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Pair),
         types,
     );
-    rb.add_local(LocalDecl { ty: res_ty, mutability: Mutability::Mut, name: None });
-    rb.add_local(LocalDecl { ty: u64_ty, mutability: Mutability::Not, name: None });
+    rb.add_unnamed(res_ty, Mutability::Mut);
+    rb.add_unnamed(u64_ty, Mutability::Not);
     rb.set_arg_count(1);
-    rb.push_statement(StatementKind::Assign(
+    rb.assign(
         Place::local(LocalId(0)),
         Rvalue::Aggregate(
             AggregateKind::Adt { ty: res_ty, variant: VariantIndex(0) },
             vec![Operand::Copy(Place::local(LocalId(1)))],
         ),
-    ));
+    );
     rb.finish_block(BodyTerm::Return, false);
     let rbody = rb.finish();
 
@@ -114,12 +114,10 @@ fn test_p1_atomic_identity_and_acquire_load_barrier() {
     let bb0 = f.new_block();
 
     // Ordinary user call whose symbol happens to contain `__kfrc_atomic_fence_`!
-    let user_cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-        symbol: "user__kfrc_atomic_fence_probe".to_owned(),
-        abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let user_cid = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv(
+        "user__kfrc_atomic_fence_probe".to_owned(),
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+    ));
     let (cs, cl) = f.push_extra(&[px.0]);
     f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, user_cid.0, cs, cl), unit_ty);
 
@@ -177,12 +175,7 @@ fn test_p1_shape_key_call_arg_order_and_mem_width_distinct() {
         f.param_values = vec![p0, p1];
         f.param_tys = vec![u64_ty, u64_ty];
         let bb0 = f.new_block();
-        let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-            symbol: "ext_diff".to_owned(),
-            abi: abi.clone(),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv("ext_diff".to_owned(), abi.clone()));
         let args = if swap { [p1.0, p0.0] } else { [p0.0, p1.0] };
         let (s, l) = f.push_extra(&args);
         let res = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s, l), u64_ty);
@@ -329,12 +322,12 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
     let fn_ty = types.intern(TypeShape::Other { name: "__rust_alloc".into() }, Some(SizeAlign { size: 0, align: 1 }));
     let abi = FunctionAbi::direct(0);
     let mut bb = BodyBuilder::new("two_allocs", abi, types);
-    bb.add_local(LocalDecl { ty: u64_ty, mutability: Mutability::Mut, name: None });
-    bb.add_local(LocalDecl { ty: ptr_u8_ty, mutability: Mutability::Mut, name: None });
-    bb.add_local(LocalDecl { ty: ptr_u8_ty, mutability: Mutability::Mut, name: None });
+    bb.add_unnamed(u64_ty, Mutability::Mut);
+    bb.add_unnamed(ptr_u8_ty, Mutability::Mut);
+    bb.add_unnamed(ptr_u8_ty, Mutability::Mut);
     bb.set_arg_count(0);
-    let c_sz = bb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(16) });
-    let c_al = bb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(8) });
+    let c_sz = bb.add_scalar(u64_ty, 16);
+    let c_al = bb.add_scalar(u64_ty, 8);
     let c_alloc = bb.add_constant(Constant {
         ty: fn_ty,
         kind: ConstantKind::Function(Callee::Intrinsic {
@@ -361,14 +354,10 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
         },
         false,
     );
-    bb.push_statement(StatementKind::Assign(
+    bb.assign(
         Place::local(LocalId(0)),
-        Rvalue::Cast(
-            kfrc_body::CastKind::PtrToPtr,
-            Operand::Copy(Place::local(LocalId(1))),
-            u64_ty,
-        ),
-    ));
+        Rvalue::Cast(kfrc_body::CastKind::PtrToPtr, Operand::Copy(Place::local(LocalId(1))), u64_ty),
+    );
     bb.finish_block(BodyTerm::Return, false);
     let body = bb.finish();
     let built = kfrc_cfg::build::build_function(&body).unwrap();

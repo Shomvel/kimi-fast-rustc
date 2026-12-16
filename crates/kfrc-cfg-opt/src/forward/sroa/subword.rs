@@ -310,13 +310,7 @@ mod tests {
         let cond = f.add_param(bool_ty, ValueFact::Unknown, 2);
         let [entry, patch, read] = std::array::from_fn(|_| f.new_block());
         let alias = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: u64ty,
-            size: 8,
-            align: 8,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(u64ty, 8, 8, alias));
         let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), pty);
         f.emit_store(entry, alias, addr, 0, word, u64ty);
         let jt = |block: BlockId| JumpTarget::empty(block);

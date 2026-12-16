@@ -20,7 +20,7 @@ use kfrc_body::{
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
     StackSlotDecl, Terminator, ValueFact, encode_binop,
 };
 use kfrc_cfg_opt::forward::{CalleeProvider, NoCallees};
@@ -175,19 +175,8 @@ fn adv2_inline_downgrades_callee_protector_preserving_7_vs_41() {
         u64_ty,
         types,
     );
-    let slot_x = caller.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "read_ref".to_string(),
-        abi: FunctionAbi::direct(1),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let slot_x = caller.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let cid = caller.add_callee(CalleeDecl::sysv("read_ref".to_string(), FunctionAbi::direct(1)));
     let bb0 = caller.new_block();
     let c7 = caller.add_const(ConstData::Scalar(7));
     let c41 = caller.add_const(ConstData::Scalar(41));
@@ -475,12 +464,7 @@ fn adv7_c_ffi_dirty_bool_storage_dead_dse_and_verify_frozen_write() {
         bool_ty,
         types.clone(),
     );
-    let c_sym = f_ffi.add_callee(CalleeDecl {
-        symbol: "c_dirty_bool".to_string(),
-        abi: FunctionAbi::direct(0),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let c_sym = f_ffi.add_callee(CalleeDecl::sysv("c_dirty_bool".to_string(), FunctionAbi::direct(0)));
     let bb0 = f_ffi.new_block();
     let v_call = f_ffi.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, c_sym.0, 0, 0), bool_ty);
     f_ffi.set_term(bb0, Terminator::Return(Some(v_call)));
@@ -515,13 +499,7 @@ fn adv7_c_ffi_dirty_bool_storage_dead_dse_and_verify_frozen_write() {
         u64_ty,
         types,
     );
-    let s0 = dse_f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s0 = dse_f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
     let d0 = dse_f.new_block();
     let d_live = dse_f.new_block();
     let d_dead = dse_f.new_block();
@@ -748,13 +726,7 @@ fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
         u64_ty,
         types,
     );
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
     let bb_mid = f.new_block();
     let bb_other = f.new_block();
@@ -925,13 +897,7 @@ fn phase_u2_u3_dom_rel_switch_spec_load_and_opt_cache() {
         i8_ty,
         t2,
     );
-    let s_cell = f2.add_slot(StackSlotDecl {
-        ty: cell_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s_cell = f2.add_slot(StackSlotDecl::new(cell_ty, 8, 8, AliasDomain::local(0)));
     let b0 = f2.new_block();
     let p_ord = f2.add_param(i8_ty, ValueFact::Unknown, 0);
     let _p_unused = f2.add_param(u64_t2, ValueFact::Unknown, 0);
@@ -1019,13 +985,7 @@ fn phase_u4_variant_copy_trim_split_retest_branch_nonneg_proj_and_scev() {
         unit_ty,
         types.clone(),
     );
-    let s_enum = f.add_slot(StackSlotDecl {
-        ty: enum_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s_enum = f.add_slot(StackSlotDecl::new(enum_ty, 64, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
     let bb_small = f.new_block();
     let bb_other = f.new_block();

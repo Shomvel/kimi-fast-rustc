@@ -21,13 +21,7 @@ fn fixture() -> Function {
     let x = f.add_param(word, ValueFact::Unknown, 0);
     let [entry, pre, h, body, hit, miss] = [(); 6].map(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, local));
     let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0), word);
     let limit = f.emit(entry, InstRec::field_addr(local, addr, 8), word);
     let [zero, one, eight] =

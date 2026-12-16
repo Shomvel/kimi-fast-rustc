@@ -531,13 +531,7 @@ mod tests {
         let bb_h = f.new_block();
         let bb_exit = f.new_block();
 
-        let slot = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 32,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(u64_ty, 32, 8, AliasDomain::local(0)));
         let base = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_ty);
         for (i, val) in [10u64, 20, 30, 40].iter().enumerate() {
             let cv = emit_const(&mut f, bb0, *val, u64_ty);

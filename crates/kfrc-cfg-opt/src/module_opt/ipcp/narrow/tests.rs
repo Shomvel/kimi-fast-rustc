@@ -2,7 +2,7 @@ use super::*;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv, JumpTarget};
+use kfrc_cfg_ir::ir::{CalleeDecl, JumpTarget};
 use kfrc_cfg_ir::verify::verify_function;
 
 fn helper(abi: ScalarAbi, signed: bool) -> Function {
@@ -58,12 +58,7 @@ fn caller(symbol: &str, f: &Function, value: Option<u64>) -> Function {
     let v = value.map_or(k, |c| {
         crate::reducers::emit_scalar_const(&mut caller, b, c, f.return_ty)
     });
-    let d = caller.add_callee(CalleeDecl {
-        symbol: f.symbol.clone(),
-        abi: f.abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let d = caller.add_callee(CalleeDecl::sysv(f.symbol.clone(), f.abi.clone()));
     let (start, len) = caller.push_extra(&[v.0]);
     let result =
         caller.emit(b, InstRec::new(Opcode::Call, AliasDomain::NONE, d.0, start, len), f.return_ty);

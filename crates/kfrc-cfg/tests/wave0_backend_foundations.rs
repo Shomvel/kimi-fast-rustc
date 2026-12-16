@@ -6,7 +6,7 @@
 //! - Fast-LEA constant multiply (`x*3`, `x*5`, `x*9`, `x*10` for 64b & `x*10` for 32b).
 
 use kfrc_body::{
-    BinaryOp, BitCountKind, BodyBuilder, FunctionAbi, IntegerWidth, LocalDecl, Mutability,
+    BinaryOp, BitCountKind, BodyBuilder, FunctionAbi, IntegerWidth, Mutability,
     PassMode, RecordedTypes, SizeAlign, Terminator as BodyTerm, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
@@ -41,26 +41,10 @@ fn mut_ref_param_requires_unpin_for_unique_alias_domain() {
     ),
         types,
     );
-    builder.add_local(LocalDecl {
-        ty: unit_ty,
-        mutability: Mutability::Mut,
-        name: None,
-    });
-    builder.add_local(LocalDecl {
-        ty: mut_pinned,
-        mutability: Mutability::Not,
-        name: None,
-    });
-    builder.add_local(LocalDecl {
-        ty: mut_unpin,
-        mutability: Mutability::Not,
-        name: None,
-    });
-    builder.add_local(LocalDecl {
-        ty: mut_i64,
-        mutability: Mutability::Not,
-        name: None,
-    });
+    builder.add_unnamed(unit_ty, Mutability::Mut);
+    builder.add_unnamed(mut_pinned, Mutability::Not);
+    builder.add_unnamed(mut_unpin, Mutability::Not);
+    builder.add_unnamed(mut_i64, Mutability::Not);
     builder.set_arg_count(3);
     builder.finish_block(BodyTerm::Return, false);
     let body = builder.finish();
@@ -108,20 +92,8 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
         types,
     );
     let p0 = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: arr_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = f.add_slot(StackSlotDecl {
-        ty: arr_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(arr_ty, 64, 8, AliasDomain::local(0)));
+    let s1 = f.add_slot(StackSlotDecl::new(arr_ty, 64, 8, AliasDomain::local(1)));
     let bb = f.new_block();
     let a0 = f.emit_slot_addr(bb, s0, AliasDomain::local(0), ptr_ty);
     let a1 = f.emit_slot_addr(bb, s1, AliasDomain::local(1), ptr_ty);

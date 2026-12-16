@@ -48,13 +48,7 @@ fn test_stage2a_l6_float_sroa_preserves_float_type_and_transmute() {
     f.param_values = vec![p0];
     f.param_tys = vec![f64_ty];
 
-    let slot = f.add_slot(StackSlotDecl {
-        ty: f64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::unique(1),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(f64_ty, 8, 8, AliasDomain::unique(1)));
     let bb0 = f.new_block();
     let saddr =
         f.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::unique(1), slot.0, 0, 0), ptr_f64);
@@ -216,13 +210,7 @@ fn test_stage2a_l11_float_loop_and_zero_const_and_load_store() {
     f.param_values = vec![p_n, p_step];
     f.param_tys = vec![u64_ty, u64_ty];
 
-    let slot_f32 = f.add_slot(StackSlotDecl {
-        ty: f32_ty,
-        size: 4,
-        align: 4,
-        alias: AliasDomain::NONE,
-        is_indirect_ret: false,
-    });
+    let slot_f32 = f.add_slot(StackSlotDecl::new(f32_ty, 4, 4, AliasDomain::NONE));
     let bb0 = f.new_block();
     let bb_hdr = f.new_block();
     let bb_body = f.new_block();
@@ -308,12 +296,7 @@ fn test_stage2a_l17_overflow_floats_indirect_cast_and_tco_ret_guard() {
     f.param_tys = vec![f64_ty, u64_ty];
 
     let bb0 = f.new_block();
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "nine_floats_callee".into(),
-        abi: callee_abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("nine_floats_callee".into(), callee_abi));
     let args_r = f.push_extra(&[pf.0, pf.0, pf.0, pf.0, pf.0, pf.0, pf.0, pf.0, pf.0, pg.0]);
     let call_v =
         f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, args_r.0, args_r.1), u64_ty);
@@ -398,15 +381,10 @@ fn test_stage2a_l17_overflow_floats_indirect_cast_and_tco_ret_guard() {
     f3.param_values = vec![p0];
     f3.param_tys = vec![f64_ty];
     let bb0 = f3.new_block();
-    let cid = f3.add_callee(CalleeDecl {
-        symbol: "returns_float_in_xmm0".into(),
-        abi: FunctionAbi::fixed(
-        vec![PassMode::DirectScalar(f64_scalar())],
-        PassMode::DirectScalar(f64_scalar()),
-    ),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f3.add_callee(CalleeDecl::sysv(
+        "returns_float_in_xmm0".into(),
+        FunctionAbi::fixed(vec![PassMode::DirectScalar(f64_scalar())], PassMode::DirectScalar(f64_scalar())),
+    ));
     let ar = f3.push_extra(&[p0.0]);
     let cv = f3.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, ar.0, ar.1), u64_ty);
     f3.blocks[bb0.index()].term = Terminator::Return(Some(cv));
@@ -436,20 +414,12 @@ fn test_stage2a_l53_trap_after_may_return_vs_never_call() {
             types.clone(),
         );
         // Add a local slot so TCO is disabled and we test `suppress_trap_after_diverge_call`.
-        let _s = f.add_slot(StackSlotDecl {
-            ty: unit_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::NONE,
-            is_indirect_ret: false,
-        });
+        let _s = f.add_slot(StackSlotDecl::new(unit_ty, 8, 8, AliasDomain::NONE));
         let bb0 = f.new_block();
-        let cid = f.add_callee(CalleeDecl {
-            symbol: "side_effect_fn".into(),
-            abi: FunctionAbi::fixed(Vec::new(), PassMode::Ignore),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(CalleeDecl::sysv(
+            "side_effect_fn".into(),
+            FunctionAbi::fixed(Vec::new(), PassMode::Ignore),
+        ));
         let _ = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, 0, 0), call_ty);
         f.blocks[bb0.index()].term = Terminator::Trap {
             reason: kfrc_cfg::ir::TrapKind::AssertFailed,

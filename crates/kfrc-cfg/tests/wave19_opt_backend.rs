@@ -460,20 +460,8 @@ fn sroa_subword_gate_and_5b_struct_copy_field_align() {
 
     let mut f = Function::new("struct5_copy_align", direct_abi(1), u32_ty, types);
     let val = f.add_param(u32_ty, ValueFact::Unknown, 4);
-    let s_src = f.add_slot(StackSlotDecl {
-        ty: pair5_ty,
-        size: 5,
-        align: 1,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s_dst = f.add_slot(StackSlotDecl {
-        ty: pair5_ty,
-        size: 5,
-        align: 1,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s_src = f.add_slot(StackSlotDecl::new(pair5_ty, 5, 1, AliasDomain::local(0)));
+    let s_dst = f.add_slot(StackSlotDecl::new(pair5_ty, 5, 1, AliasDomain::local(1)));
     let bb0 = f.new_block();
     let p_src = f.emit_slot_addr(bb0, s_src, AliasDomain::local(0), ptr_p5);
     let p_dst = f.emit_slot_addr(bb0, s_dst, AliasDomain::local(1), ptr_p5);
@@ -515,13 +503,7 @@ fn rodata_copy_xmm_caches_loads_across_repeated_copies() {
     );
     let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
     let mut f = Function::new("rodata_copy_cse", direct_abi(0), u64_ty, types);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: arr128_ty,
-        size: 128,
-        align: 16,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 16, AliasDomain::local(0)));
     let bb0 = f.new_block();
     let dst_base = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_u8);
     let sym = f.intern_symbol("__EMPTY_HEADER_RODATA");

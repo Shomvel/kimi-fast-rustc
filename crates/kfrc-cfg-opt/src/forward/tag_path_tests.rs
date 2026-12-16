@@ -86,13 +86,7 @@ fn only_bypass_repacking_when_the_success_arm_cannot_observe_it() {
     let [entry, ok, err, head, join, done, fail] = [(); 7].map(|_| f.new_block());
     let edge = |block| JumpTarget::empty(block);
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
     let ptr = f.emit_slot_addr(entry, slot, alias, addr);
     let [a, b] = [4, 7].map(|n| {
         let c = f.add_const(ConstData::Scalar(n));

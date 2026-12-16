@@ -486,13 +486,7 @@ mod tests {
         let word = staged.ty(old);
         let ptr = staged.ty(addr);
         let src_alias = AliasDomain::local(1);
-        let src_slot = staged.add_slot(StackSlotDecl {
-            ty: record,
-            size: 16,
-            align: 8,
-            alias: src_alias,
-            is_indirect_ret: false,
-        });
+        let src_slot = staged.add_slot(StackSlotDecl::new(record, 16, 8, src_alias));
         let src = staged.emit_slot_addr(build, src_slot, src_alias, ptr);
         for (off, value) in [(0, old), (8, n)] {
             staged.emit_store(build, src_alias, src, off, value, word);

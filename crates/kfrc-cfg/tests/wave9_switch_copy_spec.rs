@@ -9,7 +9,7 @@ use kfrc_body::{
 use kfrc_cfg_ir::LirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, Function, InstRec, JumpTarget, Opcode,
+    CalleeDecl, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact, ValueId,
 };
 use kfrc_cfg_opt::forward::NoCallees;
@@ -41,19 +41,11 @@ fn wave9b_alloc_inplace_subcopy_merges_two_subcopies_across_rust_alloc() {
     let p_b = func.add_param(ptr_u8, ValueFact::NonNull, 0);
     func.insts_mut()[p_a.index()].alias = AliasDomain::SHARED_UNKNOWN;
     func.insts_mut()[p_b.index()].alias = AliasDomain::SHARED_UNKNOWN;
-    let tmp_slot = func.add_slot(StackSlotDecl {
-        ty: arr64,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let alloc_callee = func.add_callee(CalleeDecl {
-        symbol: "__rust_alloc".to_string(),
-        abi: FunctionAbi::direct(2),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let tmp_slot = func.add_slot(StackSlotDecl::new(arr64, 64, 8, AliasDomain::local(0)));
+    let alloc_callee = func.add_callee(CalleeDecl::sysv(
+        "__rust_alloc".to_string(),
+        FunctionAbi::direct(2),
+    ));
 
     let tmp_addr = func.emit_slot_addr(bb0, tmp_slot, AliasDomain::local(0), ptr_u8);
     let tag_v = func.emit_scalar(bb0, 3, u64_ty);
@@ -142,19 +134,11 @@ fn wave9b_non_alloc_clobber_blocks_inplace_subcopy() {
     let src = func.add_param(ptr_u8, ValueFact::NonNull, 0);
     func.insts_mut()[dst.index()].alias = AliasDomain::unique(0);
     func.insts_mut()[src.index()].alias = AliasDomain::SHARED_UNKNOWN;
-    let tmp_slot = func.add_slot(StackSlotDecl {
-        ty: arr64,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let clobber_fn = func.add_callee(CalleeDecl {
-        symbol: "external_mutate_src".to_string(),
-        abi: FunctionAbi::fixed(vec![], PassMode::Ignore),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let tmp_slot = func.add_slot(StackSlotDecl::new(arr64, 64, 8, AliasDomain::local(0)));
+    let clobber_fn = func.add_callee(CalleeDecl::sysv(
+        "external_mutate_src".to_string(),
+        FunctionAbi::fixed(vec![], PassMode::Ignore),
+    ));
 
     let tmp_addr = func.emit_slot_addr(bb0, tmp_slot, AliasDomain::local(0), ptr_u8);
     let len24 = func.emit_scalar(bb0, 24, u64_ty);

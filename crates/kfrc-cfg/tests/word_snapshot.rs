@@ -64,9 +64,7 @@ fn fixture(size: u32, case: Case) -> (Function, TyId) {
     let bb = f.new_block();
     let local = AliasDomain::local(0);
     let shared = AliasDomain::SHARED_UNKNOWN;
-    let slot = f.add_slot(StackSlotDecl {
-        ty: wrapped, size, align: size, alias: local, is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(wrapped, size, size, local));
     let n = f.emit_scalar(bb, 1, count);
     let emit = |f: &mut Function, op, alias, aux, x, y, ty| {
         f.emit(bb, InstRec::new(op, alias, aux, x, y), ty)

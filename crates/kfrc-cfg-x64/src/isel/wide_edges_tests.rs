@@ -29,13 +29,7 @@ fn wide_return_writes_only_on_the_observing_edge() {
     });
     let slot = |f: &mut Function, b, i| {
         let dom = AliasDomain::local(i);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: body,
-            size: 32,
-            align: 8,
-            alias: dom,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(body, 32, 8, dom));
         f.emit_slot_addr(b, slot, dom, ptr)
     };
     let src = slot(&mut f, entry, 0);
@@ -298,13 +292,7 @@ fn forwarded_call_words_feed_the_enclosing_wide_return() {
     });
     let b = f.new_block();
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: body,
-        size: 32,
-        align: 8,
-        alias,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(body, 32, 8, alias));
     let src = f.emit_slot_addr(b, slot, alias, ptr);
     // Eliminating this oversized temporary must not impose stack
     // realignment. The fallback still needs both its size and alignment.

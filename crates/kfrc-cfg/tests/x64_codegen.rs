@@ -532,21 +532,9 @@ fn test_inline_asm_end_to_end_and_encoders() {
             mutability: Mutability::Not,
             name: Some("sub".into()),
         });
-        let out_eax = b.add_local(LocalDecl {
-            ty: u32_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let out_ecx = b.add_local(LocalDecl {
-            ty: u32_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let out_edx = b.add_local(LocalDecl {
-            ty: u32_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let out_eax = b.add_unnamed(u32_ty, Mutability::Mut);
+        let out_ecx = b.add_unnamed(u32_ty, Mutability::Mut);
+        let out_edx = b.add_unnamed(u32_ty, Mutability::Mut);
         b.set_arg_count(2);
         b.finish_block(
             BodyTerm::InlineAsm(Box::new(InlineAsmStmt {
@@ -765,13 +753,7 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
         );
         let p_a = f.add_param(u64_ty, ValueFact::Unknown, 0);
         let p_b = f.add_param(u64_ty, ValueFact::Unknown, 0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
         let bb0 = f.new_block();
         let saddr = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_u64);
         let sum = f.emit_binop(bb0, BinaryOp::Add, p_a, p_b, u64_ty);
@@ -817,27 +799,9 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
             types,
         );
         let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
-        let s_acc = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_even = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 16,
-            align: 8,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
-        let s_odd = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 16,
-            align: 8,
-            alias: AliasDomain::local(2),
-            is_indirect_ret: false,
-        });
+        let s_acc = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+        let s_even = f.add_slot(StackSlotDecl::new(u64_ty, 16, 8, AliasDomain::local(1)));
+        let s_odd = f.add_slot(StackSlotDecl::new(u64_ty, 16, 8, AliasDomain::local(2)));
         let bb0 = f.new_block();
         let bb_hdr = f.new_block();
         let bb_even = f.new_block();
@@ -924,20 +888,8 @@ fn test_wave2_rsp_fixed_frame_and_loop_slot_coloring() {
             types,
         );
         let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
-        let s_pair = f.add_slot(StackSlotDecl {
-            ty: pair_ty,
-            size: 16,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_sib = f.add_slot(StackSlotDecl {
-            ty: pair_ty,
-            size: 16,
-            align: 8,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
+        let s_pair = f.add_slot(StackSlotDecl::new(pair_ty, 16, 8, AliasDomain::local(0)));
+        let s_sib = f.add_slot(StackSlotDecl::new(pair_ty, 16, 8, AliasDomain::local(1)));
         let bb0 = f.new_block();
         let bb_hdr = f.new_block();
         let bb_use_pair = f.new_block();
@@ -1127,10 +1079,7 @@ fn stack_calls_share_one_outgoing_area_and_keep_rbp_allocatable() {
     let entry = f.new_block();
     let mut v = f.add_param(u64_ty, ValueFact::Unknown, 0);
     for n in [11, 7] {
-        let callee = f.add_callee(CalleeDecl {
-            symbol: format!("consume_{n}"), abi: abi(n),
-            calling_conv: CallingConv::SysV, atomic_kind: None,
-        });
+        let callee = f.add_callee(CalleeDecl::sysv(format!("consume_{n}"), abi(n)));
         let (start, len) = f.push_extra(&vec![v.0; n]);
         v = f.emit(entry, InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, start, len), u64_ty);
     }

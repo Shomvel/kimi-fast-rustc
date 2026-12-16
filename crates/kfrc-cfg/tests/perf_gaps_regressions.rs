@@ -188,20 +188,8 @@ fn test_gap1_half_f16c_lane0_store_promote_and_extract_eliminates_stack_roundtri
     f.param_values.push(p_i);
     f.param_tys.push(u16_ty);
     let bb0 = f.new_block();
-    let s1 = f.add_slot(StackSlotDecl {
-        ty: vec128_ty,
-        size: 16,
-        align: 16,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s2 = f.add_slot(StackSlotDecl {
-        ty: vec128_ty,
-        size: 16,
-        align: 16,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s1 = f.add_slot(StackSlotDecl::new(vec128_ty, 16, 16, AliasDomain::local(0)));
+    let s2 = f.add_slot(StackSlotDecl::new(vec128_ty, 16, 16, AliasDomain::local(1)));
     let a1 = f.emit_slot_addr(bb0, s1, AliasDomain::local(0), ptr_u8);
     let z16 = f.emit_scalar(bb0, 0, u16_ty);
     // Exact `half::f16_to_f32_x86_f16c` pattern: `[i, 0, 0, 0, 0, 0, 0, 0]` -> VcvtPh2Ps -> `[f32; 4][0]`

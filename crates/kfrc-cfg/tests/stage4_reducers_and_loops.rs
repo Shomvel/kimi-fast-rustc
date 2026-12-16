@@ -23,7 +23,7 @@ use kfrc_cfg::codegen::eval::eval_machine;
 use kfrc_cfg::codegen::lower_to_x86_64;
 use kfrc_cfg::eval::{EvalError, EvalValue, Memory, eval_function, eval_function_with_memory};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, SlotId,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, SlotId,
     StackSlotDecl, Terminator, TrapKind, ValueFact, inst_flags,
 };
 use kfrc_cfg::opt::forward::{CalleeProvider, NoCallees, fused_forward_reduce};
@@ -189,12 +189,7 @@ fn test_stage4_dead_branch_never_triggers_inlining() {
     caller.blocks[bb0.index()].term =
         Terminator::branch(cond, JumpTarget::empty(bb_dead), JumpTarget::empty(bb_live));
 
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "dead_helper".to_owned(),
-        abi: FunctionAbi::direct(1),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("dead_helper".to_owned(), FunctionAbi::direct(1)));
     let (es, el) = caller.push_extra(&[p0.0]);
     let dead_call = caller.emit(
         bb_dead,
@@ -241,27 +236,9 @@ fn test_stage4_l48_live_zst_align64_and_l42_slot_compaction() {
     // Slot 2: live escaped u64 slot -> compacted from Local(2) to Local(1) with alias rewritten!
     let mut f = Function::new("l48_zst_and_l42_compact", abi, u64_ty, types);
     let p0 = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1_zst = f.add_slot(StackSlotDecl {
-        ty: zst64_ty,
-        size: 0,
-        align: 64,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
-    let s2_live = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(2),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let s1_zst = f.add_slot(StackSlotDecl::new(zst64_ty, 0, 64, AliasDomain::local(1)));
+    let s2_live = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(2)));
     let bb0 = f.new_block();
     let p_s0 = f.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_u8);
     f.emit_store(bb0, AliasDomain::local(0), p_s0, 0, p0, unit_ty);

@@ -16,7 +16,7 @@ use kfrc_body::{
 use kfrc_cfg_ir::SirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact,
 };
 use kfrc_cfg_opt::forward::NoCallees;
@@ -81,33 +81,19 @@ fn wave7a_sret_call_slot_elision_and_inplace_subcopy_merge() {
     let bb0 = f.new_block();
 
     let a_slot = AliasDomain::local(0);
-    let slot_a = f.add_slot(StackSlotDecl {
-        ty: payload64_ty,
-        size: 64,
-        align: 8,
-        alias: a_slot,
-        is_indirect_ret: false,
-    });
+    let slot_a = f.add_slot(StackSlotDecl::new(payload64_ty, 64, 8, a_slot));
     let w_slot = AliasDomain::local(1);
-    let slot_wrap = f.add_slot(StackSlotDecl {
-        ty: result72_ty,
-        size: 72,
-        align: 8,
-        alias: w_slot,
-        is_indirect_ret: false,
-    });
+    let slot_wrap = f.add_slot(StackSlotDecl::new(result72_ty, 72, 8, w_slot));
 
     let c64 = f.add_const(ConstData::Scalar(64));
     let c72 = f.add_const(ConstData::Scalar(72));
     let c1 = f.add_const(ConstData::Scalar(1));
 
     let v_sa = f.emit_slot_addr(bb0, slot_a, a_slot, sret_pay_ty);
-    let callee_id = f.add_callee(CalleeDecl {
-        symbol: "ext_parse_payload64".into(),
-        abi: FunctionAbi::direct(2),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let callee_id = f.add_callee(CalleeDecl::sysv(
+        "ext_parse_payload64".into(),
+        FunctionAbi::direct(2),
+    ));
     let (ca, cb) = f.push_extra(&[v_sa.0, p_ctx.0]);
     f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, ca, cb), sret_pay_ty);
 
@@ -324,13 +310,7 @@ fn wave7c_x64_rebase_folds_constant_offset_into_sib_memop() {
     let b0 = f2.new_block();
     let b1 = f2.new_block();
     let sdom = AliasDomain::local(0);
-    let sbuf = f2.add_slot(StackSlotDecl {
-        ty: arr5_ty,
-        size: 40,
-        align: 8,
-        alias: sdom,
-        is_indirect_ret: false,
-    });
+    let sbuf = f2.add_slot(StackSlotDecl::new(arr5_ty, 40, 8, sdom));
     let sa = f2.emit_slot_addr(b0, sbuf, sdom, ptr_u64_ty2);
     for (i, w) in [10u64, 20, 30, 40, 50].iter().enumerate() {
         let cid = f2.add_const(ConstData::Scalar(*w as u128));
@@ -378,21 +358,13 @@ fn wave7d_freeze_shared_ref_preserves_local_load_across_call() {
         let bb0 = f.new_block();
 
         let dom = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: st_ty,
-            size: 8,
-            align: 8,
-            alias: dom,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(st_ty, 8, 8, dom));
         let sa = f.emit_slot_addr(bb0, slot, dom, ref_ty);
         f.emit_store(bb0, dom, sa, 0, p_x, unit_ty);
-        let cid = f.add_callee(CalleeDecl {
-            symbol: "ext_inspect_ref".into(),
-            abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(CalleeDecl::sysv(
+            "ext_inspect_ref".into(),
+            FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+        ));
         let (ca, cb) = f.push_extra(&[sa.0]);
         f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, ca, cb), unit_ty);
         let reload = f.emit_load(bb0, dom, sa, 0, u64_ty);
@@ -452,13 +424,7 @@ fn wave7a_inplace_subcopy_preserves_mem_replace_snapshot_with_none_alias() {
     let bb0 = f.new_block();
 
     let tmp_dom = AliasDomain::local(0);
-    let tmp_slot = f.add_slot(StackSlotDecl {
-        ty: obj24_ty,
-        size: 24,
-        align: 8,
-        alias: tmp_dom,
-        is_indirect_ret: false,
-    });
+    let tmp_slot = f.add_slot(StackSlotDecl::new(obj24_ty, 24, 8, tmp_dom));
     let c24 = f.add_const(ConstData::Scalar(24));
     let c0 = f.add_const(ConstData::Scalar(0));
 

@@ -33,17 +33,10 @@ fn project(op: BinaryOp, signed: bool, part: usize) -> Function {
     let abi = FunctionAbi::fixed(vec![PassMode::Pair; 2], PassMode::Direct);
     let mut b = BodyBuilder::new("project_checked", abi, types);
     let [ret, a, c, tmp, high] = [word, int, int, tuple, int].map(|ty| {
-        Place::local(b.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        }))
+        Place::local(b.add_unnamed(ty, Mutability::Mut))
     });
     b.set_arg_count(2);
-    b.push_statement(StatementKind::Assign(
-        tmp,
-        Rvalue::BinaryOp(op, Operand::Copy(a), Operand::Copy(c)),
-    ));
+    b.assign(tmp, Rvalue::BinaryOp(op, Operand::Copy(a), Operand::Copy(c)));
     // eval_machine exposes RAX, so project each of the three words independently.
     let field = if part == 2 { (1, flag) } else { (0, int) };
     let mut src = Operand::Copy(Place {
@@ -51,20 +44,11 @@ fn project(op: BinaryOp, signed: bool, part: usize) -> Function {
         projection: b.add_projection(vec![ProjectionElem::Field(FieldIndex(field.0), field.1)]),
     });
     if part == 1 {
-        let shift = b.add_constant(Constant {
-            ty: word,
-            kind: ConstantKind::Scalar(64),
-        });
-        b.push_statement(StatementKind::Assign(
-            high,
-            Rvalue::BinaryOp(BinaryOp::Shr, src, Operand::Constant(shift)),
-        ));
+        let shift = b.add_scalar(word, 64);
+        b.assign(high, Rvalue::BinaryOp(BinaryOp::Shr, src, Operand::Constant(shift)));
         src = Operand::Copy(high);
     }
-    b.push_statement(StatementKind::Assign(
-        ret,
-        Rvalue::Cast(CastKind::IntToInt, src, word),
-    ));
+    b.assign(ret, Rvalue::Cast(CastKind::IntToInt, src, word));
     b.finish_block(BodyTerm::Return, false);
     build_function(&b.finish()).unwrap()
 }

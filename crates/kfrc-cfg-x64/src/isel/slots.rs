@@ -842,13 +842,7 @@ mod tests {
         assert_eq!(bytes, 0);
 
         let dom = AliasDomain::local(1);
-        let slot = f.add_slot(StackSlotDecl {
-            size: 0,
-            align: 64,
-            ty: unit,
-            alias: dom,
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(unit, 0, 64, dom));
         f.emit_slot_addr(entry, slot, dom, ptr);
         assert_eq!(
             assign_colored_slot_offsets(
@@ -872,9 +866,7 @@ mod tests {
             let b = f.new_block();
             for n in [size, 8 - size % 8] {
                 let alias = AliasDomain::local(f.slots.len() as u32);
-                let slot = f.add_slot(StackSlotDecl {
-                    size: n, align: 1, ty: unit, alias, is_indirect_ret: false,
-                });
+                let slot = f.add_slot(StackSlotDecl::new(unit, n, 1, alias));
                 f.emit_slot_addr(b, slot, alias, ptr);
             }
             let mut offsets = Vec::new();
@@ -893,10 +885,9 @@ mod tests {
         let mut types = RecordedTypes::new();
         let unit = types.intern_unit();
         let mut f = Function::new("packed", FunctionAbi::fixed(vec![], PassMode::Ignore), unit, types);
-        let mut add = |size, align| f.add_slot(kfrc_cfg_ir::ir::StackSlotDecl {
-            size, align, ty: unit, alias: kfrc_cfg_ir::alias::AliasDomain::NONE,
-            is_indirect_ret: false,
-        });
+        let mut add = |size, align| f.add_slot(
+            kfrc_cfg_ir::ir::StackSlotDecl::new(unit, size, align, kfrc_cfg_ir::alias::AliasDomain::NONE),
+        );
         add(256, 16);
         add(32, 16);
         add(8, 8); // alias of an interior subrange of the second slot

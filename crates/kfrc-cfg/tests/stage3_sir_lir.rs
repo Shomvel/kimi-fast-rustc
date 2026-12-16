@@ -19,7 +19,7 @@ use kfrc_cfg::codegen::eval::eval_machine;
 use kfrc_cfg::codegen::lower_to_x86_64;
 use kfrc_cfg::eval::{EvalError, EvalValue, eval_function};
 use kfrc_cfg::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
     Terminator, TrapKind, ValueFact, encode_binop, inst_flags,
 };
 use kfrc_cfg::opt::forward::NoCallees;
@@ -810,12 +810,10 @@ fn test_stage3_l46_fallible_heap_alloc_3arg_free_and_heap_opt_soundness() {
         let v8 = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, c8.0, 0, 0), u64_ty, ValueFact::Const(8));
         let p = f.emit(bb0, InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(3), 0, v32.0, v8.0), ptr_ty);
         let derived = f.emit(bb0, InstRec::field_addr(AliasDomain::unique(3), p, 8), ptr_ty);
-        let cid = f.add_callee(CalleeDecl {
-            symbol: "external_escape_sink".to_owned(),
-            abi: FunctionAbi::direct(1),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(CalleeDecl::sysv(
+            "external_escape_sink".to_owned(),
+            FunctionAbi::direct(1),
+        ));
         let (cs, cl) = f.push_extra(&[derived.0]);
         let ret = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, cs, cl), u64_ty);
         let (fs, fl) = f.push_extra(&[p.0, v32.0, v8.0]);

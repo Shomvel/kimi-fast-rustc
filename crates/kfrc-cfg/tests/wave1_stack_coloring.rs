@@ -8,7 +8,7 @@ use kfrc_body::{
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
     StackSlotDecl, Terminator, ValueFact,
 };
 use kfrc_cfg_ir::{LirFunction, SirFunction};
@@ -39,12 +39,7 @@ fn make_base_fn(name: &str) -> (Function, TyId, TyId, TyId, TyId, TyId) {
 }
 
 fn add_extern_callee(func: &mut Function, name: &str, arity: usize) -> u32 {
-    func.add_callee(CalleeDecl {
-        symbol: name.to_string(),
-        abi: FunctionAbi::direct(arity),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    })
+    func.add_callee(CalleeDecl::sysv(name.to_string(), FunctionAbi::direct(arity)))
     .0
 }
 
@@ -56,20 +51,8 @@ fn cross_block_disjoint_call_slots_share_stack_offset() {
     let bb1 = func.new_block();
     let bb2 = func.new_block();
 
-    let s0 = func.add_slot(StackSlotDecl {
-        ty: big_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = func.add_slot(StackSlotDecl {
-        ty: big_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = func.add_slot(StackSlotDecl::new(big_ty, 128, 8, AliasDomain::local(0)));
+    let s1 = func.add_slot(StackSlotDecl::new(big_ty, 128, 8, AliasDomain::local(1)));
 
     let c_step1 = add_extern_callee(&mut func, "step1", 1);
     let c_step2 = add_extern_callee(&mut func, "step2", 2);
@@ -127,20 +110,8 @@ fn overlapping_cross_block_slots_do_not_share_stack_offset() {
     let bb1 = func.new_block();
     let bb2 = func.new_block();
 
-    let s0 = func.add_slot(StackSlotDecl {
-        ty: big_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = func.add_slot(StackSlotDecl {
-        ty: big_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = func.add_slot(StackSlotDecl::new(big_ty, 128, 8, AliasDomain::local(0)));
+    let s1 = func.add_slot(StackSlotDecl::new(big_ty, 128, 8, AliasDomain::local(1)));
 
     let c_init0 = add_extern_callee(&mut func, "init0", 1);
     let c_combine = add_extern_callee(&mut func, "combine", 2);
@@ -194,20 +165,8 @@ fn pointer_stored_to_memory_disqualifies_cross_block_coloring() {
     let bb0 = func.new_block();
     let bb1 = func.new_block();
 
-    let s0 = func.add_slot(StackSlotDecl {
-        ty: big_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = func.add_slot(StackSlotDecl {
-        ty: big_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = func.add_slot(StackSlotDecl::new(big_ty, 128, 8, AliasDomain::local(0)));
+    let s1 = func.add_slot(StackSlotDecl::new(big_ty, 128, 8, AliasDomain::local(1)));
 
     let c_use_s1 = add_extern_callee(&mut func, "use_s1", 1);
 
@@ -254,13 +213,7 @@ fn compact_slot_packing_packs_four_u8_slots_and_preserves_zst_alignment() {
 
     let mut addrs = Vec::new();
     for i in 0..4u32 {
-        let s = func.add_slot(StackSlotDecl {
-            ty: u8_ty,
-            size: 1,
-            align: 1,
-            alias: AliasDomain::local(i),
-            is_indirect_ret: false,
-        });
+        let s = func.add_slot(StackSlotDecl::new(u8_ty, 1, 1, AliasDomain::local(i)));
         let a = func.emit_slot_addr(bb0, s, AliasDomain::local(i), ptr_ty);
         let cid = func.add_const(ConstData::Scalar(i as u128));
         let c = func.append_inst(
@@ -289,13 +242,7 @@ fn compact_slot_packing_packs_four_u8_slots_and_preserves_zst_alignment() {
     );
 
     // Adding a 64B-aligned ZST whose address is taken must still enforce 64B frame alignment.
-    let zst = func.add_slot(StackSlotDecl {
-        ty: zst_ty,
-        size: 0,
-        align: 64,
-        alias: AliasDomain::local(4),
-        is_indirect_ret: false,
-    });
+    let zst = func.add_slot(StackSlotDecl::new(zst_ty, 0, 64, AliasDomain::local(4)));
     let za = func.emit_slot_addr(bb0, zst, AliasDomain::local(4), ptr_ty);
     let c_sink_zst = add_extern_callee(&mut func, "sink_zst", 2);
     let (zs, zl) = func.push_extra(&[za.0, r.0]);

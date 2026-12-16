@@ -18,13 +18,7 @@ fn private_initialization_is_only_needed_by_the_consumer() {
     let y = f.add_param(ty, ValueFact::Unknown, 1);
     let [entry, ok, fail] = [(); 3].map(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty,
-        size: 8,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(ty, 8, 8, local));
     let address = InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0);
     let addr = f.emit(entry, address, ty);
     let store = f.emit_store(entry, local, addr, 0, x, unit);

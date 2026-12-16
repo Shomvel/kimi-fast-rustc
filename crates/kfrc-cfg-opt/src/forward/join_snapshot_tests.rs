@@ -30,13 +30,7 @@ fn snapshot_stays_at_join_if_either_arm_can_observe_the_store() {
     }
     let tag = f.add_block_param(join, word);
     let dom = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias: dom,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, dom));
     let ptr = f.emit_slot_addr(join, slot, dom, addr);
     let store = f.emit_store(join, dom, ptr, 0, arg, unit);
     f.set_term(join, branch(tag, yes, no));

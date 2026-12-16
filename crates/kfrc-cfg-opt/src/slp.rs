@@ -660,27 +660,9 @@ mod tests {
 
         let mut f = Function::new("slp_4x32", test_abi(0, true), u64_ty, types);
         let bb0 = f.new_block();
-        let s_a = f.add_slot(StackSlotDecl {
-            ty: u32_ty,
-            size: 16,
-            align: 16,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_b = f.add_slot(StackSlotDecl {
-            ty: u32_ty,
-            size: 16,
-            align: 16,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
-        let s_dst = f.add_slot(StackSlotDecl {
-            ty: u32_ty,
-            size: 16,
-            align: 16,
-            alias: AliasDomain::local(2),
-            is_indirect_ret: false,
-        });
+        let s_a = f.add_slot(StackSlotDecl::new(u32_ty, 16, 16, AliasDomain::local(0)));
+        let s_b = f.add_slot(StackSlotDecl::new(u32_ty, 16, 16, AliasDomain::local(1)));
+        let s_dst = f.add_slot(StackSlotDecl::new(u32_ty, 16, 16, AliasDomain::local(2)));
         let pa = f.emit_slot_addr(bb0, s_a, AliasDomain::local(0), ptr_ty);
         let pb = f.emit_slot_addr(bb0, s_b, AliasDomain::local(1), ptr_ty);
         let pd = f.emit_slot_addr(bb0, s_dst, AliasDomain::local(2), ptr_ty);

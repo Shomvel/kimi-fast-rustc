@@ -85,7 +85,7 @@ mod tests {
     use super::*;
     use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-    use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv, StackSlotDecl};
+    use kfrc_cfg_ir::ir::{CalleeDecl, StackSlotDecl};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
@@ -153,20 +153,8 @@ mod tests {
         let mut f = Function::new("sc", test_abi(1, true), u64_ty, types);
         let bb0 = f.new_block();
         let p_len = add_fn_param(&mut f, u64_ty);
-        let s_src = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 32,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_dst = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 32,
-            align: 8,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
+        let s_src = f.add_slot(StackSlotDecl::new(u64_ty, 32, 8, AliasDomain::local(0)));
+        let s_dst = f.add_slot(StackSlotDecl::new(u64_ty, 32, 8, AliasDomain::local(1)));
         let p_src = f.emit_slot_addr(bb0, s_src, AliasDomain::local(0), ptr_ty);
         let p_dst = f.emit_slot_addr(bb0, s_dst, AliasDomain::local(1), ptr_ty);
         let magic = emit_scalar_const(&mut f, bb0, 0x0102_0304_0506_0708, u64_ty);
@@ -234,13 +222,7 @@ mod tests {
         let ptr_ty = types.intern_thin_ptr(u8_ty, Mutability::Mut);
         let mut f = Function::new("hf", test_abi(0, true), u64_ty, types);
         let bb0 = f.new_block();
-        let s_src = f.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let s_src = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
         let p_src = f.emit_slot_addr(bb0, s_src, AliasDomain::local(0), ptr_ty);
         let val = emit_scalar_const(&mut f, bb0, 0xCAFE_BABE, u64_ty);
         f.emit_store(bb0, AliasDomain::local(0), p_src, 0, val, u64_ty);
@@ -320,12 +302,7 @@ mod tests {
         let pa = add_fn_param(&mut f, ptr_ty);
         let pb = add_fn_param(&mut f, ptr_ty);
         let plen = add_fn_param(&mut f, u64_ty);
-        let cid = f.add_callee(CalleeDecl {
-            symbol: "memcmp".into(),
-            calling_conv: CallingConv::SysV,
-            abi: test_abi(3, true),
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(CalleeDecl::sysv("memcmp".into(), test_abi(3, true)));
         let (es, el) = f.push_extra(&[pa.0, pb.0, plen.0]);
         let res = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), i32_ty);
         f.blocks[bb0.index()].term = Terminator::Return(Some(res));

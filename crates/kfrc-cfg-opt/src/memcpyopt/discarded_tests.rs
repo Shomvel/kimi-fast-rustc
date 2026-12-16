@@ -47,13 +47,7 @@ fn check(case: Case, eq: bool) {
     let consumer = f.new_block();
     let mut slot = |i| {
         let local = AliasDomain::local(i);
-        let id = f.add_slot(StackSlotDecl {
-            ty: record,
-            size: 16,
-            align: 8,
-            alias: local,
-            is_indirect_ret: false,
-        });
+        let id = f.add_slot(StackSlotDecl::new(record, 16, 8, local));
         let addr = f.emit_slot_addr(entry, id, local, ptr);
         (local, id, addr)
     };

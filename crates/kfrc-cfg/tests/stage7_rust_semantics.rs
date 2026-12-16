@@ -9,15 +9,15 @@
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    AggregateLayout, BinaryOp, BlockId as BodyBlockId, BodyBuilder, Callee, CastKind, ConstantKind,
+    AggregateLayout, BinaryOp, BlockId as BodyBlockId, BodyBuilder, CastKind,
     EnumLayout, FieldIndex, FieldLayout, FunctionAbi, IntegerWidth, LocalDecl, Mutability, Operand,
-    PassMode, Place, RecordedTypes, ScalarValidRange, ScalarValidity, SizeAlign, StatementKind,
+    PassMode, Place, RecordedTypes, ScalarValidRange, ScalarValidity, SizeAlign,
     TagEncoding, Terminator as BodyTerm, TypeShape, UnwindAction,
 };
 use kfrc_cfg::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use kfrc_cfg::build::build_function;
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop,
 };
 use kfrc_cfg::opt::forward::{MapCalleeProvider, NoCallees};
@@ -84,52 +84,30 @@ fn test_stage7_a1_is_freeze_positive_and_unsafecell_negative() {
             types,
         );
 
-        let ret_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let param_l = bb.add_local(LocalDecl {
-            ty: ref_adt_ty,
-            mutability: Mutability::Not,
-            name: None,
-        });
-        let a_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let b_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let tmp_u = bb.add_local(LocalDecl {
-            ty: unit_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let ret_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let param_l = bb.add_unnamed(ref_adt_ty, Mutability::Not);
+        let a_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let b_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let tmp_u = bb.add_unnamed(unit_ty, Mutability::Mut);
         bb.set_arg_count(1);
 
         let proj_deref_f0 = bb.add_projection(vec![
             kfrc_body::ProjectionElem::Deref,
             kfrc_body::ProjectionElem::Field(FieldIndex(0), u64_ty),
         ]);
-        let ext_fn = bb.add_constant(kfrc_body::Constant {
-            ty: unit_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: "ext_side_effect".to_owned(),
-                abi: FunctionAbi::fixed(vec![], PassMode::Ignore),
-            }),
-        });
+        let ext_fn = bb.add_function(
+            unit_ty,
+            "ext_side_effect".to_owned(),
+            FunctionAbi::fixed(vec![], PassMode::Ignore),
+        );
 
-        bb.push_statement(StatementKind::Assign(
+        bb.assign(
             Place::local(a_l),
             kfrc_body::Rvalue::Use(Operand::Copy(Place {
                 local: param_l,
                 projection: proj_deref_f0,
             })),
-        ));
+        );
         bb.finish_block(
             BodyTerm::Call {
                 callee: Operand::Constant(ext_fn),
@@ -140,21 +118,21 @@ fn test_stage7_a1_is_freeze_positive_and_unsafecell_negative() {
             },
             false,
         );
-        bb.push_statement(StatementKind::Assign(
+        bb.assign(
             Place::local(b_l),
             kfrc_body::Rvalue::Use(Operand::Copy(Place {
                 local: param_l,
                 projection: proj_deref_f0,
             })),
-        ));
-        bb.push_statement(StatementKind::Assign(
+        );
+        bb.assign(
             Place::local(ret_l),
             kfrc_body::Rvalue::BinaryOp(
                 BinaryOp::Add,
                 Operand::Copy(Place::local(a_l)),
                 Operand::Copy(Place::local(b_l)),
             ),
-        ));
+        );
         bb.finish_block(BodyTerm::Return, false);
         let body = bb.finish();
         let func = build_function(&body).expect("build must succeed");
@@ -465,20 +443,8 @@ fn test_stage7_a5_storage_live_dead_dse_and_slot_coloring_and_escaped_negative()
     //    while escaped slot1 keeps its store!
     let mut f = Function::new("test_a5_dse", abi.clone(), u64_ty, types.clone());
     let x = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let s1 = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
     f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), s0.0, 0, 0), unit_ty);
     let a0 = f.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_arr_ty);
@@ -503,20 +469,8 @@ fn test_stage7_a5_storage_live_dead_dse_and_slot_coloring_and_escaped_negative()
     let build_two_slots = |disjoint: bool| -> u32 {
         let mut g = Function::new("test_a5_color", abi.clone(), u64_ty, types.clone());
         let p = g.add_param(u64_ty, ValueFact::Unknown, 0);
-        let sa = g.add_slot(StackSlotDecl {
-            ty: arr64_ty,
-            size: 64,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let sb = g.add_slot(StackSlotDecl {
-            ty: arr64_ty,
-            size: 64,
-            align: 8,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
+        let sa = g.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(0)));
+        let sb = g.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(1)));
         let bb = g.new_block();
         g.emit(bb, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), sa.0, 0, 0), unit_ty);
         let aa = g.emit_slot_addr(bb, sa, AliasDomain::local(0), ptr_arr_ty);
@@ -593,12 +547,7 @@ fn test_stage7_b1_read_only_escaped_and_inline_unique_and_post_inline_mut_write_
     let p = caller.add_param(mut_u64, ValueFact::NonNull, 8);
     caller.inst_mut(p).alias = AliasDomain::unique(0);
     let bb = caller.new_block();
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "read_ref".into(),
-        abi: abi1,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("read_ref".into(), abi1));
     let (s, l) = caller.push_extra(&[p.0]);
     let before_val = caller.emit(bb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, s, l), u64_ty);
     let v99 = caller.emit_scalar(bb, 99, u64_ty);
@@ -662,56 +611,21 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
             types,
         );
 
-        let ret_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let ptr_l = bb.add_local(LocalDecl {
-            ty: ptr_u8,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let tmp_u = bb.add_local(LocalDecl {
-            ty: unit_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let ret_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let ptr_l = bb.add_unnamed(ptr_u8, Mutability::Mut);
+        let tmp_u = bb.add_unnamed(unit_ty, Mutability::Mut);
         bb.set_arg_count(0);
 
-        let c_alloc = bb.add_constant(kfrc_body::Constant {
-            ty: unit_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: alloc_sym.to_owned(),
-                abi: FunctionAbi::direct(2),
-            }),
-        });
-        let c_dealloc = bb.add_constant(kfrc_body::Constant {
-            ty: unit_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: "__rust_dealloc".to_owned(),
-                abi: FunctionAbi::fixed(
-            vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-            PassMode::Ignore,
-        ),
-            }),
-        });
-        let c_sz = bb.add_constant(kfrc_body::Constant {
-            ty: usize_ty,
-            kind: ConstantKind::Scalar(u128::from(size)),
-        });
-        let c_al = bb.add_constant(kfrc_body::Constant {
-            ty: usize_ty,
-            kind: ConstantKind::Scalar(8),
-        });
-        let c_42 = bb.add_constant(kfrc_body::Constant {
-            ty: u8_ty,
-            kind: ConstantKind::Scalar(42),
-        });
-        let c_0 = bb.add_constant(kfrc_body::Constant {
-            ty: u64_ty,
-            kind: ConstantKind::Scalar(0),
-        });
+        let c_alloc = bb.add_function(unit_ty, alloc_sym.to_owned(), FunctionAbi::direct(2));
+        let c_dealloc = bb.add_function(
+            unit_ty,
+            "__rust_dealloc".to_owned(),
+            FunctionAbi::fixed(vec![PassMode::Direct, PassMode::Direct, PassMode::Direct], PassMode::Ignore),
+        );
+        let c_sz = bb.add_scalar(usize_ty, u128::from(size));
+        let c_al = bb.add_scalar(usize_ty, 8);
+        let c_42 = bb.add_scalar(u8_ty, 42);
+        let c_0 = bb.add_scalar(u64_ty, 0);
         let proj_deref = bb.add_projection(vec![kfrc_body::ProjectionElem::Deref]);
 
         bb.finish_block(
@@ -726,27 +640,17 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
         );
         if with_null_check {
             // Cast ptr to u64 and return it (escapes / observes nullability!).
-            bb.push_statement(StatementKind::Assign(
+            bb.assign(
                 Place::local(ret_l),
-                kfrc_body::Rvalue::Cast(
-                    CastKind::IntToInt,
-                    Operand::Copy(Place::local(ptr_l)),
-                    u64_ty,
-                ),
-            ));
+                kfrc_body::Rvalue::Cast(CastKind::IntToInt, Operand::Copy(Place::local(ptr_l)), u64_ty),
+            );
             bb.finish_block(BodyTerm::Return, false);
         } else {
-            bb.push_statement(StatementKind::Assign(
-                Place {
-                    local: ptr_l,
-                    projection: proj_deref,
-                },
+            bb.assign(
+                Place { local: ptr_l, projection: proj_deref, },
                 kfrc_body::Rvalue::Use(Operand::Constant(c_42)),
-            ));
-            bb.push_statement(StatementKind::Assign(
-                Place::local(ret_l),
-                kfrc_body::Rvalue::Use(Operand::Constant(c_0)),
-            ));
+            );
+            bb.assign(Place::local(ret_l), kfrc_body::Rvalue::Use(Operand::Constant(c_0)));
             bb.finish_block(
                 BodyTerm::Call {
                     callee: Operand::Constant(c_dealloc),
@@ -889,18 +793,8 @@ fn returning_cold_calls_discount_work_without_changing_control_flow() {
         let (types, unit, ..) = base_types();
         let abi = FunctionAbi::fixed(vec![], PassMode::Ignore);
         let mut body = BodyBuilder::new("caller", abi.clone(), types);
-        let dst = body.add_local(LocalDecl {
-            ty: unit,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let target = body.add_constant(kfrc_body::Constant {
-            ty: unit,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: "effect".into(),
-                abi,
-            }),
-        });
+        let dst = body.add_unnamed(unit, Mutability::Mut);
+        let target = body.add_function(unit, "effect".into(), abi);
         if explicit_path {
             body.mark_cold_path();
         }
@@ -950,7 +844,7 @@ fn returning_cold_calls_discount_work_without_changing_control_flow() {
 
 #[test]
 fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
-    use kfrc_body::{Constant, Rvalue, SwitchTargets};
+    use kfrc_body::{Rvalue, SwitchTargets};
     use kfrc_cfg::eval::{EvalValue, eval_function};
     let high = 1u128 << 100;
     for signed in [false, true] {
@@ -959,9 +853,7 @@ fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
             let wide = types.intern_shape(TypeShape::Int { width: IntegerWidth::W128, signed });
             let byte = types.intern_shape(TypeShape::Int { width: IntegerWidth::W8, signed: false });
             let mut body = BodyBuilder::new("wide_switch", FunctionAbi::direct(1), types);
-            let [out, arg] = [byte, wide].map(|ty| body.add_local(LocalDecl {
-                ty, mutability: Mutability::Mut, name: None,
-            }));
+            let [out, arg] = [byte, wide].map(|ty| body.add_unnamed(ty, Mutability::Mut));
             body.set_arg_count(1);
             let cases = keys.iter().enumerate().map(|(i, &k)| (k, BodyBlockId(i as u32 + 1))).collect();
             body.finish_block(BodyTerm::SwitchInt {
@@ -969,8 +861,8 @@ fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
                 targets: SwitchTargets { cases, otherwise: BodyBlockId(keys.len() as u32 + 1) },
             }, false);
             for i in 0..=keys.len() {
-                let c = body.add_constant(Constant { ty: byte, kind: ConstantKind::Scalar(i as u128) });
-                body.push_statement(StatementKind::Assign(Place::local(out), Rvalue::Use(Operand::Constant(c))));
+                let c = body.add_scalar(byte, i as u128);
+                body.assign(Place::local(out), Rvalue::Use(Operand::Constant(c)));
                 body.finish_block(BodyTerm::Return, false);
             }
             let before = build_function(&body.finish()).unwrap();
@@ -999,8 +891,10 @@ fn branch_expectation_marks_only_the_low_probability_returning_edge() {
         let arg = body.add_local(local(boolean));
         let result = body.add_local(local(boolean));
         body.set_arg_count(1);
-        body.push_statement(StatementKind::Assign(Place::local(result),
-            kfrc_body::Rvalue::Expect(Operand::Copy(Place::local(arg)), expected)));
+        body.assign(
+            Place::local(result),
+            kfrc_body::Rvalue::Expect(Operand::Copy(Place::local(arg)), expected),
+        );
         body.finish_block(BodyTerm::SwitchInt {
             discriminant: Operand::Copy(Place::local(result)),
             targets: kfrc_body::SwitchTargets { cases: vec![(0, BodyBlockId(1))], otherwise: BodyBlockId(2) },

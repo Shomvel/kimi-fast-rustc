@@ -31,13 +31,7 @@ fn late_loads_observe_the_original_frame_occupant() {
                             align: 8,
                         }),
                     );
-                    let s = f.add_slot(StackSlotDecl {
-                        ty,
-                        size,
-                        align: 8,
-                        alias,
-                        is_indirect_ret: false,
-                    });
+                    let s = f.add_slot(StackSlotDecl::new(ty, size, 8, alias));
                     f.emit_slot_addr(bb, s, alias, ptr)
                 };
                 let p = slot(&mut f, 8, 0);

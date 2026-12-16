@@ -21,7 +21,7 @@ use kfrc_cfg::codegen::eval::eval_machine;
 use kfrc_cfg::codegen::lower_to_x86_64;
 use kfrc_cfg::eval::{EvalValue, eval_function};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, CompileTier, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact,
+    CalleeDecl, CompileTier, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact,
 };
 use kfrc_cfg::opt::forward::{CalleeProvider, NoCallees};
 use kfrc_cfg::opt::loops::heap_opt::run_loop_carried_perceus;
@@ -203,12 +203,7 @@ fn test_v3_m4_pea_nocapture_stack_promotion_and_ptr_identity_guard() {
     let p =
         f.emit(bb0, InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(0), hid, sz8.0, sz8.0), ptr_u64);
     f.emit_store(bb0, AliasDomain::unique(0), p, 0, x, unit_ty);
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "read_only_observer".into(),
-        abi: abi_fn.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("read_only_observer".into(), abi_fn.clone()));
     let (as0, al0) = f.push_extra(&[p.0]);
     let res =
         f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, as0, al0), u64_ty);
@@ -415,12 +410,10 @@ fn test_v3_m4_pea_s2_never_sinks_into_deeper_loop() {
         Terminator::branch(cond, JumpTarget::empty(bb_esc), JumpTarget::empty(bb_exit));
 
     // Inside loop body (`loop_depth = 1`): escapes `p` via opaque `Call`.
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "external_sink".into(),
-        abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv(
+        "external_sink".into(),
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+    ));
     let (as0, al0) = f.push_extra(&[p.0]);
     f.emit(bb_esc, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, as0, al0), unit_ty);
     let next_i = f.emit_binop(bb_esc, BinaryOp::Add, i_bp, one, u64_ty);
@@ -767,7 +760,7 @@ fn test_v3_m4_frozen_ref_params_alias_propagation_and_heapfwd() {
 #[test]
 fn test_v3_m4_frontend_call_heap_allocs_growable_buf_and_needs_drop() {
     use kfrc_body::{
-        BodyBuilder, Callee, Constant, ConstantKind, LocalDecl, LocalId, Operand, Place,
+        BodyBuilder, LocalId, Operand, Place,
         Terminator as BodyTerm,
     };
 
@@ -781,30 +774,12 @@ fn test_v3_m4_frontend_call_heap_allocs_growable_buf_and_needs_drop() {
     );
     let abi = FunctionAbi::direct(2);
     let mut b = BodyBuilder::new("raw_vec_string_alloc", abi.clone(), types);
-    let ret_local = b.add_local(LocalDecl {
-        ty: ptr_u8,
-        mutability: Mutability::Mut,
-        name: None,
-    });
-    let sz_local = b.add_local(LocalDecl {
-        ty: u64_ty,
-        mutability: Mutability::Not,
-        name: None,
-    });
-    let al_local = b.add_local(LocalDecl {
-        ty: u64_ty,
-        mutability: Mutability::Not,
-        name: None,
-    });
+    let ret_local = b.add_unnamed(ptr_u8, Mutability::Mut);
+    let sz_local = b.add_unnamed(u64_ty, Mutability::Not);
+    let al_local = b.add_unnamed(u64_ty, Mutability::Not);
     b.set_arg_count(2);
 
-    let alloc_callee = b.add_constant(Constant {
-        ty: fn_ty,
-        kind: ConstantKind::Function(Callee::Function {
-            symbol: "__rust_alloc".to_owned(),
-            abi,
-        }),
-    });
+    let alloc_callee = b.add_function(fn_ty, "__rust_alloc".to_owned(), abi);
     // Inject authoritative frontend `HeapAllocDecl` for `RawVec<String>` (`GrowableBuf`,
     // `elem_ty: Some(String)`, `elem_needs_drop: true`) on block 0.
     let expected_decl = HeapAllocDecl {

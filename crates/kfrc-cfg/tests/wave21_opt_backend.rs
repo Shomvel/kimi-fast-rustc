@@ -19,7 +19,7 @@ use kfrc_body::{
 };
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, JumpTarget, RangeU32, StackSlotDecl, ValueId, decode_binop, encode_simd_op as encode_simd,
+    CalleeDecl, JumpTarget, RangeU32, StackSlotDecl, ValueId, decode_binop, encode_simd_op as encode_simd,
 };
 use kfrc_cfg_ir::{LirFunction, TargetFeatureSet};
 use kfrc_cfg_opt::forward::{NoCallees, fused_forward_reduce};
@@ -92,20 +92,8 @@ fn wave21_avx512_lane_ops_ir_x64_eval_and_encode() {
     let hi_arg = f.add_param(u64_ty, ValueFact::Unknown, 8);
     let bb0 = f.new_block();
 
-    let s_in = f.add_slot(StackSlotDecl {
-        ty: v128_ty,
-        size: 16,
-        align: 16,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s_out = f.add_slot(StackSlotDecl {
-        ty: v128_ty,
-        size: 16,
-        align: 16,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s_in = f.add_slot(StackSlotDecl::new(v128_ty, 16, 16, AliasDomain::local(0)));
+    let s_out = f.add_slot(StackSlotDecl::new(v128_ty, 16, 16, AliasDomain::local(1)));
     let p_in = f.emit_slot_addr(bb0, s_in, AliasDomain::local(0), ptr_u8);
     let p_out = f.emit_slot_addr(bb0, s_out, AliasDomain::local(1), ptr_u8);
     f.emit_store(bb0, AliasDomain::local(0), p_in, 0, lo_arg, u64_ty);
@@ -298,27 +286,9 @@ fn wave21_inline_fixed_copy_wide_128b_avx2_and_avx512() {
         f.target_features = TargetFeatureSet::baseline().with_known_bits(feat_bits);
         let seed = f.add_param(u64_ty, ValueFact::Unknown, 8);
         let bb0 = f.new_block();
-        let s_src = f.add_slot(StackSlotDecl {
-            ty: arr128_ty,
-            size: 128,
-            align: 16,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_mid = f.add_slot(StackSlotDecl {
-            ty: arr128_ty,
-            size: 128,
-            align: 16,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
-        let s_dst = f.add_slot(StackSlotDecl {
-            ty: arr128_ty,
-            size: 128,
-            align: 16,
-            alias: AliasDomain::local(2),
-            is_indirect_ret: false,
-        });
+        let s_src = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 16, AliasDomain::local(0)));
+        let s_mid = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 16, AliasDomain::local(1)));
+        let s_dst = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 16, AliasDomain::local(2)));
         let src = f.emit_slot_addr(bb0, s_src, AliasDomain::local(0), ptr_u8);
         let mid = f.emit_slot_addr(bb0, s_mid, AliasDomain::local(1), ptr_u8);
         let dst = f.emit_slot_addr(bb0, s_dst, AliasDomain::local(2), ptr_u8);
@@ -460,20 +430,9 @@ fn wave21_sret_multi_arm_and_variant_trim_sret() {
     };
     let callee_abi = FunctionAbi::fixed(vec![PassMode::Indirect], PassMode::Direct);
     for (idx, arm) in [arm0, arm1, arm2].into_iter().enumerate() {
-        let sid = f.add_slot(StackSlotDecl {
-            ty: res_ty,
-            size: 96,
-            align: 8,
-            alias: AliasDomain::local(idx as u32),
-            is_indirect_ret: false,
-        });
+        let sid = f.add_slot(StackSlotDecl::new(res_ty, 96, 8, AliasDomain::local(idx as u32)));
         let sa = f.emit_slot_addr(arm, sid, AliasDomain::local(idx as u32), sret_ty);
-        let cid = f.add_callee(CalleeDecl {
-            symbol: format!("make_res_{idx}"),
-            calling_conv: CallingConv::SysV,
-            abi: callee_abi.clone(),
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(CalleeDecl::sysv(format!("make_res_{idx}"), callee_abi.clone()));
         let (es, el) = f.push_extra(&[sa.0]);
         f.append_inst(
             arm,
@@ -510,20 +469,9 @@ fn wave21_sret_multi_arm_and_variant_trim_sret() {
     let g0 = g.new_block();
     let g_ok = g.new_block();
     let g_err = g.new_block();
-    let g_tmp = g.add_slot(StackSlotDecl {
-        ty: res_ty,
-        size: 96,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let g_tmp = g.add_slot(StackSlotDecl::new(res_ty, 96, 8, AliasDomain::local(0)));
     let g_tmp_addr = g.emit_slot_addr(g0, g_tmp, AliasDomain::local(0), sret_ty);
-    let g_cid = g.add_callee(CalleeDecl {
-        symbol: "parse_item".into(),
-        calling_conv: CallingConv::SysV,
-        abi: callee_abi,
-        atomic_kind: None,
-    });
+    let g_cid = g.add_callee(CalleeDecl::sysv("parse_item".into(), callee_abi));
     let (ges, gel) = g.push_extra(&[g_tmp_addr.0]);
     g.append_inst(
         g0,
@@ -583,13 +531,7 @@ fn wave21_ra_rsp_frame_relax_leaf_zero_spill() {
     let mut g = Function::new("rsp_frame_6refs", direct_abi(1, true), u64_ty, types);
     let x = g.add_param(u64_ty, ValueFact::Unknown, 8);
     let g0 = g.new_block();
-    let s0 = g.add_slot(StackSlotDecl {
-        ty: arr8_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s0 = g.add_slot(StackSlotDecl::new(arr8_ty, 64, 8, AliasDomain::local(0)));
     let sp = g.emit_slot_addr(g0, s0, AliasDomain::local(0), ptr_u64);
     for off in [0u32, 8, 16] {
         g.emit_store(g0, AliasDomain::local(0), sp, off, x, u64_ty);

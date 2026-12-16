@@ -34,13 +34,7 @@ fn sample(n: u64, gap: Gap) -> (Function, ValueId) {
     let dst = f.add_param(ptr, ValueFact::NonNull, 0);
     let value = f.add_param(word, ValueFact::Unknown, 0);
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
     let src = f.emit(b, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
     let count = f.emit_scalar(b, n.into(), word);
     f.emit_store(b, alias, src, 0, value, unit);

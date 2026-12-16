@@ -24,13 +24,7 @@ fn initialized_pair_word_or_default() {
     let [x, y, z] = [(); 3].map(|_| f.add_param(w, ValueFact::Unknown, 0));
     let [entry, some, none, join] = std::array::from_fn(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: w,
-        size: 24,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(w, 24, 8, local));
     let zero = emit_scalar_const(&mut f, entry, 0, w);
     let one = emit_scalar_const(&mut f, entry, 1, w);
     let mut push = |b, op, aux, a, d, ty| {

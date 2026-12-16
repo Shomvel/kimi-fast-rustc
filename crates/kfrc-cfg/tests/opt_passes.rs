@@ -28,25 +28,12 @@ fn test_value_first_aggregate_and_enum_folding_plus_elf() {
     let abi = FunctionAbi::direct(1);
     let mut b = BodyBuilder::new("make_and_unwrap", abi, types);
     for ty in [u64_ty, u64_ty, u64_ty, u64_ty, pair_ty, u64_ty, res_ty, u64_ty] {
-        b.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        b.add_unnamed(ty, Mutability::Mut);
     }
     b.set_arg_count(1);
-    let c1 = b.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(1),
-    });
-    let c2 = b.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(2),
-    });
-    let c999 = b.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(999),
-    });
+    let c1 = b.add_scalar(u64_ty, 1);
+    let c2 = b.add_scalar(u64_ty, 2);
+    let c999 = b.add_scalar(u64_ty, 999);
 
     let p_f0 = b.add_projection(vec![ProjectionElem::Field(FieldIndex(0), u64_ty)]);
     let p_f1 = b.add_projection(vec![ProjectionElem::Field(FieldIndex(1), u64_ty)]);
@@ -60,23 +47,15 @@ fn test_value_first_aggregate_and_enum_folding_plus_elf() {
     ]);
 
     // bb0
-    b.push_statement(StatementKind::Assign(
+    b.assign(
         Place::local(LocalId(2)),
-        Rvalue::BinaryOp(
-            BinaryOp::Add,
-            Operand::Copy(Place::local(LocalId(1))),
-            Operand::Constant(c1),
-        ),
-    ));
-    b.push_statement(StatementKind::Assign(
+        Rvalue::BinaryOp(BinaryOp::Add, Operand::Copy(Place::local(LocalId(1))), Operand::Constant(c1)),
+    );
+    b.assign(
         Place::local(LocalId(3)),
-        Rvalue::BinaryOp(
-            BinaryOp::Mul,
-            Operand::Copy(Place::local(LocalId(1))),
-            Operand::Constant(c2),
-        ),
-    ));
-    b.push_statement(StatementKind::Assign(
+        Rvalue::BinaryOp(BinaryOp::Mul, Operand::Copy(Place::local(LocalId(1))), Operand::Constant(c2)),
+    );
+    b.assign(
         Place::local(LocalId(4)),
         Rvalue::Aggregate(
             AggregateKind::Tuple,
@@ -85,8 +64,8 @@ fn test_value_first_aggregate_and_enum_folding_plus_elf() {
                 Operand::Copy(Place::local(LocalId(3))),
             ],
         ),
-    ));
-    b.push_statement(StatementKind::Assign(
+    );
+    b.assign(
         Place::local(LocalId(5)),
         Rvalue::BinaryOp(
             BinaryOp::Add,
@@ -99,8 +78,8 @@ fn test_value_first_aggregate_and_enum_folding_plus_elf() {
                 projection: p_f1,
             }),
         ),
-    ));
-    b.push_statement(StatementKind::Assign(
+    );
+    b.assign(
         Place::local(LocalId(6)),
         Rvalue::Aggregate(
             AggregateKind::Adt {
@@ -109,11 +88,8 @@ fn test_value_first_aggregate_and_enum_folding_plus_elf() {
             },
             vec![Operand::Copy(Place::local(LocalId(5)))],
         ),
-    ));
-    b.push_statement(StatementKind::Assign(
-        Place::local(LocalId(7)),
-        Rvalue::Discriminant(Place::local(LocalId(6))),
-    ));
+    );
+    b.assign(Place::local(LocalId(7)), Rvalue::Discriminant(Place::local(LocalId(6))));
     b.finish_block(BodyTerm::SwitchInt {
         discriminant: Operand::Move(Place::local(LocalId(7))),
         targets: SwitchTargets {
@@ -123,17 +99,17 @@ fn test_value_first_aggregate_and_enum_folding_plus_elf() {
     }, false);
 
     // bb1 (Ok)
-    b.push_statement(StatementKind::Assign(
+    b.assign(
         Place::local(LocalId(0)),
         Rvalue::Use(Operand::Copy(Place {
             local: LocalId(6),
             projection: p_ok,
         })),
-    ));
+    );
     b.finish_block(BodyTerm::Return, false);
 
     // bb2 (Err - statically unreachable!)
-    b.push_statement(StatementKind::Assign(
+    b.assign(
         Place::local(LocalId(0)),
         Rvalue::BinaryOp(
             BinaryOp::Add,
@@ -143,7 +119,7 @@ fn test_value_first_aggregate_and_enum_folding_plus_elf() {
             }),
             Operand::Constant(c999),
         ),
-    ));
+    );
     b.finish_block(BodyTerm::Return, false);
 
     let body = b.finish();
@@ -191,17 +167,13 @@ fn test_on_the_fly_partial_eval_inlining_skips_dead_callee_blocks() {
     let callee_abi = FunctionAbi::direct(2);
     let mut cb = BodyBuilder::new("dispatch", callee_abi.clone(), types.clone());
     for _ in 0..4 {
-        cb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        cb.add_unnamed(u64_ty, Mutability::Mut);
     }
     cb.set_arg_count(2);
-    let c4 = cb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(4) });
-    let c3 = cb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(3) });
-    let c99 = cb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(99) });
-    let c777 = cb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(777) });
+    let c4 = cb.add_scalar(u64_ty, 4);
+    let c3 = cb.add_scalar(u64_ty, 3);
+    let c99 = cb.add_scalar(u64_ty, 99);
+    let c777 = cb.add_scalar(u64_ty, 777);
     cb.finish_block(BodyTerm::SwitchInt {
         discriminant: Operand::Copy(Place::local(LocalId(1))),
         targets: SwitchTargets {
@@ -209,44 +181,34 @@ fn test_on_the_fly_partial_eval_inlining_skips_dead_callee_blocks() {
             otherwise: BodyBlockId(1),
         },
     }, false);
-    cb.push_statement(StatementKind::Assign(
+    cb.assign(
         Place::local(LocalId(3)),
         Rvalue::BinaryOp(BinaryOp::Mul, Operand::Copy(Place::local(LocalId(2))), Operand::Constant(c4)),
-    ));
-    cb.push_statement(StatementKind::Assign(
+    );
+    cb.assign(
         Place::local(LocalId(0)),
         Rvalue::BinaryOp(BinaryOp::Add, Operand::Copy(Place::local(LocalId(3))), Operand::Constant(c3)),
-    ));
+    );
     cb.finish_block(BodyTerm::Return, false);
-    cb.push_statement(StatementKind::Assign(
+    cb.assign(
         Place::local(LocalId(3)),
         Rvalue::BinaryOp(BinaryOp::Mul, Operand::Copy(Place::local(LocalId(2))), Operand::Constant(c99)),
-    ));
-    cb.push_statement(StatementKind::Assign(
+    );
+    cb.assign(
         Place::local(LocalId(0)),
         Rvalue::BinaryOp(BinaryOp::Add, Operand::Copy(Place::local(LocalId(3))), Operand::Constant(c777)),
-    ));
+    );
     cb.finish_block(BodyTerm::Return, false);
     let callee_body = cb.finish();
 
     let caller_abi = FunctionAbi::direct(1);
     let mut mb = BodyBuilder::new("entry", caller_abi, types);
     for _ in 0..2 {
-        mb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        mb.add_unnamed(u64_ty, Mutability::Mut);
     }
     mb.set_arg_count(1);
-    let c1 = mb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(1) });
-    let cfn = mb.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Function(Callee::Function {
-            symbol: "dispatch".into(),
-            abi: callee_abi,
-        }),
-    });
+    let c1 = mb.add_scalar(u64_ty, 1);
+    let cfn = mb.add_function(u64_ty, "dispatch".into(), callee_abi);
     mb.finish_block(BodyTerm::Call {
         callee: Operand::Constant(cfn),
         args: vec![Operand::Constant(c1), Operand::Copy(Place::local(LocalId(1)))],
@@ -288,30 +250,26 @@ fn test_combined_optimistic_lattice_known_bits_eliminates_impossible_branch() {
     let abi = FunctionAbi::direct(1);
     let mut b = BodyBuilder::new("known_bits", abi, types);
     for ty in [u64_ty, u64_ty, u64_ty, u64_ty, bool_ty] {
-        b.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        b.add_unnamed(ty, Mutability::Mut);
     }
     b.set_arg_count(1);
-    let c0 = b.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(0) });
-    let c1 = b.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(1) });
-    let c15 = b.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(0xF) });
-    let c999 = b.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(999) });
+    let c0 = b.add_scalar(u64_ty, 0);
+    let c1 = b.add_scalar(u64_ty, 1);
+    let c15 = b.add_scalar(u64_ty, 0xF);
+    let c999 = b.add_scalar(u64_ty, 999);
 
-    b.push_statement(StatementKind::Assign(
+    b.assign(
         Place::local(LocalId(2)),
         Rvalue::BinaryOp(BinaryOp::BitAnd, Operand::Copy(Place::local(LocalId(1))), Operand::Constant(c15)),
-    ));
-    b.push_statement(StatementKind::Assign(
+    );
+    b.assign(
         Place::local(LocalId(3)),
         Rvalue::BinaryOp(BinaryOp::BitOr, Operand::Copy(Place::local(LocalId(2))), Operand::Constant(c1)),
-    ));
-    b.push_statement(StatementKind::Assign(
+    );
+    b.assign(
         Place::local(LocalId(4)),
         Rvalue::BinaryOp(BinaryOp::Eq, Operand::Copy(Place::local(LocalId(3))), Operand::Constant(c0)),
-    ));
+    );
     b.finish_block(BodyTerm::SwitchInt {
         discriminant: Operand::Move(Place::local(LocalId(4))),
         targets: SwitchTargets {
@@ -319,15 +277,9 @@ fn test_combined_optimistic_lattice_known_bits_eliminates_impossible_branch() {
             otherwise: BodyBlockId(1),
         },
     }, false);
-    b.push_statement(StatementKind::Assign(
-        Place::local(LocalId(0)),
-        Rvalue::Use(Operand::Constant(c999)),
-    ));
+    b.assign(Place::local(LocalId(0)), Rvalue::Use(Operand::Constant(c999)));
     b.finish_block(BodyTerm::Return, false);
-    b.push_statement(StatementKind::Assign(
-        Place::local(LocalId(0)),
-        Rvalue::Use(Operand::Copy(Place::local(LocalId(3)))),
-    ));
+    b.assign(Place::local(LocalId(0)), Rvalue::Use(Operand::Copy(Place::local(LocalId(3)))));
     b.finish_block(BodyTerm::Return, false);
 
     let body = b.finish();
@@ -355,13 +307,7 @@ fn test_flow_sensitive_escape_prevents_unsound_forwarding() {
     f.param_values = vec![p_cond];
     f.param_tys = vec![u64_ty];
 
-    let slot = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
 
     let bb0 = f.new_block();
     let bb_cold = f.new_block();
@@ -705,12 +651,8 @@ fn test_stored_local_pointer_escapes_across_call() {
     let (types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
     let abi = FunctionAbi::direct(0);
     let mut f = Function::new("stored_ptr_escape", abi, u64_ty, types);
-    let s_buf = f.add_slot(StackSlotDecl {
-        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false,
-    });
-    let s_fmt = f.add_slot(StackSlotDecl {
-        ty: u64_ty, size: 8, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false,
-    });
+    let s_buf = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let s_fmt = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
     let p_buf = f.emit_slot_addr(bb0, s_buf, AliasDomain::local(0), u64_ty);
     let p_fmt = f.emit_slot_addr(bb0, s_fmt, AliasDomain::local(1), u64_ty);
@@ -718,12 +660,10 @@ fn test_stored_local_pointer_escapes_across_call() {
     f.emit_store(bb0, AliasDomain::local(0), p_buf, 0, v0, unit_ty);
     // Store pointer to `s_buf` inside `s_fmt` (NO explicit `Opcode::Escape`!)
     f.emit_store(bb0, AliasDomain::local(1), p_fmt, 0, p_buf, unit_ty);
-    let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-        symbol: "mutate_through_fmt".to_owned(),
-        abi: FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv(
+        "mutate_through_fmt".to_owned(),
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+    ));
     let (cs, cl) = f.push_extra(&[p_fmt.0]);
     f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, cs, cl), unit_ty);
     let loaded = f.emit_load(bb0, AliasDomain::local(0), p_buf, 0, u64_ty);
@@ -770,20 +710,8 @@ fn test_wave1_memcpyopt_copy_chain_narrow_copy_and_devirt() {
     let p_tag = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty);
     f.param_values.push(p_tag);
     f.param_tys.push(u64_ty);
-    let s_tmp = f.add_slot(StackSlotDecl {
-        ty: arr64_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s_dst = f.add_slot(StackSlotDecl {
-        ty: arr64_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s_tmp = f.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(0)));
+    let s_dst = f.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
     let p_tmp = f.emit_slot_addr(bb0, s_tmp, AliasDomain::local(0), ptr64_ty);
     let p_dst = f.emit_slot_addr(bb0, s_dst, AliasDomain::local(1), ptr64_ty);
@@ -892,9 +820,9 @@ fn test_wave2_mem_replace_copy_forwarding_soundness_and_promote_runroll() {
         let p_init = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty);
         f.param_values.push(p_init);
         f.param_tys.push(u64_ty);
-        let s_obj = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(0), is_indirect_ret: false });
-        let s_tmp = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(1), is_indirect_ret: false });
-        let s_ret = f.add_slot(StackSlotDecl { ty: arr16_ty, size: 16, align: 8, alias: AliasDomain::local(2), is_indirect_ret: false });
+        let s_obj = f.add_slot(StackSlotDecl::new(arr16_ty, 16, 8, AliasDomain::local(0)));
+        let s_tmp = f.add_slot(StackSlotDecl::new(arr16_ty, 16, 8, AliasDomain::local(1)));
+        let s_ret = f.add_slot(StackSlotDecl::new(arr16_ty, 16, 8, AliasDomain::local(2)));
         let bb0 = f.new_block();
         let a_obj = f.emit_slot_addr(bb0, s_obj, AliasDomain::local(0), ptr16_ty);
         let a_tmp = f.emit_slot_addr(bb0, s_tmp, AliasDomain::local(1), ptr16_ty);
@@ -1253,7 +1181,7 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
     use kfrc_cfg::codegen::encode::eval_machine;
     use kfrc_cfg::eval::EvalValue;
     use kfrc_cfg::ir::{
-        CalleeDecl, CallingConv, Function, InstRec, JumpTarget, Opcode,
+        CalleeDecl, Function, InstRec, JumpTarget, Opcode,
         Terminator, ValueFact, ValueId,
     };
     use kfrc_cfg::opt::forward::{CalleeProvider, NoCallees};
@@ -1291,12 +1219,10 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
         let c42 = f.emit_scalar(bb_fast, 42, u64_ty);
         f.blocks[bb_fast.index()].term = Terminator::Return(Some(c42));
 
-        let callee_id = f.add_callee(CalleeDecl {
-            symbol: "ext_slow_work".to_owned(),
-            abi: FunctionAbi::direct(1),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let callee_id = f.add_callee(CalleeDecl::sysv(
+            "ext_slow_work".to_owned(),
+            FunctionAbi::direct(1),
+        ));
         let (es, el) = f.push_extra(&[p_x.0]);
         let call_r = f.emit(bb_slow, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, es, el), u64_ty);
         let sum = f.emit_binop(bb_slow, BinaryOp::Add, call_r, p_x, u64_ty);
@@ -1483,12 +1409,10 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
             Terminator::branch(ne8, JumpTarget::empty(bb_fast), JumpTarget::empty(bb_slow));
         let c0 = callee.emit_scalar(bb_fast, 0, u64_ty);
         callee.blocks[bb_fast.index()].term = Terminator::Return(Some(c0));
-        let ext_id = callee.add_callee(CalleeDecl {
-            symbol: "ext_parse_body".to_owned(),
-            abi: FunctionAbi::fixed(vec![PassMode::Pair], PassMode::Direct),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let ext_id = callee.add_callee(CalleeDecl::sysv(
+            "ext_parse_body".to_owned(),
+            FunctionAbi::fixed(vec![PassMode::Pair], PassMode::Direct),
+        ));
         let (es, el) = callee.push_extra(&[p_slice.0]);
         let r = callee.emit(bb_slow, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, ext_id.0, es, el), u64_ty);
         callee.blocks[bb_slow.index()].term = Terminator::Return(Some(r));
@@ -1511,12 +1435,10 @@ fn test_wave_f3_blueprint_align_shrinkwrap_demanded_dse_idiom_and_fast_exit() {
         let cbb0 = caller.new_block();
         let c3 = caller.emit_scalar(cbb0, 3, u64_ty);
         let packed = caller.emit(cbb0, InstRec::pack_words(p_ptr, c3), slice_ty);
-        let cid = caller.add_callee(CalleeDecl {
-            symbol: "slow_parse_len8".to_owned(),
-            abi: FunctionAbi::fixed(vec![PassMode::Pair], PassMode::Direct),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = caller.add_callee(CalleeDecl::sysv(
+            "slow_parse_len8".to_owned(),
+            FunctionAbi::fixed(vec![PassMode::Pair], PassMode::Direct),
+        ));
         let (cs, cl) = caller.push_extra(&[packed.0]);
         let res = caller.emit(cbb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, cs, cl), u64_ty);
         caller.blocks[cbb0.index()].term = Terminator::Return(Some(res));
@@ -1575,13 +1497,7 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
             types,
         );
         let p_in = add_param(&mut f, u32_ty);
-        let s0 = f.add_slot(StackSlotDecl {
-            ty: slot_ty,
-            size: 8,
-            align: 1,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let s0 = f.add_slot(StackSlotDecl::new(slot_ty, 8, 1, AliasDomain::local(0)));
         let bb0 = f.new_block();
         let sa = f.emit_slot_addr(bb0, s0, AliasDomain::local(s0.0), ptr_slot_ty);
         let p1 = f.append_inst(bb0, InstRec::field_addr(AliasDomain::local(s0.0), sa, 1), ptr_bool_ty, ValueFact::NonNull);
@@ -1652,20 +1568,8 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
         );
         let p_is_switch = add_param(&mut f, bool_ty);
         let p_ptr = add_param(&mut f, u64_ty);
-        let s_src = f.add_slot(StackSlotDecl {
-            ty: enum_ty,
-            size: 24,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_dst = f.add_slot(StackSlotDecl {
-            ty: enum_ty,
-            size: 24,
-            align: 8,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
+        let s_src = f.add_slot(StackSlotDecl::new(enum_ty, 24, 8, AliasDomain::local(0)));
+        let s_dst = f.add_slot(StackSlotDecl::new(enum_ty, 24, 8, AliasDomain::local(1)));
         let bb0 = f.new_block();
         let bb_sw = f.new_block();
         let bb_val = f.new_block();
@@ -1726,13 +1630,7 @@ fn test_wave_f4_realworld_ripgrep_soundness_regressions() {
             types,
         );
         let p_none = add_param(&mut f, bool_ty);
-        let s0 = f.add_slot(StackSlotDecl {
-            ty: u8_ty,
-            size: 1,
-            align: 1,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let s0 = f.add_slot(StackSlotDecl::new(u8_ty, 1, 1, AliasDomain::local(0)));
         let bb0 = f.new_block();
         let bb_some = f.new_block();
         let bb_none = f.new_block();
@@ -1831,12 +1729,10 @@ fn test_p0_p1_ripgrep_perf_optimizations() {
         let p_ref = f.add_param(ref_u64, ValueFact::NonNull, 8);
         f.insts_mut()[p_ref.index()].alias = AliasDomain::frozen(0);
         let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
-        let callee_id = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-            symbol: "opaque_side_effect".into(),
-            abi: FunctionAbi::direct(1),
-            calling_conv: kfrc_cfg::ir::CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let callee_id = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv(
+            "opaque_side_effect".into(),
+            FunctionAbi::direct(1),
+        ));
         let bb_pre = f.new_block();
         let bb_hdr = f.new_block();
         let bb_body = f.new_block();
@@ -1985,19 +1881,11 @@ fn test_p0_p1_ripgrep_perf_optimizations() {
         let p_buf = f.add_param(ptr_vec, ValueFact::NonNull, 32);
         f.insts_mut()[p_buf.index()].alias = AliasDomain::frozen(0);
         let p_n = f.add_param(u64_ty, ValueFact::Unknown, 0);
-        let s_acc = f.add_slot(StackSlotDecl {
-            ty: vec_ty,
-            size: 32,
-            align: 32,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let verify_id = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-            symbol: "verify_cand".into(),
-            abi: FunctionAbi::direct(1),
-            calling_conv: kfrc_cfg::ir::CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let s_acc = f.add_slot(StackSlotDecl::new(vec_ty, 32, 32, AliasDomain::local(0)));
+        let verify_id = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv(
+            "verify_cand".into(),
+            FunctionAbi::direct(1),
+        ));
         let bb_pre = f.new_block();
         let bb_hdr = f.new_block();
         let bb_detour = f.new_block();

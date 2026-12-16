@@ -272,13 +272,7 @@ fn forward_word_through_neighbor_stores_but_not_partial_overwrites() {
     let y = f.add_param(word, ValueFact::Unknown, 1);
     let b = f.new_block();
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 32,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(word, 32, 8, local));
     let addr = f.emit(b, InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0), word);
     let [_, middle, _] = [(8, x), (0, y), (16, y)].map(|(off, val)| {
         f.emit_store(b, local, addr, off, val, unit)

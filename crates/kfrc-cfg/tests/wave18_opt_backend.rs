@@ -183,12 +183,10 @@ fn reduce_saturating_add_char_and_reassoc_ptr_cast() {
     for _ in 0..10 {
         f3.push_extra(&[arg.0, arg.0, arg.0, arg.0, arg.0]);
     }
-    let callee_id = f3.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
-        symbol: "ext_ret_u64".into(),
-        abi: direct_abi(1),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let callee_id = f3.add_callee(kfrc_cfg_ir::ir::CalleeDecl::sysv(
+        "ext_ret_u64".into(),
+        direct_abi(1),
+    ));
     let (ca, cb) = f3.push_extra(&[arg.0]);
     let call_v = f3.emit(
         bb0,
@@ -358,13 +356,7 @@ fn x64_vpternlogq_and_vec_fuse_unwrap_cast() {
     let bb0 = f.new_block();
 
     // `slot` with 64 bytes -> load -> Cast(Transmute) -> Xor(Xor(a, b), cast_load)
-    let slot = f.add_slot(StackSlotDecl {
-        ty: v512_a,
-        size: 64,
-        align: 64,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(v512_a, 64, 64, AliasDomain::local(0)));
     let sp = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_v512);
     let _ = p;
     let ld = f.emit_load(bb0, AliasDomain::local(0), sp, 0, v512_a);

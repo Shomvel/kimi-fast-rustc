@@ -173,13 +173,7 @@ fn test_w1b_undef_safe_field_sroa_option_u8_loop() {
             types,
         );
         let n_end = f.add_param(u8_ty, ValueFact::UnsignedRange { min: 0, max: 32 }, 0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: opt_u8_ty,
-            size: 2,
-            align: 1,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
+        let slot = f.add_slot(StackSlotDecl::new(opt_u8_ty, 2, 1, AliasDomain::local(0)));
 
         let bb0 = f.new_block();
         let bb_hdr = f.new_block();
@@ -334,13 +328,7 @@ fn test_w2a_stock_rustc_auto_wide_multireg_and_cold_preserve_most() {
     let caller_abi = FunctionAbi::direct(1);
     let mut caller = Function::new("call_parse_value", caller_abi, u64_ty, types.clone());
     let cx = caller.add_param(u64_ty, ValueFact::Unknown, 0);
-    let slot = caller.add_slot(StackSlotDecl {
-        ty: res32_ty,
-        size: 32,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = caller.add_slot(StackSlotDecl::new(res32_ty, 32, 8, AliasDomain::local(0)));
     let cid = caller.add_callee(CalleeDecl {
         symbol: "parse_value_norm_sret".into(),
         abi: norm_abi,
@@ -652,12 +640,10 @@ fn test_w3b_raw_vec_inner_inlining_inherits_caller_elem_needs_drop() {
         let s = caller.add_param(u64_ty, ValueFact::Unknown, 0);
         let a = caller.add_param(u64_ty, ValueFact::Unknown, 0);
         let b0 = caller.new_block();
-        let cid = caller.add_callee(CalleeDecl {
-            symbol: "RawVecInner::with_capacity_in".into(),
-            abi: inner_abi.clone(),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = caller.add_callee(CalleeDecl::sysv(
+            "RawVecInner::with_capacity_in".into(),
+            inner_abi.clone(),
+        ));
         let (es, el) = caller.push_extra(&[s.0, a.0]);
         let r = caller.emit(b0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, es, el), ptr_u8);
         caller.blocks[b0.index()].term = Terminator::Return(Some(r));

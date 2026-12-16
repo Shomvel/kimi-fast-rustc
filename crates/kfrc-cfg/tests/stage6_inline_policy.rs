@@ -11,7 +11,7 @@ use kfrc_body::{
 };
 use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, Function, InlineAsmDecl, InstRec, Opcode, StackSlotDecl,
+    CalleeDecl, Function, InlineAsmDecl, InstRec, Opcode, StackSlotDecl,
     Terminator, ValueFact,
 };
 use kfrc_cfg::opt::forward::MapCalleeProvider;
@@ -51,12 +51,7 @@ fn make_caller_calling(caller_name: &str, callee_name: &str) -> Function {
     let p0 = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
     let cid = f.callees.len() as u32;
-    f.callees.push(CalleeDecl {
-        symbol: callee_name.to_owned(),
-        abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    f.callees.push(CalleeDecl::sysv(callee_name.to_owned(), abi));
     let (s, l) = f.push_extra(&[p0.0]);
     let r = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid, s, l), u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(r));
@@ -238,25 +233,13 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
     // Give caller `MAX_INLINED_LIVE_SLOTS - 1` live slots (8B each).
     let base_slots = kfrc_cfg_opt::policy::inline::MAX_INLINED_LIVE_SLOTS - 1;
     for i in 0..base_slots as u32 {
-        caller.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(i),
-            is_indirect_ret: false,
-        });
+        caller.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(i)));
     }
 
     // Callee has 2 live slots (16B total) -> combined exceeds `MAX_INLINED_LIVE_SLOTS`!
     let mut callee = make_chain_fn("tiny_helper", 3);
     for i in 0..2u32 {
-        callee.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(i),
-            is_indirect_ret: false,
-        });
+        callee.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(i)));
     }
     let sum = FunctionSummary::compute(&callee);
     assert_eq!(sum.slot_count, 2);
@@ -655,13 +638,7 @@ fn price_a_shared_loop_in_a_warm_caller_but_bound_the_merged_body() {
 fn sole_helper_charges_only_live_frame_growth() {
     let mut caller = make_caller_calling("outer", "parse");
     let mut callee = make_chain_fn("parse", 58);
-    let slot = StackSlotDecl {
-        ty: caller.return_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::NONE,
-        is_indirect_ret: false,
-    };
+    let slot = StackSlotDecl::new(caller.return_ty, 8, 8, AliasDomain::NONE);
     for _ in 0..12 {
         caller.add_slot(slot.clone());
     }

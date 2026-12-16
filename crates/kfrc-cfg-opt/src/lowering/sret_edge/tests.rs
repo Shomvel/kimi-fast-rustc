@@ -3,7 +3,7 @@ use kfrc_body::{CastKind, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, T
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, InstRec, StackSlotDecl, ValueFact, inst_flags,
+    CalleeDecl, ConstData, InstRec, StackSlotDecl, ValueFact, inst_flags,
 };
 use kfrc_cfg_ir::verify::verify_function;
 
@@ -117,19 +117,8 @@ fn check(before: bool, case: Case) {
     let [head, short, join, yes, no] = std::array::from_fn(|_| f.new_block());
     let local = AliasDomain::local(0);
     let none = AliasDomain::NONE;
-    let slot = f.add_slot(StackSlotDecl {
-        ty: aggregate,
-        size: 16,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
-    let callee_id = f.add_callee(CalleeDecl {
-        symbol: "write_result".into(),
-        abi: abi(3),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(aggregate, 16, 8, local));
+    let callee_id = f.add_callee(CalleeDecl::sysv("write_result".into(), abi(3)));
     let key = literal(&mut f, head, usize_ty, 4);
     let second = if case == Case::DifferentKey {
         literal(&mut f, head, usize_ty, 5)

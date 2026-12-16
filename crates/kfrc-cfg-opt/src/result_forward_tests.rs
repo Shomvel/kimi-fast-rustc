@@ -86,13 +86,7 @@ fn build_sized(payload: bool, staged: bool, bytes: u32) -> (Function, Provider) 
     let [entry, ok, err, join] = [(); 4].map(|_| helper.new_block());
     let to = |block| JumpTarget::empty(block);
     let addr = |f: &mut Function, block, ty, ptr| {
-        let id = f.add_slot(StackSlotDecl {
-            ty,
-            size: bytes,
-            align: 8,
-            alias: AliasDomain::local(f.slots.len() as u32),
-            is_indirect_ret: false,
-        });
+        let id = f.add_slot(StackSlotDecl::new(ty, bytes, 8, AliasDomain::local(f.slots.len() as u32)));
         emit(f, block, ptr, Opcode::SlotAddr, id.0, 0, 0)
     };
     let constant = |f: &mut Function, block, n| {
