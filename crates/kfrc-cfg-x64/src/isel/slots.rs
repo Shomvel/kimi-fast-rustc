@@ -3,6 +3,17 @@ use super::*;
 #[cfg(test)]
 mod late_read;
 
+/// Multiword buffers often feed word-at-a-time scans. Align their
+/// first byte so a scan need not peel a scalar prefix. Leave any
+/// leading gap reusable by smaller locals. Both placement passes
+/// must agree on the byte interval and on the base alignment.
+fn slot_layout(slot: &kfrc_cfg_ir::ir::StackSlotDecl, compact: bool) -> (u32, u32) {
+    let min = if compact { 1 } else { 8 };
+    let size = align_up(slot.size.max(min), slot.align.max(min));
+    let align = slot.align.max(if size >= 16 { 8 } else { min });
+    (align, size)
+}
+
 /// Color non-overlapping local `StackSlot` lifetimes into shared `[rbp - off]` frame intervals!
 /// Shrinks multi-temporary frames (e.g. sequential `?` error slots in parsers) by 4x-8x,
 /// turning 4-byte `disp32` `[rbp-0x1b0]` accesses into 1-byte `disp8` `[rbp-0x18]`.
@@ -427,13 +438,7 @@ pub(super) fn assign_colored_slot_offsets(
     let mut shared_in_block = false;
     for si in order {
         let slot = &func.slots[si];
-        let (align, size) = if compact_pack {
-            let a = slot.align.max(1);
-            (a, align_up(slot.size.max(1), a))
-        } else {
-            let a = slot.align.max(8);
-            (a, align_up(slot.size.max(8), a))
-        };
+        let (align, size) = slot_layout(slot, compact_pack);
         max_local_slot_align = max_local_slot_align.max(align);
         let is_unbounded =
             slot_escaped[si] || slot.is_indirect_ret || slot_min[si] == usize::MAX;
@@ -457,8 +462,9 @@ pub(super) fn assign_colored_slot_offsets(
 
         let mut cand = 0u32;
         loop {
-            cand = align_up(cand, align);
-            let cand_end = cand + size;
+            // The slot starts at [rbp - cand_end] in a downward-growing frame.
+            let cand_end = align_up(cand + size, align);
+            cand = cand_end - size;
             let mut conflict_end = None;
             let mut overlaps = false;
             for &(p_si, p_min, p_max, p_intra, p_lo, p_hi) in &placed {
@@ -534,13 +540,7 @@ fn prioritize_locals(
     for (i, (&disp, slot)) in offsets.iter().zip(&func.slots).enumerate() {
         if disp >= 0 { continue; }
         let hi = disp.unsigned_abs();
-        let (align, size) = if compact_pack {
-            let a = slot.align.max(1);
-            (a, align_up(slot.size.max(1), a))
-        } else {
-            let a = slot.align.max(8);
-            (a, align_up(slot.size.max(8), a))
-        };
+        let (align, size) = slot_layout(slot, compact_pack);
         let lo = hi - size;
         items.push((lo, hi, align, i));
     }
@@ -867,6 +867,37 @@ mod tests {
         );
         assert_eq!(bytes, 64);
         assert_eq!(offsets[1], -64);
+    }
+
+    #[test]
+    fn word_scans_start_aligned_and_small_locals_fill_the_gap() {
+        use kfrc_cfg_ir::{alias::AliasDomain, ir::{InstRec, StackSlotDecl}};
+        for size in [17, 23, 30, 63, 129, 255] {
+            let mut types = RecordedTypes::new();
+            let unit = types.intern_shape(TypeShape::Unit);
+            let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: unit });
+            let abi = FunctionAbi { args: vec![], ret: PassMode::Ignore, c_variadic: false };
+            let mut f = Function::new("scan", abi, unit, types);
+            let b = f.new_block();
+            for n in [size, 8 - size % 8] {
+                let alias = AliasDomain::local(f.slots.len() as u32);
+                let slot = f.add_slot(StackSlotDecl {
+                    size: n, align: 1, ty: unit, alias, is_indirect_ret: false,
+                });
+                f.append_inst(
+                    b, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
+                    ptr, ValueFact::NonNull,
+                );
+            }
+            let mut offsets = Vec::new();
+            let mut frame = 0;
+            assign_colored_slot_offsets(
+                &f, &[b], &HashSet::default(), &mut offsets, &mut frame, None,
+            );
+            assert_eq!(frame, size.next_multiple_of(8));
+            assert_eq!(offsets[0] % 8, 0);
+            assert_eq!(offsets[0] + size as i32, offsets[1]);
+        }
     }
 
     #[test]
