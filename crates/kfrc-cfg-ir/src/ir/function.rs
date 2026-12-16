@@ -226,10 +226,10 @@ impl Terminator {
     /// Count edges, not distinct predecessors: parallel arms may carry different values.
     #[inline]
     pub fn count_incoming(&self, counts: &mut [u8]) {
-        for t in self.targets() {
+        self.for_each_target(|t| {
             let n = &mut counts[t.block.index()];
             *n = n.saturating_add(1);
-        }
+        });
     }
 
     /// A single edge, not just a single successor: parallel edges may pass different values.
@@ -1783,9 +1783,7 @@ impl Function {
         }
         for bb in blocks {
             let block = &self.blocks[bb.index()];
-            for &v in block.params.iter().chain(&block.insts) {
-                record(v, bb);
-            }
+            block.params.iter().chain(&block.insts).for_each(|&v| record(v, bb));
         }
         defs
     }
