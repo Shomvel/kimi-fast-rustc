@@ -318,56 +318,52 @@ pub(super) fn inline_callee_partial_eval(
         }
     }
 
-    // Fast path: single-block pure/straight-line callee (most Rust wrappers, getters, `?`, closures)!
-    if rpo.len() == 1
-        && let Terminator::Return(ret_opt) = &callee.blocks[rpo[0].index()].term
-    {
-        ancestors.push(callee.symbol.clone());
+    ancestors.push(callee.symbol.clone());
+    let inline_block = |out: &mut Function, mut bb: BlockId, src: BlockId, prune: bool,
+                        cmap: &mut [ValueId], ty_cache: &mut HashMap<TyId, TyId>,
+                        gvn: &mut HashMap<GvnKey, ValueId>, caller_escape: &mut EscapeState,
+                        ancestors: &mut Vec<String>, stats: &mut ForwardStats| {
         let mut mem_cache = HashMap::default();
         let mut esc = *caller_escape;
-        let mut cur_bb = call_bb;
-        for (cv, rec) in callee.live_insts(&callee.blocks[rpo[0].index()].insts) {
-            if rec.op == Opcode::Call
-                && recurse_depth < 2
-                && let Some((next_bb, sub_val)) = try_inline_tiny_leaf_call(
-                    callee,
-                    out,
-                    cur_bb,
-                    cv,
-                    &cmap,
-                    &mut ty_cache,
-                    gvn,
-                    &mut esc,
-                    callees,
-                    recurse_depth + 1,
-                    ancestors,
-                    stats,
+        let mut unreachable = false;
+        for (cv, rec) in callee.live_insts(&callee.blocks[src.index()].insts) {
+            if prune && rec.op == Opcode::Assume
+                && const_scalar_of(out, resolve_val(cmap, ValueId(rec.a))) == Some(0)
+            {
+                stats.branches_folded += 1;
+                unreachable = true;
+                break;
+            }
+            if rec.op == Opcode::Call && recurse_depth < 2
+                && let Some((next, val)) = try_inline_tiny_leaf_call(
+                    callee, out, bb, cv, cmap, ty_cache, gvn, &mut esc, callees,
+                    recurse_depth + 1, ancestors, stats,
                 )
             {
-                cur_bb = next_bb;
+                bb = next;
                 mem_cache.clear();
-                cmap[cv.index()] = sub_val;
+                cmap[cv.index()] = val;
                 continue;
             }
             let nv = reduce_inlined_inst(
-                callee,
-                out,
-                cur_bb,
-                cv,
-                slot_base,
-                &alias_map,
-                &cmap,
-                &mut ty_cache,
-                gvn,
-                &mut mem_cache,
-                &mut esc,
-                stats,
+                callee, out, bb, cv, slot_base, &alias_map, cmap, ty_cache, gvn,
+                &mut mem_cache, &mut esc, stats,
             );
             out.mark_inst_escapes(nv, &mut esc);
             cmap[cv.index()] = nv;
         }
-        ancestors.pop();
         *caller_escape = caller_escape.merge(esc);
+        (bb, unreachable)
+    };
+
+    // Fast path: single-block pure/straight-line callee (most Rust wrappers, getters, `?`, closures)!
+    if rpo.len() == 1
+        && let Terminator::Return(ret_opt) = &callee.blocks[rpo[0].index()].term
+    {
+        let (cur_bb, _) = inline_block(
+            out, call_bb, rpo[0], false, &mut cmap, &mut ty_cache, gvn, caller_escape, ancestors, stats,
+        );
+        ancestors.pop();
         let ret_val = match ret_opt {
             Some(rv) => {
                 let raw = resolve_val(&cmap, *rv);
@@ -379,7 +375,6 @@ pub(super) fn inline_callee_partial_eval(
     }
 
     // Multi-block partial-evaluation inlining:
-    ancestors.push(callee.symbol.clone());
     // Reachability is discovered dynamically in RPO while substituting callsite facts,
     // using dominator-scoped GVN so sibling callee branches never share non-dominating values!
     let cont_bb = out.new_block();
@@ -423,60 +418,10 @@ pub(super) fn inline_callee_partial_eval(
                 }
             };
 
-            let mut mem_cache = HashMap::default();
-            let mut esc = *caller_escape;
-            let mut callee_aborted_unreachable = false;
-            let mut cur_out_bb = out_bb;
-            for (cv, rec) in callee.live_insts(&callee.blocks[cbb.index()].insts) {
-                if rec.op == Opcode::Assume {
-                    let cond = resolve_val(&cmap, ValueId(rec.a));
-                    if const_scalar_of(out, cond) == Some(0) {
-                        callee_aborted_unreachable = true;
-                        stats.branches_folded += 1;
-                        break;
-                    }
-                }
-                if rec.op == Opcode::Call
-                    && recurse_depth < 2
-                    && let Some((next_bb, sub_val)) = try_inline_tiny_leaf_call(
-                        callee,
-                        out,
-                        cur_out_bb,
-                        cv,
-                        &cmap,
-                        &mut ty_cache,
-                        &mut local_gvn,
-                        &mut esc,
-                        callees,
-                        recurse_depth + 1,
-                        ancestors,
-                        stats,
-                    )
-                {
-                    cur_out_bb = next_bb;
-                    mem_cache.clear();
-                    cmap[cv.index()] = sub_val;
-                    continue;
-                }
-                let nv = reduce_inlined_inst(
-                    callee,
-                    out,
-                    cur_out_bb,
-                    cv,
-                    slot_base,
-                    &alias_map,
-                    &cmap,
-                    &mut ty_cache,
-                    &mut local_gvn,
-                    &mut mem_cache,
-                    &mut esc,
-                    stats,
-                );
-                out.mark_inst_escapes(nv, &mut esc);
-                cmap[cv.index()] = nv;
-            }
-            let out_bb = cur_out_bb;
-            *caller_escape = caller_escape.merge(esc);
+            let (out_bb, callee_aborted_unreachable) = inline_block(
+                out, out_bb, cbb, true, &mut cmap, &mut ty_cache, &mut local_gvn,
+                caller_escape, ancestors, stats,
+            );
             if callee_aborted_unreachable {
                 if cbb == rpo[0] {
                     gvn.clone_from(&caller_entry_gvn);
@@ -512,15 +457,8 @@ pub(super) fn inline_callee_partial_eval(
                              dst: BlockId,
                              old_args: RangeU32|
              -> JumpTarget {
-                let slice = callee.edge_arg_slice(old_args);
-                if slice.is_empty() {
-                    JumpTarget::empty(dst)
-                } else {
-                    let mapped: Vec<ValueId> =
-                        slice.iter().map(|&a| resolve_val(cmap, a)).collect();
-                    let r = out.push_edge_args(&mapped);
-                    JumpTarget::new(dst, r)
-                }
+                let args = out.import_edge_args(callee.edge_arg_slice(old_args), |v| resolve_val(cmap, v));
+                JumpTarget::new(dst, args)
             };
 
             let term = match &callee.blocks[cbb.index()].term {
@@ -725,60 +663,6 @@ pub(super) fn reduce_inlined_inst(
                 callee.fact(cv),
             );
         }
-        Opcode::IntIntrinsic => {
-            let intr = callee.intrinsics[rec.aux as usize].clone();
-            let new_idx = out.intrinsics.len() as u32;
-            out.intrinsics.push(intr);
-            let mapped_ops: Vec<u32> = callee
-                .extra_slice(rec.a, rec.b)
-                .iter()
-                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
-                .collect();
-            let (s, l) = out.push_extra(&mapped_ops);
-            return out.append_inst(
-                bb,
-                InstRec::new(Opcode::IntIntrinsic, mapped_alias, new_idx, s, l),
-                mapped_ty,
-                callee.fact(cv),
-            );
-        }
-        Opcode::FloatIntrinsic | Opcode::VecOp3 => {
-            let mapped_ops: Vec<u32> = callee
-                .extra_slice(rec.a, rec.b)
-                .iter()
-                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
-                .collect();
-            let (s, l) = out.push_extra(&mapped_ops);
-            return out.append_inst(
-                bb,
-                InstRec::new(rec.op, mapped_alias, rec.aux, s, l),
-                mapped_ty,
-                callee.fact(cv),
-            );
-        }
-        Opcode::CallIndirect => {
-            let abi = callee.indirect_abis[rec.aux as usize].clone();
-            let new_abi_idx = out.indirect_abis.len() as u32;
-            out.indirect_abis.push(abi);
-            let mapped_ops: Vec<u32> = callee
-                .extra_slice(rec.a, rec.b)
-                .iter()
-                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
-                .collect();
-            for &arg_raw in &mapped_ops {
-                esc.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
-            }
-            let (s, l) = out.push_extra(&mapped_ops);
-            mem_cache.retain(|_, cached| {
-                !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *esc)
-            });
-            return out.append_inst(
-                bb,
-                InstRec::new(Opcode::CallIndirect, mapped_alias, new_abi_idx, s, l),
-                mapped_ty,
-                callee.fact(cv),
-            );
-        }
         Opcode::HeapAlloc => {
             let mut decl = callee.heap_alloc_decl(rec.aux);
             if let Some(et) = decl.elem_ty {
@@ -821,49 +705,40 @@ pub(super) fn reduce_inlined_inst(
                 callee.fact(cv),
             );
         }
-        Opcode::HeapFree => {
-            let new_aux = if rec.aux >= 1 {
-                callee
-                    .symbols
-                    .get((rec.aux - 1) as usize)
-                    .map_or(0, |s| out.intern_symbol(s).0 + 1)
-            } else {
-                0
+        Opcode::IntIntrinsic | Opcode::FloatIntrinsic | Opcode::VecOp3
+        | Opcode::CallIndirect | Opcode::HeapFree | Opcode::InlineAsm => {
+            let aux = match rec.op {
+                Opcode::IntIntrinsic => {
+                    let id = out.intrinsics.len() as u32;
+                    out.intrinsics.push(callee.intrinsics[rec.aux as usize].clone());
+                    id
+                }
+                Opcode::CallIndirect => {
+                    let id = out.indirect_abis.len() as u32;
+                    out.indirect_abis.push(callee.indirect_abis[rec.aux as usize].clone());
+                    id
+                }
+                Opcode::InlineAsm => {
+                    let id = out.inline_asms.len() as u32;
+                    out.inline_asms.push(callee.inline_asms[rec.aux as usize].clone());
+                    id
+                }
+                Opcode::HeapFree if rec.aux != 0 => callee.symbols.get((rec.aux - 1) as usize)
+                    .map_or(0, |s| out.intern_symbol(s).0 + 1),
+                _ => rec.aux,
             };
-            let mapped_ops: Vec<u32> = callee
-                .extra_slice(rec.a, rec.b)
-                .iter()
-                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
-                .collect();
-            let (s, l) = out.push_extra(&mapped_ops);
-            return out.append_inst(
-                bb,
-                InstRec::new(Opcode::HeapFree, mapped_alias, new_aux, s, l),
-                mapped_ty,
-                callee.fact(cv),
-            );
-        }
-        Opcode::InlineAsm => {
-            let asm_decl = callee.inline_asms[rec.aux as usize].clone();
-            let new_asm_idx = out.inline_asms.len() as u32;
-            out.inline_asms.push(asm_decl);
-            let mapped_ops: Vec<u32> = callee
-                .extra_slice(rec.a, rec.b)
-                .iter()
-                .map(|&raw| resolve_val(cmap, ValueId(raw)).0)
-                .collect();
-            for &arg_raw in &mapped_ops {
-                esc.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
+            let ops = callee.extra_slice(rec.a, rec.b);
+            let (start, len) = out.import_operands(ops, |v| resolve_val(cmap, v));
+            if matches!(rec.op, Opcode::CallIndirect | Opcode::InlineAsm) {
+                for &arg in out.extra_slice(start, len) {
+                    esc.mark_escaped(out.value_ptr_alias(ValueId(arg)));
+                }
+                mem_cache.retain(|_, cached| {
+                    !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *esc)
+                });
             }
-            let (s, l) = out.push_extra(&mapped_ops);
-            mem_cache.retain(|_, cached| {
-                !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *esc)
-            });
             return out.append_inst(
-                bb,
-                InstRec::new(Opcode::InlineAsm, mapped_alias, new_asm_idx, s, l),
-                mapped_ty,
-                callee.fact(cv),
+                bb, InstRec::new(rec.op, mapped_alias, aux, start, len), mapped_ty, callee.fact(cv),
             );
         }
         _ => {}

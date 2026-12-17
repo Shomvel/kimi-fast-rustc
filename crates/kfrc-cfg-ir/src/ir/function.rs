@@ -1135,6 +1135,14 @@ impl Function {
         (start, values.len() as u32)
     }
 
+    /// Import an extra-data slice containing only value IDs, in operand order.
+    pub fn import_operands(&mut self, args: &[u32], mut map: impl FnMut(ValueId) -> ValueId) -> (u32, u32) {
+        let start = self.extra.len() as u32;
+        self.extra.extend(args.iter().map(|&v| map(ValueId(v)).0));
+        self.bump_def_epoch();
+        (start, args.len() as u32)
+    }
+
     #[inline]
     pub fn extra_slice(&self, start: u32, len: u32) -> &[u32] {
         &self.extra[start as usize..(start + len) as usize]
