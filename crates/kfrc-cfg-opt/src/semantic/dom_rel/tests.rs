@@ -435,3 +435,27 @@ fn wrapping_shift_chains_survive_truncation() {
         }
     }
 }
+
+#[test]
+fn shifted_bound_preserves_strictness_in_both_directions() {
+    let (mut f, bb, i, len) = pair(IntegerWidth::W64, IntegerWidth::W64);
+    let ty = f.ty(i);
+    let limit = f.emit_scalar(bb, 9, ty);
+    let end = bin(&mut f, bb, BinaryOp::Sub, len, limit);
+    let offset = bin(&mut f, bb, BinaryOp::Add, i, limit);
+    for op in [BinaryOp::Lt, BinaryOp::Le] {
+        let cond = bin(&mut f, bb, op, i, end);
+        let mut facts = BlockRelations::default();
+        facts.ingest_true_cond(&f, cond);
+        let before = SemanticQuery::with_block_rel(&f, &[], Some(&facts));
+        assert_eq!(before.eval_cmp(BinaryOp::Le, false, offset, len, None), None);
+        facts.record_u_ge_const(len, 9);
+        let q = SemanticQuery::with_block_rel(&f, &[], Some(&facts));
+        for (a, b, pred) in [(offset, len, op), (len, offset, op.swapped_predicate())] {
+            assert_eq!(q.eval_cmp(pred, false, a, b, None), Some(true));
+            assert_eq!(q.eval_cmp(pred.inverted_predicate().unwrap(), false, a, b, None), Some(false));
+            let equal = (op == BinaryOp::Lt).then_some(false);
+            assert_eq!(q.eval_cmp(BinaryOp::Eq, false, a, b, None), equal);
+        }
+    }
+}

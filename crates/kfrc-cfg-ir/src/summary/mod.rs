@@ -13,7 +13,7 @@ pub use self::merge::{MergedGroup, merge_parameterized_functions};
 use std::hash::{Hash, Hasher};
 
 use kfrc_body::fx_hash::{FxHasher, HashMap};
-use kfrc_body::{PassMode, TyId, TypeOracle};
+use kfrc_body::{BinaryOp, PassMode, TyId, TypeOracle};
 
 use crate::ir::{ConstData, Function, Opcode, Terminator, ValueFact, ValueId};
 
@@ -102,27 +102,25 @@ impl FastExitCmp {
     }
 
     #[inline]
-    pub fn eval(self, a: u64, b: u64, signed: bool) -> bool {
-        if signed {
-            let (sa, sb) = (a as i64, b as i64);
-            match self {
-                Self::Eq => sa == sb,
-                Self::Ne => sa != sb,
-                Self::Lt => sa < sb,
-                Self::Le => sa <= sb,
-                Self::Gt => sa > sb,
-                Self::Ge => sa >= sb,
-            }
-        } else {
-            match self {
-                Self::Eq => a == b,
-                Self::Ne => a != b,
-                Self::Lt => a < b,
-                Self::Le => a <= b,
-                Self::Gt => a > b,
-                Self::Ge => a >= b,
-            }
+    pub fn predicate(self) -> BinaryOp {
+        match self {
+            Self::Eq => BinaryOp::Eq,
+            Self::Ne => BinaryOp::Ne,
+            Self::Lt => BinaryOp::Lt,
+            Self::Le => BinaryOp::Le,
+            Self::Gt => BinaryOp::Gt,
+            Self::Ge => BinaryOp::Ge,
         }
+    }
+
+    #[inline]
+    pub fn eval(self, a: u64, b: u64, signed: bool) -> bool {
+        let op = self.predicate();
+        if signed {
+            op.compare(a as i64, b as i64)
+        } else {
+            op.compare(a, b)
+        }.expect("fast exit always uses a comparison")
     }
 }
 
@@ -1114,12 +1112,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
         let (bits, true) = func.scalar_int_info(func.ty(a))? else {
             return None;
         };
-        if bits < 64 {
-            let sh = 64 - bits;
-            Some((((val as i64) << sh) >> sh) as u64)
-        } else {
-            Some(val)
-        }
+        Some(crate::eval::mask_or_sext(val, bits, true))
     };
     let (lhs_param, lhs_word, rhs) = if let Some((pi, pw)) = trace_param(a) {
         if let Some(c) = const_val(b) {

@@ -313,74 +313,33 @@ impl BlockRelations {
         }
         let ac = const_u64_with_vals(func, vals, a);
         let bc = const_u64_with_vals(func, vals, b);
-        match op {
-            BinaryOp::Eq => {
-                if let Some(c) = bc {
-                    self.record_eq_const(a, c);
-                } else if let Some(c) = ac {
-                    self.record_eq_const(b, c);
-                } else {
-                    self.record_eq_var(func, a, b);
-                }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            match bc.map(|c| (a, c)).or_else(|| ac.map(|c| (b, c))) {
+                Some((v, c)) if op == BinaryOp::Eq => self.record_eq_const(v, c),
+                Some((v, c)) => self.record_not_eq_const(v, c),
+                None if op == BinaryOp::Eq => self.record_eq_var(func, a, b),
+                None => {}
             }
-            BinaryOp::Ne => {
-                if let Some(c) = bc {
-                    self.record_not_eq_const(a, c);
-                } else if let Some(c) = ac {
-                    self.record_not_eq_const(b, c);
-                }
-            }
-            BinaryOp::Lt if !signed => {
+        } else if !signed {
+            let (lo, hi, min, max) = match op {
+                BinaryOp::Lt | BinaryOp::Le => (a, b, ac, bc),
+                BinaryOp::Gt | BinaryOp::Ge => (b, a, bc, ac),
+                _ => return,
+            };
+            let strict = matches!(op, BinaryOp::Lt | BinaryOp::Gt);
+            if strict {
                 if is_assume {
-                    self.record_assume_lt_u(a, b);
+                    self.record_assume_lt_u(lo, hi);
                 } else {
-                    self.record_lt_u(a, b);
-                }
-                if let Some(c) = ac
-                    && let Some(k) = c.checked_add(1)
-                {
-                    self.record_u_ge_const(b, k);
-                }
-                if let Some(c) = bc
-                    && c > 0
-                {
-                    self.refine(a, SemanticFacts::unsigned_range(0, c - 1));
+                    self.record_lt_u(lo, hi);
                 }
             }
-            BinaryOp::Gt if !signed => {
-                if is_assume {
-                    self.record_assume_lt_u(b, a);
-                } else {
-                    self.record_lt_u(b, a);
-                }
-                if let Some(c) = bc
-                    && let Some(k) = c.checked_add(1)
-                {
-                    self.record_u_ge_const(a, k);
-                }
-                if let Some(c) = ac
-                    && c > 0
-                {
-                    self.refine(b, SemanticFacts::unsigned_range(0, c - 1));
-                }
+            if let Some(k) = min.and_then(|n| n.checked_add(u64::from(strict))) {
+                self.record_u_ge_const(hi, k);
             }
-            BinaryOp::Ge if !signed => {
-                if let Some(c) = bc {
-                    self.record_u_ge_const(a, c);
-                }
-                if let Some(c) = ac {
-                    self.refine(b, SemanticFacts::unsigned_range(0, c));
-                }
+            if let Some(k) = max.and_then(|n| n.checked_sub(u64::from(strict))) {
+                self.refine(lo, SemanticFacts::unsigned_range(0, k));
             }
-            BinaryOp::Le if !signed => {
-                if let Some(c) = ac {
-                    self.record_u_ge_const(b, c);
-                }
-                if let Some(c) = bc {
-                    self.refine(a, SemanticFacts::unsigned_range(0, c));
-                }
-            }
-            _ => {}
         }
     }
 
@@ -877,115 +836,50 @@ impl<'a> SemanticQuery<'a> {
                 repeated_cmp(cmp, op, signed, lhs, rhs)
             });
         };
-        let is_signed = signed;
         let a_const = const_u64_with_vals(self.func, self.vals, lhs);
         let b_const = const_u64_with_vals(self.func, self.vals, rhs);
 
-        // 1. Direct `not_eq_const` checks (including `x != 0 => x >= 1, x > 0` for unsigned).
-        if let Some(r) = rel
-            && !r.not_eq_consts.is_empty()
-        {
-            if let Some(d) = b_const {
-                if r.is_not_eq_const(lhs, d)
-                    && let Some(res) = cmp_implies(BinaryOp::Ne, op)
-                {
+        // Look at x op C, preferring an existing right-hand constant.
+        // Signedness for the lower-bound proof is tied to the original lhs.
+        let against_const = b_const.map(|c| (lhs, c, op))
+            .or_else(|| a_const.map(|c| (rhs, c, op.swapped_predicate())));
+        if let Some((v, d, pred)) = against_const {
+            if let Some(r) = rel.filter(|r| !r.not_eq_consts.is_empty()) {
+                if r.is_not_eq_const(v, d) && let Some(res) = cmp_implies(BinaryOp::Ne, pred) {
                     return Some(res);
                 }
-                if !is_signed && r.is_not_eq_const(lhs, 0) {
-                    if d == 1
-                        && let Some(res) = cmp_implies(BinaryOp::Ge, op)
-                    {
-                        return Some(res);
-                    }
-                    if d == 0
-                        && let Some(res) = cmp_implies(BinaryOp::Gt, op)
-                    {
-                        return Some(res);
-                    }
-                }
-            } else if let Some(d) = a_const {
-                let swapped = op.swapped_predicate();
-                if r.is_not_eq_const(rhs, d)
-                    && let Some(res) = cmp_implies(BinaryOp::Ne, swapped)
-                {
-                    return Some(res);
-                }
-                if !is_signed && r.is_not_eq_const(rhs, 0) {
-                    if d == 1
-                        && let Some(res) = cmp_implies(BinaryOp::Ge, swapped)
-                    {
-                        return Some(res);
-                    }
-                    if d == 0
-                        && let Some(res) = cmp_implies(BinaryOp::Gt, swapped)
-                    {
+                if !signed && d <= 1 && r.is_not_eq_const(v, 0) {
+                    let known = if d == 0 { BinaryOp::Gt } else { BinaryOp::Ge };
+                    if let Some(res) = cmp_implies(known, pred) {
                         return Some(res);
                     }
                 }
             }
-        }
-
-        // 2. Unsigned upper-bound propagation through `Shr`, `BitAnd`, `Rem`, `Cast(IntToInt)`.
-        if !is_signed {
-            if let Some(d) = b_const
-                && let Some(a_max) = self.max_u_of(lhs, at_block, 3)
-            {
-                if a_max < d
-                    && let Some(res) = cmp_implies(BinaryOp::Lt, op)
-                {
-                    return Some(res);
+            if !signed {
+                // If both operands are constant, try the other side only
+                // when the preferred operand has no upper bound.
+                let upper = self.max_u_of(v, at_block, 3).map(|max| (max, d, pred))
+                    .or_else(|| {
+                        let c = a_const?;
+                        b_const?;
+                        Some((self.max_u_of(rhs, at_block, 3)?, c, op.swapped_predicate()))
+                    });
+                if let Some((max, c, query)) = upper && max <= c {
+                    let known = if max < c { BinaryOp::Lt } else { BinaryOp::Le };
+                    if let Some(res) = cmp_implies(known, query) {
+                        return Some(res);
+                    }
                 }
-                if a_max == d
-                    && let Some(res) = cmp_implies(BinaryOp::Le, op)
+                if !kfrc_cfg_ir::PassEnv::get().is_disabled("sub_const_dom_range")
+                    && self.func.scalar_int_info(self.func.ty(lhs)).is_some_and(|(_, s)| !s)
                 {
-                    return Some(res);
-                }
-            } else if let Some(d) = a_const
-                && let Some(b_max) = self.max_u_of(rhs, at_block, 3)
-            {
-                let swapped = op.swapped_predicate();
-                if b_max < d
-                    && let Some(res) = cmp_implies(BinaryOp::Lt, swapped)
-                {
-                    return Some(res);
-                }
-                if b_max == d
-                    && let Some(res) = cmp_implies(BinaryOp::Le, swapped)
-                {
-                    return Some(res);
-                }
-            }
-            // 2b. Unsigned lower-bound propagation (including through `Sub(x, C)` chains).
-            if !kfrc_cfg_ir::PassEnv::get().is_disabled("sub_const_dom_range")
-                && self
-                    .func
-                    .scalar_int_info(self.func.ty(lhs))
-                    .is_some_and(|(_, s)| !s)
-            {
-                if let Some(d) = b_const {
-                    if d < u64::MAX
-                        && self.proves_u_ge_const(lhs, d + 1, at_block)
-                        && let Some(res) = cmp_implies(BinaryOp::Gt, op)
+                    if d < u64::MAX && self.proves_u_ge_const(v, d + 1, at_block)
+                        && let Some(res) = cmp_implies(BinaryOp::Gt, pred)
                     {
                         return Some(res);
                     }
-                    if d > 0
-                        && self.proves_u_ge_const(lhs, d, at_block)
-                        && let Some(res) = cmp_implies(BinaryOp::Ge, op)
-                    {
-                        return Some(res);
-                    }
-                } else if let Some(d) = a_const {
-                    let swapped = op.swapped_predicate();
-                    if d < u64::MAX
-                        && self.proves_u_ge_const(rhs, d + 1, at_block)
-                        && let Some(res) = cmp_implies(BinaryOp::Gt, swapped)
-                    {
-                        return Some(res);
-                    }
-                    if d > 0
-                        && self.proves_u_ge_const(rhs, d, at_block)
-                        && let Some(res) = cmp_implies(BinaryOp::Ge, swapped)
+                    if d > 0 && self.proves_u_ge_const(v, d, at_block)
+                        && let Some(res) = cmp_implies(BinaryOp::Ge, pred)
                     {
                         return Some(res);
                     }
@@ -1000,7 +894,7 @@ impl<'a> SemanticQuery<'a> {
         {
             if let Some(c) = b_const
                 && let Some((x, y, want_equal)) =
-                    difference_zero_test(self.func, lhs, op, is_signed, c)
+                    difference_zero_test(self.func, lhs, op, signed, c)
             {
                 for &(known, _, kl, kr) in &r.known_cmps {
                     if ((kl == x && kr == y) || (kl == y && kr == x))
@@ -1012,33 +906,40 @@ impl<'a> SemanticQuery<'a> {
             }
 
             for &(kop, ks, ka, kb) in &r.known_cmps {
-                if ks != is_signed {
+                if ks != signed {
                     continue;
                 }
-                if let Some(res) = repeated_cmp((kop, ks, ka, kb), op, is_signed, lhs, rhs) {
+                if let Some(res) = repeated_cmp((kop, ks, ka, kb), op, signed, lhs, rhs) {
                     return Some(res);
                 }
-                if !is_signed
-                    && ka == lhs
-                    && let (Some(c), Some(d)) =
-                        (const_u64_with_vals(self.func, self.vals, kb), b_const)
-                {
-                    if let Some(res) = unsigned_const_bound_implies(kop, c, op, d) {
+                if !signed && let Some(d) = b_const {
+                    let known = if ka == lhs {
+                        const_u64_with_vals(self.func, self.vals, kb).map(|c| (kop, c))
+                    } else if kb == lhs {
+                        const_u64_with_vals(self.func, self.vals, ka).map(|c| (kop.swapped_predicate(), c))
+                    } else {
+                        None
+                    };
+                    if let Some((pred, c)) = known
+                        && let Some(res) = unsigned_const_bound_implies(pred, c, op, d)
+                    {
                         return Some(res);
                     }
-                } else if !is_signed
-                    && kb == lhs
-                    && let (Some(c), Some(d)) =
-                        (const_u64_with_vals(self.func, self.vals, ka), b_const)
-                    && let Some(res) = unsigned_const_bound_implies(kop.swapped_predicate(), c, op, d)
-                {
-                    return Some(res);
                 }
             }
 
-            if !is_signed && self.func.scalar_int_info(self.func.ty(lhs)) == Some((64, false)) {
+            if !signed && self.func.scalar_int_info(self.func.ty(lhs)) == Some((64, false)) {
                 let (a_base, a_off) = split_add_const(self.func, self.vals, lhs);
                 let (b_base, b_off) = split_add_const(self.func, self.vals, rhs);
+                let offset_against = |base, limit, max| {
+                    if a_base == base && rhs == limit && a_off <= max {
+                        Some((a_off, op))
+                    } else if b_base == base && lhs == limit && b_off <= max {
+                        Some((b_off, op.swapped_predicate()))
+                    } else {
+                        None
+                    }
+                };
 
                 for &(kop, ks, ka, kb) in &r.known_cmps {
                     if ks {
@@ -1051,61 +952,36 @@ impl<'a> SemanticQuery<'a> {
                         _ => continue,
                     };
 
-                    // Case A: `i < len` => `i + 1 <= len` and `i + 1 > i`.
+                    // Match either orientation, in the same priority order
+                    // as the facts that established the bound.
                     if norm_op == BinaryOp::Lt {
-                        if a_base == lo_v && a_off == 1 && rhs == hi_v {
-                            if let Some(res) = cmp_implies(BinaryOp::Le, op) {
-                                return Some(res);
-                            }
+                        let known = if a_base == lo_v && a_off == 1 && rhs == hi_v {
+                            Some(BinaryOp::Le)
                         } else if b_base == lo_v && b_off == 1 && lhs == hi_v {
-                            if let Some(res) = cmp_implies(BinaryOp::Ge, op) {
-                                return Some(res);
-                            }
+                            Some(BinaryOp::Ge)
                         } else if a_base == lo_v && a_off == 1 && rhs == lo_v {
-                            if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
-                                return Some(res);
-                            }
-                        } else if b_base == lo_v
-                            && b_off == 1
-                            && lhs == lo_v
-                            && let Some(res) = cmp_implies(BinaryOp::Lt, op)
-                        {
+                            Some(BinaryOp::Gt)
+                        } else if b_base == lo_v && b_off == 1 && lhs == lo_v {
+                            Some(BinaryOp::Lt)
+                        } else {
+                            None
+                        };
+                        if let Some(res) = known.and_then(|k| cmp_implies(k, op)) {
                             return Some(res);
                         }
                     }
 
-                    // Case B: `i < len - K` (or `<=`) with `len >= K` => `i + k < len` (`k <= K`).
-                    if let Some((len_v, big_k)) = split_sub_const(self.func, self.vals, hi_v)
-                        && self.proves_u_ge_const(len_v, big_k, at_block)
+                    // i < len - k gives i + k < len and i + k + 1 <= len.
+                    // For a non-strict premise equality is possible at k.
+                    if let Some((len, k)) = split_sub_const(self.func, self.vals, hi_v)
+                        && let Some((off, pred)) = offset_against(lo_v, len, u64::MAX)
+                        && self.proves_u_ge_const(len, k, at_block)
                     {
-                        let strict_max = if norm_op == BinaryOp::Lt {
-                            big_k
-                        } else {
-                            big_k.saturating_sub(1)
-                        };
-                        let le_max = if norm_op == BinaryOp::Lt {
-                            big_k.saturating_add(1)
-                        } else {
-                            big_k
-                        };
-                        if a_base == lo_v && rhs == len_v {
-                            if a_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
-                                if let Some(res) = cmp_implies(BinaryOp::Lt, op) {
-                                    return Some(res);
-                                }
-                            } else if a_off <= le_max
-                                && let Some(res) = cmp_implies(BinaryOp::Le, op)
-                            {
-                                return Some(res);
-                            }
-                        } else if b_base == lo_v && lhs == len_v {
-                            if b_off <= strict_max && (norm_op == BinaryOp::Lt || big_k > 0) {
-                                if let Some(res) = cmp_implies(BinaryOp::Gt, op) {
-                                    return Some(res);
-                                }
-                            } else if b_off <= le_max
-                                && let Some(res) = cmp_implies(BinaryOp::Ge, op)
-                            {
+                        let limit = k.saturating_add(u64::from(norm_op == BinaryOp::Lt));
+                        if off <= limit {
+                            let strict = off < k || (off == k && norm_op == BinaryOp::Lt);
+                            let known = if strict { BinaryOp::Lt } else { BinaryOp::Le };
+                            if let Some(res) = cmp_implies(known, pred) {
                                 return Some(res);
                             }
                         }
@@ -1121,25 +997,15 @@ impl<'a> SemanticQuery<'a> {
                                     !s2 && ((k2 == BinaryOp::Lt && a2 == lo_base && b2 == hi_v)
                                         || (k2 == BinaryOp::Gt && a2 == hi_v && b2 == lo_base))
                                 }));
-                        if no_wrap {
-                            if a_base == lo_base && rhs == hi_v && a_off <= lo_off {
-                                let implied = if norm_op == BinaryOp::Lt || a_off < lo_off {
-                                    BinaryOp::Lt
-                                } else {
-                                    BinaryOp::Le
-                                };
-                                if let Some(res) = cmp_implies(implied, op) {
-                                    return Some(res);
-                                }
-                            } else if b_base == lo_base && lhs == hi_v && b_off <= lo_off {
-                                let implied = if norm_op == BinaryOp::Lt || b_off < lo_off {
-                                    BinaryOp::Gt
-                                } else {
-                                    BinaryOp::Ge
-                                };
-                                if let Some(res) = cmp_implies(implied, op) {
-                                    return Some(res);
-                                }
+                        if no_wrap && let Some((off, query)) = offset_against(lo_base, hi_v, lo_off)
+                        {
+                            let known = if norm_op == BinaryOp::Lt || off < lo_off {
+                                BinaryOp::Lt
+                            } else {
+                                BinaryOp::Le
+                            };
+                            if let Some(res) = cmp_implies(known, query) {
+                                return Some(res);
                             }
                         }
                     }
@@ -1151,11 +1017,7 @@ impl<'a> SemanticQuery<'a> {
         let cl = rel.map_or(lhs, |r| r.canonical_var(self.func, lhs));
         let cr = rel.map_or(rhs, |r| r.canonical_var(self.func, rhs));
         if cl == cr {
-            return match op {
-                BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge => Some(true),
-                BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Gt => Some(false),
-                _ => None,
-            };
+            return op.compare(0, 0);
         }
 
         let fa = self.val_facts(lhs, at_block);
@@ -1184,7 +1046,7 @@ impl<'a> SemanticQuery<'a> {
                 if fa.umax <= mask && fb.umax <= mask && (fa.umax < fb.umin || fb.umax < fa.umin) {
                     return Some(!is_eq);
                 }
-                if is_signed {
+                if signed {
                     let (a_lo, a_hi) = fa.signed_bounds(bits);
                     let (b_lo, b_hi) = fb.signed_bounds(bits);
                     if a_hi < b_lo || b_hi < a_lo {
@@ -1194,7 +1056,7 @@ impl<'a> SemanticQuery<'a> {
                 None
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                if is_signed {
+                if signed {
                     return compare_ranges(op, fa.signed_bounds(bits), fb.signed_bounds(bits));
                 }
                 if fa.umax <= mask && fb.umax <= mask
@@ -1240,65 +1102,32 @@ impl<'a> SemanticQuery<'a> {
         if rel.lt_u.contains(&(idx, len)) || rel.lt_u.contains(&(ci, cl)) {
             return true;
         }
-        if rel
-            .u_ge_const
-            .iter()
-            .any(|&(lv, k)| (lv == len || lv == cl) && fi.umax < k)
+        let below_len = |max| {
+            max < fl.umin || rel.u_ge_const.iter()
+                .any(|&(lv, k)| (lv == len || lv == cl) && max < k)
+        };
+        let unchecked_add = |v| {
+            let rec = self.func.get_inst(v)?;
+            (!rec.is_dead() && !rec.is_signed() && rec.binary_op() == Some(BinaryOp::AddUnchecked))
+                .then_some([ValueId(rec.a), ValueId(rec.b)])
+        };
+        if below_len(fi.umax) {
+            return true;
+        }
+        // An unchecked unsigned sum bounds each input. A constant rhs
+        // also gives an upper bound for the sum if the addition fits.
+        if let Some([a, b]) = unchecked_add(idx)
+            && let Some(c) = const_u64_with_vals(self.func, self.vals, b)
+            && self.val_facts(a, Some(at_block)).umax.checked_add(c).is_some_and(below_len)
         {
             return true;
         }
-        // If `AddUnchecked(base, Const(c))` (`nuw`) has `base_max + c < len_min`, or if `lt_u`
-        // proves `AddUnchecked(idx, Const(c)) < len` (`c >= 1`, `nuw`), then `idx < len`!
-        if idx.is_valid() && idx.index() < self.func.num_insts() {
-            let irec = self.func.inst(idx);
-            if !irec.is_dead()
-                && irec.op == Opcode::BinOp
-                && !irec.is_signed()
-                && decode_binop(irec.aux) == BinaryOp::AddUnchecked
-            {
-                let a = ValueId(irec.a);
-                let b = ValueId(irec.b);
-                if let Some(c) = const_u64_with_vals(self.func, self.vals, b) {
-                    let fa = self.val_facts(a, Some(at_block));
-                    if let Some(sum_max) = fa.umax.checked_add(c)
-                        && (sum_max < fl.umin
-                            || rel
-                                .u_ge_const
-                                .iter()
-                                .any(|&(lv, k)| (lv == len || lv == cl) && sum_max < k))
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        // Reverse `AddUnchecked`: if `lt_u` already proves `AddUnchecked(idx, c) <u len` (nuw),
-        // then `idx <= AddUnchecked(idx, c) <u len`.
-        for &(lt_lhs, lt_rhs) in &rel.lt_u {
-            if (lt_rhs == len || lt_rhs == cl)
-                && lt_lhs.is_valid()
-                && lt_lhs.index() < self.func.num_insts()
-            {
-                let lrec = self.func.inst(lt_lhs);
-                if !lrec.is_dead()
-                    && lrec.op == Opcode::BinOp
-                    && !lrec.is_signed()
-                    && decode_binop(lrec.aux) == BinaryOp::AddUnchecked
-                {
-                    let la = ValueId(lrec.a);
-                    let lb = ValueId(lrec.b);
-                    let cla = rel.canonical_var(self.func, la);
-                    let clb = rel.canonical_var(self.func, lb);
-                    if la == idx || cla == ci || lb == idx || clb == ci {
-                        return true;
-                    }
-                }
-            }
-        }
-        if self.provably_lt_u_mulhi(idx, len, Some(at_block), None) {
-            return true;
-        }
-        false
+        rel.lt_u.iter().any(|&(sum, limit)| {
+            (limit == len || limit == cl)
+                && unchecked_add(sum).is_some_and(|terms| {
+                    terms.into_iter().any(|v| v == idx || rel.canonical_var(self.func, v) == ci)
+                })
+        }) || self.provably_lt_u_mulhi(idx, len, Some(at_block), None)
     }
 
     /// Wave 21 (`sem_mulhi_lt`): prove `((zext(x) * zext(b)) >> N) as uN <u len` (Lemire's

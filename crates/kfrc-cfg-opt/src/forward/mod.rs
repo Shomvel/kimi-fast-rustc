@@ -1697,7 +1697,7 @@ fn eval_fast_exit_proven(
     mapped_args: &[u32],
     rule: kfrc_cfg_ir::summary::FastExitRule,
 ) -> bool {
-    use kfrc_cfg_ir::summary::{FastExitCmp, FastExitRhs};
+    use kfrc_cfg_ir::summary::FastExitRhs;
 
     let resolve_arg_word = |idx: u8, word: Option<u8>| -> Option<ValueId> {
         let mut v = ValueId(*mapped_args.get(idx as usize)?);
@@ -1733,80 +1733,45 @@ fn eval_fast_exit_proven(
         }
     };
 
-    let Some(lhs_v) = resolve_arg_word(rule.lhs_param, rule.lhs_word) else {
-        return false;
+    // A summary constant has already been sign-extended by the producer.
+    // A runtime operand must be normalized using its own width.
+    let normalize = |v| {
+        let value = const_scalar_of(out, v)?;
+        if rule.signed {
+            let (bits, _) = out.scalar_int_info(out.ty(v))?;
+            Some(kfrc_cfg_ir::eval::mask_or_sext(value, bits, true))
+        } else {
+            Some(value)
+        }
     };
-    // L5: Never evaluate integer FastExitRule on float arguments; sign-extend narrow signed ints.
-    if out.types.shape(out.ty(lhs_v)).is_float() {
+    let Some(lhs) = resolve_arg_word(rule.lhs_param, rule.lhs_word) else { return false };
+    if out.types.shape(out.ty(lhs)).is_float() {
         return false;
     }
-    let norm_signed = |val: u64, v: ValueId| -> Option<u64> {
-        if !rule.signed {
-            return Some(val);
-        }
-        let (bits, _) = out.scalar_int_info(out.ty(v))?;
-        if bits < 64 {
-            let sh = 64 - bits;
-            Some((((val as i64) << sh) >> sh) as u64)
-        } else {
-            Some(val)
-        }
-    };
-
-    match rule.rhs {
+    let rhs = match rule.rhs {
         FastExitRhs::Const(c) => {
-            if let Some(a) = const_scalar_of(out, lhs_v) {
-                let Some(an) = norm_signed(a, lhs_v) else {
-                    return false;
-                };
-                return rule.op.eval(an, c, rule.signed);
+            if let Some(a) = normalize(lhs) {
+                return rule.op.eval(a, c, rule.signed);
             }
-            if !rule.signed
-                && let Some((lo, hi)) = unsigned_range(lhs_v)
-            {
-                return match rule.op {
-                    FastExitCmp::Eq => lo == c && hi == c,
-                    FastExitCmp::Ne => hi < c || lo > c,
-                    FastExitCmp::Lt => hi < c,
-                    FastExitCmp::Le => hi <= c,
-                    FastExitCmp::Gt => lo > c,
-                    FastExitCmp::Ge => lo >= c,
-                };
-            }
-            false
+            Some((c, c))
         }
         FastExitRhs::Param { idx, word } => {
-            let Some(rhs_v) = resolve_arg_word(idx, word) else {
-                return false;
-            };
-            if out.types.shape(out.ty(rhs_v)).is_float() {
+            let Some(v) = resolve_arg_word(idx, word) else { return false };
+            if out.types.shape(out.ty(v)).is_float() {
                 return false;
             }
-            if lhs_v == rhs_v {
-                return matches!(rule.op, FastExitCmp::Eq | FastExitCmp::Le | FastExitCmp::Ge);
+            if lhs == v {
+                return rule.op.eval(0, 0, rule.signed);
             }
-            if let (Some(a), Some(b)) = (const_scalar_of(out, lhs_v), const_scalar_of(out, rhs_v)) {
-                let (Some(an), Some(bn)) = (norm_signed(a, lhs_v), norm_signed(b, rhs_v)) else {
-                    return false;
-                };
-                return rule.op.eval(an, bn, rule.signed);
+            if let (Some(a), Some(b)) = (normalize(lhs), normalize(v)) {
+                return rule.op.eval(a, b, rule.signed);
             }
-            if !rule.signed
-                && let (Some((lo1, hi1)), Some((lo2, hi2))) =
-                    (unsigned_range(lhs_v), unsigned_range(rhs_v))
-            {
-                return match rule.op {
-                    FastExitCmp::Eq => lo1 == hi1 && lo2 == hi2 && lo1 == lo2,
-                    FastExitCmp::Ne => hi1 < lo2 || hi2 < lo1,
-                    FastExitCmp::Lt => hi1 < lo2,
-                    FastExitCmp::Le => hi1 <= lo2,
-                    FastExitCmp::Gt => lo1 > hi2,
-                    FastExitCmp::Ge => lo1 >= hi2,
-                };
-            }
-            false
+            unsigned_range(v)
         }
-    }
+    };
+    !rule.signed && unsigned_range(lhs).zip(rhs).is_some_and(|(a, b)| {
+        crate::semantic::facts::compare_ranges(rule.op.predicate(), a, b) == Some(true)
+    })
 }
 
 #[test]

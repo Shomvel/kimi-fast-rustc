@@ -225,6 +225,30 @@ fn has_chain_block(func: &Function) -> bool {
         .any(|b| b.params.is_empty() && matches!(b.term, Terminator::Branch { .. }))
 }
 
+/// Canonicalize either operand order. Equality chains test the value
+/// itself, while range branches may look through up to four copies.
+fn constant_comparison(f: &Function, rec: InstRec, op: BinaryOp) -> Option<(ValueId, u64, BinaryOp)> {
+    let (a, b) = (ValueId(rec.a), ValueId(rec.b));
+    const_scalar_of(f, b).map(|c| (a, c, op))
+        .or_else(|| const_scalar_of(f, a).map(|c| (b, c, op.swapped_predicate())))
+}
+
+fn unsigned_width(f: &Function, v: ValueId) -> Option<u8> {
+    match f.scalar_int_info(f.ty(v))? {
+        (bits @ (8 | 16 | 32 | 64), false) => Some(bits),
+        _ => None,
+    }
+}
+
+fn passes_local_value(f: &Function, bb: BlockId) -> bool {
+    let block = &f.blocks[bb.index()];
+    block.term.targets().any(|t| {
+        f.edge_arg_slice(t.args).iter().any(|a| {
+            block.insts.contains(a) && !f.inst(*a).is_dead()
+        })
+    })
+}
+
 /// Wave 20 (`cfg_switchify`): Merge cascaded equality/inequality branches testing the same
 /// unsigned integer scalar `x` against distinct constants into a single `Terminator::Switch`.
 ///
@@ -251,32 +275,10 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
     // Match `Branch(Eq/Ne(x, Const(k)))` returning `(x, key, match_target, fallthrough_target, cond_inst)`.
     let match_eq_branch = |f: &Function, bb: BlockId| -> Option<(ValueId, u64, JumpTarget, JumpTarget, ValueId)> {
         let (cond, then_target, else_target) = f.blocks[bb.index()].term.as_branch()?;
-        let crec = f.inst(cond);
-        if crec.is_dead() || crec.op != Opcode::BinOp {
-            return None;
-        }
-        let bop = decode_binop(crec.aux);
-        if !matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
-            return None;
-        }
-        let a = ValueId(crec.a);
-        let b = ValueId(crec.b);
-        let (x, raw_k) = if let Some(k) = const_scalar_of(f, b) {
-            (a, k)
-        } else if let Some(k) = const_scalar_of(f, a) {
-            (b, k)
-        } else {
-            return None;
-        };
-        let (bits, signed) = f.scalar_int_info(f.ty(x))?;
-        if signed || !matches!(bits, 8 | 16 | 32 | 64) {
-            return None;
-        }
-        let key = if bits < 64 {
-            raw_k & ((1u64 << bits) - 1)
-        } else {
-            raw_k
-        };
+        let rec = f.live_inst(cond)?;
+        let bop @ (BinaryOp::Eq | BinaryOp::Ne) = rec.binary_op()? else { return None };
+        let (x, raw_k, _) = constant_comparison(f, rec, bop)?;
+        let key = raw_k & low_mask(unsigned_width(f, x)?);
         let (match_t, fall_t) = if bop == BinaryOp::Eq {
             (then_target, else_target)
         } else {
@@ -298,31 +300,10 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
         if crec.uses != 1 {
             return false;
         }
-        let mut mid_defs: HashSet<ValueId> = HashSet::default();
-        for (v, r) in f.live_insts(&f.blocks[mid.index()].insts) {
-            mid_defs.insert(v);
-            if v == cond_v {
-                continue;
-            }
-            if r.op == Opcode::Const && r.uses <= 1 {
-                // Must only be used by `cond_v` (or unused).
-                if r.uses == 1 && v != ValueId(crec.a) && v != ValueId(crec.b) {
-                    return false;
-                }
-                continue;
-            }
-            return false;
-        }
-        // Ensure `mid`'s terminator targets don't pass any value defined inside `mid`.
-        let mut escapes = false;
-        f.blocks[mid.index()].term.for_each_target(|t| {
-            for &arg in f.edge_arg_slice(t.args) {
-                if mid_defs.contains(&arg) {
-                    escapes = true;
-                }
-            }
-        });
-        !escapes
+        f.live_insts(&f.blocks[mid.index()].insts).all(|(v, r)| {
+            v == cond_v || (r.op == Opcode::Const && r.uses <= 1
+                && (r.uses == 0 || v == ValueId(crec.a) || v == ValueId(crec.b)))
+        }) && !passes_local_value(f, mid)
     };
 
     let mut consumed: HashSet<BlockId> = HashSet::default();
@@ -1560,10 +1541,6 @@ pub(super) fn downgrade_dead_overflow_binops(
 /// Halves branch density in ASCII/byte-class `match` loops (`semver::parse::identifier`,
 /// `httparse`, `regex`) and eliminates diamond joins so load-CSE keeps the byte in a register.
 pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut ForwardStats) {
-    fn strip_copies(func: &Function, v: ValueId) -> ValueId {
-        func.strip_copies(v, 4)
-    }
-
     #[derive(Clone, Copy)]
     enum BoundKind {
         /// True arm means `x >= bound`.
@@ -1578,29 +1555,17 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
         then_t: JumpTarget,
         else_t: JumpTarget,
     ) -> Option<(ValueId, u8, BoundKind, JumpTarget, JumpTarget)> {
-        let cond = strip_copies(func, cond);
-        let rec = func.inst(cond);
-        if rec.is_dead() || rec.op != Opcode::BinOp || rec.is_signed() {
+        let rec = func.live_inst(func.strip_copies(cond, 4))?;
+        if rec.is_signed() {
             return None;
         }
-        let op = decode_binop(rec.aux);
+        let op = rec.binary_op()?;
         if !matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
             return None;
         }
-        let lhs = ValueId(rec.a);
-        let rhs = ValueId(rec.b);
-        let (x, c, norm_op) = if let Some(c) = const_scalar_of(func, rhs) {
-            (strip_copies(func, lhs), c, op)
-        } else if let Some(c) = const_scalar_of(func, lhs) {
-            let swapped = op.swapped_predicate();
-            (strip_copies(func, rhs), c, swapped)
-        } else {
-            return None;
-        };
-        let (bits, signed) = func.scalar_int_info(func.ty(x))?;
-        if signed || !matches!(bits, 8 | 16 | 32 | 64) {
-            return None;
-        }
+        let (x, c, norm_op) = constant_comparison(func, rec, op)?;
+        let x = func.strip_copies(x, 4);
+        let bits = unsigned_width(func, x)?;
         let max_val: u64 = low_mask(bits);
         if c > max_val {
             return None;
@@ -1649,53 +1614,26 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
             let Some((c2, t2, e2)) = func.blocks[next_bb.index()].term.as_branch() else {
                 continue;
             };
-            // Ensure `next_bb` has no side effects and none of its values are used outside `next_bb`
-            // in O(1) using saturating `uses` counts compared to uses strictly inside `next_bb`!
-            let next_insts = &func.blocks[next_bb.index()].insts;
-            let all_pure_local = next_insts.len() <= 6
-                && next_insts.iter().all(|&v| {
-                    let r = func.inst(v);
-                    r.is_dead()
-                        || matches!(r.op, Opcode::Const | Opcode::Copy | Opcode::BinOp)
-                            && !r.is_pinned()
-                            && r.uses < u8::MAX
-                });
-            if !all_pure_local {
+            // Edges would outlive the definitions in a bypassed block.
+            // Count only local instruction uses and the branch condition.
+            let insts = &func.blocks[next_bb.index()].insts;
+            if insts.len() > 6 || func.live_insts(insts).any(|(_, r)| {
+                !matches!(r.op, Opcode::Const | Opcode::Copy | Opcode::BinOp)
+                    || r.is_pinned() || r.uses == u8::MAX
+            }) || passes_local_value(func, next_bb) {
                 continue;
             }
-            let mut local_uses = [0u16; 6];
-            let mut live_defs: Vec<(usize, ValueId)> = Vec::new();
-            for &v in next_insts {
-                if !func.inst(v).is_dead() {
-                    live_defs.push((live_defs.len(), v));
-                }
-            }
-            let mut count_use = |op: ValueId| {
-                for &(idx, dv) in &live_defs {
-                    if op == dv {
-                        local_uses[idx] = local_uses[idx].saturating_add(1);
-                    }
+            let mut uses = [0u16; 6];
+            let mut count = |v| {
+                if let Some(i) = insts.iter().position(|&id| id == v) {
+                    uses[i] += 1;
                 }
             };
-            for &v in next_insts {
-                if !func.inst(v).is_dead() {
-                    func.for_each_operand(v, &mut count_use);
-                }
+            for &v in insts {
+                func.for_each_live_operand(v, &mut count);
             }
-            count_use(c2);
-            // L29: NEVER count `t2`/`e2` edge arguments as local uses inside `next_bb`!
-            // If `t2` or `e2` passes a value defined inside `next_bb`, bypassing `next_bb`
-            // would leave a dangling SSA edge argument whose defining block is now dead!
-            let edge_uses_local_def = [t2, e2].iter().any(|t| {
-                func.edge_arg_slice(t.args)
-                    .iter()
-                    .any(|&a| live_defs.iter().any(|&(_, dv)| dv == a))
-            });
-            let escapes = edge_uses_local_def
-                || live_defs
-                    .iter()
-                    .any(|&(idx, dv)| u16::from(func.inst(dv).uses) > local_uses[idx]);
-            if escapes {
+            count(c2);
+            if func.live_positions(insts).any(|(i, _, r)| u16::from(r.uses) > uses[i]) {
                 continue;
             }
 
@@ -1705,32 +1643,22 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
             else {
                 continue;
             };
-            // Check both normal orientation (`next_bb` succeeds -> `pass_t`, fails -> `fail_t`)
-            // and inverted orientation (e.g. `c2` was `x > hi` -> `fail_t` else `pass_t`!).
-            let matched = if x1 == x2
-                && bits1 == bits2
-                && fail_t2.block == fail_t.block
-                && func.edge_arg_slice(fail_t2.args) == func.edge_arg_slice(fail_t.args)
-            {
-                Some((b2, pass_t))
-            } else if x1 == x2
-                && bits1 == bits2
-                && pass_t.block == fail_t.block
-                && func.edge_arg_slice(pass_t.args) == func.edge_arg_slice(fail_t.args)
-            {
-                // Inverted: `b2` holds on the `fail` edge, so its complement holds on `pass`!
-                let max_val: u64 = low_mask(bits1);
-                match b2 {
-                    BoundKind::Lower(lo2) if lo2 > 0 => Some((BoundKind::Upper(lo2 - 1), fail_t2)),
-                    BoundKind::Upper(hi2) if hi2 < max_val => {
-                        Some((BoundKind::Lower(hi2 + 1), fail_t2))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
+            if x1 != x2 || bits1 != bits2 {
+                continue;
+            }
+            let fails = |t: JumpTarget| {
+                t.block == fail_t.block && func.edge_arg_slice(t.args) == func.edge_arg_slice(fail_t.args)
             };
-            let Some((b2_norm, final_pass_t)) = matched else {
+            let (b2_norm, final_pass_t) = if fails(fail_t2) {
+                (b2, pass_t)
+            } else if fails(pass_t) {
+                let inverted = match b2 {
+                    BoundKind::Lower(lo) if lo > 0 => BoundKind::Upper(lo - 1),
+                    BoundKind::Upper(hi) if hi < low_mask(bits1) => BoundKind::Lower(hi + 1),
+                    _ => continue,
+                };
+                (inverted, fail_t2)
+            } else {
                 continue;
             };
             let (lo, hi) = match (b1, b2_norm) {
@@ -1744,28 +1672,20 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
             }
             let x_ty = func.ty(x1);
             let bool_ty = func.types.intern_bool();
+            // Append constants in order, including duplicates in the pool.
+            let literal = |f: &mut Function, c: u64| {
+                let id = f.consts.len() as u32;
+                f.consts.push(ConstData::Scalar(u128::from(c)));
+                let rec = InstRec::new(Opcode::Const, AliasDomain::NONE, id, 0, 0);
+                f.append_inst(bb_a, rec, x_ty, ValueFact::Const(c))
+            };
             let diff = if lo == 0 {
                 x1
             } else {
-                let cid = func.consts.len() as u32;
-                func.consts.push(ConstData::Scalar(lo as u128));
-                let c_lo = func.append_inst(
-                    bb_a,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
-                    x_ty,
-                    ValueFact::Const(lo),
-                );
+                let c_lo = literal(func, lo);
                 func.emit_binop(bb_a, BinaryOp::Sub, x1, c_lo, x_ty)
             };
-            let span = hi - lo;
-            let cid = func.consts.len() as u32;
-            func.consts.push(ConstData::Scalar(span as u128));
-            let c_span = func.append_inst(
-                bb_a,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
-                x_ty,
-                ValueFact::Const(span),
-            );
+            let c_span = literal(func, hi - lo);
             let new_cond = func.emit_binop(bb_a, BinaryOp::Le, diff, c_span, bool_ty);
             func.blocks[bb_a.index()].term = Terminator::branch(new_cond, final_pass_t, fail_t);
             stats.branches_folded += 1;

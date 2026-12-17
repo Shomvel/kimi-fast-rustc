@@ -77,66 +77,21 @@ pub fn simplify_unsigned_div_cmp(
     if c <= 1 || bits == 0 || bits > 64 {
         return None;
     }
-    let max_val = unsigned_type_max(bits);
-    let c128 = u128::from(c);
-    let k128 = u128::from(k);
-    match cmp {
-        // `floor(x / c) > k` <=> `x >= (k + 1) * c`
-        BinaryOp::Gt => {
-            let thresh = (k128 + 1).checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Ge,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        // `floor(x / c) >= k` <=> `x >= k * c`
-        BinaryOp::Ge => {
-            if k == 0 {
-                return Some(AlgebraRewrite::Const(1));
-            }
-            let thresh = k128.checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Ge,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        // `floor(x / c) < k` <=> `x < k * c`
-        BinaryOp::Lt => {
-            if k == 0 {
-                return Some(AlgebraRewrite::Const(0));
-            }
-            let thresh = k128.checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(1))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Lt,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        // `floor(x / c) <= k` <=> `x <= (k + 1) * c - 1` (or `x < (k + 1) * c`)
-        BinaryOp::Le => {
-            let thresh = (k128 + 1).checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(1))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Lt,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        _ => None,
-    }
+    // Use a single exclusive boundary. The full product fits u128 even
+    // at (u64::MAX + 1) * u64::MAX.
+    let (op, round_up) = match cmp {
+        BinaryOp::Gt => (BinaryOp::Ge, true),
+        BinaryOp::Ge => (BinaryOp::Ge, false),
+        BinaryOp::Lt => (BinaryOp::Lt, false),
+        BinaryOp::Le => (BinaryOp::Lt, true),
+        _ => return None,
+    };
+    let threshold = (u128::from(k) + u128::from(round_up)) * u128::from(c);
+    Some(if threshold == 0 || threshold > unsigned_type_max(bits) {
+        AlgebraRewrite::Const(u64::from(op.compare(0, threshold)?))
+    } else {
+        AlgebraRewrite::BinOpConst { op, new_rhs: threshold as u64 }
+    })
 }
 
 /// Fuse unsigned range checks `(x >= lo) & (x < hi)` -> `(x - lo) < (hi - lo)`
@@ -154,31 +109,14 @@ pub fn simplify_unsigned_range_and(
     if lo > max_val || hi > max_val {
         return None;
     }
-    match upper_op {
-        BinaryOp::Lt => {
-            if hi <= lo {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::RangeSubCmp {
-                    sub_const: lo,
-                    cmp_op: BinaryOp::Lt,
-                    cmp_const: hi - lo,
-                })
-            }
-        }
-        BinaryOp::Le => {
-            if hi < lo {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::RangeSubCmp {
-                    sub_const: lo,
-                    cmp_op: BinaryOp::Le,
-                    cmp_const: hi - lo,
-                })
-            }
-        }
-        _ => None,
+    if !matches!(upper_op, BinaryOp::Lt | BinaryOp::Le) {
+        return None;
     }
+    Some(if upper_op.compare(lo, hi)? {
+        AlgebraRewrite::RangeSubCmp { sub_const: lo, cmp_op: upper_op, cmp_const: hi - lo }
+    } else {
+        AlgebraRewrite::Const(0)
+    })
 }
 
 #[cfg(test)]
