@@ -612,185 +612,71 @@ pub(super) fn try_inline_mem_intrinsic_call(
         return Some(ret_val(out, dst, ret_ty));
     }
 
-    let dst_dom = {
-        let d = out.value_ptr_alias(dst);
-        if d.is_none() {
-            AliasDomain::SHARED_UNKNOWN
-        } else {
-            d
-        }
-    };
+    let dst_dom = out.ptr_access_alias(dst);
     let unit_ty = out.types.intern_unit();
-    let intern_uint = |out: &mut Function, w: u32| -> TyId {
-        let width = match w {
-            1 => kfrc_body::IntegerWidth::W8,
-            2 => kfrc_body::IntegerWidth::W16,
-            4 => kfrc_body::IntegerWidth::W32,
-            _ => kfrc_body::IntegerWidth::W64,
-        };
-        out.types.intern(
-            TypeShape::Int {
-                width,
-                signed: false,
-            },
-            Some(kfrc_body::SizeAlign {
-                size: u64::from(w),
-                align: u64::from(w),
-            }),
-        )
-    };
-
+    let limit = if is_cold { 16 } else { 32 };
+    let chunks = || kfrc_cfg_ir::target_features::scalar_chunks(n as u32, 8);
     match symbol {
-        "memcpy" | "memmove" => {
-            let max_inline = if is_cold { 16 } else { 32 };
-            if n <= max_inline {
-                let src = arg1;
-                let src_dom = {
-                    let d = out.value_ptr_alias(src);
-                    if d.is_none() {
-                        AliasDomain::SHARED_UNKNOWN
-                    } else {
-                        d
-                    }
-                };
-                // Decompose `[0, n)` into greedy non-overlapping 8/4/2/1-byte chunks.
-                let mut chunks: Vec<(u32, u32)> = Vec::with_capacity(6);
-                let mut off = 0u32;
-                let mut rem = n as u32;
-                while rem > 0 {
-                    let w = if rem >= 8 {
-                        8
-                    } else if rem >= 4 {
-                        4
-                    } else if rem >= 2 {
-                        2
-                    } else {
-                        1
-                    };
-                    chunks.push((off, w));
-                    off += w;
-                    rem -= w;
-                }
-                // Phase 1: emit ALL Loads before any Store (100% overlap-safe for `memmove`!).
-                let mut loaded: Vec<(u32, ValueId)> = Vec::with_capacity(chunks.len());
-                for &(co, cw) in &chunks {
-                    let cty = intern_uint(out, cw);
-                    let lv = out.emit_load(bb, src_dom, src, co, cty);
-                    loaded.push((co, lv));
-                }
-                // Invalidate clobbered `mem_cache` entries for `dst_dom`.
-                mem_cache.retain(|_, cached| {
-                    !write_may_clobber_read(dst_dom, cached.domain, cur_escape)
-                });
-                // Phase 2: emit ALL Stores.
-                for &(co, lv) in &loaded {
-                    out.emit_store(bb, dst_dom, dst, co, lv, unit_ty);
-                }
-                stats.loads_forwarded += 1;
-                return Some(ret_val(out, dst, ret_ty));
+        "memcpy" | "memmove" if n <= limit => {
+            // Read every source byte before the first write, even for an
+            // overlapping memmove. The loads themselves record their offsets.
+            let src_dom = out.ptr_access_alias(arg1);
+            let first = out.blocks[bb.index()].insts.len();
+            for (off, width) in chunks() {
+                let ty = out.types.intern_word(width, false);
+                out.emit_load(bb, src_dom, arg1, off, ty);
             }
-            if symbol == "memcpy" && !is_cold && n <= 64 {
-                let (start, len) = out.push_extra(&[dst.0, arg1.0, len_v.0]);
-                mem_cache.retain(|_, cached| {
-                    !write_may_clobber_read(dst_dom, cached.domain, cur_escape)
-                });
-                out.emit(bb, InstRec::new(Opcode::CopyBytes, dst_dom, 1, start, len), unit_ty);
-                stats.loads_forwarded += 1;
-                return Some(ret_val(out, dst, ret_ty));
+            for i in first..out.blocks[bb.index()].insts.len() {
+                let load = out.blocks[bb.index()].insts[i];
+                out.emit_store(bb, dst_dom, dst, out.inst(load).aux, load, unit_ty);
             }
-            None
+        }
+        "memcpy" if !is_cold && n <= 64 => {
+            let (start, len) = out.push_extra(&[dst.0, arg1.0, len_v.0]);
+            out.emit(bb, InstRec::new(Opcode::CopyBytes, dst_dom, 1, start, len), unit_ty);
         }
         "memset" => {
-            let const_byte = const_scalar_of(out, arg1).map(|v| (v & 0xff) as u64);
-            let max_inline = if is_cold {
-                16
-            } else if const_byte.is_some() {
-                64
-            } else {
-                32
-            };
-            if n > max_inline {
+            let byte = const_scalar_of(out, arg1).map(|v| v & 0xff);
+            if n > limit && (is_cold || byte.is_none() || n > 64) {
                 return None;
             }
-            let mut chunks: Vec<(u32, u32)> = Vec::with_capacity(8);
-            let mut off = 0u32;
-            let mut rem = n as u32;
-            while rem > 0 {
-                let w = if rem >= 8 {
-                    8
-                } else if rem >= 4 {
-                    4
-                } else if rem >= 2 {
-                    2
-                } else {
-                    1
-                };
-                chunks.push((off, w));
-                off += w;
-                rem -= w;
-            }
-            mem_cache.retain(|_, cached| {
-                !write_may_clobber_read(dst_dom, cached.domain, cur_escape)
-            });
-            if let Some(byte) = const_byte {
-                let splat64 = byte.wrapping_mul(0x0101_0101_0101_0101u64);
-                for &(co, cw) in &chunks {
-                    let cty = intern_uint(out, cw);
-                    let mask = if cw == 8 {
-                        u64::MAX
-                    } else {
-                        (1u64 << (cw * 8)) - 1
-                    };
-                    let sv = emit_const_scalar(out, bb, splat64 & mask, cty, gvn);
-                    out.emit_store(bb, dst_dom, dst, co, sv, unit_ty);
+            const REPEAT: u64 = 0x0101_0101_0101_0101;
+            if let Some(byte) = byte {
+                let splat = byte * REPEAT;
+                for (off, width) in chunks() {
+                    let ty = out.types.intern_word(width, false);
+                    let mask = kfrc_cfg_ir::eval::low_mask((width * 8) as u8);
+                    let value = emit_const_scalar(out, bb, splat & mask, ty, gvn);
+                    out.emit_store(bb, dst_dom, dst, off, value, unit_ty);
                 }
             } else {
-                // Runtime byte value: compute `splat64 = (val & 0xff) * 0x0101_0101_0101_0101` once.
-                let u64_ty = intern_uint(out, 8);
-                let val64 = if out.ty(arg1) == u64_ty {
-                    arg1
-                } else {
-                    out.emit_cast(bb, CastKind::IntToInt, arg1, u64_ty)
+                let word = out.types.intern_word(8, false);
+                let mut splat = if out.ty(arg1) == word { arg1 } else {
+                    out.emit_cast(bb, CastKind::IntToInt, arg1, word)
                 };
-                let c_ff = emit_const_scalar(out, bb, 0xff, u64_ty, gvn);
-                let byte64 = emit_gvn_inst(
-                    out,
-                    bb,
-                    InstRec::binop(BinaryOp::BitAnd, false, val64.0, c_ff.0),
-                    u64_ty,
-                    ValueFact::UnsignedRange { min: 0, max: 255 },
-                    gvn,
-                    stats,
-                );
-                let splat64 = if n >= 2 {
-                    let c_rep = emit_const_scalar(out, bb, 0x0101_0101_0101_0101, u64_ty, gvn);
-                    emit_gvn_inst(
-                        out,
-                        bb,
-                        InstRec::binop(BinaryOp::Mul, false, byte64.0, c_rep.0),
-                        u64_ty,
-                        ValueFact::Unknown,
-                        gvn,
-                        stats,
-                    )
-                } else {
-                    byte64
-                };
-                for &(co, cw) in &chunks {
-                    let cty = intern_uint(out, cw);
-                    let sv = if cw == 8 {
-                        splat64
-                    } else {
-                        out.emit_cast(bb, CastKind::IntToInt, splat64, cty)
+                for (op, bits, fact) in [
+                    (BinaryOp::BitAnd, 255, ValueFact::UnsignedRange { min: 0, max: 255 }),
+                    (BinaryOp::Mul, REPEAT, ValueFact::Unknown),
+                ] {
+                    let rhs = emit_const_scalar(out, bb, bits, word, gvn);
+                    let rec = InstRec::binop(op, false, splat.0, rhs.0);
+                    splat = emit_gvn_inst(out, bb, rec, word, fact, gvn, stats);
+                    if n == 1 { break; }
+                }
+                for (off, width) in chunks() {
+                    let ty = out.types.intern_word(width, false);
+                    let value = if width == 8 { splat } else {
+                        out.emit_cast(bb, CastKind::IntToInt, splat, ty)
                     };
-                    out.emit_store(bb, dst_dom, dst, co, sv, unit_ty);
+                    out.emit_store(bb, dst_dom, dst, off, value, unit_ty);
                 }
             }
-            stats.loads_forwarded += 1;
-            Some(ret_val(out, dst, ret_ty))
         }
-        _ => None,
+        _ => return None,
     }
+    mem_cache.retain(|_, cached| !write_may_clobber_read(dst_dom, cached.domain, cur_escape));
+    stats.loads_forwarded += 1;
+    Some(ret_val(out, dst, ret_ty))
 }
 
 #[test]

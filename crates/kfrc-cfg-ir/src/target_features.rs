@@ -6,6 +6,23 @@
 //! `vpclmulqdq` erroneously implied `avx512f`, and all unknown features collided
 //! on bit `1 << 31`).
 
+/// Partition a fixed-size access into disjoint words, widest first.
+/// The selector also uses a four-byte cap for sub-register fragments.
+#[inline]
+pub fn scalar_chunks(len: u32, cap: u32) -> impl Iterator<Item = (u32, u32)> {
+    debug_assert!(matches!(cap, 1 | 2 | 4 | 8));
+    let mut off = 0;
+    std::iter::from_fn(move || {
+        if off == len {
+            return None;
+        }
+        let start = off;
+        let n = 1 << (len - off).min(cap).ilog2();
+        off += n;
+        Some((start, n))
+    })
+}
+
 /// Fixed-size copies expanded to loads and stores by the baseline x86-64 selector
 /// (also used by `return_relay` to decide when bypassing a shared epilogue avoids
 /// an out-of-line `memcpy` call).
@@ -473,6 +490,22 @@ pub fn simd_legality(
 #[cfg(test)]
 mod tests {
     use super::{SimdLegality, TargetFeatureSet, simd_legality};
+
+    #[test]
+    fn scalar_chunks_cover_each_byte_once_without_crossing_the_end() {
+        for cap in [1, 2, 4, 8] {
+            for len in 0..=256 {
+                let mut pos = 0;
+                for (off, n) in super::scalar_chunks(len, cap) {
+                    assert_eq!(off, pos);
+                    assert!(n.is_power_of_two() && n <= cap);
+                    assert!(n == cap || n * 2 > len - pos);
+                    pos += n;
+                }
+                assert_eq!(pos, len);
+            }
+        }
+    }
 
     #[test]
     fn vpclmulqdq_does_not_imply_avx512f() {

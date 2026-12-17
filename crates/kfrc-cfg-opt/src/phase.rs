@@ -9,7 +9,7 @@
 //!   Phase 1 hook ready for Milestone 4's `PartialEscapeReducer`.
 
 use kfrc_body::fx_hash::HashSet;
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode,

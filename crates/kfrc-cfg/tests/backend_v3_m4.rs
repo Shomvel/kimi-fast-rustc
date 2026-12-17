@@ -19,9 +19,9 @@ use kfrc_body::{
 use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::codegen::eval::eval_machine;
 use kfrc_cfg::codegen::lower_to_x86_64;
-use kfrc_cfg::eval::{EvalValue, eval_function};
+use kfrc_cfg::eval::{EvalValue, Memory, eval_function, eval_function_with_memory};
 use kfrc_cfg::ir::{
-    CalleeDecl, CompileTier, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact,
+    CalleeDecl, CompileTier, Function, InstRec, JumpTarget, Opcode, Terminator, TrapKind, ValueFact,
 };
 use kfrc_cfg::opt::forward::{CalleeProvider, NoCallees};
 use kfrc_cfg::opt::loops::heap_opt::run_loop_carried_perceus;
@@ -167,6 +167,77 @@ fn test_v3_m4_pea_full_scalar_replacement_with_oom_check_and_zeroed() {
     let lir = lower_sir_to_lir(SirFunction::new(opt)).expect("L-IR");
     let mach = lower_to_x86_64(&lir);
     assert_eq!(eval_machine(&mach.mfunc, &[777]).unwrap().0, 777);
+}
+
+#[test]
+fn test_v3_m4_pea_narrow_integer_forwarding_preserves_signedness() {
+    for (width, bits) in [
+        (IntegerWidth::W8, 8u8),
+        (IntegerWidth::W16, 16),
+        (IntegerWidth::W32, 32),
+    ] {
+        for src_signed in [false, true] {
+            let dst_signed = !src_signed;
+            let mut types = RecordedTypes::new();
+            let src_ty = types.intern_int(width, src_signed);
+            let dst_ty = types.intern_int(width, dst_signed);
+            let word = types.intern_int(IntegerWidth::W64, false);
+            let ptr_ty = types.intern_thin_ptr(src_ty, Mutability::Mut);
+            let unit = types.intern_unit();
+            let mut f = Function::new("pea_narrow_signedness", FunctionAbi::direct(1), word, types);
+            assert!(!f.same_bank_and_scalar_width(dst_ty, src_ty));
+            let input = f.add_param(src_ty, ValueFact::Unknown, 0);
+            let bb = f.new_block();
+            let bytes = u128::from(bits / 8);
+            let size = f.emit_scalar(bb, bytes, word);
+            let align = f.emit_scalar(bb, bytes, word);
+            let decl = f.add_heap_alloc(HeapAllocDecl {
+                kind: HeapAllocKind::BoxedObject,
+                elem_ty: Some(src_ty),
+                zeroed: false,
+                elem_needs_drop: false,
+                elidable_std_alloc: true,
+                alloc_sym: None,
+            });
+            let ptr = f.emit(
+                bb,
+                InstRec::new(Opcode::HeapAlloc, AliasDomain::unique(0), decl, size.0, align.0),
+                ptr_ty,
+            );
+            f.emit_store(bb, AliasDomain::unique(0), ptr, 0, input, unit);
+            let loaded = f.emit_load(bb, AliasDomain::unique(0), ptr, 0, dst_ty);
+            let result = f.emit_cast(bb, CastKind::IntToInt, loaded, word);
+            f.blocks[bb.index()].term = Terminator::Return(Some(result));
+            f.analyze_cfg_and_escapes();
+            f.recompute_uses();
+
+            let raw = (1u64 << (bits - 1)) | 0x25;
+            let input_value = kfrc_cfg::eval::mask_or_sext(raw, bits, src_signed);
+            let expected = kfrc_cfg::eval::mask_or_sext(raw, bits, dst_signed);
+            let args = [EvalValue::Scalar(input_value)];
+            let before = eval_function(&f, &args, &HashMap::default()).unwrap();
+            assert_eq!(before.value, EvalValue::Scalar(expected));
+
+            let stats = run_partial_escape_analysis(&mut f, &NoCallees);
+            assert_eq!(stats.scalarized, 1, "{bits}-bit source signed={src_signed}");
+            assert_eq!(f.inst(loaded).cast_kind(), Some(CastKind::IntToInt));
+            verify_function(&f).expect("PEA narrow conversion IR valid");
+            let after = eval_function(&f, &args, &HashMap::default()).unwrap();
+            assert_eq!(after.value, before.value, "{bits}-bit source signed={src_signed}");
+
+            let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+            verify_function(&opt).expect("optimized narrow conversion IR valid");
+            let optimized = eval_function(&opt, &args, &HashMap::default()).unwrap();
+            assert_eq!(optimized.value, before.value, "optimized {bits}-bit source signed={src_signed}");
+            let lir = lower_sir_to_lir(SirFunction::new(opt)).expect("narrow conversion L-IR");
+            let mach = lower_to_x86_64(&lir);
+            assert_eq!(
+                eval_machine(&mach.mfunc, &[input_value]).unwrap().0,
+                expected,
+                "machine {bits}-bit source signed={src_signed}"
+            );
+        }
+    }
 }
 
 struct MockNoCaptureCallee {
@@ -371,6 +442,122 @@ fn test_v3_m4_pea_cold_branch_allocation_sinking_partial_escape() {
     .unwrap();
     assert_eq!(cold_ev.stats.heap_allocs_executed, 1);
     assert_ne!(cold_ev.value, EvalValue::Scalar(0));
+}
+
+#[test]
+fn test_v3_m4_pea_sibling_oom_sinks_keep_dominator_snapshot_bounded() {
+    let (types, word, ptr, _, flag, unit) = make_m4_types();
+    let mut f = Function::new("sibling_oom_sinks", FunctionAbi::direct(3), word, types);
+    let choose = f.add_param(flag, ValueFact::Unknown, 0);
+    let escape_choice = f.add_param(flag, ValueFact::Unknown, 1);
+    let [entry, body, oom, hot, fork, cold_a, cold_b] =
+        std::array::from_fn(|_| f.new_block());
+    f.blocks[oom.index()].is_cold = true;
+    f.blocks[cold_a.index()].is_cold = true;
+    f.blocks[cold_b.index()].is_cold = true;
+
+    let size = f.emit_scalar(entry, 16, word);
+    let align = f.emit_scalar(entry, 8, word);
+    let null = f.emit_scalar(entry, 0, ptr);
+    let id = f.add_heap_alloc(HeapAllocDecl {
+        kind: HeapAllocKind::BoxedObject,
+        elem_ty: None,
+        zeroed: false,
+        elem_needs_drop: false,
+        elidable_std_alloc: true,
+        alloc_sym: None,
+    });
+    let alias = AliasDomain::unique(0);
+    let object = f.emit(
+        entry,
+        InstRec::new(Opcode::HeapAlloc, alias, id, size.0, align.0),
+        ptr,
+    );
+    let allocated = f.emit_binop(entry, BinaryOp::Ne, object, null, flag);
+    f.set_term(
+        entry,
+        Terminator::branch(
+            allocated,
+            JumpTarget::empty(body),
+            JumpTarget::empty(oom),
+        ),
+    );
+    f.set_term(
+        oom,
+        Terminator::Trap {
+            reason: TrapKind::UnwindAbort,
+        },
+    );
+
+    let value = f.add_param(word, ValueFact::Unknown, 2);
+    f.emit_store(body, alias, object, 0, value, unit);
+    let tail = f.emit(body, InstRec::field_addr(alias, object, 8), ptr);
+    f.emit_store(body, alias, tail, 0, value, unit);
+    f.set_term(
+        body,
+        Terminator::branch(choose, JumpTarget::empty(hot), JumpTarget::empty(fork)),
+    );
+    let a = f.emit_load(hot, alias, object, 0, word);
+    let b = f.emit_load(hot, alias, tail, 0, word);
+    let sum = f.emit_binop(hot, BinaryOp::Add, a, b, word);
+    let (free_args, free_len) = f.push_extra(&[object.0, size.0, align.0]);
+    f.emit(
+        hot,
+        InstRec::new(Opcode::HeapFree, alias, 0, free_args, free_len),
+        unit,
+    );
+    f.set_term(hot, Terminator::Return(Some(sum)));
+    f.set_term(
+        fork,
+        Terminator::branch(
+            escape_choice,
+            JumpTarget::empty(cold_a),
+            JumpTarget::empty(cold_b),
+        ),
+    );
+    let escaped_a = f.emit_cast(cold_a, CastKind::Transmute, object, word);
+    let escaped_b = f.emit_cast(cold_b, CastKind::Transmute, tail, word);
+    f.set_term(cold_a, Terminator::Return(Some(escaped_a)));
+    f.set_term(cold_b, Terminator::Return(Some(escaped_b)));
+    f.analyze_cfg_and_escapes();
+    f.recompute_uses();
+
+    let stats = run_partial_escape_analysis(&mut f, &NoCallees);
+    assert_eq!(stats.sunk_allocs, 1, "one sunk candidate has two escape blocks");
+    assert_eq!(
+        f.insts()
+            .iter()
+            .filter(|rec| !rec.is_dead() && rec.op == Opcode::HeapAlloc)
+            .count(),
+        2,
+        "each cold escape gets its own allocation"
+    );
+    verify_function(&f).expect("sibling sunk IR valid");
+
+    let hot = eval_function(
+        &f,
+        &[EvalValue::Scalar(1), EvalValue::Scalar(0), EvalValue::Scalar(9)],
+        &HashMap::default(),
+    )
+    .unwrap();
+    assert_eq!(hot.value, EvalValue::Scalar(18));
+    assert_eq!(hot.stats.heap_allocs_executed, 0);
+    for escape_choice in [0, 1] {
+        let mut memory = Memory::new();
+        let cold = eval_function_with_memory(
+            &f,
+            &[
+                EvalValue::Scalar(0),
+                EvalValue::Scalar(escape_choice),
+                EvalValue::Scalar(9),
+            ],
+            &HashMap::default(),
+            &mut memory,
+        )
+        .unwrap();
+        assert_eq!(cold.stats.heap_allocs_executed, 1);
+        assert_eq!(memory.read_u64(cold.value.as_u64().unwrap()).unwrap(), 9);
+    }
 }
 
 #[test]
@@ -745,8 +932,15 @@ fn partial_store_keeps_the_other_half_on_both_read_and_escape() {
             if escape { mem.read_u64(v).unwrap() } else { v }
         };
         let expected = eval(&f);
-        run_partial_escape_analysis(&mut f, &NoCallees);
+        let stats = run_partial_escape_analysis(&mut f, &NoCallees);
         verify_function(&f).unwrap();
+        if escape {
+            assert_eq!(stats.sunk_allocs, 1);
+            let hot = eval_function(&f, &[EvalValue::Scalar(1)], &HashMap::default()).unwrap();
+            assert_eq!(hot.stats.heap_allocs_executed, 0);
+        } else {
+            assert_eq!(stats.scalarized, 1);
+        }
         assert_eq!(eval(&f), expected, "offset={offset} escape={escape}");
     }
 }

@@ -896,6 +896,18 @@ impl RecordedTypes {
         self.intern_scalar(TypeShape::Int { width, signed }, u64::from(width.bits(64)) / 8)
     }
 
+    /// A natural integer type for one scalar memory operation.
+    pub fn intern_word(&mut self, bytes: u32, signed: bool) -> TyId {
+        let width = match bytes {
+            1 => IntegerWidth::W8,
+            2 => IntegerWidth::W16,
+            4 => IntegerWidth::W32,
+            8 => IntegerWidth::W64,
+            _ => unreachable!("unsupported scalar word size {bytes}"),
+        };
+        self.intern_int(width, signed)
+    }
+
     pub fn intern_float(&mut self, bits: u8) -> TyId {
         assert!(matches!(bits, 32 | 64));
         self.intern_scalar(TypeShape::Float { bits }, u64::from(bits) / 8)

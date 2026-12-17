@@ -135,6 +135,60 @@ pub(super) fn run_loop_scalar_promote(
             has_store: bool,
         }
 
+        fn replace_load(f: &mut Function, load: ValueId, value: ValueId) {
+            *f.inst_mut(load) = if f.ty(load) == f.ty(value) {
+                InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, value.0, 0)
+            } else {
+                InstRec::cast(kfrc_body::CastKind::Transmute, value)
+            };
+        }
+
+        // Header reads precede every non-header writer, even when a cold path
+        // supplies a different initial value at a later merge block.
+        fn rewrite_writers<W: Copy + Into<Option<BlockId>>>(
+            f: &mut Function,
+            header: BlockId,
+            fields: &[(FieldCand, W)],
+            params: &[ValueId],
+            current: &mut [ValueId],
+        ) {
+            let mut writers: Vec<_> = fields.iter()
+                .filter_map(|&(_, w)| w.into().filter(|&b| b != header))
+                .collect();
+            writers.sort_by_key(|b| b.0);
+            writers.dedup();
+            for bb in std::iter::once(header).chain(writers) {
+                for i in 0..f.blocks[bb.index()].insts.len() {
+                    let v = f.blocks[bb.index()].insts[i];
+                    let r = f.inst(v);
+                    if r.is_dead() || !matches!(r.op, Opcode::Load | Opcode::Store) {
+                        continue;
+                    }
+                    let Some((root, off)) = canonicalize_ptr_offset(f, ValueId(r.a), r.aux)
+                    else { continue };
+                    let Some(ci) = fields.iter().position(|(c, w)| {
+                        (bb == header || (*w).into() == Some(bb))
+                            && c.domain == r.alias && c.root == root && c.offset == off
+                    }) else { continue };
+                    let (field, writer) = &fields[ci];
+                    if r.op == Opcode::Load {
+                        let value = if (*writer).into() == Some(bb) { current[ci] } else { params[ci] };
+                        replace_load(f, v, value);
+                    } else {
+                        let stored = ValueId(r.b);
+                        if f.ty(stored) == field.ty {
+                            current[ci] = stored;
+                            f.inst_mut(v).mark_dead();
+                        } else {
+                            *f.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, stored);
+                            f.set_ty(v, field.ty);
+                            current[ci] = v;
+                        }
+                    }
+                }
+            }
+        }
+
         let sole_latch = if back_preds.len() == 1 && back_preds[0] != header && dom.dominates(header, back_preds[0]) {
             Some(back_preds[0])
         } else {
@@ -329,26 +383,10 @@ pub(super) fn run_loop_scalar_promote(
                                         // L21: Widen mixed 1/2/4/8B scalar/ADT types (e.g. `Option<NonZeroU32>`
                                         // + `u32`, or `&T` + `usize`) to neutral unsigned `u8`/`u16`/`u32`/`u64`
                                         // so preheader loads never fabricate `NonNull` or `NonZero*` validity!
-                                        if existing.ty != val_ty && !is_float && vec_bits.is_none() {
-                                            let neutral_w = match sz {
-                                                1 => Some(kfrc_body::IntegerWidth::W8),
-                                                2 => Some(kfrc_body::IntegerWidth::W16),
-                                                4 => Some(kfrc_body::IntegerWidth::W32),
-                                                8 => Some(kfrc_body::IntegerWidth::W64),
-                                                _ => None,
-                                            };
-                                            if let Some(width) = neutral_w {
-                                                existing.ty = func.types.intern(
-                                                    TypeShape::Int {
-                                                        width,
-                                                        signed: false,
-                                                    },
-                                                    Some(kfrc_body::SizeAlign {
-                                                        size: sz,
-                                                        align: sz,
-                                                    }),
-                                                );
-                                            }
+                                        if existing.ty != val_ty && !is_float && vec_bits.is_none()
+                                            && matches!(sz, 1 | 2 | 4 | 8)
+                                        {
+                                            existing.ty = func.types.intern_word(sz as u32, false);
                                         }
                                         if is_store {
                                             existing.has_store = true;
@@ -645,92 +683,22 @@ pub(super) fn run_loop_scalar_promote(
                     bp_vals.clone()
                 };
 
-                // Rewrite `header` (only `w_bb == Some(header)` writes here, when `merge_bb.is_none()`).
-                let header_insts = func.blocks[header.index()].insts.clone();
-                for v in header_insts {
-                    let rec = func.inst(v);
-                    if rec.is_dead() {
-                        continue;
-                    }
-                    if matches!(rec.op, Opcode::Load | Opcode::Store)
-                        && rec.alias == cdom
-                        && let Some((root, off)) = canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
-                        && let Some(ci) = cold_fields
-                            .iter()
-                            .position(|(c, _)| c.root == root && c.offset == off)
-                    {
-                        if rec.op == Opcode::Load {
-                            let cv = if cold_fields[ci].1 == Some(header) {
-                                after_writer[ci]
-                            } else {
-                                bp_vals[ci]
-                            };
-                            if func.ty(v) == func.ty(cv) {
-                                *func.inst_mut(v) =
-                                    InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
-                            } else {
-                                *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
-                            }
-                        } else {
-                            let sv = ValueId(rec.b);
-                            let cand_ty = cold_fields[ci].0.ty;
-                            if func.ty(sv) == cand_ty {
-                                after_writer[ci] = sv;
-                                func.inst_mut(v).mark_dead();
-                            } else {
-                                *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
-                                func.set_ty(v, cand_ty);
-                                after_writer[ci] = v;
-                            }
-                        }
-                    }
-                }
+                rewrite_writers(func, header, &cold_fields, &bp_vals, &mut after_writer);
 
-                // Rewrite writer blocks `w_bb != header`.
-                let mut writer_bbs: Vec<BlockId> = cold_fields
-                    .iter()
-                    .filter_map(|&(_, wb)| wb.filter(|&b| b != header))
-                    .collect();
-                writer_bbs.sort_by_key(|b| b.0);
-                writer_bbs.dedup();
-                for w_bb in &writer_bbs {
-                    let insts = func.blocks[w_bb.index()].insts.clone();
-                    for v in insts {
-                        let rec = func.inst(v);
-                        if rec.is_dead() {
-                            continue;
-                        }
-                        if matches!(rec.op, Opcode::Load | Opcode::Store)
-                            && rec.alias == cdom
-                            && let Some((root, off)) =
-                                canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
-                            && let Some(ci) = cold_fields.iter().position(|(c, wb)| {
-                                *wb == Some(*w_bb) && c.root == root && c.offset == off
-                            })
-                        {
-                            if rec.op == Opcode::Load {
-                                let cv = after_writer[ci];
-                                if func.ty(v) == func.ty(cv) {
-                                    *func.inst_mut(v) =
-                                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
-                                } else {
-                                    *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
-                                }
-                            } else {
-                                let sv = ValueId(rec.b);
-                                let cand_ty = cold_fields[ci].0.ty;
-                                if func.ty(sv) == cand_ty {
-                                    after_writer[ci] = sv;
-                                    func.inst_mut(v).mark_dead();
-                                } else {
-                                    *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
-                                    func.set_ty(v, cand_ty);
-                                    after_writer[ci] = v;
-                                }
-                            }
-                        }
+                // Helper: live value of field `ci` at the end of hot block `b`.
+                let hot_val_at_end = |b: BlockId, ci: usize| -> ValueId {
+                    if let Some(w_bb) = cold_fields[ci].1
+                        && (w_bb == header || b == w_bb || dom.dominates(w_bb, b))
+                    {
+                        return after_writer[ci];
                     }
-                }
+                    if let Some(mbb) = merge_bb
+                        && (b == mbb || dom.dominates(mbb, b))
+                    {
+                        return merge_bp_vals[ci];
+                    }
+                    bp_vals[ci]
+                };
 
                 // Rewrite remaining non-cold loads in `loop_blocks`.
                 for &lb in &loop_blocks {
@@ -752,47 +720,10 @@ pub(super) fn run_loop_scalar_promote(
                             if wb == Some(lb) {
                                 continue;
                             }
-                            let cv = if let Some(w_bb) = wb {
-                                if w_bb == header || dom.dominates(w_bb, lb) {
-                                    after_writer[ci]
-                                } else if let Some(mbb) = merge_bb
-                                    && (lb == mbb || dom.dominates(mbb, lb))
-                                {
-                                    merge_bp_vals[ci]
-                                } else {
-                                    bp_vals[ci]
-                                }
-                            } else if let Some(mbb) = merge_bb
-                                && (lb == mbb || dom.dominates(mbb, lb))
-                            {
-                                merge_bp_vals[ci]
-                            } else {
-                                bp_vals[ci]
-                            };
-                            if func.ty(v) == func.ty(cv) {
-                                *func.inst_mut(v) =
-                                    InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
-                            } else {
-                                *func.inst_mut(v) = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
-                            }
+                            replace_load(func, v, hot_val_at_end(lb, ci));
                         }
                     }
                 }
-
-                // Helper: live value of field `ci` at the end of hot block `b`.
-                let hot_val_at_end = |b: BlockId, ci: usize| -> ValueId {
-                    if let Some(w_bb) = cold_fields[ci].1
-                        && (w_bb == header || b == w_bb || dom.dominates(w_bb, b))
-                    {
-                        return after_writer[ci];
-                    }
-                    if let Some(mbb) = merge_bb
-                        && (b == mbb || dom.dominates(mbb, b))
-                    {
-                        return merge_bp_vals[ci];
-                    }
-                    bp_vals[ci]
-                };
 
                 // Flush at TOP of each cold block `cb` and reload at BOTTOM if `cb` returns to loop.
                 let mut cold_reloaded: HashMap<BlockId, Vec<ValueId>> = HashMap::default();
@@ -970,94 +901,7 @@ pub(super) fn run_loop_scalar_promote(
 
         // 2. Rewrite matching `Load`s -> `Copy(cur)` and `Store`s -> update `after_writer[ci]` & mark dead!
         let mut after_writer = bp_vals.clone();
-        // First process `header` (updates `after_writer` for `w_bb == header` fields, forwards `bp` for `w_bb != header` reads).
-        let header_insts = func.blocks[header.index()].insts.clone();
-        for v in header_insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            if matches!(rec.op, Opcode::Load | Opcode::Store)
-                && let Some((root, off)) = canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
-                && let Some(ci) = to_promote
-                    .iter()
-                    .position(|(c, _)| c.domain == rec.alias && c.root == root && c.offset == off)
-            {
-                if rec.op == Opcode::Load {
-                    let cv = if to_promote[ci].1 == header {
-                        after_writer[ci]
-                    } else {
-                        bp_vals[ci]
-                    };
-                    if func.ty(v) == func.ty(cv) {
-                        *func.inst_mut(v) =
-                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
-                    } else {
-                        let crec = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
-                        *func.inst_mut(v) = crec;
-                    }
-                } else {
-                    let sv = ValueId(rec.b);
-                    let cand_ty = to_promote[ci].0.ty;
-                    if func.ty(sv) == cand_ty {
-                        after_writer[ci] = sv;
-                        func.inst_mut(v).mark_dead();
-                    } else {
-                        let crec = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
-                        *func.inst_mut(v) = crec;
-                        func.set_ty(v, cand_ty);
-                        after_writer[ci] = v;
-                    }
-                }
-            }
-        }
-        // Next process each distinct `w_bb != header` (updating `after_writer[ci]` in linear order).
-        let mut writer_bbs: Vec<BlockId> = to_promote
-            .iter()
-            .map(|&(_, wb)| wb)
-            .filter(|&wb| wb != header)
-            .collect();
-        writer_bbs.sort_by_key(|b| b.0);
-        writer_bbs.dedup();
-        for w_bb in &writer_bbs {
-            let insts = func.blocks[w_bb.index()].insts.clone();
-            for v in insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                if matches!(rec.op, Opcode::Load | Opcode::Store)
-                    && let Some((root, off)) =
-                        canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux)
-                    && let Some(ci) = to_promote.iter().position(|(c, wb)| {
-                        *wb == *w_bb && c.domain == rec.alias && c.root == root && c.offset == off
-                    })
-                {
-                    if rec.op == Opcode::Load {
-                        let cv = after_writer[ci];
-                        if func.ty(v) == func.ty(cv) {
-                            *func.inst_mut(v) =
-                                InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
-                        } else {
-                            let crec = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
-                            *func.inst_mut(v) = crec;
-                        }
-                    } else {
-                        let sv = ValueId(rec.b);
-                        let cand_ty = to_promote[ci].0.ty;
-                        if func.ty(sv) == cand_ty {
-                            after_writer[ci] = sv;
-                            func.inst_mut(v).mark_dead();
-                        } else {
-                            let crec = InstRec::cast(kfrc_body::CastKind::Transmute, sv);
-                            *func.inst_mut(v) = crec;
-                            func.set_ty(v, cand_ty);
-                            after_writer[ci] = v;
-                        }
-                    }
-                }
-            }
-        }
+        rewrite_writers(func, header, &to_promote, &bp_vals, &mut after_writer);
         // Finally rewrite any remaining `Load`s in other `loop_blocks` dominated by `w_bb`.
         for &lb in &loop_blocks {
             if lb == header {
@@ -1078,14 +922,7 @@ pub(super) fn run_loop_scalar_promote(
                             && (*wb == header || dom.dominates(*wb, lb))
                     })
                 {
-                    let cv = after_writer[ci];
-                    if func.ty(v) == func.ty(cv) {
-                        *func.inst_mut(v) =
-                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, cv.0, 0);
-                    } else {
-                        let crec = InstRec::cast(kfrc_body::CastKind::Transmute, cv);
-                        *func.inst_mut(v) = crec;
-                    }
+                    replace_load(func, v, after_writer[ci]);
                 }
             }
         }

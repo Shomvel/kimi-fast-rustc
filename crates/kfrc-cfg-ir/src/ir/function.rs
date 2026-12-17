@@ -1028,8 +1028,9 @@ impl Function {
         self.erase_slot_storage_markers(slot);
     }
 
-    /// L41 canonical check: true iff `src_ty` can directly replace `dst_ty` without an explicit
-    /// `Cast` (same register bank and identical scalar/vector bit-width or byte size).
+    /// True when `src_ty` can directly replace `dst_ty` without an explicit `Cast`.
+    /// Narrow integers must also have the same signedness because `iN` values are sign-extended
+    /// while `uN` values are zero-extended.
     pub fn same_bank_and_scalar_width(&self, dst_ty: TyId, src_ty: TyId) -> bool {
         if dst_ty == src_ty {
             return true;
@@ -1043,7 +1044,8 @@ impl Function {
             (TypeShape::Float { bits: a }, TypeShape::Float { bits: b }) => a == b,
             (TypeShape::Float { .. }, _) | (_, TypeShape::Float { .. }) => false,
             (TypeShape::Int { width: a, .. }, TypeShape::Int { width: b, .. }) => {
-                a.bits(64) == b.bits(64)
+                let bits = a.bits(64);
+                bits == b.bits(64) && !self.needs_integer_extension_cast(dst_ty, src_ty)
             }
             (TypeShape::Bool, TypeShape::Int { width, .. })
             | (TypeShape::Int { width, .. }, TypeShape::Bool) => width.bits(64) == 8,
@@ -1056,6 +1058,18 @@ impl Function {
                 ds.is_some() && ds == ss
             }
         }
+    }
+
+    /// True when a same-width narrow integer cast switches between sign and zero extension.
+    #[inline]
+    pub fn needs_integer_extension_cast(&self, dst_ty: TyId, src_ty: TyId) -> bool {
+        matches!(
+            (self.types.shape(dst_ty), self.types.shape(src_ty)),
+            (
+                TypeShape::Int { width: dst, signed: dst_signed },
+                TypeShape::Int { width: src, signed: src_signed }
+            ) if dst.bits(64) == src.bits(64) && dst.bits(64) < 64 && dst_signed != src_signed
+        )
     }
 
     #[inline]
@@ -1536,6 +1550,20 @@ impl Function {
                 f(arg);
             }
         });
+    }
+
+    /// Values that leave a block via a return or an outgoing argument.
+    /// A switch or branch predicate is consumed in the block itself.
+    pub fn exit_values<'a>(&'a self, term: &'a Terminator) -> impl Iterator<Item = ValueId> + 'a {
+        let result = if let Terminator::Return(v) = term { *v } else { None };
+        result.into_iter().chain(term.targets().flat_map(move |t| self.edge_arg_slice(t.args).iter().copied()))
+    }
+
+    #[inline]
+    pub fn any_operand(&self, rec: InstRec, mut test: impl FnMut(ValueId) -> bool) -> bool {
+        let mut found = false;
+        self.for_each_rec_operand(rec, |v| found = found || test(v));
+        found
     }
 
     /// Visit the operands of a record already fetched from this function.

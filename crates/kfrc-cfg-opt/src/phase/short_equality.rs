@@ -200,22 +200,7 @@ pub(super) fn emit(
         return ctx.emit_scalar_const(bb, 0, ret_ty);
     }
     let bytes = 1u8 << n.ilog2();
-    let width = match bytes {
-        1 => IntegerWidth::W8,
-        2 => IntegerWidth::W16,
-        4 => IntegerWidth::W32,
-        _ => IntegerWidth::W64,
-    };
-    let ty = ctx.output.types.intern(
-        TypeShape::Int {
-            width,
-            signed: false,
-        },
-        Some(SizeAlign {
-            size: bytes.into(),
-            align: bytes.into(),
-        }),
-    );
+    let ty = ctx.output.types.intern_word(bytes.into(), false);
     let mut mismatch = |off: u8| {
         let [x, y] = [a, b].map(|ptr| {
             if let Some(k) = literal_word(&ctx.output, ptr, off, bytes) {

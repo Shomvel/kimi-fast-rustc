@@ -1,6 +1,6 @@
 use super::*;
 use crate::reducers::emit_scalar_const;
-use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes};
+use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 
 #[test]

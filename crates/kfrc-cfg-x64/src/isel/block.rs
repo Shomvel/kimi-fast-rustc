@@ -648,73 +648,61 @@ impl<'a> IselCtx<'a> {
             }
             None
         };
+        // Branches can consume a bare bit. Select and SETcc require a zero comparison.
+        let zero_test = |v: ValueId| {
+            let r = self.func.inst(v);
+            let cc = match r.binary_op()? {
+                BinaryOp::Eq => CondCode::Ae,
+                BinaryOp::Ne => CondCode::B,
+                _ => return None,
+            };
+            let (a, b) = (ValueId(r.a), ValueId(r.b));
+            if self.const_u128(b) == Some(0) {
+                Some((a, cc))
+            } else if self.const_u128(a) == Some(0) {
+                Some((b, cc))
+            } else {
+                None
+            }
+        };
+        let fuse_bit = |value: ValueId, cc, branch: bool, skipped: &mut HashMap<ValueId, ()>| {
+            let r = self.func.inst(value);
+            let unwrap = !r.is_dead()
+                && !r.is_pinned()
+                && r.uses == 1
+                && (r.cast_kind() == Some(CastKind::IntToInt)
+                    || (r.op == Opcode::ExtractWord && r.aux == 0))
+                && inst_pos.contains_key(&value)
+                && (branch || !skipped.contains_key(&value));
+            let inner = if unwrap { ValueId(r.a) } else { value };
+            if self.func.inst(inner).uses != 1 {
+                return None;
+            }
+            let (bits, index, extra, n) = match_bt_and(
+                inner, !unwrap, allow_u64_bt && (!branch || allow_word_bt), skipped,
+            )?;
+            skipped.insert(inner, ());
+            if unwrap {
+                skipped.insert(value, ());
+            }
+            for &v in &extra[..n] {
+                skipped.insert(v, ());
+            }
+            Some(BitTest { bits, index, cc })
+        };
         if bit_test.is_none()
             && (allow_u128_bt || allow_word_bt)
             && let Terminator::Branch { cond, .. } = block.term
             && !shared.contains_key(&cond)
         {
-            let mut extra_skip = [ValueId::NONE; 4];
-            let mut n_skip = 0usize;
-            let (mut inner, cc) = {
-                let cr = self.func.inst(cond);
-                if !cr.is_dead()
-                    && !cr.is_pinned()
-                    && cr.uses == 1
-                    && matches!(cr.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
-                    && inst_pos.contains_key(&cond)
-                {
-                    let ca = ValueId(cr.a);
-                    let cb = ValueId(cr.b);
-                    let zero_side = if self.const_u128(cb) == Some(0) {
-                        Some(ca)
-                    } else if self.const_u128(ca) == Some(0) {
-                        Some(cb)
-                    } else {
-                        None
-                    };
-                    if let Some(lhs) = zero_side {
-                        extra_skip[n_skip] = cond;
-                        n_skip += 1;
-                        let cc = if decode_binop(cr.aux) == BinaryOp::Eq {
-                            CondCode::Ae
-                        } else {
-                            CondCode::B
-                        };
-                        (lhs, cc)
-                    } else {
-                        (cond, CondCode::B)
-                    }
-                } else {
-                    (cond, CondCode::B)
-                }
-            };
-            // Unwrap optional single-use `Cast(IntToInt)` on a `BitAnd(..., 1)` result.
-            let mut saw_post_cast = false;
-            let ir = self.func.inst(inner);
-            if !ir.is_dead()
-                && !ir.is_pinned()
-                && ir.uses == 1
-                && (ir.cast_kind() == Some(CastKind::IntToInt)
-                    || (ir.op == Opcode::ExtractWord && ir.aux == 0))
-                && inst_pos.contains_key(&inner)
-            {
-                extra_skip[n_skip] = inner;
-                n_skip += 1;
-                inner = ValueId(ir.a);
-                saw_post_cast = true;
-            }
-            let and_r = self.func.inst(inner);
-            if and_r.uses == 1
-                && let Some((bits, index, extra, n_extra)) =
-                    match_bt_and(inner, !saw_post_cast, allow_word_bt && allow_u64_bt, &skipped_loads)
-            {
-                bit_test = Some(BitTest { bits, index, cc });
-                skipped_loads.insert(inner, ());
-                for &sv in &extra_skip[..n_skip] {
-                    skipped_loads.insert(sv, ());
-                }
-                for &sv in &extra[..n_extra] {
-                    skipped_loads.insert(sv, ());
+            let r = self.func.inst(cond);
+            let cmp = (!r.is_dead() && !r.is_pinned() && r.uses == 1 && inst_pos.contains_key(&cond))
+                .then(|| zero_test(cond)).flatten();
+            let (value, cc) = cmp.unwrap_or((cond, CondCode::B));
+            if let Some(test) = fuse_bit(value, cc, true, &mut skipped_loads) {
+                bit_test = Some(test);
+                if cmp.is_some() {
+                    skipped_loads.insert(cond, ());
                 }
                 fused_cmp_val = None;
                 fused_test_and = None;
@@ -1209,73 +1197,20 @@ impl<'a> IselCtx<'a> {
         if allow_u128_bt || allow_u64_bt || allow_word_bt {
             // Upgrade `Select(Ne/Eq(bt_val, 0), t, e)` from `fused_select_cmps` directly into
             // `TestRI 64; CMov; Bt; CMov` (eliminating `SetCc` + `CmpRI 0`!).
-            let sel_keys: Vec<(ValueId, ValueId, bool)> = fused_select_cmps
-                .iter()
-                .map(|(&s, &(c, inv))| (s, c, inv))
-                .collect();
-            for (sel_v, cmp_v, inv) in sel_keys {
-                if shared.contains_key(&cmp_v)
-                    || self.func.types.is_wider_than_word(self.func.ty(sel_v))
+            fused_select_cmps.retain(|&sel, &mut (cmp, inv)| {
+                let r = self.func.inst(cmp);
+                if !shared.contains_key(&cmp)
+                    && !self.func.types.is_wider_than_word(self.func.ty(sel))
+                    && !r.is_dead()
+                    && !r.is_pinned()
+                    && let Some((value, cc)) = zero_test(cmp)
+                    && let Some(test) = fuse_bit(value, if inv { cc.invert() } else { cc }, false, &mut skipped_loads)
                 {
-                    continue;
+                    fused_select_bt.insert(sel, test);
+                    return false;
                 }
-                let crec = self.func.inst(cmp_v);
-                if crec.is_dead() || crec.is_pinned() || crec.op != Opcode::BinOp {
-                    continue;
-                }
-                let bop = decode_binop(crec.aux);
-                if !matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
-                    continue;
-                }
-                let ca = ValueId(crec.a);
-                let cb = ValueId(crec.b);
-                let inner_opt = if self.const_u128(cb) == Some(0) {
-                    Some(ca)
-                } else if self.const_u128(ca) == Some(0) {
-                    Some(cb)
-                } else {
-                    None
-                };
-                if let Some(mut inner) = inner_opt {
-                    let mut post_cast = None;
-                    let ir = self.func.inst(inner);
-                    if !ir.is_dead()
-                        && !ir.is_pinned()
-                        && ir.uses == 1
-                        && (ir.cast_kind() == Some(CastKind::IntToInt)
-                            || (ir.op == Opcode::ExtractWord && ir.aux == 0))
-                        && inst_pos.contains_key(&inner)
-                        && !skipped_loads.contains_key(&inner)
-                    {
-                        post_cast = Some(inner);
-                        inner = ValueId(ir.a);
-                    }
-                    if self.func.inst(inner).uses == 1
-                        && let Some((bits, index, extra, n_extra)) = match_bt_and(
-                            inner,
-                            post_cast.is_none(),
-                            allow_u64_bt,
-                            &skipped_loads,
-                        )
-                    {
-                        let base_cc = if bop == BinaryOp::Eq {
-                            CondCode::Ae
-                        } else {
-                            CondCode::B
-                        };
-                        let cc = if inv { base_cc.invert() } else { base_cc };
-                        fused_select_cmps.remove(&sel_v);
-                        fused_select_bt.insert(sel_v, BitTest { bits, index, cc });
-                        skipped_loads.insert(inner, ());
-                        if let Some(pc) = post_cast {
-                            skipped_loads.insert(pc, ());
-                        }
-                        for &sv in &extra[..n_extra] {
-                            skipped_loads.insert(sv, ());
-                        }
-                    }
-                }
-            }
+                true
+            });
             for &v in block.insts.iter().rev() {
                 let rec = self.func.inst(v);
                 if rec.is_dead()
@@ -1290,51 +1225,10 @@ impl<'a> IselCtx<'a> {
                 }
                 let bop = decode_binop(rec.aux);
                 if matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
-                    let a = ValueId(rec.a);
-                    let b = ValueId(rec.b);
-                    let inner_opt = if self.const_u128(b) == Some(0) {
-                        Some(a)
-                    } else if self.const_u128(a) == Some(0) {
-                        Some(b)
-                    } else {
-                        None
-                    };
-                    if let Some(mut inner) = inner_opt {
-                        let mut post_cast = None;
-                        let ir = self.func.inst(inner);
-                        if !ir.is_dead()
-                            && !ir.is_pinned()
-                            && ir.uses == 1
-                            && (ir.cast_kind() == Some(CastKind::IntToInt)
-                                || (ir.op == Opcode::ExtractWord && ir.aux == 0))
-                            && inst_pos.contains_key(&inner)
-                            && !skipped_loads.contains_key(&inner)
-                        {
-                            post_cast = Some(inner);
-                            inner = ValueId(ir.a);
-                        }
-                        if self.func.inst(inner).uses == 1
-                            && let Some((bits, index, extra, n_extra)) = match_bt_and(
-                                inner,
-                                post_cast.is_none(),
-                                allow_u64_bt,
-                                &skipped_loads,
-                            )
-                        {
-                            let cc = if bop == BinaryOp::Eq {
-                                CondCode::Ae
-                            } else {
-                                CondCode::B
-                            };
-                            fused_val_bt.insert(v, BitTest { bits, index, cc });
-                            skipped_loads.insert(inner, ());
-                            if let Some(pc) = post_cast {
-                                skipped_loads.insert(pc, ());
-                            }
-                            for &sv in &extra[..n_extra] {
-                                skipped_loads.insert(sv, ());
-                            }
-                        }
+                    if let Some((value, cc)) = zero_test(v)
+                        && let Some(test) = fuse_bit(value, cc, false, &mut skipped_loads)
+                    {
+                        fused_val_bt.insert(v, test);
                     }
                 } else if bop == BinaryOp::BitAnd
                     && let Some((bits, index, extra, n_extra)) =

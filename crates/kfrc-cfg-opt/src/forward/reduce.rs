@@ -2123,7 +2123,7 @@ pub(super) fn reduce_single_inst(
             // 2) Combine two contiguous cached 4-byte scalar stores into an 8-byte load
             //    (`zext(lo32) | (zext(hi32) << 32)`), eliminating 20-cycle STLF stalls on `[u32; 4]`
             //    copies (e.g. `adler2::U32X4`)!
-            if let Some((bits, _is_signed)) = out.scalar_int_info(ty)
+            if let Some((bits, signed)) = out.scalar_int_info(ty)
                 && bits <= 64
             {
                 let load_bytes = bits.div_ceil(8) as u32;
@@ -2176,21 +2176,18 @@ pub(super) fn reduce_single_inst(
                                     )))
                         {
                             if let Some(cval) = const_scalar_of(out, cached.val) {
-                                let mask = low_mask(bits);
-                                found_const = Some(cval & mask);
+                                found_const = Some(cval);
                                 break;
                             } else if found_same_size.is_none() {
                                 found_same_size = Some(cached.val);
                             }
                         } else if c_bytes > load_bytes
                             && c_bytes <= 8
-                            && norm_off.saturating_add(load_bytes)
-                                <= ckey.offset.saturating_add(c_bytes)
+                            && norm_off - ckey.offset <= c_bytes - load_bytes
                         {
                             let shift = (norm_off - ckey.offset) * 8;
                             if let Some(cval) = const_scalar_of(out, cached.val) {
-                                let mask = low_mask(bits);
-                                found_const = Some((cval >> shift) & mask);
+                                found_const = Some(cval >> shift);
                                 break;
                             } else if found_wider.is_none()
                                 && out
@@ -2208,7 +2205,7 @@ pub(super) fn reduce_single_inst(
                 }
                 if let Some(val) = found_const {
                     rewrite.stats.loads_forwarded += 1;
-                    return rewrite.fold_const(out, val);
+                    return rewrite.fold_const(out, kfrc_cfg_ir::eval::mask_or_sext(val, bits, signed));
                 }
                 if let Some(sval) = found_same_size {
                     rewrite.stats.loads_forwarded += 1;
@@ -3222,7 +3219,8 @@ fn byte_address_difference(
 
 /// L41-safe scalar/vector coercion helper shared by `Field`/`ExtractWord` folding and
 /// `forward/inline.rs` return paths (C8): preserves register bank and emits an explicit
-/// `Cast(IntToInt)` whenever scalar integer widths differ (e.g. `u64` -> `u32` / `char`).
+/// `Cast(IntToInt)` whenever scalar integer widths or narrow signedness differ
+/// (e.g. `u64` -> `u32` / `char`, or `i16` -> `u16`).
 pub(super) fn coerce_extracted_value(
     out: &mut Function,
     bb: BlockId,
@@ -3251,7 +3249,7 @@ pub(super) fn coerce_extracted_value(
     let dst_int = out.scalar_int_info(dst_ty);
     let src_int = out.scalar_int_info(src_ty);
     if let (Some((db, _)), Some((sb, _))) = (dst_int, src_int) {
-        if db == sb {
+        if db == sb && !out.needs_integer_extension_cast(dst_ty, src_ty) {
             return Some(chosen);
         }
         if db <= 64 && sb <= 64 {
@@ -3365,6 +3363,87 @@ fn unsigned_range_of(out: &Function, mut v: ValueId, c_opt: Option<u64>, max_val
 
 
 
+
+#[test]
+fn forwarded_constants_use_the_load_extension() {
+    use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
+
+    for width in [IntegerWidth::W8, IntegerWidth::W16, IntegerWidth::W32] {
+        let bits = width.bits(64);
+        let mask = low_mask(bits);
+        for signed in [false, true] {
+            for wide in [false, true] {
+                let mut types = RecordedTypes::new();
+                let src = types.intern_int(if wide { IntegerWidth::W64 } else { width }, !signed);
+                let dst = types.intern_int(width, signed);
+                let ptr = types.intern(
+                    TypeShape::RawPointer { pointee: src, mutability: Mutability::Mut },
+                    Some(SizeAlign { size: 8, align: 8 }),
+                );
+                let mut f = Function::new("forward_constant", FunctionAbi::direct(1), dst, types);
+                let addr = f.add_param(ptr, ValueFact::Unknown, 8);
+                let bb = f.new_block();
+                let alias = AliasDomain::SHARED_UNKNOWN;
+                let offset = if wide { 4 } else { 0 };
+                let raw = if wide { (mask << 32) | 7 } else if signed { mask } else { u64::MAX };
+                let v = f.emit_scalar(bb, u128::from(raw), src);
+                f.emit_store(bb, alias, addr, 0, v, src);
+                let load = f.emit_load(bb, alias, addr, offset, dst);
+                f.set_term(bb, Terminator::Return(Some(load)));
+                f.analyze_cfg_and_uses();
+
+                let (out, stats) = fused_forward_reduce(f, None, &NoCallees, false);
+                assert_eq!(stats.loads_forwarded, 1);
+                let Terminator::Return(Some(ret)) = out.blocks[0].term else { panic!() };
+                assert_eq!(out.ty(ret), dst);
+                assert_eq!(out.fact(ret), ValueFact::Const(if signed { u64::MAX } else { mask }));
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_signedness_coercion_emits_an_explicit_cast() {
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
+    use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    for (width, bits) in [
+        (IntegerWidth::W8, 8u8),
+        (IntegerWidth::W16, 16),
+        (IntegerWidth::W32, 32),
+    ] {
+        for src_signed in [false, true] {
+            let dst_signed = !src_signed;
+            let mut types = RecordedTypes::new();
+            let src_ty = types.intern_int(width, src_signed);
+            let dst_ty = types.intern_int(width, dst_signed);
+            let mut f = Function::new("coerce_signedness", FunctionAbi::direct(1), dst_ty, types);
+            let source = f.add_param(src_ty, ValueFact::Unknown, 0);
+            let bb = f.new_block();
+            let mut gvn = HashMap::default();
+            let mut stats = ForwardStats::default();
+            let result = coerce_extracted_value(
+                &mut f,
+                bb,
+                source,
+                dst_ty,
+                &mut gvn,
+                &mut stats,
+            )
+            .unwrap();
+            assert_ne!(result, source, "{bits}-bit source signed={src_signed}");
+            assert_eq!(f.inst(result).cast_kind(), Some(CastKind::IntToInt));
+            f.blocks[bb.index()].term = Terminator::Return(Some(result));
+            f.analyze_cfg_and_uses();
+
+            let raw = (1u64 << (bits - 1)) | 0x25;
+            let input = kfrc_cfg_ir::eval::mask_or_sext(raw, bits, src_signed);
+            let expected = kfrc_cfg_ir::eval::mask_or_sext(raw, bits, dst_signed);
+            let actual = eval_function(&f, &[EvalValue::Scalar(input)], &Default::default()).unwrap();
+            assert_eq!(actual.value, EvalValue::Scalar(expected), "{bits}-bit source signed={src_signed}");
+        }
+    }
+}
 
 #[test]
 fn algebra_replacements_keep_their_result_type_and_fact() {

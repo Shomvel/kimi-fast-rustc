@@ -137,7 +137,7 @@ pub(super) fn plan(
 }
 
 fn unsigned(f: &mut Function, bytes: u32) -> TyId {
-    f.types.intern_int(word_width(bytes), false)
+    f.types.intern_word(bytes, false)
 }
 
 impl Builder<'_> {

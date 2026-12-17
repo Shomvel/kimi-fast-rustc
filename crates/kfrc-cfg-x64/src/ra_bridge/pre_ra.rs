@@ -651,30 +651,12 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
                         offset,
                         bytes,
                     } => {
-                        let mut copied = 0u32;
-                        while copied < bytes {
-                            let rem = bytes - copied;
-                            let step = if rem >= 8 {
-                                8u32
-                            } else if rem >= 4 {
-                                4
-                            } else if rem >= 2 {
-                                2
-                            } else {
-                                1
-                            };
-                            let tmp = Reg::Virt(alloc_v());
-                            out.push(MInst::Load {
-                                dst: tmp,
-                                mem: MemOp::base_disp(src_ptr, copied as i32),
-                                bytes: step as u8,
-                            });
-                            out.push(MInst::store(
-                                MemOp::base_disp(Reg::Phys(PReg::Rsp), (offset + copied) as i32),
-                                tmp,
-                                step as u8,
-                            ));
-                            copied += step;
+                        for (at, n) in kfrc_cfg_ir::target_features::scalar_chunks(bytes, 8) {
+                            let tmp = alloc_v();
+                            let from = MemOp::base_disp(src_ptr, at as i32);
+                            let to = MemOp::base_disp(Reg::Phys(PReg::Rsp), (offset + at) as i32);
+                            out.push(MInst::load(tmp, from, n as u8));
+                            out.push(MInst::store(to, tmp, n as u8));
                         }
                     }
                 }

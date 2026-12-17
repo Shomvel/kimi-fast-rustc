@@ -351,15 +351,8 @@ pub(super) struct Types {
 
 impl Types {
     fn int(&mut self, f: &mut Function, bytes: u8) -> TyId {
-        let width = match bytes {
-            1 => IntegerWidth::W8,
-            2 => IntegerWidth::W16,
-            4 => IntegerWidth::W32,
-            8 => IntegerWidth::W64,
-            _ => unreachable!(),
-        };
         *self.ints[bytes.trailing_zeros() as usize]
-            .get_or_insert_with(|| f.types.intern_int(width, false))
+            .get_or_insert_with(|| f.types.intern_word(bytes.into(), false))
     }
 }
 

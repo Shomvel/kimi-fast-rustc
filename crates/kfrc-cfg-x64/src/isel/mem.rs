@@ -70,94 +70,42 @@ fn recent_copy_width(out: &[MInst], src: MemOp, mut width: u64) -> u64 {
 }
 
 impl<'a> IselCtx<'a> {
+    // Exact-width aggregate fragments must not touch adjacent fields. For
+    // the irregular-size fallback keep the legacy two-dword cap above 8B.
+    fn word_parts(mem: MemOp, size: u64) -> impl Iterator<Item = (MemOp, u8, i32)> {
+        let cap = if size == 8 { 8 } else { 4 };
+        kfrc_cfg_ir::target_features::scalar_chunks(size.min(8) as u32, cap).map(move |(off, n)| {
+            let part = MemOp { disp: mem.disp.wrapping_add(off as i32), ..mem };
+            (part, n as u8, (8 * off) as i32)
+        })
+    }
+
     pub(super) fn emit_load_exact(&mut self, dst: Reg, mem: MemOp, size: u64, out: &mut Vec<MInst>) {
-        match size {
-            0 => {
-                out.push(MInst::mov_imm(dst, 0));
-            }
-            1 | 2 | 4 | 8 => {
-                out.push(MInst::load(dst, mem, size as u8));
-            }
-            _ => {
-                // Decompose non-power-of-two sizes (3, 5, 6, 7) into exact non-overlapping chunks
-                // so we never read past the end of the object or pull garbage into high bits.
-                let mut offset = 0u64;
-                let mut rem = size.min(8);
-                let mut first = true;
-                while rem > 0 {
-                    let chunk = if rem >= 4 {
-                        4
-                    } else if rem >= 2 {
-                        2
-                    } else {
-                        1
-                    };
-                    let mut m = mem;
-                    m.disp = mem.disp.wrapping_add(offset as i32);
-                    if first {
-                        out.push(MInst::load(dst, m, chunk as u8));
-                        first = false;
-                    } else {
-                        let part = self.alloc_vreg();
-                        out.push(MInst::load(part, m, chunk as u8));
-                        out.push(MInst::alu_imm64(AluOp::Shl, part, part, (offset * 8) as i32));
-                        out.push(MInst::AluRR {
-                            op: AluOp::Or,
-                            dst,
-                            lhs: dst,
-                            rhs: Reg::Virt(part),
-                            is_32: false,
-                        });
-                    }
-                    offset += chunk;
-                    rem -= chunk;
-                }
+        if size == 0 {
+            out.push(MInst::mov_imm(dst, 0));
+        }
+        for (part, bytes, shift) in Self::word_parts(mem, size) {
+            if shift == 0 {
+                out.push(MInst::load(dst, part, bytes));
+            } else {
+                let tmp = self.alloc_vreg();
+                out.push(MInst::load(tmp, part, bytes));
+                out.push(MInst::alu_imm64(AluOp::Shl, tmp, tmp, shift));
+                out.push(MInst::AluRR { op: AluOp::Or, dst, lhs: dst, rhs: tmp.into(), is_32: false });
             }
         }
     }
 
     pub(super) fn emit_store_exact(&mut self, mem: MemOp, src: Reg, size: u64, out: &mut Vec<MInst>) {
-        match size {
-            0 => {}
-            1 | 2 | 4 | 8 => {
-                out.push(MInst::store(mem, src, size as u8));
-            }
-            _ => {
-                // Decompose non-power-of-two sizes (3, 5, 6, 7) into exact non-overlapping stores
-                // so we never overwrite neighboring fields or stack bytes.
-                let mut offset = 0u64;
-                let mut rem = size.min(8);
-                while rem > 0 {
-                    let chunk = if rem >= 4 {
-                        4
-                    } else if rem >= 2 {
-                        2
-                    } else {
-                        1
-                    };
-                    let mut m = mem;
-                    m.disp = mem.disp.wrapping_add(offset as i32);
-                    let chunk_src = if offset == 0 {
-                        src
-                    } else {
-                        let shifted = self.alloc_vreg();
-                        out.push(MInst::AluRI {
-                            op: AluOp::Shr,
-                            dst: Reg::Virt(shifted),
-                            lhs: src,
-                            imm: (offset * 8) as i32,
-                            is_32: false,
-                        });
-                        Reg::Virt(shifted)
-                    };
-                    out.push(MInst::store(m, chunk_src, chunk as u8));
-                    offset += chunk;
-                    rem -= chunk;
-                }
-            }
+        for (part, bytes, shift) in Self::word_parts(mem, size) {
+            let value = if shift == 0 { src } else {
+                let tmp = Reg::Virt(self.alloc_vreg());
+                out.push(MInst::AluRI { op: AluOp::Shr, dst: tmp, lhs: src, imm: shift, is_32: false });
+                tmp
+            };
+            out.push(MInst::store(part, value, bytes));
         }
     }
-
 
     pub(super) fn lower_load_inst(&mut self, v: ValueId, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
                 if let Some(&sub) = self.wide_edges.sub_loads.get(&v) {

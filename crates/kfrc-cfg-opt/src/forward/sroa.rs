@@ -422,19 +422,6 @@ fn wrapper_operand(f: &Function, r: InstRec) -> Option<ValueId> {
     }
 }
 
-// Only the returned value and arguments passed to successor blocks escape.
-// A branch condition or switch discriminant is consumed in the current block.
-fn escaping_values(f: &Function, term: &Terminator, mut visit: impl FnMut(ValueId)) {
-    if let Terminator::Return(Some(rv)) = *term {
-        visit(rv);
-    }
-    for t in term.targets() {
-        for &arg in f.edge_arg_slice(t.args) {
-            visit(arg);
-        }
-    }
-}
-
 struct SplitAccess {
     exact_slot_off: Vec<Option<(usize, u32)>>,
     slot_acc: Vec<Vec<(u32, u32, TyId)>>,
@@ -560,11 +547,11 @@ impl SplitAccess {
                     _ => mark_escapes(rec, &exact_slot_off, &mut slot_non_promotable),
                 }
             }
-            escaping_values(func, &blk.term, |v| {
+            for v in func.exit_values(&blk.term) {
                 if let Some((si, _)) = exact_slot_off[v.index()] {
                     slot_non_promotable[si] = true;
                 }
-            });
+            }
         }
 
         Self {
@@ -617,17 +604,6 @@ fn copy_fields(mut src: Vec<Slice>, mut dst: Vec<Slice>, allow_empty: bool) -> O
     None
 }
 
-fn word_width(bytes: u32) -> kfrc_body::IntegerWidth {
-    use kfrc_body::IntegerWidth::*;
-    match bytes {
-        1 => W8,
-        2 => W16,
-        4 => W32,
-        8 => W64,
-        _ => unreachable!(),
-    }
-}
-
 struct SplitPolicy {
     words: [TyId; 4],
     pure_simd: Vec<bool>,
@@ -640,7 +616,7 @@ impl SplitPolicy {
     fn new(f: &mut Function) -> Self {
         let env = PassEnv::get();
         Self {
-            words: [1, 2, 4, 8].map(|n| f.types.intern_int(word_width(n), false)),
+            words: [1, 2, 4, 8].map(|n| f.types.intern_word(n, false)),
             pure_simd: f.slots.iter().map(|s| {
                 (1..=256).contains(&s.size) && is_pure_simd_agg(f, s.ty, 0)
             }).collect(),
@@ -1383,11 +1359,11 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 }
             }
         }
-        escaping_values(func, &block.term, |v| {
+        for v in func.exit_values(&block.term) {
             if let Some(si) = any_slot_ptr[v.index()] {
                 ineligible[si] = true;
             }
-        });
+        }
     }
 
     // Validate all publications on the same immutable IR. Only an Escape
@@ -1714,7 +1690,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 (slot_ty, type_value_fact(func, slot_ty))
             } else if let Some((sz @ (1 | 2 | 4 | 8), signed, 0)) = slot_layout {
                 let signed = signed && !needs_undef_zero && enum_word.is_none();
-                let ty = func.types.intern_int(word_width(sz), signed);
+                let ty = func.types.intern_word(sz, signed);
                 (ty, ValueFact::Unknown)
             } else {
                 (slot_ty, ValueFact::Unknown)

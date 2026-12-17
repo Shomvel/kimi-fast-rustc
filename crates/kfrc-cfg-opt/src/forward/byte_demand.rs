@@ -2,7 +2,6 @@
 //! observes the entire slot. This proof does not require initialized padding
 //! and never infers the wrapped type's validity from MaybeUninit.
 use super::*;
-use kfrc_body::{IntegerWidth, SizeAlign};
 use kfrc_cfg_ir::ir::inst_flags::{MOVED_SOURCE, TYPED_COPY};
 
 fn mask(off: u32, width: u32) -> Option<u64> {
@@ -141,22 +140,7 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
             .map_or_else(|| f.ptr_access_alias(src), |(s, _)| f.slots[s].alias);
         let dst_alias = f.memory_access_alias(f.inst(v));
         for (at, w) in plan {
-            let width = match w {
-                8 => IntegerWidth::W64,
-                4 => IntegerWidth::W32,
-                2 => IntegerWidth::W16,
-                _ => IntegerWidth::W8,
-            };
-            let ty = f.types.intern(
-                TypeShape::Int {
-                    width,
-                    signed: false,
-                },
-                Some(SizeAlign {
-                    size: w.into(),
-                    align: w.into(),
-                }),
-            );
+            let ty = f.types.intern_word(w, false);
             let read = f.alloc_value(InstRec::load(src_alias, src, at), ty);
             insts.push(read);
             stores.push(f.alloc_value(InstRec::store(dst_alias, dst, at, read), f.ty(v)));
