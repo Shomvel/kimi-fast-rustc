@@ -7,12 +7,6 @@ use splat::{ByteSplatSrc, splat_runs, word_splat};
 /// broadcast for all the complete groups in a run.
 pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOptStats) {
     let mut u64_ty_cache = None;
-    let get_u64_ty = |f: &mut Function, cache: &mut Option<kfrc_body::TyId>| {
-        *cache.get_or_insert_with(|| {
-            f.types.intern_int(IntegerWidth::W64, false)
-        })
-    };
-
     for bi in 0..func.blocks.len() {
         let insts = &func.blocks[bi].insts;
         let mut plans = Vec::new();
@@ -34,573 +28,173 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
             continue;
         }
 
-        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
-        let u64_ty = get_u64_ty(func, &mut u64_ty_cache);
+        let u64_ty =
+            *u64_ty_cache.get_or_insert_with(|| func.types.intern_int(IntegerWidth::W64, false));
         let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
         let unit_ty = func.types.intern_unit();
         let has_avx2 = func.target_features.has_avx2();
-        let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
-        for (last_pos, base_ptr, val, alias, chunks, dead_stores) in plans {
-            for dv in dead_stores {
-                func.insts_mut()[dv.index()].mark_dead();
-                stats.dead_slot_writes_removed += 1;
-            }
-            let entry = insert_at.entry(last_pos).or_default();
-            // Avoid a sequence of narrow stores before a vector reload.
-            let is_contig_32 = has_avx2
-                && chunks.len() == 4
-                && chunks[1] == chunks[0].saturating_add(8)
-                && chunks[2] == chunks[0].saturating_add(16)
-                && chunks[3] == chunks[0].saturating_add(24);
-            let is_contig_16 = chunks.len() == 2 && chunks[1] == chunks[0].saturating_add(8);
-            if is_contig_32 || is_contig_16 {
-                let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
-                let vec_val = if kfrc_cfg_ir::pointer::scalar_const_u64(func, val) == Some(0) {
-                    let zcid = func.add_const(ConstData::VecZero);
-                    func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0), vec_ty)
-                } else {
-                    func.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::Splat8, val), vec_ty)
-                };
-                let st = func.alloc_value(InstRec::store(alias, base_ptr, chunks[0], vec_val), unit_ty);
-                entry.extend([vec_val, st]);
-                stats.narrow_or_inplace_copies += 1;
-                continue;
-            }
-            let widened = func.alloc_value(InstRec::cast(CastKind::IntToInt, val), u64_ty);
-            let mask_c = func.alloc_scalar(0xff, u64_ty);
-            let masked =
-                func.alloc_value(InstRec::binop(BinaryOp::BitAnd, false, widened.0, mask_c.0), u64_ty);
-            let mult_c = func.alloc_scalar(0x0101_0101_0101_0101, u64_ty);
-            let word = func.alloc_value(InstRec::binop(BinaryOp::Mul, false, masked.0, mult_c.0), u64_ty);
-            entry.extend([widened, mask_c, masked, mult_c, word]);
-            for off in chunks {
-                let st = func.alloc_value(InstRec::store(alias, base_ptr, off, word), unit_ty);
-                entry.push(st);
-                stats.narrow_or_inplace_copies += 1;
-            }
-        }
-
-        let mut new_insts = Vec::with_capacity(old_insts.len() + 16);
-        for (pos, v) in old_insts.into_iter().enumerate() {
-            if !func.inst(v).is_dead() {
-                new_insts.push(v);
-            }
-            if let Some(extra) = insert_at.remove(&pos) {
-                new_insts.extend(extra);
-            }
-        }
-        func.blocks[bi].insts = new_insts;
+        rewrite(
+            func,
+            bi,
+            plans,
+            |func, (last_pos, base_ptr, val, alias, chunks, dead_stores)| {
+                for dv in dead_stores {
+                    func.insts_mut()[dv.index()].mark_dead();
+                    stats.dead_slot_writes_removed += 1;
+                }
+                // Avoid a sequence of narrow stores before a vector reload.
+                let is_contig_32 = has_avx2
+                    && chunks.len() == 4
+                    && chunks[1] == chunks[0].saturating_add(8)
+                    && chunks[2] == chunks[0].saturating_add(16)
+                    && chunks[3] == chunks[0].saturating_add(24);
+                let is_contig_16 = chunks.len() == 2 && chunks[1] == chunks[0].saturating_add(8);
+                if is_contig_32 || is_contig_16 {
+                    let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
+                    let src = if kfrc_cfg_ir::pointer::scalar_const_u64(func, val) == Some(0) {
+                        ByteSplatSrc::Zero
+                    } else {
+                        ByteSplatSrc::DynamicByte(val)
+                    };
+                    let vec_val = splat(func, u8_ty, vec_ty, src);
+                    func.alloc_value(InstRec::store(alias, base_ptr, chunks[0], vec_val), unit_ty);
+                    stats.narrow_or_inplace_copies += 1;
+                    return last_pos;
+                }
+                let widened = func.alloc_value(InstRec::cast(CastKind::IntToInt, val), u64_ty);
+                let mask_c = func.alloc_scalar(0xff, u64_ty);
+                let masked = func.alloc_value(
+                    InstRec::binop(BinaryOp::BitAnd, false, widened.0, mask_c.0),
+                    u64_ty,
+                );
+                let mult_c = func.alloc_scalar(0x0101_0101_0101_0101, u64_ty);
+                let word = func.alloc_value(
+                    InstRec::binop(BinaryOp::Mul, false, masked.0, mult_c.0),
+                    u64_ty,
+                );
+                for off in chunks {
+                    func.alloc_value(InstRec::store(alias, base_ptr, off, word), unit_ty);
+                    stats.narrow_or_inplace_copies += 1;
+                }
+                last_pos
+            },
+        );
     }
 }
 
-/// Wave E4.2: Adjacent Narrow Store-Merging & Contiguous Copy-Pair Merging.
-///
-/// 1. **Constant Store-Merging**: merges contiguous non-overlapping 1/2/4-byte stores of
-///    compile-time scalar constants to the same base pointer into single 2/4/8-byte stores
-///    (`movw`/`movl`/`movq` immediate).
-/// 2. **Contiguous Copy-Pair Merging**: merges contiguous non-overlapping 1/2/4-byte
-///    `Load(src + off) -> Store(dst + off)` pairs (including both `L0,S0,L1,S1` and
-///    `L0,L1,S0,S1` schedules) when `!write_may_clobber_read(dst_alias, src_alias, escape)`
-///    into single 2/4/8-byte `Load` + `Store` pairs.
-pub fn run_store_merge(func: &mut Function) -> u32 {
-    let mut merged_total = 0u32;
-    let mut ty_cache: [Option<kfrc_body::TyId>; 4] = [None; 4]; // [u16, u32, u64, unit]
-    let get_int_ty = |f: &mut Function, cache: &mut [Option<kfrc_body::TyId>; 4], bytes: u8| {
-        let (idx, width) = match bytes {
-            2 => (0, IntegerWidth::W16),
-            4 => (1, IntegerWidth::W32),
-            _ => (2, IntegerWidth::W64),
-        };
-        *cache[idx].get_or_insert_with(|| {
-            f.types.intern(
-                TypeShape::Int {
-                    width,
-                    signed: false,
-                },
-                Some(SizeAlign {
-                    size: u64::from(bytes),
-                    align: u64::from(bytes),
-                }),
-            )
-        })
-    };
-    let get_unit_ty = |f: &mut Function, cache: &mut [Option<kfrc_body::TyId>; 4]| {
-        *cache[3].get_or_insert_with(|| {
-            f.types.intern_unit()
-        })
-    };
+mod adjacent;
+use adjacent::{Mode, Types, merge, transparent};
+use kfrc_body::TyId;
 
-    for bi in 0..func.blocks.len() {
-        let mut store_count = 0usize;
-        let mut load_count = 0usize;
-        for &v in &func.blocks[bi].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
+/// Allocate replacement instructions in plan order, then splice each
+/// contiguous range at its last store. Sorting positions after allocation
+/// keeps ValueIds stable when address order differs from execution order.
+fn rewrite<P>(
+    f: &mut Function,
+    bi: usize,
+    plans: Vec<P>,
+    mut emit: impl FnMut(&mut Function, P) -> usize,
+) -> u32 {
+    let count = plans.len() as u32;
+    let mut edits = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let start = f.num_insts() as u32;
+        let pos = emit(f, plan);
+        edits.push((pos, start..f.num_insts() as u32));
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut edits = edits.into_iter().peekable();
+    let old = std::mem::take(&mut f.blocks[bi].insts);
+    let mut insts = Vec::with_capacity(old.len() + 8);
+    for (pos, id) in old.into_iter().enumerate() {
+        if !f.inst(id).is_dead() {
+            insts.push(id);
+        }
+        while let Some((_, range)) = edits.next_if(|e| e.0 == pos) {
+            insts.extend(range.map(ValueId));
+        }
+    }
+    f.blocks[bi].insts = insts;
+    count
+}
+
+fn vector_constant(f: &mut Function, ty: TyId, bits: u128) -> ValueId {
+    let data = if bits == 0 {
+        ConstData::VecZero
+    } else {
+        ConstData::Scalar(bits)
+    };
+    let id = f.add_const(data);
+    f.alloc_value(
+        InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+        ty,
+    )
+}
+
+fn splat(f: &mut Function, byte: TyId, ty: TyId, src: ByteSplatSrc) -> ValueId {
+    let b = match src {
+        ByteSplatSrc::Zero => return vector_constant(f, ty, 0),
+        ByteSplatSrc::ConstByte(b) => f.alloc_scalar(u128::from(b), byte),
+        ByteSplatSrc::DynamicByte(v) => v,
+    };
+    f.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::Splat8, b), ty)
+}
+
+/// Merge narrow integers and contiguous load/store pairs before considering
+/// vector stores. Pair matching must see any wider stores produced in the
+/// first pass. A vector needs all 16 bytes known or a zero tail after lane 0.
+pub fn run_store_merge(f: &mut Function) -> u32 {
+    let mut total = 0;
+    let mut types = Types::default();
+    for bi in 0..f.blocks.len() {
+        let (mut loads, mut stores) = (0, 0);
+        for &v in &f.blocks[bi].insts {
+            let r = f.inst(v);
+            if r.is_dead() {
                 continue;
             }
-            if rec.op == Opcode::Store {
-                store_count += 1;
-            } else if rec.op == Opcode::Load {
-                load_count += 1;
+            match r.op {
+                Opcode::Store => stores += 1,
+                Opcode::Load => loads += 1,
+                _ => {}
+            }
+            if stores >= 2 && loads >= 2 {
+                break;
             }
         }
-        if store_count < 2 {
-            continue;
-        }
-
-        // --- Pass A: Adjacent Constant Store-Merging ---
-        {
-            struct ConstStore {
-                pos: usize,
-                inst_v: ValueId,
-                off: u64,
-                bytes: u8,
-                val: u64,
-            }
-            struct ConstMergePlan {
-                last_pos: usize,
-                base_ptr: ValueId,
-                alias: AliasDomain,
-                off: u32,
-                bytes: u8,
-                packed: u64,
-                dead: Vec<ValueId>,
-            }
-            let old_insts = func.blocks[bi].insts.clone();
-            let mut active: Option<(ValueId, AliasDomain)> = None;
-            let mut run: Vec<ConstStore> = Vec::new();
-            let mut plans: Vec<ConstMergePlan> = Vec::new();
-
-            let flush_const = |active: &mut Option<(ValueId, AliasDomain)>,
-                               run: &mut Vec<ConstStore>,
-                               plans: &mut Vec<ConstMergePlan>| {
-                if let Some((base_ptr, alias)) = *active
-                    && run.len() >= 2
-                {
-                    run.sort_by_key(|s| (s.off, s.pos));
-                    // Verify pairwise non-overlapping offsets; deduplicate/skip any overlapping pair.
-                    let mut clean: Vec<&ConstStore> = Vec::with_capacity(run.len());
-                    for s in run.iter() {
-                        if let Some(prev) = clean.last()
-                            && s.off < prev.off + u64::from(prev.bytes)
-                        {
-                            // Overlapping constant store: bail out cleanly for this run.
-                            clean.clear();
-                            break;
-                        }
-                        clean.push(s);
-                    }
-                    let mut i = 0usize;
-                    while i < clean.len() {
-                        let start = clean[i].off;
-                        let mut best: Option<(usize, u8)> = None;
-                        let mut end = start;
-                        let mut j = i;
-                        while j < clean.len() && clean[j].off == end && end - start < 8 {
-                            end += u64::from(clean[j].bytes);
-                            j += 1;
-                            let span = end - start;
-                            if j - i >= 2
-                                && matches!(span, 2 | 4 | 8)
-                                && start <= u64::from(u32::MAX)
-                            {
-                                best = Some((j, span as u8));
-                            }
-                        }
-                        if let Some((end_idx, span)) = best {
-                            let mut packed = 0u64;
-                            let mut last_pos = 0usize;
-                            let mut dead = Vec::with_capacity(end_idx - i);
-                            for cs in &clean[i..end_idx] {
-                                let shift = (cs.off - start) * 8;
-                                let mask = if cs.bytes >= 8 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << (cs.bytes * 8)) - 1
-                                };
-                                packed |= (cs.val & mask) << shift;
-                                last_pos = last_pos.max(cs.pos);
-                                dead.push(cs.inst_v);
-                            }
-                            plans.push(ConstMergePlan {
-                                last_pos,
-                                base_ptr,
-                                alias,
-                                off: start as u32,
-                                bytes: span,
-                                packed,
-                                dead,
-                            });
-                            i = end_idx;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                *active = None;
-                run.clear();
-            };
-
-            for (pos, &v) in old_insts.iter().enumerate() {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                match rec.op {
-                    Opcode::Store => {
-                        let val_id = ValueId(rec.b);
-                        let val_ty = func.ty(val_id);
-                        let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, val_ty);
-                        let is_int_or_bool = matches!(
-                            func.types.shape(val_ty),
-                            TypeShape::Int { .. } | TypeShape::Bool
-                        );
-                        let const_val = if is_int_or_bool && matches!(bytes, 1 | 2 | 4) {
-                            match func.fact(val_id) {
-                                ValueFact::Const(c) => Some(c),
-                                _ => {
-                                    let vrec = func.inst(val_id);
-                                    if vrec.op == Opcode::Const
-                                        && let ConstData::Scalar(c) = func.consts[vrec.aux as usize]
-                                    {
-                                        Some(c as u64)
-                                    } else {
-                                        None
-                                    }
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(cval) = const_val {
-                            let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
-                            if let Some(total_off) = base_off.checked_add(u64::from(rec.aux)) {
-                                let alias = func.memory_access_alias(rec);
-                                if active != Some((base_ptr, alias)) {
-                                    flush_const(&mut active, &mut run, &mut plans);
-                                    active = Some((base_ptr, alias));
-                                }
-                                run.push(ConstStore {
-                                    pos,
-                                    inst_v: v,
-                                    off: total_off,
-                                    bytes: bytes as u8,
-                                    val: cval,
-                                });
-                                continue;
-                            }
-                        }
-                        flush_const(&mut active, &mut run, &mut plans);
-                    }
-                    Opcode::Const
-                    | Opcode::Copy
-                    | Opcode::SymbolAddr
-                    | Opcode::SlotAddr
-                    | Opcode::FieldAddr
-                    | Opcode::IndexAddr
-                    | Opcode::Cast
-                    | Opcode::UnaryOp
-                    | Opcode::Select
-                    | Opcode::VecUnary
-                    | Opcode::VecBinOp
-                    | Opcode::VecOp3 => {}
-                    Opcode::BinOp
-                        if !kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap()
-                            && !rec.is_pinned() => {}
-                    _ => {
-                        flush_const(&mut active, &mut run, &mut plans);
-                    }
-                }
-            }
-            flush_const(&mut active, &mut run, &mut plans);
-
-            if !plans.is_empty() {
-                let unit_ty = get_unit_ty(func, &mut ty_cache);
-                let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
-                for p in plans {
-                    for dv in p.dead {
-                        func.insts_mut()[dv.index()].mark_dead();
-                    }
-                    let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
-                    let cv = func.alloc_scalar(u128::from(p.packed), int_ty);
-                    let st = func.alloc_value(InstRec::store(p.alias, p.base_ptr, p.off, cv), unit_ty);
-                    insert_at.entry(p.last_pos).or_default().extend([cv, st]);
-                    merged_total += 1;
-                }
-                let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
-                for (pos, v) in old_insts.into_iter().enumerate() {
-                    if !func.inst(v).is_dead() {
-                        new_insts.push(v);
-                    }
-                    if let Some(extra) = insert_at.remove(&pos) {
-                        new_insts.extend(extra);
-                    }
-                }
-                func.blocks[bi].insts = new_insts;
-            }
-        }
-
-        // --- Pass B: Adjacent Contiguous Copy-Pair Merging (`Load + Store` -> wider `Load + Store`) ---
-        if load_count < 2 {
-            continue;
-        }
-        {
-            struct CopyPair {
-                load_v: ValueId,
-                store_v: ValueId,
-                store_pos: usize,
-                src_ptr_v: ValueId,
-                src_aux: u32,
-                dst_ptr_v: ValueId,
-                dst_aux: u32,
-                src_off: i64,
-                dst_off: i64,
-                bytes: u8,
-            }
-            struct CopyMergePlan {
-                last_pos: usize,
-                src_ptr_v: ValueId,
-                dst_ptr_v: ValueId,
-                src_alias: AliasDomain,
-                dst_alias: AliasDomain,
-                src_aux: u32,
-                dst_aux: u32,
-                bytes: u8,
-                dead: Vec<ValueId>,
-            }
-            let block_escape = func.blocks[bi].escape_out;
-            let old_insts = func.blocks[bi].insts.clone();
-            let mut pending_loads: HashMap<ValueId, (PtrBase, i64, ValueId, u32, u8, AliasDomain)> =
-                HashMap::default();
-            let mut active_key: Option<(PtrBase, PtrBase, AliasDomain, AliasDomain, i64)> = None;
-            let mut run: Vec<CopyPair> = Vec::new();
-            let mut plans: Vec<CopyMergePlan> = Vec::new();
-
-            let flush_copy = |active_key: &mut Option<(PtrBase, PtrBase, AliasDomain, AliasDomain, i64)>,
-                              run: &mut Vec<CopyPair>,
-                              plans: &mut Vec<CopyMergePlan>| {
-                if let Some((_src_base, _dst_base, src_alias, dst_alias, _delta)) = *active_key
-                    && run.len() >= 2
-                {
-                    run.sort_by_key(|p| (p.dst_off, p.store_pos));
-                    let mut clean: Vec<&CopyPair> = Vec::with_capacity(run.len());
-                    for p in run.iter() {
-                        if let Some(prev) = clean.last()
-                            && p.dst_off < prev.dst_off + i64::from(prev.bytes)
-                        {
-                            clean.clear();
-                            break;
-                        }
-                        clean.push(p);
-                    }
-                    let mut i = 0usize;
-                    while i < clean.len() {
-                        let d_start = clean[i].dst_off;
-                        let s_start = clean[i].src_off;
-                        let mut best: Option<(usize, u8)> = None;
-                        let mut d_end = d_start;
-                        let mut s_end = s_start;
-                        let mut j = i;
-                        while j < clean.len()
-                            && clean[j].dst_off == d_end
-                            && clean[j].src_off == s_end
-                            && d_end - d_start < 8
-                        {
-                            d_end += i64::from(clean[j].bytes);
-                            s_end += i64::from(clean[j].bytes);
-                            j += 1;
-                            let span = d_end - d_start;
-                            if j - i >= 2 && matches!(span, 2 | 4 | 8) {
-                                best = Some((j, span as u8));
-                            }
-                        }
-                        if let Some((end_idx, span)) = best {
-                            let mut last_pos = 0usize;
-                            let mut dead = Vec::with_capacity((end_idx - i) * 2);
-                            for cp in &clean[i..end_idx] {
-                                last_pos = last_pos.max(cp.store_pos);
-                                dead.push(cp.load_v);
-                                dead.push(cp.store_v);
-                            }
-                            plans.push(CopyMergePlan {
-                                last_pos,
-                                src_ptr_v: clean[i].src_ptr_v,
-                                dst_ptr_v: clean[i].dst_ptr_v,
-                                src_alias,
-                                dst_alias,
-                                src_aux: clean[i].src_aux,
-                                dst_aux: clean[i].dst_aux,
-                                bytes: span,
-                                dead,
-                            });
-                            i = end_idx;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                *active_key = None;
-                run.clear();
-            };
-
-            for (pos, &v) in old_insts.iter().enumerate() {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                match rec.op {
-                    Opcode::Load if rec.is_pinned() => {
-                        flush_copy(&mut active_key, &mut run, &mut plans);
-                        pending_loads.clear();
-                    }
-                    Opcode::Load => {
-                        // L28: If this Load may read any pending Copy-Pair destination store
-                        // (e.g. `dst[0]=src[0]; x=dst[0]; dst[1]=src[1]`), flush the Copy-Pair
-                        // window IMMEDIATELY before the Load executes so `x` sees `dst[0]`!
-                        let indexed = trace_indexed_offset(func, ValueId(rec.a));
-                        let eff_alias = if !rec.alias.is_frozen_or_const()
-                            && indexed.is_some_and(|(base, _)| is_readonly_rodata_ptr(func, base.root_val()))
-                        {
-                            AliasDomain::READONLY_CONST
-                        } else {
-                            func.memory_access_alias(rec)
-                        };
-                        if let Some((_, _, _, dst_alias, _)) = active_key
-                            && write_may_clobber_read(dst_alias, eff_alias, block_escape)
-                        {
-                            flush_copy(&mut active_key, &mut run, &mut plans);
-                        }
-                        let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v));
-                        if rec.uses == 1
-                            && matches!(bytes, 1 | 2 | 4)
-                            && let Some((src_base, base_off)) = indexed
-                            && let Some(src_off) = base_off.checked_add(i64::from(rec.aux))
-                        {
-                            pending_loads.insert(
-                                v,
-                                (
-                                    src_base,
-                                    src_off,
-                                    ValueId(rec.a),
-                                    rec.aux,
-                                    bytes as u8,
-                                    eff_alias,
-                                ),
-                            );
-                        }
-                    }
-                    Opcode::Store => {
-                        let val_id = ValueId(rec.b);
-                        let dst_alias = func.memory_access_alias(rec);
-                        let st_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(val_id));
-                        if let Some((src_base, src_off, src_ptr_v, src_aux, ld_bytes, src_alias)) =
-                            pending_loads.remove(&val_id)
-                            && u32::from(ld_bytes) == st_bytes
-                            && !write_may_clobber_read(dst_alias, src_alias, block_escape)
-                            && let Some((dst_base, base_off)) =
-                                trace_indexed_offset(func, ValueId(rec.a))
-                            && src_base.root_val() != dst_base.root_val()
-                            && let Some(dst_off) = base_off.checked_add(i64::from(rec.aux))
-                        {
-                            let key = (
-                                src_base,
-                                dst_base,
-                                src_alias,
-                                dst_alias,
-                                dst_off.wrapping_sub(src_off),
-                            );
-                            if active_key != Some(key) {
-                                flush_copy(&mut active_key, &mut run, &mut plans);
-                                active_key = Some(key);
-                            }
-                            run.push(CopyPair {
-                                load_v: val_id,
-                                store_v: v,
-                                store_pos: pos,
-                                src_ptr_v,
-                                src_aux,
-                                dst_ptr_v: ValueId(rec.a),
-                                dst_aux: rec.aux,
-                                src_off,
-                                dst_off,
-                                bytes: ld_bytes,
-                            });
-                            // Invalidate any pending load that this store could clobber.
-                            pending_loads.retain(|_, &mut (_, _, _, _, _, sa)| {
-                                !write_may_clobber_read(dst_alias, sa, block_escape)
-                            });
-                            continue;
-                        }
-                        flush_copy(&mut active_key, &mut run, &mut plans);
-                        pending_loads.clear();
-                    }
-                    Opcode::Const
-                    | Opcode::Copy
-                    | Opcode::SymbolAddr
-                    | Opcode::SlotAddr
-                    | Opcode::FieldAddr
-                    | Opcode::IndexAddr
-                    | Opcode::Cast
-                    | Opcode::UnaryOp
-                    | Opcode::Select
-                    | Opcode::VecUnary
-                    | Opcode::VecBinOp
-                    | Opcode::VecOp3
-                    | Opcode::Assume
-                    | Opcode::Escape => {}
-                    Opcode::BinOp
-                        if !kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap()
-                            && !rec.is_pinned() => {}
-                    _ => {
-                        flush_copy(&mut active_key, &mut run, &mut plans);
-                        pending_loads.clear();
-                    }
-                }
-            }
-            flush_copy(&mut active_key, &mut run, &mut plans);
-
-            if !plans.is_empty() {
-                let unit_ty = get_unit_ty(func, &mut ty_cache);
-                let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
-                for p in plans {
-                    for dv in p.dead {
-                        func.insts_mut()[dv.index()].mark_dead();
-                    }
-                    let int_ty = get_int_ty(func, &mut ty_cache, p.bytes);
-                    let ld = func.alloc_value(InstRec::load(p.src_alias, p.src_ptr_v, p.src_aux), int_ty);
-                    let st = func.alloc_value(
-                        InstRec::store(p.dst_alias, p.dst_ptr_v, p.dst_aux, ld),
-                        unit_ty,
-                    );
-                    insert_at.entry(p.last_pos).or_default().extend([ld, st]);
-                    merged_total += 1;
-                }
-                let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
-                for (pos, v) in old_insts.into_iter().enumerate() {
-                    if !func.inst(v).is_dead() {
-                        new_insts.push(v);
-                    }
-                    if let Some(extra) = insert_at.remove(&pos) {
-                        new_insts.extend(extra);
-                    }
-                }
-                func.blocks[bi].insts = new_insts;
+        if stores >= 2 {
+            total += merge(f, bi, Mode::Constant, &mut types);
+            if loads >= 2 {
+                total += merge(f, bi, Mode::Copy, &mut types);
             }
         }
     }
-
-    merged_total += run_u64_splat_to_vec_promote(func);
-    merged_total += run_simd_lane0_and_const_vec_promote(func);
-    if func.target_features.has_avx2()
+    if f.target_features.has_avx2() || f.has_opcode_flag(FuncFlags::HAS_SIMD) {
+        total += run_u64_splat_to_vec_promote(f);
+        for bi in 0..f.blocks.len() {
+            if f.blocks[bi]
+                .insts
+                .iter()
+                .filter(|&&v| {
+                    let r = f.inst(v);
+                    r.op == Opcode::Store && !r.is_dead()
+                })
+                .nth(1)
+                .is_some()
+            {
+                total += merge(f, bi, Mode::Vector, &mut types);
+            }
+        }
+    }
+    if f.target_features.has_avx2()
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_const_broadcast")
     {
-        merged_total += broadcast_repeated_halves(func);
+        total += broadcast_repeated_halves(f);
     }
-
-    if merged_total > 0 {
-        func.recompute_uses();
+    if total > 0 {
+        f.recompute_uses();
     }
-    merged_total
+    total
 }
 
 /// After constant store merging, a local 256-bit literal can be two identical
@@ -609,8 +203,11 @@ pub fn run_store_merge(func: &mut Function) -> u32 {
 fn broadcast_repeated_halves(f: &mut Function) -> u32 {
     use kfrc_body::Simd128Op;
 
-
-    if !f.slots.iter().any(|s| s.size == 32 && s.align >= 32 && !s.is_indirect_ret) {
+    if !f
+        .slots
+        .iter()
+        .any(|s| s.size == 32 && s.align >= 32 && !s.is_indirect_ret)
+    {
         return 0;
     }
     let half_bits = |v: ValueId| {
@@ -643,17 +240,24 @@ fn broadcast_repeated_halves(f: &mut Function) -> u32 {
             let (a, b) = (f.inst(lo), f.inst(hi));
             let addr = ValueId(r.a);
             let base = f.inst(addr);
-            if base.op != Opcode::SlotAddr || a.a != r.a || b.a != r.a
-                || (a.aux, b.aux) != (0, 16) || !r.alias.is_local()
-                || a.alias != r.alias || b.alias != r.alias
+            if base.op != Opcode::SlotAddr
+                || a.a != r.a
+                || b.a != r.a
+                || (a.aux, b.aux) != (0, 16)
+                || !r.alias.is_local()
+                || a.alias != r.alias
+                || b.alias != r.alias
                 || f.vec_width_bits(f.ty(v)) != Some(256)
             {
                 continue;
             }
             let sid = SlotId(base.aux);
             let slot = &f.slots[sid.index()];
-            if slot.size != 32 || slot.align < 32 || slot.ty != f.ty(v)
-                || slot.is_indirect_ret || f.is_slot_retired(sid)
+            if slot.size != 32
+                || slot.align < 32
+                || slot.ty != f.ty(v)
+                || slot.is_indirect_ret
+                || f.is_slot_retired(sid)
             {
                 continue;
             }
@@ -674,15 +278,22 @@ fn broadcast_repeated_halves(f: &mut Function) -> u32 {
     // include terminators, edge arguments and all derived pointers.
     let mut refs = vec![0u32; f.slots.len()];
     for r in f.insts() {
-        if !r.is_dead() && matches!(r.op, Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead) {
+        if !r.is_dead()
+            && matches!(
+                r.op,
+                Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead
+            )
+        {
             refs[r.aux as usize] += 1;
         }
     }
     f.recompute_uses();
     let mut changed = 0;
     for (sid, addr, lo, hi, load, half) in candidates {
-        if refs[sid.index()] != 1 || f.inst(addr).uses != 3
-            || f.inst(lo).uses != 0 || f.inst(hi).uses != 0
+        if refs[sid.index()] != 1
+            || f.inst(addr).uses != 3
+            || f.inst(lo).uses != 0
+            || f.inst(hi).uses != 0
         {
             continue;
         }
@@ -700,21 +311,6 @@ fn broadcast_repeated_halves(f: &mut Function) -> u32 {
 /// Combine adjacent, proven repeated-byte words into one vector store.
 fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
     let has_avx2 = func.target_features.has_avx2();
-    let has_simd = has_avx2 || func.has_opcode_flag(FuncFlags::HAS_SIMD);
-    if !has_simd {
-        return 0;
-    }
-
-    struct VecPromotePlan {
-        last_pos: usize,
-        base_ptr: ValueId,
-        src: ByteSplatSrc,
-        alias: AliasDomain,
-        start_off: u32,
-        vec_bytes: u16,
-        dead: Vec<ValueId>,
-    }
-
     let mut promoted = 0u32;
     let mut u8_ty_cache = None;
     let mut unit_ty_cache = None;
@@ -722,372 +318,28 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
     for bi in 0..func.blocks.len() {
         let insts = &func.blocks[bi].insts;
         let mut plans = Vec::new();
-        splat_runs(func, insts, 8, word_splat, |base_ptr, src, alias, run| {
+        splat_runs(func, insts, 8, word_splat, |base, src, alias, run| {
             let min = if src == ByteSplatSrc::Zero { 4 } else { 2 };
             let max = if has_avx2 { 4 } else { 2 };
-            for chunk in run.chunks(min, max) {
-                plans.push(VecPromotePlan {
-                    last_pos: chunk.last,
-                    base_ptr,
-                    src,
-                    alias,
-                    start_off: chunk.offset,
-                    vec_bytes: chunk.lanes * 8,
-                    dead: chunk.stores,
-                });
-            }
+            plans.extend(run.chunks(min, max).map(|chunk| (base, src, alias, chunk)));
         });
         if plans.is_empty() {
             continue;
         }
 
-        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
-        let u8_ty = *u8_ty_cache.get_or_insert_with(|| {
-            func.types.intern_int(IntegerWidth::W8, false)
-        });
-        let unit_ty = *unit_ty_cache.get_or_insert_with(|| {
-            func.types.intern_unit()
-        });
+        let u8_ty =
+            *u8_ty_cache.get_or_insert_with(|| func.types.intern_int(IntegerWidth::W8, false));
+        let unit_ty = *unit_ty_cache.get_or_insert_with(|| func.types.intern_unit());
 
-        let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
-        for plan in plans {
-            for dv in plan.dead {
-                func.insts_mut()[dv.index()].mark_dead();
+        promoted += rewrite(func, bi, plans, |func, (base, src, alias, chunk)| {
+            for v in chunk.stores {
+                func.insts_mut()[v.index()].mark_dead();
             }
-            let vec_ty = func.intern_simd_ty(u8_ty, plan.vec_bytes);
-            let entry = insert_at.entry(plan.last_pos).or_default();
-            let vec_val = match plan.src {
-                ByteSplatSrc::Zero => {
-                    let zcid = func.add_const(ConstData::VecZero);
-                    let zv = func.alloc_value(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
-                        vec_ty,
-                    );
-                    entry.push(zv);
-                    zv
-                }
-                ByteSplatSrc::ConstByte(b) => {
-                    let bv = func.alloc_scalar(u128::from(b), u8_ty);
-                    let sp =
-                        func.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::Splat8, bv), vec_ty);
-                    entry.extend([bv, sp]);
-                    sp
-                }
-                ByteSplatSrc::DynamicByte(bv) => {
-                    let sp =
-                        func.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::Splat8, bv), vec_ty);
-                    entry.push(sp);
-                    sp
-                }
-            };
-            let st = func.alloc_value(
-                InstRec::store(plan.alias, plan.base_ptr, plan.start_off, vec_val),
-                unit_ty,
-            );
-            entry.push(st);
-            promoted += 1;
-        }
-
-        let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
-        for (pos, v) in old_insts.into_iter().enumerate() {
-            if !func.inst(v).is_dead() {
-                new_insts.push(v);
-            }
-            if let Some(extra) = insert_at.remove(&pos) {
-                new_insts.extend(extra);
-            }
-        }
-        func.blocks[bi].insts = new_insts;
+            let ty = func.intern_simd_ty(u8_ty, chunk.lanes * 8);
+            let value = splat(func, u8_ty, ty, src);
+            func.alloc_value(InstRec::store(alias, base, chunk.offset, value), unit_ty);
+            chunk.last
+        });
     }
-
     promoted
 }
-
-/// Gap 1 (Zen 4 STLF elimination for `half` F16C & `sha1`/`sha2` vector constants):
-/// In SIMD functions, coalesce contiguous 16-byte scalar store sequences into a single Bank-1
-/// `Vec128` store:
-/// 1. All-constant 16-byte stores (e.g. `_mm_set_epi8(0..15)` -> two 8B `movabs` stores)
-///    -> `Const(VecZero)` or `Const(Scalar(u128)): Vec128` + `Store(Vec128)`.
-/// 2. Lane-0 dynamic scalar (1/2/4/8B int or f32/f64) + trailing zero stores covering 16 bytes
-///    (e.g. `half` `transmute!([i, 0..0])` / `transmute!([f, 0.0..0.0])`)
-///    -> `VecUnary(ScalarToVecZero, val_0): Vec128` + `Store(Vec128)`.
-fn run_simd_lane0_and_const_vec_promote(func: &mut Function) -> u32 {
-    let has_simd = func.target_features.has_avx2() || func.has_opcode_flag(FuncFlags::HAS_SIMD);
-    if !has_simd {
-        return 0;
-    }
-
-    let const_raw_bits = |f: &Function, mut v: ValueId| -> Option<u64> {
-        for _ in 0..3 {
-            if !v.is_valid() || v.index() >= f.num_insts() {
-                return None;
-            }
-            let r = f.inst(v);
-            if r.is_dead() {
-                return None;
-            }
-            match r.op {
-                Opcode::Copy => v = ValueId(r.a),
-                Opcode::Const => {
-                    if let Some(&ConstData::Scalar(c)) = f.consts.get(r.aux as usize) {
-                        return Some(c as u64);
-                    }
-                    return None;
-                }
-                _ => {
-                    if let ValueFact::Const(c) = f.fact(v)
-                        && !matches!(f.types.shape(f.ty(v)), TypeShape::Float { .. })
-                    {
-                        return Some(c);
-                    }
-                    return None;
-                }
-            }
-        }
-        None
-    };
-
-    struct ScalarStore {
-        pos: usize,
-        inst_v: ValueId,
-        val: ValueId,
-        off: u64,
-        bytes: u8,
-        const_bits: Option<u64>,
-    }
-
-    enum Vec16Kind {
-        Const(u128),
-        Lane0Zero(ValueId),
-    }
-
-    struct Vec16Plan {
-        last_pos: usize,
-        base_ptr: ValueId,
-        alias: AliasDomain,
-        start_off: u32,
-        kind: Vec16Kind,
-        dead: Vec<ValueId>,
-    }
-
-    let mut promoted = 0u32;
-    let mut u8_ty_cache = None;
-    let mut unit_ty_cache = None;
-
-    for bi in 0..func.blocks.len() {
-        let store_count = func.blocks[bi]
-            .insts
-            .iter()
-            .filter(|&&v| {
-                let rec = func.inst(v);
-                !rec.is_dead() && rec.op == Opcode::Store
-            })
-            .count();
-        if store_count < 2 {
-            continue;
-        }
-
-        let old_insts = func.blocks[bi].insts.clone();
-        let mut active: Option<(ValueId, AliasDomain)> = None;
-        let mut run: Vec<ScalarStore> = Vec::new();
-        let mut plans: Vec<Vec16Plan> = Vec::new();
-
-        let flush_run = |active: &mut Option<(ValueId, AliasDomain)>,
-                         run: &mut Vec<ScalarStore>,
-                         plans: &mut Vec<Vec16Plan>| {
-            if let Some((base_ptr, alias)) = *active
-                && run.len() >= 2
-            {
-                run.sort_by_key(|s| (s.off, s.pos));
-                let mut clean: Vec<&ScalarStore> = Vec::with_capacity(run.len());
-                for s in run.iter() {
-                    if let Some(prev) = clean.last()
-                        && s.off < prev.off + u64::from(prev.bytes)
-                    {
-                        clean.clear();
-                        break;
-                    }
-                    clean.push(s);
-                }
-                let mut i = 0usize;
-                while i < clean.len() {
-                    let start = clean[i].off;
-                    let mut end = start;
-                    let mut j = i;
-                    while j < clean.len() && clean[j].off == end && end - start < 16 {
-                        end += u64::from(clean[j].bytes);
-                        j += 1;
-                    }
-                    if end - start == 16
-                        && j - i >= 2
-                        && let Ok(start_off) = u32::try_from(start)
-                    {
-                        let slice = &clean[i..j];
-                        let all_const = slice.iter().all(|s| s.const_bits.is_some());
-                        let tail_all_zero = slice[1..].iter().all(|s| s.const_bits == Some(0));
-                        let kind = if all_const {
-                            let mut packed = 0u128;
-                            for s in slice {
-                                let shift = (s.off - start) * 8;
-                                let mask = if s.bytes >= 8 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << (s.bytes * 8)) - 1
-                                };
-                                packed |= u128::from(s.const_bits.unwrap() & mask) << shift;
-                            }
-                            Some(Vec16Kind::Const(packed))
-                        } else if tail_all_zero {
-                            Some(Vec16Kind::Lane0Zero(slice[0].val))
-                        } else {
-                            None
-                        };
-                        if let Some(kind) = kind {
-                            let mut last_pos = 0usize;
-                            let mut dead = Vec::with_capacity(slice.len());
-                            for s in slice {
-                                last_pos = last_pos.max(s.pos);
-                                dead.push(s.inst_v);
-                            }
-                            plans.push(Vec16Plan {
-                                last_pos,
-                                base_ptr,
-                                alias,
-                                start_off,
-                                kind,
-                                dead,
-                            });
-                            i = j;
-                            continue;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            *active = None;
-            run.clear();
-        };
-
-        for (pos, &v) in old_insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::Store => {
-                    let val_id = ValueId(rec.b);
-                    let val_ty = func.ty(val_id);
-                    let bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, val_ty);
-                    let is_scalar = matches!(
-                        func.types.shape(val_ty),
-                        TypeShape::Int { .. } | TypeShape::Bool | TypeShape::Float { bits: 32 | 64 }
-                    ) && matches!(bytes, 1 | 2 | 4 | 8);
-                    if is_scalar {
-                        let (base_ptr, base_off) = trace_base_offset(func, ValueId(rec.a));
-                        if let Some(total_off) = base_off.checked_add(u64::from(rec.aux)) {
-                            let alias = func.memory_access_alias(rec);
-                            if active != Some((base_ptr, alias)) {
-                                flush_run(&mut active, &mut run, &mut plans);
-                                active = Some((base_ptr, alias));
-                            }
-                            run.push(ScalarStore {
-                                pos,
-                                inst_v: v,
-                                val: val_id,
-                                off: total_off,
-                                bytes: bytes as u8,
-                                const_bits: const_raw_bits(func, val_id),
-                            });
-                            continue;
-                        }
-                    }
-                    flush_run(&mut active, &mut run, &mut plans);
-                }
-                Opcode::Const
-                | Opcode::SlotAddr
-                | Opcode::FieldAddr
-                | Opcode::Copy
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::SymbolAddr
-                | Opcode::VecUnary
-                | Opcode::VecBinOp
-                | Opcode::VecOp3
-                | Opcode::Assume => {}
-                Opcode::BinOp if !decode_binop(rec.aux).may_trap() && !rec.is_pinned() => {}
-                _ => {
-                    flush_run(&mut active, &mut run, &mut plans);
-                }
-            }
-        }
-        flush_run(&mut active, &mut run, &mut plans);
-
-        if plans.is_empty() {
-            continue;
-        }
-
-        let u8_ty = *u8_ty_cache.get_or_insert_with(|| {
-            func.types.intern_int(IntegerWidth::W8, false)
-        });
-        let unit_ty = *unit_ty_cache.get_or_insert_with(|| {
-            func.types.intern_unit()
-        });
-        let vec_ty = func.intern_simd_ty(u8_ty, 16);
-
-        let mut insert_at: HashMap<usize, Vec<ValueId>> = HashMap::default();
-        for plan in plans {
-            for dv in plan.dead {
-                func.insts_mut()[dv.index()].mark_dead();
-            }
-            let entry = insert_at.entry(plan.last_pos).or_default();
-            let vec_val = match plan.kind {
-                Vec16Kind::Const(0) => {
-                    let zcid = func.add_const(ConstData::VecZero);
-                    let zv = func.alloc_value(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
-                        vec_ty,
-                    );
-                    entry.push(zv);
-                    zv
-                }
-                Vec16Kind::Const(packed) => {
-                    let cid = func.add_const(ConstData::Scalar(packed));
-                    let cv = func.alloc_value(
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        vec_ty,
-                    );
-                    entry.push(cv);
-                    cv
-                }
-                Vec16Kind::Lane0Zero(scalar_v) => {
-                    let sv = func.alloc_value(
-                        InstRec::vec_unary(kfrc_body::Simd128Op::ScalarToVecZero, scalar_v),
-                        vec_ty,
-                    );
-                    entry.push(sv);
-                    sv
-                }
-            };
-            let st = func.alloc_value(
-                InstRec::store(plan.alias, plan.base_ptr, plan.start_off, vec_val),
-                unit_ty,
-            );
-            entry.push(st);
-            promoted += 1;
-        }
-
-        let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
-        for (pos, v) in old_insts.into_iter().enumerate() {
-            if !func.inst(v).is_dead() {
-                new_insts.push(v);
-            }
-            if let Some(extra) = insert_at.remove(&pos) {
-                new_insts.extend(extra);
-            }
-        }
-        func.blocks[bi].insts = new_insts;
-    }
-
-    promoted
-}
-

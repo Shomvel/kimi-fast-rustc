@@ -201,18 +201,7 @@ pub(super) fn splat_runs<S: Copy + Eq>(
                     }
                 }
             }
-            Opcode::Const
-            | Opcode::SlotAddr
-            | Opcode::FieldAddr
-            | Opcode::Copy
-            | Opcode::Cast
-            | Opcode::UnaryOp
-            | Opcode::SymbolAddr
-            | Opcode::VecUnary
-            | Opcode::VecBinOp
-            | Opcode::VecOp3
-            | Opcode::Assume => continue,
-            Opcode::BinOp if !r.is_pinned() && !decode_binop(r.aux).may_trap() => continue,
+            _ if transparent(r, Mode::Vector) => continue,
             _ => {}
         }
         flush(active.take(), &mut run);
