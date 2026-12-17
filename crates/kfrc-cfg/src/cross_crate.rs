@@ -896,9 +896,8 @@ pub fn freeze_unwritten_statics(
         loop {
             let mut changed = false;
             for block in &func.blocks {
-                for &v in &block.insts {
-                    let rec = func.inst(v);
-                    if rec.is_dead() || val_sym[v.index()].is_some() {
+                for (v, rec) in func.live_insts(&block.insts) {
+                    if val_sym[v.index()].is_some() {
                         continue;
                     }
                     let derived = match rec.op {
@@ -965,11 +964,7 @@ pub fn freeze_unwritten_statics(
                 disqualified.insert(s.to_owned());
             }
 
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 match rec.op {
                     // Pure address derivation / propagation already tracked above.
                     Opcode::Copy | Opcode::FieldAddr => {}
@@ -1067,9 +1062,8 @@ pub fn freeze_unwritten_statics(
         loop {
             let mut changed = false;
             for block in &func.blocks {
-                for &v in &block.insts {
-                    let rec = func.inst(v);
-                    if rec.is_dead() || val_frozen[v.index()].is_some() {
+                for (v, rec) in func.live_insts(&block.insts) {
+                    if val_frozen[v.index()].is_some() {
                         continue;
                     }
                     let derived = match rec.op {

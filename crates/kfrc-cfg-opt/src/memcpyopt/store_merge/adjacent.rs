@@ -274,11 +274,7 @@ fn collect(f: &Function, bi: usize, mode: Mode) -> Vec<Plan> {
     let escape = block.escape_out;
     let mut pending: HashMap<ValueId, Read> = HashMap::default();
     let mut window = Window::default();
-    for (pos, &v) in block.insts.iter().enumerate() {
-        let r = f.inst(v);
-        if r.is_dead() {
-            continue;
-        }
+    for (pos, v, r) in f.live_positions(&block.insts) {
         match r.op {
             Opcode::Load if mode == Mode::Copy && !r.is_pinned() => {
                 let indexed = trace_indexed_offset(f, ValueId(r.a));

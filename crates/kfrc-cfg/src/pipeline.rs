@@ -102,11 +102,7 @@ pub struct CratePipelineOutput {
 /// (`Opcode::Call`, `Opcode::SymbolAddr`, and `ConstData::SymbolAddress`).
 pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a str)) {
     for block in &func.blocks {
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (_, rec) in func.live_insts(&block.insts) {
             match rec.op {
                 Opcode::Call => {
                     f(&func.callees[rec.aux as usize].symbol);
@@ -177,9 +173,8 @@ fn scalar_argument_mask(func: &Function, args: &[u32]) -> u8 {
 fn repeats_pair_call_result(func: &Function) -> bool {
     let mut counts = HashMap::<u32, u8>::default();
     for block in &func.blocks {
-        for &v in &block.insts {
-            let inst = func.inst(v);
-            if inst.is_dead() || inst.op != Opcode::Call {
+        for (_, inst) in func.live_insts(&block.insts) {
+            if inst.op != Opcode::Call {
                 continue;
             }
             let callee = &func.callees[inst.aux as usize];

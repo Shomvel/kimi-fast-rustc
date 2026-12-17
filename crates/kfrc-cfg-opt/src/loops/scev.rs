@@ -338,11 +338,7 @@ impl LoopScev {
                 continue;
             }
             scev.loop_escape = scev.loop_escape.merge(func.blocks[bb.index()].escape_out);
-            for &v in &func.blocks[bb.index()].insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&func.blocks[bb.index()].insts) {
                 match rec.op {
                     Opcode::Call
                     | Opcode::CallIndirect

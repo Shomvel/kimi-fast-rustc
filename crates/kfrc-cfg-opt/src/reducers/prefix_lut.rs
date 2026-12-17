@@ -110,11 +110,7 @@ fn trace(
         if b.is_feature_guard || b.required_features & !f.blocks[0].required_features != 0 {
             return None;
         }
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&b.insts) {
             budget = budget.checked_sub(1)?;
             let ty = f.ty(v);
             let get = |n: u32| values[n as usize];

@@ -247,11 +247,7 @@ fn exposes_feature_leaves(ctx: &InlineSiteContext<'_>, callees: &dyn CalleeProvi
     }
     let mut found = false;
     for block in &ctx.callee_fn.blocks {
-        for &v in &block.insts {
-            let inst = ctx.callee_fn.inst(v);
-            if inst.is_dead() {
-                continue;
-            }
+        for (_, inst) in ctx.callee_fn.live_insts(&block.insts) {
             if inst.op == Opcode::CallIndirect {
                 return false;
             }
@@ -308,9 +304,8 @@ impl InlinePolicy {
                 continue;
             }
             let in_loop = blk.loop_depth > 0;
-            for &old_v in &blk.insts {
-                let rec = input.inst(old_v);
-                if rec.is_dead() || rec.op != Opcode::Call {
+            for (old_v, rec) in input.live_insts(&blk.insts) {
+                if rec.op != Opcode::Call {
                     continue;
                 }
                 let sym = &input.callees[rec.aux as usize].symbol;

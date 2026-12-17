@@ -96,11 +96,7 @@ pub(super) fn run_narrow_and_inplace_copies(
         // Any slot pointer flowing into a terminator (Return / edge args) is ineligible.
         func.for_each_term_operand(&block.term, |op| mark_inelig(op, &mut info));
 
-        for (ii, &v) in block.insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (ii, v, rec) in func.live_positions(&block.insts) {
             match rec.op {
                 Opcode::SlotAddr => {}
                 _ if projection_offset(rec).is_some() => {}
@@ -327,11 +323,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         break;
                     }
                     let mut clobbered = false;
-                    for &mid_v in &blk_insts[sc.pos + 1..pos] {
-                        let mr = func.inst(mid_v);
-                        if mr.is_dead() {
-                            continue;
-                        }
+                    for (mid_v, mr) in func.live_insts(&blk_insts[sc.pos + 1..pos]) {
                         match mr.op {
                             Opcode::StorageLive | Opcode::StorageDead => {
                                 if touches_slot(func, SlotId(mr.aux), src_slot, sc.src_dom, esc) {
@@ -572,11 +564,7 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats, rpo
                 sret_other_use = true;
             }
         });
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&block.insts) {
             match rec.op {
                 Opcode::Escape => {}
                 _ if projection_offset(rec).is_some() => {}
@@ -628,11 +616,7 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats, rpo
         .iter()
         .position(|&x| x == copy_v)
         .unwrap_or(0);
-    for &v in &func.blocks[copy_bb.index()].insts[copy_pos + 1..] {
-        let rec = func.inst(v);
-        if rec.is_dead() {
-            continue;
-        }
+    for (v, rec) in func.live_insts(&func.blocks[copy_bb.index()].insts[copy_pos + 1..]) {
         if matches!(
             rec.op,
             Opcode::Call
@@ -736,11 +720,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
         pending.clear();
         let mut dead_stores: Vec<ValueId> = Vec::new();
 
-        for (pos, &v) in insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (pos, v, rec) in func.live_positions(&insts) {
             match rec.op {
                 Opcode::Store => {
                     let val_v = ValueId(rec.b);
@@ -819,11 +799,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                             .is_some_and(|s| s.is_indirect_ret)
                     {
                         let mut later_ref = false;
-                        for &lv in &insts[pos + 1..] {
-                            let lrec = func.inst(lv);
-                            if lrec.is_dead() {
-                                continue;
-                            }
+                        for (lv, lrec) in func.live_insts(&insts[pos + 1..]) {
                             if lrec.op == Opcode::StorageLive && lrec.aux == slot_idx {
                                 break;
                             }

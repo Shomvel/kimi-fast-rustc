@@ -26,11 +26,7 @@ fn captures_param(func: &Function, p: ValueId) -> bool {
     for _ in 0..16 {
         let mut grew = false;
         for blk in &func.blocks {
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&blk.insts) {
                 let mut uses = false;
                 func.for_each_live_operand(v, |op| {
                     if derived.contains(&op) {
@@ -151,11 +147,7 @@ fn private_caller_slots(
     // A bounded number of layout-order scans can silently lose long chains.
     for bb in caller.compute_rpo() {
         let blk = &caller.blocks[bb.index()];
-        for &v in &blk.insts {
-            let rec = caller.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in caller.live_insts(&blk.insts) {
             val_slot[v.index()] = match rec.op {
                 Opcode::SlotAddr => Some(rec.aux as usize),
                 Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr => {
@@ -179,11 +171,7 @@ fn private_caller_slots(
     }
 
     for blk in &caller.blocks {
-        for &v in &blk.insts {
-            let rec = caller.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in caller.live_insts(&blk.insts) {
             match rec.op {
                 Opcode::Load => {}
                 Opcode::Store => {
@@ -291,9 +279,8 @@ pub fn run_module_argfacts(
     for caller in funcs.values() {
         let priv_slots = private_caller_slots(caller, &nocapture);
         for blk in &caller.blocks {
-            for &v in &blk.insts {
-                let rec = caller.inst(v);
-                if rec.is_dead() || rec.op != Opcode::Call {
+            for (_, rec) in caller.live_insts(&blk.insts) {
+                if rec.op != Opcode::Call {
                     continue;
                 }
                 let callee = &caller.callees[rec.aux as usize].symbol;
@@ -363,11 +350,7 @@ pub fn run_module_argfacts(
                 for _ in 0..8 {
                     let prev = derived.len();
                     for blk in &f.blocks {
-                        for &v in &blk.insts {
-                            let r = f.inst(v);
-                            if r.is_dead() {
-                                continue;
-                            }
+                        for (v, r) in f.live_insts(&blk.insts) {
                             if matches!(
                                 r.op,
                                 Opcode::Copy

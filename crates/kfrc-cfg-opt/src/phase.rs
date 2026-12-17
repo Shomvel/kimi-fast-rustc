@@ -316,11 +316,7 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         ctx.cur_out_blk = out_bb;
         reducer.begin_block(&mut ctx, in_bb);
 
-        for &in_v in &ctx.input.blocks[in_bb.index()].insts {
-            let rec = ctx.input.inst(in_v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (in_v, rec) in ctx.input.live_insts(&ctx.input.blocks[in_bb.index()].insts) {
             match reducer.reduce_inst(&mut ctx, rec, in_v) {
                 ReduceAction::Keep => {
                     ctx.emit_default(in_v, rec);
@@ -556,9 +552,8 @@ impl SmallCopyReducer {
             if blk.is_cold || leads_to_cold(bi) {
                 continue;
             }
-            for (ii, &v) in blk.insts.iter().enumerate() {
-                let rec = input.inst(v);
-                if rec.is_dead() || rec.op != Opcode::CopyBytes || rec.aux != 1 || rec.b < 3 {
+            for (ii, v, rec) in input.live_positions(&blk.insts) {
+                if rec.op != Opcode::CopyBytes || rec.aux != 1 || rec.b < 3 {
                     continue;
                 }
                 let args = input.extra_slice(rec.a, rec.b);

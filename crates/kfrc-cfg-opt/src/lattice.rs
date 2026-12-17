@@ -119,11 +119,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
             let block = &func.blocks[bb.index()];
 
             let mut assumed_false = false;
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 if rec.op == Opcode::Assume {
                     let cond = ValueId(rec.a);
                     if vals[cond.index()].as_const() == Some(0) {

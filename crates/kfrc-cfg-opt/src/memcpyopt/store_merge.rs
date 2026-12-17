@@ -148,11 +148,7 @@ pub fn run_store_merge(f: &mut Function) -> u32 {
     let mut types = Types::default();
     for bi in 0..f.blocks.len() {
         let (mut loads, mut stores) = (0, 0);
-        for &v in &f.blocks[bi].insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (_, r) in f.live_insts(&f.blocks[bi].insts) {
             match r.op {
                 Opcode::Store => stores += 1,
                 Opcode::Load => loads += 1,
@@ -224,9 +220,8 @@ fn broadcast_repeated_halves(f: &mut Function) -> u32 {
     let mut candidates = Vec::new();
     for bb in f.compute_rpo() {
         let mut stores = [ValueId::NONE; 2];
-        for &v in &f.blocks[bb.index()].insts {
-            let r = f.inst(v);
-            if r.is_dead() || r.op == Opcode::Const {
+        for (v, r) in f.live_insts(&f.blocks[bb.index()].insts) {
+            if r.op == Opcode::Const {
                 continue;
             }
             if r.op == Opcode::Store {

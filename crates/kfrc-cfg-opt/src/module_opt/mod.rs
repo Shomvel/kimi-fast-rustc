@@ -116,11 +116,7 @@ pub(super) fn collect_ir_addr_taken(funcs: &FxHashMap<String, Function>) -> Hash
     let mut taken = HashSet::default();
     for f in funcs.values() {
         for blk in &f.blocks {
-            for &v in &blk.insts {
-                let rec = f.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (_, rec) in f.live_insts(&blk.insts) {
                 match rec.op {
                     Opcode::SymbolAddr => {
                         if let Some(s) = f.symbols.get(rec.aux as usize)

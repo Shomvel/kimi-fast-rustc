@@ -227,11 +227,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
         let mut store_cnt = 0usize;
         let mut load_cnt = 0usize;
         let mut bitor_cnt = 0usize;
-        for &v in &func.blocks[bi].insts {
-            let r = func.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (_, r) in func.live_insts(&func.blocks[bi].insts) {
             match r.op {
                 Opcode::Store => store_cnt += 1,
                 Opcode::Load => load_cnt += 1,
@@ -317,11 +313,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                 run.clear();
             };
 
-            for (pos, &v) in old_insts.iter().enumerate() {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (pos, v, rec) in func.live_positions(&old_insts) {
                 match rec.op {
                     Opcode::Store => {
                         let val_v = ValueId(rec.b);
@@ -501,11 +493,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                 // Verify no clobbering Store/Call/Fence/Trap occurred between the earliest Load and `root_pos`!
                 let min_load_pos = parsed.iter().map(|p| p.1).min().unwrap_or(pos);
                 let mut clobbered = false;
-                for &mid_v in &old_insts[min_load_pos..pos] {
-                    let mr = func.inst(mid_v);
-                    if mr.is_dead() {
-                        continue;
-                    }
+                for (_, mr) in func.live_insts(&old_insts[min_load_pos..pos]) {
                     match mr.op {
                         Opcode::Store => {
                             if write_may_clobber_read(func.memory_access_alias(mr), alias, block_escape) {

@@ -41,11 +41,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                 return None;
             }
             let blk = &f.blocks[tgt.block.index()];
-            for &v in &blk.insts {
-                let r = f.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
+            for (_, r) in f.live_insts(&blk.insts) {
                 if !matches!(
                     r.op,
                     Opcode::Const

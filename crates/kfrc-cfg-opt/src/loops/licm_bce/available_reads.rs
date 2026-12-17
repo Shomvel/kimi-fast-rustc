@@ -48,11 +48,7 @@ impl AvailableReads {
             _ => false,
         };
         loop {
-            for &v in f.blocks[bb.index()].insts.iter().rev() {
-                let r = f.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
+            for (v, r) in f.live_insts(&f.blocks[bb.index()].insts).rev() {
                 if invalidates(r) {
                     return;
                 }

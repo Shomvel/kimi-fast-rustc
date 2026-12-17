@@ -34,11 +34,7 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
         .collect();
     let mut sites = Vec::new();
     for &bb in rpo {
-        for &v in &f.blocks[bb.index()].insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&f.blocks[bb.index()].insts) {
             match r.op {
                 Opcode::SlotAddr => {
                     roots[v.index()] = Some((r.aux as usize, 0u32));
@@ -207,11 +203,7 @@ fn forward_last_move(
     for (bi, block) in f.blocks.iter().enumerate() {
         let mut past = false;
         let mut overwritten = false;
-        for &v in &block.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&block.insts) {
             if v == copy {
                 past = true;
                 continue;

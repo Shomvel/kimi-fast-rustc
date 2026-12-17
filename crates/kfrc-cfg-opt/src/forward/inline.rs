@@ -66,11 +66,7 @@ pub(super) fn preview_const_pruned_residual_cost(
         let bb = queue[qi];
         qi += 1;
         let blk = &callee.blocks[bb.index()];
-        for &v in &blk.insts {
-            let r = callee.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in callee.live_insts(&blk.insts) {
             // Propagate constants/variants cheaply across straight-line ops in the reachable block.
             match r.op {
                 Opcode::Const => {
@@ -353,11 +349,7 @@ pub(super) fn inline_callee_partial_eval(
         let mut mem_cache = HashMap::default();
         let mut esc = *caller_escape;
         let mut cur_bb = call_bb;
-        for &cv in &callee.blocks[rpo[0].index()].insts {
-            let rec = callee.inst(cv);
-            if rec.is_dead() {
-                continue;
-            }
+        for (cv, rec) in callee.live_insts(&callee.blocks[rpo[0].index()].insts) {
             if rec.op == Opcode::Call
                 && recurse_depth < 2
                 && let Some((next_bb, sub_val)) = try_inline_tiny_leaf_call(
@@ -458,11 +450,7 @@ pub(super) fn inline_callee_partial_eval(
             let mut esc = *caller_escape;
             let mut callee_aborted_unreachable = false;
             let mut cur_out_bb = out_bb;
-            for &cv in &callee.blocks[cbb.index()].insts {
-                let rec = callee.inst(cv);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (cv, rec) in callee.live_insts(&callee.blocks[cbb.index()].insts) {
                 if rec.op == Opcode::Assume {
                     let cond = resolve_val(&cmap, ValueId(rec.a));
                     if const_scalar_of(out, cond) == Some(0) {

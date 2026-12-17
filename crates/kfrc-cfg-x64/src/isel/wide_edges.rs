@@ -566,11 +566,7 @@ impl IselCtx<'_> {
         // Compute which blocks may have had `sret` written in any predecessor.
         let mut block_writes = vec![false; f.blocks.len()];
         for &bb in rpo {
-            for &v in &f.blocks[bb.index()].insts {
-                let r = f.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
+            for (_, r) in f.live_insts(&f.blocks[bb.index()].insts) {
                 let writes = match r.op {
                     Opcode::Store => sret_addrs.contains_key(&ValueId(r.a)),
                     Opcode::CopyBytes => f
@@ -625,11 +621,7 @@ impl IselCtx<'_> {
             let mut stores = Vec::new();
             let mut copies = Vec::new();
             let mut has_copy_word = false;
-            for &v in &block.insts {
-                let r = f.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
+            for (v, r) in f.live_insts(&block.insts) {
                 if r.op == Opcode::Store
                     && let Some(&base_off) = sret_addrs.get(&ValueId(r.a))
                 {

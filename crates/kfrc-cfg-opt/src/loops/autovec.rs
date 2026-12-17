@@ -38,11 +38,7 @@ fn analyze_guardless_vectorizable_loops(
                 continue;
             }
             loop_escape = loop_escape.merge(b.escape_out);
-            for &v in &b.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (_, rec) in func.live_insts(&b.insts) {
                 match rec.op {
                     Opcode::Load => loads.push(func.memory_access_alias(rec)),
                     Opcode::Store => stores.push(func.memory_access_alias(rec)),

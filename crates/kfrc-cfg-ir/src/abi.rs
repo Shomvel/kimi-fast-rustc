@@ -93,11 +93,7 @@ fn sret_is_word_clean(func: &Function) -> bool {
     let mut is_sret_ptr = vec![false; n];
     is_sret_ptr[sret_param.index()] = true;
     for blk in &func.blocks {
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&blk.insts) {
             match rec.op {
                 Opcode::Copy => {
                     if is_sret_ptr[rec.a as usize] {
@@ -122,9 +118,8 @@ fn sret_is_word_clean(func: &Function) -> bool {
     }
     let mut saw_store = false;
     for blk in &func.blocks {
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() || is_sret_ptr[v.index()] {
+        for (v, rec) in func.live_insts(&blk.insts) {
+            if is_sret_ptr[v.index()] {
                 continue;
             }
             if rec.op == Opcode::Store && is_sret_ptr[rec.a as usize] {

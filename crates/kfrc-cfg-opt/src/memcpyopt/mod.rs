@@ -100,11 +100,7 @@ fn slot_escapes(
     for bb in blocks {
         let block = &func.blocks[bb.index()];
         func.for_each_term_operand(&block.term, |v| mark(v, false));
-        for &v in &block.insts {
-            let r = func.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in func.live_insts(&block.insts) {
             match r.op {
                 Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Load
                 | Opcode::StorageLive | Opcode::StorageDead => {}
@@ -267,11 +263,7 @@ fn projections<T: Copy>(
         if let Some(bits) = used.as_deref_mut() {
             f.for_each_term_operand(&block.term, |v| note(bits, v));
         }
-        for &v in &block.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&block.insts) {
             if let Some(bits) = used.as_deref_mut() {
                 f.for_each_rec_operand(r, |op| note(bits, op));
             }

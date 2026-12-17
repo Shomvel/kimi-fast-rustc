@@ -478,9 +478,8 @@ pub fn run_loop_carried_perceus(
                             break;
                         }
 
-                        for &v in &blk.insts {
-                            let r = func.inst(v);
-                            if r.is_dead() || derived.contains(&v) {
+                        for (v, r) in func.live_insts(&blk.insts) {
+                            if derived.contains(&v) {
                                 continue;
                             }
                             let mut uses_d = false;
@@ -656,9 +655,8 @@ pub fn run_loop_carried_perceus(
         let mut owned_seed: Option<(ValueId, ValueId, ValueId)> = None;
         if func.owned_move_params != 0 {
             let ph_insts = &func.blocks[preheader.index()].insts;
-            for (pos, &pv) in ph_insts.iter().enumerate() {
-                let pr = func.inst(pv);
-                if pr.is_dead() || pr.op != Opcode::HeapFree || pr.aux != dealloc_aux {
+            for (pos, pv, pr) in func.live_positions(&ph_insts) {
+                if pr.op != Opcode::HeapFree || pr.aux != dealloc_aux {
                     continue;
                 }
                 let args = func.extra_slice(pr.a, pr.b);

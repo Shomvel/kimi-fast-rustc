@@ -75,11 +75,7 @@ impl ShapeKey {
                 }
                 feed!(super::machine_type_tag(func, func.ty(pv)));
             }
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 feed!(v.0);
                 feed!(rec.op as u8);
                 feed!(rec.flags);

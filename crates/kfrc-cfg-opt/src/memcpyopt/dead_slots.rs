@@ -47,11 +47,7 @@ impl Origins {
     fn trace(f: &Function, rpo: &[BlockId]) -> Self {
         let mut origins = Self(vec![None; f.num_insts()]);
         for &bb in rpo {
-            for &v in &f.blocks[bb.index()].insts {
-                let r = f.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
+            for (v, r) in f.live_insts(&f.blocks[bb.index()].insts) {
                 if r.op == Opcode::SlotAddr && (r.aux as usize) < f.slots.len() {
                     origins.0[v.index()] = Some(SlotId(r.aux));
                 } else if projection(r) {
@@ -81,9 +77,8 @@ impl Origins {
                 }
             };
             f.for_each_term_operand(&block.term, |v| mark(self.slot(v.0)));
-            for &v in &block.insts {
-                let r = f.inst(v);
-                if r.is_dead() || projection(r) {
+            for (_, r) in f.live_insts(&block.insts) {
+                if projection(r) {
                     continue;
                 }
                 match r.op {

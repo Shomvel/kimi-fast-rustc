@@ -83,11 +83,7 @@ fn compact_exits(f: &Function, targets: &[BlockId]) -> bool {
         let mut frame = false;
         let mut call = false;
         let mut n = 0;
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&b.insts) {
             n += 1;
             if call || n > 20 {
                 return false;
@@ -138,11 +134,7 @@ pub fn try_split_fastpath(func: &mut Function) -> Option<Function> {
     let mut any_frame_op = false;
     for &b in &rpo {
         let mut block_needs_frame = false;
-        for &v in &func.blocks[b.index()].insts {
-            let r = func.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in func.live_insts(&func.blocks[b.index()].insts) {
             if needs_frame_inst(func, v, r) {
                 block_needs_frame = true;
                 any_frame_op = true;

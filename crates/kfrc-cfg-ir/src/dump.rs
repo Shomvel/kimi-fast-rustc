@@ -56,11 +56,7 @@ pub fn dump_function(func: &Function) -> String {
             "): ; depth={} cold={} esc_in={:#x}/{:#x}",
             block.loop_depth, block.is_cold, block.escape_in.locals, block.escape_in.uniques
         );
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&block.insts) {
             let _ = write!(
                 out,
                 "    {v}: {} = ",

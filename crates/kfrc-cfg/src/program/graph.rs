@@ -577,11 +577,7 @@ pub(crate) fn collect_ir_outgoing_refs(
         }
     }
     for blk in &func.blocks {
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&blk.insts) {
             match rec.op {
                 Opcode::Call => {
                     if let Some(c) = func.callees.get(rec.aux as usize) {

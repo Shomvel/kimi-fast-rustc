@@ -549,11 +549,7 @@ fn fused_forward_reduce_impl(
         }
         let mut aborted_unreachable = false;
 
-        for (inst_pos, &old_v) in input.blocks[old_bb.index()].insts.iter().enumerate() {
-            let rec = input.inst(old_v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (inst_pos, old_v, rec) in input.live_positions(&input.blocks[old_bb.index()].insts) {
             let ty = input.ty(old_v);
             let old_counted: i32 = i32::from(is_counted_inst(rec.op));
             let before_out_len = out.num_insts();

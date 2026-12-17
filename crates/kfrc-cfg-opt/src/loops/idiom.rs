@@ -155,11 +155,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
         let mut loads: Vec<ValueId> = Vec::new();
         let mut stores: Vec<ValueId> = Vec::new();
         let mut pure_ok = true;
-        for &v in &func.blocks[bi].insts {
-            let r = func.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in func.live_insts(&func.blocks[bi].insts) {
             match r.op {
                 Opcode::Load => loads.push(v),
                 Opcode::Store => stores.push(v),

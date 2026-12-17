@@ -52,11 +52,7 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
         if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) {
             continue;
         }
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&b.insts) {
             match r.op {
                 Opcode::Const | Opcode::SlotAddr => {}
                 Opcode::StorageLive | Opcode::StorageDead if r.aux != slot.0 => {}
@@ -98,9 +94,8 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
         }
         let mut block_writes = Vec::new();
         let mut copying = false;
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() || v == copy {
+        for (v, r) in f.live_insts(&b.insts) {
+            if v == copy {
                 continue;
             }
             if is_addr(v) {

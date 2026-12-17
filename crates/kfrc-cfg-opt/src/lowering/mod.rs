@@ -112,11 +112,7 @@ fn record_function_query_deps(
         let _ = oracle.size_align(pty);
     }
     for blk in &func.blocks {
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&blk.insts) {
             match rec.op {
                 Opcode::MakeVariant => {
                     let ty = func.ty(v);

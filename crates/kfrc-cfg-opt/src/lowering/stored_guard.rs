@@ -78,11 +78,7 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
     if slot.is_indirect_ret || slot.alias != tag.alias {
         return None;
     }
-    for &v in &b.insts {
-        let r = f.inst(v);
-        if r.is_dead() {
-            continue;
-        }
+    for (v, r) in f.live_insts(&b.insts) {
         if r.is_pinned() {
             return None;
         }

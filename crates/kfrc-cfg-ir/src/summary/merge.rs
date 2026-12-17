@@ -84,11 +84,7 @@ impl<'a> CanonView<'a> {
                 next_id += 1;
             }
             let mut bl = Vec::with_capacity(blk.insts.len());
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&blk.insts) {
                 if rec.op == Opcode::Call
                     && func.callees[rec.aux as usize].symbol == func.symbol
                 {

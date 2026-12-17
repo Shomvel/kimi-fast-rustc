@@ -87,11 +87,7 @@ pub(super) fn run_semantic_bce(
                     out.push((first_pos, first_v, max_k, to_kill));
                 }
             };
-            for (pos, &v) in old_insts.iter().enumerate() {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (pos, v, rec) in func.live_positions(&old_insts) {
                 match rec.op {
                     Opcode::BoundsCheck => {
                         let idx = ValueId(rec.a);
@@ -262,11 +258,7 @@ pub(super) fn run_alias_licm(
         let mut loop_changes_lifetime = false;
         for &lb in &loop_blocks {
             loop_escape = loop_escape.merge(func.blocks[lb.index()].escape_out);
-            for &v in &func.blocks[lb.index()].insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (_, rec) in func.live_insts(&func.blocks[lb.index()].insts) {
                 match rec.op {
                     Opcode::Load if rec.alias.is_frozen_or_const() => {
                         loop_has_frozen_load = true;
@@ -873,9 +865,8 @@ pub(super) fn run_loop_exit_sink(func: &mut Function, dom: &DomTree) -> u32 {
         let mut sunk_by_exit: Vec<Vec<ValueId>> = vec![Vec::new(); exits.len()];
         let mut is_sunk = vec![false; orig_insts.len()];
 
-        for (idx, &v) in orig_insts.iter().enumerate().rev() {
-            let rec = func.inst(v);
-            if rec.is_dead() || rec.is_pinned() {
+        for (idx, v, rec) in func.live_positions(&orig_insts).rev() {
+            if rec.is_pinned() {
                 continue;
             }
             let pure_ok = (rec.op.is_pure_for_gvn() || rec.op == Opcode::Copy)

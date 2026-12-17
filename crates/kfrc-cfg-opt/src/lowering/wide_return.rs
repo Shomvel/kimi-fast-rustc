@@ -28,9 +28,8 @@ pub(super) fn expose_returns(f: &mut Function) -> bool {
             continue;
         }
         let mut writes = false;
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() || r.op != Opcode::Store || r.a != dst.0 {
+        for (_, r) in f.live_insts(&b.insts) {
+            if r.op != Opcode::Store || r.a != dst.0 {
                 continue;
             }
             if r.aux >= bytes

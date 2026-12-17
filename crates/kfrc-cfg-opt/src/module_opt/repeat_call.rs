@@ -57,11 +57,7 @@ fn repeatable(f: &Function) -> bool {
         }
         let mut exposed = false;
         f.for_each_term_operand(&b.term, |v| exposed |= local(v));
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&b.insts) {
             if r.op == Opcode::Store {
                 let addr = f.inst(ValueId(r.a));
                 if addr.op != Opcode::SlotAddr
@@ -123,11 +119,7 @@ fn candidate(f: &Function, mut safe: impl FnMut(u32) -> bool) -> Option<(ValueId
         {
             prior = None;
         }
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&b.insts) {
             if r.op == Opcode::Call && r.b != 0 {
                 if let Some(other) = prior {
                     let p = f.inst(other);

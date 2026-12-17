@@ -49,11 +49,7 @@ pub(super) fn run(
         {
             return false;
         }
-        for &v in &f.blocks[b.index()].insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (_, r) in f.live_insts(&f.blocks[b.index()].insts) {
             if r.op == Opcode::Store {
                 if !same(r) || !word(f, ValueId(r.b)) {
                     return false;

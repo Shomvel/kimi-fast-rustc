@@ -180,12 +180,8 @@ fn whole_integer_tag(f: &Function, ty: TyId) -> Option<(TyId, &kfrc_body::TagEnc
 fn normalize_tag_reads(func: &mut Function, rpo: &[BlockId]) {
     let mut candidates = Vec::new();
     for block in &func.blocks {
-        for &v in &block.insts {
-            let cast = func.inst(v);
-            if cast.is_dead()
-                || cast.op != Opcode::Cast
-                || decode_cast(cast.aux) != CastKind::IntToInt
-            {
+        for (v, cast) in func.live_insts(&block.insts) {
+            if cast.op != Opcode::Cast || decode_cast(cast.aux) != CastKind::IntToInt {
                 continue;
             }
             let src = ValueId(cast.a);
@@ -370,11 +366,8 @@ fn private_word_snapshots(
     }
     for &bb in rpo {
         let block = &func.blocks[bb.index()];
-        for (pos, &v) in block.insts.iter().enumerate() {
-            let r = func.inst(v);
-            if r.is_dead() || r.op == Opcode::Escape
-                || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::PtrToPtr)
-            {
+        for (pos, v, r) in func.live_positions(&block.insts) {
+            if r.op == Opcode::Escape || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::PtrToPtr) {
                 continue;
             }
             // Escape is a marker on raw pointer formation. Reject actual address
@@ -490,11 +483,7 @@ impl SplitAccess {
         // edge arguments can refer to the last instruction in the block.
         for &bb in rpo {
             let blk = &func.blocks[bb.index()];
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&blk.insts) {
                 match rec.op {
                     Opcode::SlotAddr => {
                         let si = rec.aux as usize;
@@ -1398,11 +1387,7 @@ fn is_last_slot_use(
     // escape markers may describe uses not visible in the ordinary def-use graph.
     for (bi, block) in func.blocks.iter().enumerate() {
         let mut published = seen[bi] && bi != publish.index();
-        for (pos, &v) in block.insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (pos, v, rec) in func.live_positions(&block.insts) {
             if (rec.op == Opcode::Escape && origins.get(rec.a as usize) == Some(&Some(si))
                 && !(func.inst(inst).op == Opcode::Call && !published
                     && private_raw_store(func, rec.a, &block.insts[pos + 1..], &single_use)))
@@ -1551,11 +1536,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
     // their consumers in one RPO walk, including each terminator last.
     for &bb in &dom.rpo {
         let block = &func.blocks[bb.index()];
-        for (pos, &v) in block.insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (pos, v, rec) in func.live_positions(&block.insts) {
             match rec.op {
                 Opcode::SlotAddr => {
                     let si = rec.aux as usize;

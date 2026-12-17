@@ -45,11 +45,7 @@ pub(super) fn assign_colored_slot_offsets(
     for (ri, &bb) in rpo.iter().enumerate() {
         let block = &func.blocks[bb.index()];
         let weight = if block.is_cold { 1 } else { 8 << block.loop_depth.min(6) };
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&block.insts) {
             match rec.op {
                 Opcode::SlotAddr => {
                     // The wide-call plan proved that the entire address tree
@@ -221,11 +217,7 @@ pub(super) fn assign_colored_slot_offsets(
         let mut written: u64 = 0;
         let mut any_write = false;
         let mut ok = slot_sz <= 256;
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&func.blocks[bb.index()].insts) {
             match rec.op {
                 Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => continue,
                 Opcode::Cast

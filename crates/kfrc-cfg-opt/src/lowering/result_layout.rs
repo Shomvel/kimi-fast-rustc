@@ -56,11 +56,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                 || matches!(block.term, Terminator::Goto(t) if is_sret_ret_join(f, t.block, sret_p)))
         {
             let mut found_err = false;
-            for &iv in block.insts.iter().rev() {
-                let r = f.inst(iv);
-                if r.is_dead() {
-                    continue;
-                }
+            for (_, r) in f.live_insts(&block.insts).rev() {
                 match r.op {
                     Opcode::Store => {
                         let (base_p, off) = {

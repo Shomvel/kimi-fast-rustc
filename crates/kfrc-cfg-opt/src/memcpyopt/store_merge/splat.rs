@@ -178,11 +178,7 @@ pub(super) fn splat_runs<S: Copy + Eq>(
         run.clear();
     };
 
-    for (pos, &id) in insts.iter().enumerate() {
-        let r = f.inst(id);
-        if r.is_dead() {
-            continue;
-        }
+    for (pos, id, r) in f.live_positions(&insts) {
         match r.op {
             Opcode::Store => {
                 let v = ValueId(r.b);

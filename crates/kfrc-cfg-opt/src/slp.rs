@@ -592,9 +592,8 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
     let mut narrow_loaded_slots: HashSet<u32> = HashSet::default();
     if no_stlf && !func.slots.is_empty() {
         for bi in 0..func.blocks.len() {
-            for &v in &func.blocks[bi].insts {
-                let rec = func.inst(v);
-                if rec.is_dead() || rec.op != Opcode::Load {
+            for (v, rec) in func.live_insts(&func.blocks[bi].insts) {
+                if rec.op != Opcode::Load {
                     continue;
                 }
                 let load_bytes = func.types.size_align(func.ty(v)).map_or(8, |sa| sa.size);

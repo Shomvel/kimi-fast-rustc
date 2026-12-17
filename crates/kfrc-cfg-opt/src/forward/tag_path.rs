@@ -397,9 +397,8 @@ pub(super) fn sink_pack(
     }
     let mut group = Vec::new();
     let mut scratch = None;
-    for &v in &b.insts {
-        let r = f.inst(v);
-        if r.is_dead() || v == cond {
+    for (v, r) in f.live_insts(&b.insts) {
+        if v == cond {
             continue;
         }
         match r.op {

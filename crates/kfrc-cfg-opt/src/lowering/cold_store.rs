@@ -31,9 +31,8 @@ fn destination(f: &Function, store: ValueId) -> Option<(ValueId, usize)> {
             used |= x == addr;
             result_used |= x == store;
         };
-        for &v in &b.insts {
-            let inst = f.inst(v);
-            if inst.is_dead() || v == store || v == addr {
+        for (v, inst) in f.live_insts(&b.insts) {
+            if v == store || v == addr {
                 continue;
             }
             if matches!(

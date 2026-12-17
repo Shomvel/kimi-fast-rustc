@@ -420,9 +420,8 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
     // 1. Collect S1-eligible `HeapAlloc` candidates.
     let mut candidates = Vec::new();
     for (bi, blk) in func.blocks.iter().enumerate() {
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() || rec.op != Opcode::HeapAlloc {
+        for (v, rec) in func.live_insts(&blk.insts) {
+            if rec.op != Opcode::HeapAlloc {
                 continue;
             }
             let decl = func.heap_alloc_decl(rec.aux);
@@ -518,13 +517,9 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                         let mut saw_use = false;
                         for (ubi, ublk) in func.blocks.iter().enumerate() {
                             let ubb = BlockId(ubi as u32);
-                            for &uv in &ublk.insts {
-                                let urec = func.inst(uv);
-                                if urec.is_dead() {
-                                    continue;
-                                }
+                            for (_, urec) in func.live_insts(&ublk.insts) {
                                 let mut uses_v = false;
-                                func.for_each_operand(uv, |op| {
+                                func.for_each_rec_operand(urec, |op| {
                                     if op == v {
                                         uses_v = true;
                                     }

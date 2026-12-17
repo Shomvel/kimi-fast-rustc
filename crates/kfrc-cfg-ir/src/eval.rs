@@ -277,11 +277,7 @@ fn eval_with_memory(
     loop {
         stats.blocks_visited += 1;
         let block = &func.blocks[cur_bb.index()];
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&block.insts) {
             steps += 1;
             if steps > 1_000_000 {
                 return Err(EvalError::StepLimitExceeded);

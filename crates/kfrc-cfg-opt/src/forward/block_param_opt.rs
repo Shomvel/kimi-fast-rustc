@@ -43,11 +43,7 @@ pub(super) fn narrow_discriminant_only_block_params(func: &mut Function, stats: 
     };
     for &bb in &rpo {
         let block = &func.blocks[bb.index()];
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&block.insts) {
             if rec.op == Opcode::Discriminant {
                 let src = ValueId(rec.a);
                 if src.is_valid() && src.index() < n_insts && is_bp[src.index()] {

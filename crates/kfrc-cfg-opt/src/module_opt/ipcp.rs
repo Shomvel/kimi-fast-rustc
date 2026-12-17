@@ -439,9 +439,8 @@ pub fn run_module_ipsccp(
     for (caller_sym, f) in funcs.iter() {
         let caller = cand.get(caller_sym);
         for blk in &f.blocks {
-            for &v in &blk.insts {
-                let rec = f.inst(v);
-                if rec.is_dead() || rec.op != Opcode::Call {
+            for (_, rec) in f.live_insts(&blk.insts) {
+                if rec.op != Opcode::Call {
                     continue;
                 }
                 let callee_sym = &f.callees[rec.aux as usize].symbol;
@@ -574,11 +573,7 @@ pub fn run_module_ipsccp(
                         IpLattice::Const(c) => {
                             let mut sites: Vec<(BlockId, ValueId)> = Vec::new();
                             for (bi, blk) in f.blocks.iter().enumerate() {
-                                for &u in &blk.insts {
-                                    let rec = f.inst(u);
-                                    if rec.is_dead() {
-                                        continue;
-                                    }
+                                for (u, rec) in f.live_insts(&blk.insts) {
                                     let matches_word = crate::semantic::projection_word(f, u)
                                         == Some(is_hi as usize)
                                         && peel_copy_cast(f, ValueId(rec.a)) == pv;
@@ -606,11 +601,7 @@ pub fn run_module_ipsccp(
                         IpLattice::Sym { sym: target_sym, off } => {
                             let mut sites: Vec<(BlockId, ValueId)> = Vec::new();
                             for (bi, blk) in f.blocks.iter().enumerate() {
-                                for &u in &blk.insts {
-                                    let rec = f.inst(u);
-                                    if rec.is_dead() {
-                                        continue;
-                                    }
+                                for (u, rec) in f.live_insts(&blk.insts) {
                                     let matches_word = crate::semantic::projection_word(f, u)
                                         == Some(is_hi as usize)
                                         && peel_copy_cast(f, ValueId(rec.a)) == pv
@@ -655,10 +646,8 @@ pub fn run_module_ipsccp(
                             if let Some(table) = cha_table.as_deref_mut() {
                                 let mut ord = 0u32;
                                 for blk in &f.blocks {
-                                    for &u in &blk.insts {
-                                        let rec = f.inst(u);
-                                        if rec.is_dead() || rec.op != Opcode::CallIndirect || rec.b < 1
-                                        {
+                                    for (_, rec) in f.live_insts(&blk.insts) {
+                                        if rec.op != Opcode::CallIndirect || rec.b < 1 {
                                             continue;
                                         }
                                         let site_ord = ord;
@@ -713,10 +702,7 @@ pub fn run_module_ipsccp(
                         } => {
                             for blk in &f.blocks {
                                 for &u in &blk.insts {
-                                    let rec = f.inst(u);
-                                    if rec.is_dead() {
-                                        continue;
-                                    }
+                                    let Some(rec) = f.live_inst(u) else { continue };
                                     if is_hi
                                         && rec.op == Opcode::SliceLen
                                         && peel_copy_cast(f, ValueId(rec.a)) == pv
@@ -760,9 +746,8 @@ pub fn run_module_ipsccp(
             };
             let mut sites: Vec<(BlockId, ValueId, IpLattice, Option<(u8, bool)>)> = Vec::new();
             for (bi, blk) in f.blocks.iter().enumerate() {
-                for &v in &blk.insts {
-                    let rec = f.inst(v);
-                    if rec.is_dead() || rec.op != Opcode::Call {
+                for (v, rec) in f.live_insts(&blk.insts) {
+                    if rec.op != Opcode::Call {
                         continue;
                     }
                     let callee = &f.callees[rec.aux as usize].symbol;

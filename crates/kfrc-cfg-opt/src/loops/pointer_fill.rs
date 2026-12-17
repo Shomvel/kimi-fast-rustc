@@ -125,11 +125,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     let iv = body.params[counter?];
     let mut store = None;
     let mut locals = body.params.clone();
-    for &v in &body.insts {
-        let r = f.inst(v);
-        if r.is_dead() {
-            continue;
-        }
+    for (v, r) in f.live_insts(&body.insts) {
         locals.push(v);
         if v == cond || updates.contains(&v) {
             continue;

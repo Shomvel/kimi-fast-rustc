@@ -204,11 +204,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
         let mut changed = false;
         for &bb in &rpo {
             let blk = &func.blocks[bb.index()];
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&blk.insts) {
                 let next = match rec.op {
                     Opcode::SlotAddr => {
                         let si = rec.aux as usize;
@@ -286,9 +282,8 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
     // CopyBytes dst/src, or Call/CallIndirect argument disqualifies the slot.
     for &bb in &rpo {
         let blk = &func.blocks[bb.index()];
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() || matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) {
+        for (v, rec) in func.live_insts(&blk.insts) {
+            if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) {
                 continue;
             }
             escapes::<true>(func, v, rec, |op| {
@@ -380,11 +375,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
         let bi = bb.index();
         cur.copy_from_slice(&live_in[row(bi)]);
         record_live_set(&mut conflicts, &cur);
-        for &v in &func.blocks[bi].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&func.blocks[bi].insts) {
             match rec.op {
                 Opcode::StorageLive | Opcode::StorageDead => {
                     if let Some(si) = transfer(
@@ -453,11 +444,7 @@ pub(crate) fn finish_storage(func: &mut Function) {
     let mut reachable = vec![false; func.blocks.len()];
     for bb in func.compute_rpo() {
         reachable[bb.index()] = true;
-        for &v in &func.blocks[bb.index()].insts {
-            let r = func.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in func.live_insts(&func.blocks[bb.index()].insts) {
             if r.op == Opcode::SlotAddr && (r.aux as usize) < n {
                 slots[v.index()] = Some(r.aux as usize);
             } else if derived(r) {
@@ -485,9 +472,8 @@ pub(crate) fn finish_storage(func: &mut Function) {
     let mut valid = std::mem::take(&mut func.slot_single_block_lifetime);
 
     for (bi, block) in func.blocks.iter().enumerate() {
-        for (pos, &v) in block.insts.iter().enumerate() {
-            let r = func.inst(v);
-            if r.is_dead() || matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) {
+        for (pos, v, r) in func.live_positions(&block.insts) {
+            if matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) {
                 continue;
             }
             escapes::<false>(func, v, r, |op| {

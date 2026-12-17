@@ -23,11 +23,7 @@ pub(super) fn hoist_scan_fields(
         {
             return;
         }
-        for &v in &block.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&block.insts) {
             if r.is_pinned() || r.op.has_side_effects() {
                 return;
             }

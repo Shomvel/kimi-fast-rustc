@@ -58,13 +58,9 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
     let mut needs_split: HashSet<ValueId> = HashSet::default();
     let mut needs_packed: HashSet<ValueId> = HashSet::default();
     for &bb in &dom.rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&func.blocks[bb.index()].insts) {
             let legalized_user = will_legalize.contains(&v);
-            func.for_each_operand(v, |op| {
+            func.for_each_rec_operand(rec, |op| {
                 if is_128(func, op) {
                     if legalized_user {
                         needs_split.insert(op);

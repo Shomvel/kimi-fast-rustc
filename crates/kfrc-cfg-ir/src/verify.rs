@@ -427,11 +427,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
     for &bb in &dom.rpo {
         let block = &func.blocks[bb.index()];
         let base = block.params.len() as u32 + 1;
-        for (ii, &v) in block.insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (ii, v, rec) in func.live_positions(&block.insts) {
             let pos = base + ii as u32;
 
             // Invariant 6: L-IR must contain zero S-IR-only opcodes.

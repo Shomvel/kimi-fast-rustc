@@ -120,11 +120,7 @@ pub(super) fn run_variant_copy_trim(
 
     for (bi, block) in func.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&block.insts) {
             match rec.op {
                 Opcode::Store => {
                     if let Some((sid, _)) = val_slot.get(rec.a as usize).copied().flatten() {
@@ -246,11 +242,7 @@ pub(super) fn run_variant_copy_trim(
             let mut local_variant: HashMap<SlotId, u32> = HashMap::default();
             let mut local_clobbered: HashSet<SlotId> = HashSet::default();
 
-            for (pos, &v) in func.blocks[bi].insts.iter().enumerate() {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (pos, v, rec) in func.live_positions(&func.blocks[bi].insts) {
                 match rec.op {
                     Opcode::Store => {
                         let dst_ptr = ValueId(rec.a);

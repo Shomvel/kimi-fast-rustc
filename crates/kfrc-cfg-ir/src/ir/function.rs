@@ -821,11 +821,7 @@ impl Function {
                     flags.set(FuncFlags::HAS_I128);
                 }
             }
-            for &v in &block.insts {
-                let rec = self.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in self.live_insts(&block.insts) {
                 flags.set(FuncFlags::for_opcode(rec.op));
                 if matches!(
                     self.types.shape(self.ty(v)),
@@ -1456,17 +1452,37 @@ impl Function {
         self.inst_table.set_fact(v, fact);
     }
 
+    /// Fetch a live record without borrowing the function across a rewrite.
+    #[inline]
+    pub fn live_inst(&self, v: ValueId) -> Option<InstRec> {
+        let rec = self.inst(v);
+        (!rec.is_dead()).then_some(rec)
+    }
+
+    /// Live records in program order. Keep the original position when
+    /// planning rewrites, since dead records still occupy block entries.
+    #[inline]
+    pub fn live_positions<'a>(
+        &'a self,
+        ids: &'a [ValueId],
+    ) -> impl DoubleEndedIterator<Item = (usize, ValueId, InstRec)> + 'a {
+        ids.iter().enumerate().filter_map(move |(pos, &v)| {
+            self.live_inst(v).map(|rec| (pos, v, rec))
+        })
+    }
+
+    #[inline]
+    pub fn live_insts<'a>(
+        &'a self,
+        ids: &'a [ValueId],
+    ) -> impl DoubleEndedIterator<Item = (ValueId, InstRec)> + 'a {
+        self.live_positions(ids).map(|(_, v, rec)| (v, rec))
+    }
+
     /// Count of live (non-dead) instructions across all blocks.
     pub fn live_inst_count(&self) -> usize {
-        self.blocks
-            .iter()
-            .map(|b| {
-                b.params.len()
-                    + b.insts
-                        .iter()
-                        .filter(|&&v| !self.inst(v).is_dead())
-                        .count()
-            })
+        self.blocks.iter()
+            .map(|b| b.params.len() + self.live_insts(&b.insts).count())
             .sum()
     }
 
@@ -2467,3 +2483,23 @@ impl DomTree {
     }
 }
 
+
+#[test]
+fn live_positions_keep_slice_indices_and_allow_snapshot_rewrites() {
+    let mut types = RecordedTypes::new();
+    let ty = types.intern_int(kfrc_body::IntegerWidth::W32, false);
+    let mut f = Function::new("live", FunctionAbi::direct(0), ty, types);
+    let ids: Vec<_> = (0..6).map(|i| f.alloc_scalar(i, ty)).collect();
+    for &v in &[ids[0], ids[2], ids[5]] {
+        f.inst_mut(v).mark_dead();
+    }
+    let positions: Vec<_> = f.live_positions(&ids[1..]).rev().map(|(i, v, _)| (i, v)).collect();
+    assert_eq!(positions, [(3, ids[4]), (2, ids[3]), (0, ids[1])]);
+    for &v in &ids {
+        if let Some(r) = f.live_inst(v) {
+            assert_eq!(r.op, Opcode::Const);
+            f.inst_mut(v).mark_dead();
+        }
+    }
+    assert_eq!(f.live_insts(&ids).count(), 0);
+}

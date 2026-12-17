@@ -165,9 +165,8 @@ fn forward_snapshot(
     let mut sends = Vec::new();
     for target in [then_target, else_target] {
         let mut first = true;
-        for &v in &f.blocks[target.block.index()].insts {
-            let inst = f.inst(v);
-            if inst.is_dead() || matches!(inst.op, Opcode::SlotAddr | Opcode::Const) {
+        for (v, inst) in f.live_insts(&f.blocks[target.block.index()].insts) {
+            if matches!(inst.op, Opcode::SlotAddr | Opcode::Const) {
                 continue;
             }
             if inst.op == Opcode::CopyBytes && first && inst.aux == 1 {

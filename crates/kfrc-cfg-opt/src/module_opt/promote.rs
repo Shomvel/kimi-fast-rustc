@@ -126,11 +126,7 @@ fn actual(f: &Function, call: ValueId, callee: &Function, formal: &Formal) -> Op
     let mut site = None;
     for (bi, b) in f.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
-        for (i, &v) in b.insts.iter().enumerate() {
-            let x = f.inst(v);
-            if x.is_dead() {
-                continue;
-            }
+        for (i, v, x) in f.live_positions(&b.insts) {
             if v == call {
                 site = Some((bb, i));
             }

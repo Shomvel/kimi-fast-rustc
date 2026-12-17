@@ -445,11 +445,7 @@ pub fn run_devirt_with_cha(
         let mut indirect_ordinal = 0u32;
         for (bi, blk) in func.blocks.iter().enumerate() {
             let bb = BlockId(bi as u32);
-            for (ii, &v) in blk.insts.iter().enumerate() {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (ii, v, rec) in func.live_positions(&blk.insts) {
                 if rec.op == Opcode::CallIndirect && rec.b >= 1 {
                     let ord = indirect_ordinal;
                     indirect_ordinal += 1;
@@ -540,9 +536,8 @@ pub fn run_devirt_with_cha(
         if has_rodata {
             for (bi, blk) in func.blocks.iter().enumerate() {
                 let bb = BlockId(bi as u32);
-                for &v in &blk.insts {
-                    let rec = func.inst(v);
-                    if rec.is_dead() || rec.op != Opcode::Load {
+                for (v, rec) in func.live_insts(&blk.insts) {
+                    if rec.op != Opcode::Load {
                         continue;
                     }
                     let sz = func.types.size_align(func.ty(v)).map_or(0, |sa| sa.size);

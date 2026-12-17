@@ -50,9 +50,8 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
         if block.is_cold {
             continue;
         }
-        for &v in &block.insts {
-            let r = f.inst(v);
-            if r.is_dead() || r.op != Opcode::Call || r.b != 3 {
+        for (v, r) in f.live_insts(&block.insts) {
+            if r.op != Opcode::Call || r.b != 3 {
                 continue;
             }
             let c = &f.callees[r.aux as usize];
@@ -108,11 +107,7 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
     // A signed ordering, a returned raw value or an outgoing block argument
     // could distinguish 1 from the original nonzero libc result.
     for block in &f.blocks {
-        for &v in &block.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&block.insts) {
             if r.op == Opcode::BinOp
                 && matches!(decode_binop(r.aux), BinaryOp::Eq | BinaryOp::Ne)
                 && (scalar_const_u64(f, ValueId(r.a)) == Some(0)

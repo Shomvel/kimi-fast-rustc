@@ -80,11 +80,7 @@ impl SingleBlock {
             return None;
         }
         let mut body = Vec::new();
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&block.insts) {
             if matches!(
                 rec.op,
                 Opcode::Call

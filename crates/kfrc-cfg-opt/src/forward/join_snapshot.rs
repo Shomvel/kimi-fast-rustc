@@ -129,11 +129,7 @@ impl Snapshot {
                 if bb != join && bb != then_target.block && bb != else_target.block {
                     return None;
                 }
-                for &v in &f.blocks[bb.index()].insts {
-                    let r = f.inst(v);
-                    if r.is_dead() {
-                        continue;
-                    }
+                for (_, r) in f.live_insts(&f.blocks[bb.index()].insts) {
                     match r.op {
                         Opcode::Load | Opcode::Store if r.a == addr.0 => {
                             if bb != join {

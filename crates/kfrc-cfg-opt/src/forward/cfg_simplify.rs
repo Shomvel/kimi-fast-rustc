@@ -309,11 +309,7 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
             return false;
         }
         let mut mid_defs: HashSet<ValueId> = HashSet::default();
-        for &v in &f.blocks[mid.index()].insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&f.blocks[mid.index()].insts) {
             mid_defs.insert(v);
             if v == cond_v {
                 continue;
@@ -1074,11 +1070,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
             let mut live_slots: Vec<kfrc_cfg_ir::ir::SlotId> = Vec::new();
             let mut pure_count = 0usize;
             let mut load_count = 0usize;
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 match rec.op {
                     Opcode::Const => {
                         let data = func.consts[rec.aux as usize].clone();
@@ -1542,11 +1534,7 @@ pub(super) fn downgrade_dead_overflow_binops(
     let mut field0_users: HashMap<usize, Vec<ValueId>> = HashMap::default();
     for &bb in rpo {
         let blk = &func.blocks[bb.index()];
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&blk.insts) {
             let is_field0 = matches!(rec.op, Opcode::Field | Opcode::ExtractWord) && rec.aux == 0;
             if is_field0 {
                 let src = rec.a as usize;

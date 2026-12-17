@@ -102,9 +102,8 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 escape(op, block.insts.len(), &mut slot_uses, &mut sret_escaped);
             }
         });
-        for (ii, &v) in block.insts.iter().enumerate() {
-            let rec = func.inst(v);
-            if rec.is_dead() || projection_offset(rec).is_some() {
+        for (ii, v, rec) in func.live_positions(&block.insts) {
+            if projection_offset(rec).is_some() {
                 continue;
             }
             match rec.op {

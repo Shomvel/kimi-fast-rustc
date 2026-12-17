@@ -259,11 +259,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
     while changed {
         changed = false;
         for block in &func.blocks {
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 let prop = match rec.op {
                     Opcode::Copy
                     | Opcode::FieldAddr
@@ -328,11 +324,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
         if let Terminator::Return(Some(rv)) = block.term {
             local_captured |= origin_of(&param_origin, rv.0);
         }
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (_, rec) in func.live_insts(&block.insts) {
             match rec.op {
                 Opcode::Cast => {
                     if crate::ir::decode_cast(rec.aux) != kfrc_body::CastKind::PtrToPtr {
@@ -557,11 +549,7 @@ impl FunctionSummary {
                 loop_blocks += 1;
                 loop_body_insts += branch_insts;
             }
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 live_insts += 1;
                 // Don't charge zero-cost `Copy` or identity `Cast`s against machine hot-inst budgets.
                 let is_free = matches!(
@@ -1201,11 +1189,7 @@ fn resolve_return_value(func: &Function, block: &crate::ir::BlockData, mut v: Va
                 let sid = func.inst(ptr).aux;
                 if let Some(load_pos) = block.insts.iter().rposition(|&iv| iv == v) {
                     let mut found = None;
-                    for &prev in block.insts[..load_pos].iter().rev() {
-                        let prec = func.inst(prev);
-                        if prec.is_dead() {
-                            continue;
-                        }
+                    for (_, prec) in func.live_insts(&block.insts[..load_pos]).rev() {
                         if prec.op == Opcode::Store && prec.aux == 0 {
                             let sp = ValueId(prec.a);
                             if sp.is_valid()

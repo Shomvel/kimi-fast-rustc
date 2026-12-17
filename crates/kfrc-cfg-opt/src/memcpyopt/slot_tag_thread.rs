@@ -332,11 +332,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                 // Scan `pred` backwards to determine known value of `(slot, tag_off, width)`.
                 let mut known_eq: Option<bool> = None;
                 let mut copied_from: Option<(usize, SlotId, u64)> = None;
-                for (pi, &pv) in pb.insts.iter().enumerate().rev() {
-                    let pr = func.inst(pv);
-                    if pr.is_dead() {
-                        continue;
-                    }
+                for (pi, pv, pr) in func.live_positions(&pb.insts).rev() {
                     if pr.op == Opcode::Store
                         && let Some((ds, base_off)) = val_slot[pr.a as usize]
                         && ds == slot

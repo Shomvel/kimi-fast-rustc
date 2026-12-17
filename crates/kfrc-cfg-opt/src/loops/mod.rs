@@ -535,11 +535,7 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
         while grew {
             grew = false;
             for block in &func.blocks {
-                for &v in &block.insts {
-                    let rec = func.inst(v);
-                    if rec.is_dead() {
-                        continue;
-                    }
+                for (v, rec) in func.live_insts(&block.insts) {
                     let derives = matches!(
                         rec.op,
                         Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
@@ -572,11 +568,7 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
                     escapes = true;
                 }
             });
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 match rec.op {
                     Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
                         if ptr_set.contains(&v) => {}

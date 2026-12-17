@@ -20,9 +20,8 @@ fn last_effects(f: &Function, block: BlockId) -> impl Iterator<Item = ValueId> +
 fn private_slot(f: &Function, slot: SlotId) -> bool {
     let derived = |v| trace_slot_offset(f, v).is_some_and(|(s, _)| s == slot);
     for b in &f.blocks {
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() || derived(v) {
+        for (v, r) in f.live_insts(&b.insts) {
+            if derived(v) {
                 continue;
             }
             match r.op {

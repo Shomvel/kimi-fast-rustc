@@ -151,11 +151,7 @@ fn sink_constants(func: &mut Function) -> u32 {
     let mut sinkable_vals: Vec<(ValueId, BlockId)> = Vec::new();
 
     for &bb in &dom.rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&func.blocks[bb.index()].insts) {
             if matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) {
                 def_bb[v.index()] = bb;
                 sinkable_vals.push((v, bb));
@@ -253,8 +249,8 @@ fn sink_constants(func: &mut Function) -> u32 {
         // Snapshot pure constant candidates in reverse so earlier moves don't disturb later indices.
         let snapshot = func.blocks[bb.index()].insts.clone();
         for &v in snapshot.iter().rev() {
-            let rec = func.inst(v);
-            if rec.is_dead() || !matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) {
+            let Some(rec) = func.live_inst(v) else { continue };
+            if !matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) {
                 continue;
             }
             if used_outside[v.index()] || single_use_bb[v.index()] != bb {
@@ -374,10 +370,7 @@ fn sink_increments(func: &mut Function) -> u32 {
         }
         let snapshot = func.blocks[bi].insts.clone();
         for &q in &snapshot {
-            let rec = func.inst(q);
-            if rec.is_dead() {
-                continue;
-            }
+            let Some(rec) = func.live_inst(q) else { continue };
             let base = match rec.op {
                 Opcode::FieldAddr => ValueId(rec.a),
                 Opcode::BinOp
