@@ -156,72 +156,48 @@ pub fn optimize_loops_and_heap_with_semantic(
 
     // Build `DomTree` lazily once and only rebuild when a sub-pass actually mutates the CFG!
     let mut dom = DomTree::build(func);
-    let mut dom_dirty = false;
-
-    // Run SCEV-powered BCE BEFORE loop rotation so affine `i < n` / `i + k < n` / countdown
-    // `i - 1 < n` checks (both `Opcode::BoundsCheck` and real rustc MIR `Branch` checks)
-    // vanish while the header guard is still intact, unlocking cleaner rotation and VPlan!
-    if !env.is_disabled("bce") {
-        let sem_snap = if sem_wiring && !env.is_disabled("lattice") && !env.is_disabled("scev_semantic_bounds") {
-            opt_cache.as_deref_mut().map(|c| c.semantic_with_dom(func, true, Some(&dom)))
-        } else if sem_wiring && !env.is_disabled("lattice") {
-            opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func))
-        } else {
-            None
-        };
-        if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
-            func.analyze_cfg_and_uses();
-            func.bump_cfg_epoch();
-            func.bump_def_epoch();
-            dom_dirty = true;
+    // Before rotation, use the original header guard for affine bounds proofs.
+    // After rotation, run semantic BCE first if explicit checks remain.
+    for before_rotation in [true, false] {
+        if !before_rotation && !env.is_disabled("rotate") {
+            let prev = stats.loops_rotated;
+            run_loop_rotate(func, &dom, &mut stats);
+            let rotated = stats.loops_rotated > prev;
+            if rotated {
+                func.analyze_cfg_and_escapes();
+                func.bump_cfg_epoch();
+                func.bump_def_epoch();
+            }
+            env.post_pass(func, "rotate");
+            if rotated {
+                dom = DomTree::build(func);
+            }
         }
-        env.post_pass(func, "scev_bce");
-    }
-
-    if dom_dirty {
-        dom = DomTree::build(func);
-        dom_dirty = false;
-    }
-
-    if !env.is_disabled("rotate") {
-        let prev_rot = stats.loops_rotated;
-        run_loop_rotate(func, &dom, &mut stats);
-        if stats.loops_rotated > prev_rot {
-            func.analyze_cfg_and_escapes();
-            func.bump_cfg_epoch();
-            func.bump_def_epoch();
-            dom_dirty = true;
-        }
-        env.post_pass(func, "rotate");
-    }
-
-    if dom_dirty {
-        dom = DomTree::build(func);
-        dom_dirty = false;
-    }
-    if !env.is_disabled("bce") {
-        let sem_snap = if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && sem_wiring && !env.is_disabled("lattice") {
-            opt_cache.as_deref_mut().map(|c| c.semantic_with_dom(func, true, Some(&dom)))
-        } else if sem_wiring && !env.is_disabled("lattice") {
-            opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func))
-        } else {
+        if env.is_disabled("bce") { continue; }
+        let semantic_bce = !before_rotation && flags.has(FuncFlags::HAS_BOUNDS_CHECK);
+        let refresh = semantic_bce || (before_rotation && !env.is_disabled("scev_semantic_bounds"));
+        let sem_snap = if !sem_wiring || env.is_disabled("lattice") {
             None
+        } else if refresh {
+            opt_cache.as_deref_mut().map(|c| c.semantic_with_dom(func, true, Some(&dom)))
+        } else {
+            opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func))
         };
-        if flags.has(FuncFlags::HAS_BOUNDS_CHECK) {
+        if semantic_bce {
             run_semantic_bce(func, &dom, sem_snap, &mut stats);
         }
-        if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
+        let changed = scev::run_scev_bce(func, &dom, sem_snap, &mut stats);
+        if changed {
             func.analyze_cfg_and_uses();
             func.bump_cfg_epoch();
             func.bump_def_epoch();
-            dom_dirty = true;
         }
-        env.post_pass(func, "bce");
+        env.post_pass(func, if before_rotation { "scev_bce" } else { "bce" });
+        if changed {
+            dom = DomTree::build(func);
+        }
     }
-    if dom_dirty {
-        dom = DomTree::build(func);
-        dom_dirty = false;
-    }
+    let mut dom_dirty = false;
     if !env.is_disabled("licm") {
         let sem_vals = if sem_wiring {
             opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func)).map_or(&[][..], |s| s.vals.as_slice())
@@ -323,7 +299,6 @@ pub fn optimize_loops_and_heap_with_semantic(
     if !env.is_disabled("loop_exit_sink") {
         if dom_dirty {
             dom = DomTree::build(func);
-            dom_dirty = false;
         }
         let sunk = run_loop_exit_sink(func, &dom);
         if sunk > 0 {
@@ -332,7 +307,6 @@ pub fn optimize_loops_and_heap_with_semantic(
         }
         env.post_pass(func, "loop_exit_sink");
     }
-    let _ = dom_dirty;
     func.recompute_uses();
     stats
 }

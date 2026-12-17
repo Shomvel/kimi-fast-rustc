@@ -1076,9 +1076,17 @@ pub struct MFunc {
 impl MFunc {
     /// Allocation and encoding must agree on when 128-bit ops may use VEX.
     pub(crate) fn uses_wide_vectors(&self) -> bool {
+        self.ret_is_wide_vec || self.has_wide_ops(true)
+    }
+
+    // The physical CFG cost model only accounts for machine operations.
+    pub(crate) fn needs_return_vzeroupper(&self) -> bool {
+        self.func_allows_avx && !self.ret_is_wide_vec && self.has_wide_ops(false)
+    }
+
+    fn has_wide_ops(&self, include_asm: bool) -> bool {
         use kfrc_cfg_regalloc::RegClass;
-        self.ret_is_wide_vec
-            || self.vreg_classes.iter().any(|c| matches!(c, RegClass::Vec256 | RegClass::Vec512))
+        self.vreg_classes.iter().any(|c| matches!(c, RegClass::Vec256 | RegClass::Vec512))
             || self.blocks.iter().flat_map(|b| &b.insts).any(|inst| match inst {
                 MInst::ZeroVecWide { .. }
                 | MInst::LoadVecWide { .. }
@@ -1087,7 +1095,7 @@ impl MFunc {
                 | MInst::BroadcastVecWide { .. }
                 | MInst::SimdWideXmm { .. }
                 | MInst::Vpternlogq512 { .. } => true,
-                MInst::InlineAsmRendered(asm) => asm.rendered.contains("ymm") || asm.rendered.contains("zmm"),
+                MInst::InlineAsmRendered(asm) if include_asm => asm.rendered.contains("ymm") || asm.rendered.contains("zmm"),
                 _ => false,
             })
     }

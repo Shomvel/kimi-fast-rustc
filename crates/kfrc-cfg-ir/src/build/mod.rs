@@ -340,6 +340,23 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 func.edge(dst_cfg, &args)
             };
 
+        let mut lower_operand = |operand: &kfrc_body::Operand| {
+            BlockLowerCtx {
+                body,
+                func: &mut func,
+                bb: pt.src_cfg,
+                src_bb: pt.mir_block,
+                local_slots: &local_slots,
+                env: &mut env,
+                unique_counter: &mut unique_counter,
+                frozen_counter: &mut frozen_counter,
+                expectations: &mut expectations,
+                field_unique_domains: &mut field_unique_domains,
+                field_frozen_domains: &mut field_frozen_domains,
+                usize_ty,
+                unit_ty,
+            }.lower_operand(operand)
+        };
         let term = match mterm {
             BodyTerm::Goto(target) => Terminator::Goto(make_target(&mut func, &mut env, pt.src_cfg, *target)),
             BodyTerm::Return => {
@@ -373,35 +390,19 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     if matches!(orig_abi.ret, PassMode::ScalarPair(_) | PassMode::Pair)
                         && let Some([f0, f1]) = func.types.abi_pair(return_ty)
                     {
-                        let a0 = if f0.offset == 0 {
-                            addr
-                        } else {
-                            let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f0.ty });
-                            func.append_inst(
-                                pt.src_cfg,
-                                InstRec::field_addr(alias, addr, f0.offset as u32),
-                                pty,
-                                ValueFact::NonNull,
-                            )
-                        };
-                        let w0 = func.emit_load(pt.src_cfg, alias, a0, 0, f0.ty);
-                        let a1 = if f1.offset == 0 {
-                            addr
-                        } else {
-                            let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: f1.ty });
-                            func.append_inst(
-                                pt.src_cfg,
-                                InstRec::field_addr(alias, addr, f1.offset as u32),
-                                pty,
-                                ValueFact::NonNull,
-                            )
-                        };
-                        let w1 = func.emit_load(pt.src_cfg, alias, a1, 0, f1.ty);
-                        let packed = func.emit(pt.src_cfg, InstRec::pack_words(w0, w1), return_ty);
-                        Some(packed)
+                        let [w0, w1] = [f0, f1].map(|field| {
+                            let ptr = if field.offset == 0 {
+                                addr
+                            } else {
+                                let ty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: field.ty });
+                                let rec = InstRec::field_addr(alias, addr, field.offset as u32);
+                                func.append_inst(pt.src_cfg, rec, ty, ValueFact::NonNull)
+                            };
+                            func.emit_load(pt.src_cfg, alias, ptr, 0, field.ty)
+                        });
+                        Some(func.emit(pt.src_cfg, InstRec::pack_words(w0, w1), return_ty))
                     } else {
-                        let load = func.emit_load(pt.src_cfg, alias, addr, 0, return_ty);
-                        Some(load)
+                        Some(func.emit_load(pt.src_cfg, alias, addr, 0, return_ty))
                     }
                 } else {
                     Some(env[0].unwrap_or_else(|| emit_undef_or_zero(&mut func, pt.src_cfg, return_ty)))
@@ -411,24 +412,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             BodyTerm::Unreachable => Terminator::Unreachable,
             BodyTerm::UnwindResume | BodyTerm::UnwindTerminate => Terminator::Trap { reason: TrapKind::UnwindAbort },
             BodyTerm::SwitchInt { discriminant, targets } => {
-                let disc_val = {
-                    let mut ctx = BlockLowerCtx {
-                        body,
-                        func: &mut func,
-                        bb: pt.src_cfg,
-                        src_bb: pt.mir_block,
-                        local_slots: &local_slots,
-                        env: &mut env,
-                        unique_counter: &mut unique_counter,
-                        frozen_counter: &mut frozen_counter,
-                        expectations: &mut expectations,
-                        field_unique_domains: &mut field_unique_domains,
-                        field_frozen_domains: &mut field_frozen_domains,
-                        usize_ty,
-                        unit_ty,
-                    };
-                    ctx.lower_operand(discriminant)?
-                };
+                let disc_val = lower_operand(discriminant)?;
                 // Recognize 2-way boolean/enum `SwitchInt`:
                 //   [0 => bb_a, 1 => bb_b, _ => Unreachable]  -> Branch(disc ? bb_b : bb_a)
                 //   [1 => bb_b, 0 => bb_a, _ => Unreachable]  -> Branch(disc ? bb_b : bb_a)
@@ -479,24 +463,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 }
             }
             BodyTerm::Assert { condition, expected, message, target, .. } => {
-                let cond_val = {
-                    let mut ctx = BlockLowerCtx {
-                        body,
-                        func: &mut func,
-                        bb: pt.src_cfg,
-                        src_bb: pt.mir_block,
-                        local_slots: &local_slots,
-                        env: &mut env,
-                        unique_counter: &mut unique_counter,
-                        frozen_counter: &mut frozen_counter,
-                        expectations: &mut expectations,
-                        field_unique_domains: &mut field_unique_domains,
-                        field_frozen_domains: &mut field_frozen_domains,
-                        usize_ty,
-                        unit_ty,
-                    };
-                    ctx.lower_operand(condition)?
-                };
+                let cond_val = lower_operand(condition)?;
                 // Recognize `Assert(BoundsCheck)` on `Lt(idx, len)` directly as a first-class
                 // semantic `BoundsCheck(idx, len)` instruction (eliminable in Phase 2 BCE!).
                 let lowered_as_semantic_bce = if matches!(message, AssertKind::BoundsCheck) && *expected {

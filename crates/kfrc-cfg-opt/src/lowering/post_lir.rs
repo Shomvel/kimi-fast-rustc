@@ -14,6 +14,20 @@ use kfrc_cfg_ir::ir::{
 };
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
+fn inverted_scalar(f: &Function, rec: InstRec, aliases: &[ValueId]) -> Option<InstRec> {
+    if rec.is_dead() { return None; }
+    let op = rec.binary_op()?.inverted_predicate()?;
+    let lhs = aliases[rec.a as usize];
+    let rhs = aliases[rec.b as usize];
+    let ty = f.ty(lhs);
+    if f.types.shape(ty).is_float() || f.vec_width_bits(ty).is_some() { return None; }
+    let mut inverse = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), lhs.0, rhs.0);
+    if rec.is_signed() {
+        inverse.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
+    }
+    Some(inverse)
+}
+
 #[inline]
 fn sign_extend(val: u64, bits: u8) -> i64 {
     mask_or_sext(val, bits, true) as i64
@@ -367,30 +381,10 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                             } else {
                                 arec
                             };
-                            if !arec.is_dead()
-                                && !arec.is_pinned()
-                                && arec.op == Opcode::BinOp
-                                && let Some(inv_op) = decode_binop(arec.aux).inverted_predicate()
-                            {
-                                let ca_v = alias_map[arec.a as usize];
-                                let cb_v = alias_map[arec.b as usize];
-                                if !func.types.shape(func.ty(ca_v)).is_float()
-                                    && func.vec_width_bits(func.ty(ca_v)).is_none()
-                                {
-                                    let mut nrec = InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(inv_op),
-                                        ca_v.0,
-                                        cb_v.0,
-                                    );
-                                    if arec.is_signed() {
-                                        nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                                    }
-                                    *func.inst_mut(v) = nrec;
-                                    folded_any = true;
-                                    continue;
-                                }
+                            if !arec.is_pinned() && let Some(inverse) = inverted_scalar(func, arec, &alias_map) {
+                                *func.inst_mut(v) = inverse;
+                                folded_any = true;
+                                continue;
                             }
                         }
                     }
@@ -569,32 +563,10 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                         folded_any = true;
                                         continue;
                                     }
-                                } else {
-                                    let orec = func.inst(other);
-                                    if !orec.is_dead()
-                                        && orec.op == Opcode::BinOp
-                                        && let Some(inv_op) = decode_binop(orec.aux).inverted_predicate()
-                                    {
-                                        let oa = alias_map[orec.a as usize];
-                                        let ob = alias_map[orec.b as usize];
-                                        if !func.types.shape(func.ty(oa)).is_float()
-                                            && func.vec_width_bits(func.ty(oa)).is_none()
-                                        {
-                                            let mut nrec = InstRec::new(
-                                                Opcode::BinOp,
-                                                AliasDomain::NONE,
-                                                encode_binop(inv_op),
-                                                oa.0,
-                                                ob.0,
-                                            );
-                                            if orec.is_signed() {
-                                                nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                                            }
-                                            *func.inst_mut(v) = nrec;
-                                            folded_any = true;
-                                            continue;
-                                        }
-                                    }
+                                } else if let Some(inverse) = inverted_scalar(func, func.inst(other), &alias_map) {
+                                    *func.inst_mut(v) = inverse;
+                                    folded_any = true;
+                                    continue;
                                 }
                             }
                         }

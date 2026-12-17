@@ -266,6 +266,30 @@ impl<'a> CanonView<'a> {
         }
     }
 
+    // Keep the hash and exact comparison on the same canonical IDs. Unary
+    // instructions have no third word, and unknown opcodes retain their raw fields.
+    fn fixed_words(&self, rec: crate::ir::InstRec) -> (u32, u32, Option<u32>) {
+        use Opcode::*;
+        let id = |v: u32| self.id_map[v as usize];
+        match rec.op {
+            Select => (id(rec.aux), id(rec.a), Some(id(rec.b))),
+            BinOp | CheckedBinOp | MakeSlice | PackWords | IndexAddr | Store | BoundsCheck | VecBinOp => {
+                (rec.aux, id(rec.a), Some(id(rec.b)))
+            }
+            Copy | Opaque | Cast | UnaryOp | FieldAddr | Load | ExtractWord | Assume | Escape | VecUnary => {
+                (rec.aux, id(rec.a), None)
+            }
+            _ => (rec.aux, rec.a, Some(rec.b)),
+        }
+    }
+
+    fn hash_target(&self, t: crate::ir::JumpTarget, h: &mut FxHasher) {
+        self.block_map[t.block.index()].hash(h);
+        for &a in self.func.edge_arg_slice(t.args) {
+            self.id_map[a.index()].hash(h);
+        }
+    }
+
     fn skeleton_hash(&self) -> u64 {
         let f = self.func;
         let mut h = FxHasher::default();
@@ -321,67 +345,21 @@ impl<'a> CanonView<'a> {
                     Opcode::TlsAddr => {
                         f.symbols[rec.aux as usize].hash(&mut h);
                     }
-                    Opcode::Call => {
-                        let c = &f.callees[rec.aux as usize];
-                        c.symbol.hash(&mut h);
-                        c.calling_conv.hash(&mut h);
-                        c.atomic_kind.hash(&mut h);
-                        for &raw in f.extra_slice(rec.a, rec.b) {
-                            self.id_map[raw as usize].hash(&mut h);
-                        }
-                    }
-                    Opcode::CallIndirect => {
-                        if let Some(abi) = f.indirect_abis.get(rec.aux as usize) {
-                            abi.hash(&mut h);
-                        } else {
-                            rec.aux.hash(&mut h);
-                        }
-                        for &raw in f.extra_slice(rec.a, rec.b) {
-                            self.id_map[raw as usize].hash(&mut h);
-                        }
-                    }
-                    Opcode::InlineAsm => {
-                        if let Some(asm) = f.inline_asms.get(rec.aux as usize) {
-                            asm.hash(&mut h);
-                        } else {
-                            rec.aux.hash(&mut h);
-                        }
-                        for &raw in f.extra_slice(rec.a, rec.b) {
-                            self.id_map[raw as usize].hash(&mut h);
-                        }
-                    }
-                    Opcode::IntIntrinsic => {
-                        if let Some(intr) = f.intrinsics.get(rec.aux as usize) {
-                            intr.hash(&mut h);
-                        } else {
-                            rec.aux.hash(&mut h);
-                        }
-                        for &raw in f.extra_slice(rec.a, rec.b) {
-                            self.id_map[raw as usize].hash(&mut h);
-                        }
-                    }
                     op if op.uses_extra_slice() => {
-                        rec.aux.hash(&mut h);
+                        let i = rec.aux as usize;
+                        match op {
+                            Opcode::Call => {
+                                let c = &f.callees[i];
+                                (&c.symbol, &c.calling_conv, &c.atomic_kind).hash(&mut h);
+                            }
+                            Opcode::CallIndirect if i < f.indirect_abis.len() => f.indirect_abis[i].hash(&mut h),
+                            Opcode::InlineAsm if i < f.inline_asms.len() => f.inline_asms[i].hash(&mut h),
+                            Opcode::IntIntrinsic if i < f.intrinsics.len() => f.intrinsics[i].hash(&mut h),
+                            _ => rec.aux.hash(&mut h),
+                        }
                         for &raw in f.extra_slice(rec.a, rec.b) {
                             self.id_map[raw as usize].hash(&mut h);
                         }
-                    }
-                    Opcode::Select => {
-                        self.id_map[rec.aux as usize].hash(&mut h);
-                        self.id_map[rec.a as usize].hash(&mut h);
-                        self.id_map[rec.b as usize].hash(&mut h);
-                    }
-                    Opcode::BinOp
-                    | Opcode::CheckedBinOp
-                    | Opcode::MakeSlice
-                    | Opcode::PackWords
-                    | Opcode::IndexAddr
-                    | Opcode::Store
-                    | Opcode::BoundsCheck
-                    | Opcode::VecBinOp => {
-                        rec.aux.hash(&mut h);
-                        self.id_map[rec.a as usize].hash(&mut h);
-                        self.id_map[rec.b as usize].hash(&mut h);
                     }
                     Opcode::HeapAlloc => {
                         let decl = f.heap_alloc_decl(rec.aux);
@@ -390,60 +368,35 @@ impl<'a> CanonView<'a> {
                         self.id_map[rec.a as usize].hash(&mut h);
                         self.id_map[rec.b as usize].hash(&mut h);
                     }
-                    Opcode::Copy
-                    | Opcode::Opaque
-                    | Opcode::Cast
-                    | Opcode::UnaryOp
-                    | Opcode::FieldAddr
-                    | Opcode::Load
-                    | Opcode::ExtractWord
-                    | Opcode::Assume
-                    | Opcode::Escape
-                    | Opcode::VecUnary => {
-                        rec.aux.hash(&mut h);
-                        self.id_map[rec.a as usize].hash(&mut h);
-                    }
                     _ => {
-                        rec.aux.hash(&mut h);
-                        rec.a.hash(&mut h);
-                        rec.b.hash(&mut h);
+                        let (first, second, third) = self.fixed_words(rec);
+                        (first, second).hash(&mut h);
+                        if let Some(word) = third {
+                            word.hash(&mut h);
+                        }
                     }
                 }
             }
             match &blk.term {
                 Terminator::Goto(t) => {
                     0u8.hash(&mut h);
-                    self.block_map[t.block.index()].hash(&mut h);
-                    for &a in f.edge_arg_slice(t.args) {
-                        self.id_map[a.index()].hash(&mut h);
-                    }
+                    self.hash_target(*t, &mut h);
                 }
                 Terminator::Branch { cond, then_target, else_target } => {
                     1u8.hash(&mut h);
                     self.id_map[cond.index()].hash(&mut h);
-                    self.block_map[then_target.block.index()].hash(&mut h);
-                    for &a in f.edge_arg_slice(then_target.args) {
-                        self.id_map[a.index()].hash(&mut h);
-                    }
-                    self.block_map[else_target.block.index()].hash(&mut h);
-                    for &a in f.edge_arg_slice(else_target.args) {
-                        self.id_map[a.index()].hash(&mut h);
-                    }
+                    self.hash_target(*then_target, &mut h);
+                    self.hash_target(*else_target, &mut h);
                 }
                 Terminator::Switch { discriminant, cases, otherwise } => {
                     2u8.hash(&mut h);
                     self.id_map[discriminant.index()].hash(&mut h);
                     cases.len().hash(&mut h);
                     for &(k, t) in cases {
-                        (k, self.block_map[t.block.index()]).hash(&mut h);
-                        for &a in f.edge_arg_slice(t.args) {
-                            self.id_map[a.index()].hash(&mut h);
-                        }
+                        k.hash(&mut h);
+                        self.hash_target(t, &mut h);
                     }
-                    self.block_map[otherwise.block.index()].hash(&mut h);
-                    for &a in f.edge_arg_slice(otherwise.args) {
-                        self.id_map[a.index()].hash(&mut h);
-                    }
+                    self.hash_target(*otherwise, &mut h);
                 }
                 Terminator::Return(rv) => {
                     3u8.hash(&mut h);
@@ -533,80 +486,23 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 Opcode::TlsAddr => {
                     if fa.symbols[ra.aux as usize] != fb.symbols[rb.aux as usize] { return None; }
                 }
-                Opcode::Call => {
-                    let ca = &fa.callees[ra.aux as usize];
-                    let cb = &fb.callees[rb.aux as usize];
-                    if ca.symbol != cb.symbol || ca.calling_conv != cb.calling_conv || ca.atomic_kind != cb.atomic_kind
-                    {
-                        return None;
-                    }
-                    let ea = fa.extra_slice(ra.a, ra.b);
-                    let eb = fb.extra_slice(rb.a, rb.b);
-                    if ea.len() != eb.len()
-                        || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
-                    {
-                        return None;
-                    }
-                }
-                Opcode::CallIndirect => {
-                    if fa.indirect_abis.get(ra.aux as usize) != fb.indirect_abis.get(rb.aux as usize) { return None; }
-                    let ea = fa.extra_slice(ra.a, ra.b);
-                    let eb = fb.extra_slice(rb.a, rb.b);
-                    if ea.len() != eb.len()
-                        || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
-                    {
-                        return None;
-                    }
-                }
-                Opcode::InlineAsm => {
-                    if fa.inline_asms.get(ra.aux as usize) != fb.inline_asms.get(rb.aux as usize) { return None; }
-                    let ea = fa.extra_slice(ra.a, ra.b);
-                    let eb = fb.extra_slice(rb.a, rb.b);
-                    if ea.len() != eb.len()
-                        || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
-                    {
-                        return None;
-                    }
-                }
-                Opcode::IntIntrinsic => {
-                    if fa.intrinsics.get(ra.aux as usize) != fb.intrinsics.get(rb.aux as usize) { return None; }
-                    let ea = fa.extra_slice(ra.a, ra.b);
-                    let eb = fb.extra_slice(rb.a, rb.b);
-                    if ea.len() != eb.len()
-                        || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
-                    {
-                        return None;
-                    }
-                }
                 op if op.uses_extra_slice() => {
-                    if ra.aux != rb.aux { return None; }
+                    let (ia, ib) = (ra.aux as usize, rb.aux as usize);
+                    let same = match op {
+                        Opcode::Call => {
+                            let (ca, cb) = (&fa.callees[ia], &fb.callees[ib]);
+                            ca.symbol == cb.symbol && ca.calling_conv == cb.calling_conv && ca.atomic_kind == cb.atomic_kind
+                        }
+                        Opcode::CallIndirect => fa.indirect_abis.get(ia) == fb.indirect_abis.get(ib),
+                        Opcode::InlineAsm => fa.inline_asms.get(ia) == fb.inline_asms.get(ib),
+                        Opcode::IntIntrinsic => fa.intrinsics.get(ia) == fb.intrinsics.get(ib),
+                        _ => ia == ib,
+                    };
+                    if !same { return None; }
                     let ea = fa.extra_slice(ra.a, ra.b);
                     let eb = fb.extra_slice(rb.a, rb.b);
                     if ea.len() != eb.len()
                         || ea.iter().zip(eb.iter()).any(|(&x, &y)| a.id_map[x as usize] != b.id_map[y as usize])
-                    {
-                        return None;
-                    }
-                }
-                Opcode::Select => {
-                    if a.id_map[ra.aux as usize] != b.id_map[rb.aux as usize]
-                        || a.id_map[ra.a as usize] != b.id_map[rb.a as usize]
-                        || a.id_map[ra.b as usize] != b.id_map[rb.b as usize]
-                    {
-                        return None;
-                    }
-                }
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::MakeSlice
-                | Opcode::PackWords
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::VecBinOp => {
-                    if ra.aux != rb.aux
-                        || a.id_map[ra.a as usize] != b.id_map[rb.a as usize]
-                        || a.id_map[ra.b as usize] != b.id_map[rb.b as usize]
                     {
                         return None;
                     }
@@ -627,25 +523,13 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                         return None;
                     }
                 }
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::FieldAddr
-                | Opcode::Load
-                | Opcode::ExtractWord
-                | Opcode::Assume
-                | Opcode::Escape
-                | Opcode::VecUnary => {
-                    if ra.aux != rb.aux || a.id_map[ra.a as usize] != b.id_map[rb.a as usize] { return None; }
-                }
                 Opcode::SlotAddr => {
                     let sa = a.slot_map.get(ra.aux as usize).copied().unwrap_or(u32::MAX);
                     let sb = b.slot_map.get(rb.aux as usize).copied().unwrap_or(u32::MAX);
                     if sa != sb { return None; }
                 }
                 _ => {
-                    if (ra.aux, ra.a, ra.b) != (rb.aux, rb.a, rb.b) { return None; }
+                    if a.fixed_words(ra) != b.fixed_words(rb) { return None; }
                 }
             }
         }

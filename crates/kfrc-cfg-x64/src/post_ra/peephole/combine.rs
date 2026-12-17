@@ -3,6 +3,16 @@
 
 use super::super::*;
 
+fn ends_in_sign_extension(insts: &[MInst], reg: Reg, shift: i32) -> bool {
+    use crate::isel::AluOp;
+    let in_place = |inst: &MInst, expected| matches!(
+        *inst, MInst::AluRI { op, dst, lhs, imm, is_32: false }
+        if op == expected && dst == reg && lhs == reg && imm == shift
+    );
+    matches!(insts, [.., left, right] if in_place(left, AluOp::Shl) && in_place(right, AluOp::Sar))
+}
+
+
 // Rematerializations assigned the same physical register can overwrite
 // one another. Restrict both sides to full, flag-preserving definitions.
 fn pure_dst(inst: &MInst) -> Option<Reg> {
@@ -119,26 +129,7 @@ pub(super) fn run_combine_pass(
                         _ => None,
                     };
                     if let Some(sh) = dead_sext_sh
-                        && out.len() >= 2
-                        && matches!(
-                            (&out[out.len() - 2], &out[out.len() - 1]),
-                            (
-                                MInst::AluRI {
-                                    op: crate::isel::AluOp::Shl,
-                                    dst: d1,
-                                    lhs: l1,
-                                    imm: s1,
-                                    is_32: false,
-                                },
-                                MInst::AluRI {
-                                    op: crate::isel::AluOp::Sar,
-                                    dst: d2,
-                                    lhs: l2,
-                                    imm: s2,
-                                    is_32: false,
-                                },
-                            ) if *d1 == dst && *l1 == dst && *d2 == dst && *l2 == dst && *s1 == sh && *s2 == sh
-                        )
+                        && ends_in_sign_extension(&out, dst, sh)
                     {
                         out.pop();
                         out.pop();
@@ -156,27 +147,7 @@ pub(super) fn run_combine_pass(
                     && l1 == dst
                     && s1 == imm
                 {
-                    if out.len() >= 3
-                        && matches!(
-                            (&out[out.len() - 3], &out[out.len() - 2]),
-                            (
-                                MInst::AluRI {
-                                    op: crate::isel::AluOp::Shl,
-                                    dst: p1,
-                                    lhs: pl1,
-                                    imm: ps1,
-                                    is_32: false,
-                                },
-                                MInst::AluRI {
-                                    op: crate::isel::AluOp::Sar,
-                                    dst: p2,
-                                    lhs: pl2,
-                                    imm: ps2,
-                                    is_32: false,
-                                },
-                            ) if *p1 == dst && *pl1 == dst && *p2 == dst && *pl2 == dst && *ps1 == imm && *ps2 == imm
-                        )
-                    {
+                    if ends_in_sign_extension(&out[..out.len() - 1], dst, imm) {
                         out.pop();
                         continue;
                     }

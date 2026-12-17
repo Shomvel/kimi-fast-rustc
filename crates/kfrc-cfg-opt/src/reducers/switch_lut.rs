@@ -1,5 +1,14 @@
 use kfrc_cfg_ir::eval::low_mask;
 use super::*;
+fn table_element(
+    func: &mut Function, bb: BlockId, symbol: &str, idx: ValueId, stride: u32, ptr_ty: kfrc_body::TyId,
+) -> ValueId {
+    let domain = AliasDomain::READONLY_CONST;
+    let id = func.intern_symbol(symbol);
+    let base = func.append_inst(bb, InstRec::new(Opcode::SymbolAddr, domain, id.0, 0, 0), ptr_ty, ValueFact::NonNull);
+    func.append_inst(bb, InstRec::index_addr(domain, base, idx, stride), ptr_ty, ValueFact::NonNull)
+}
+
 
 /// 3. `switch_lut`: Lower dense constant-producing `Switch` terminators into:
 ///    - Linear-in-input range folds (`disc + delta`, zero `.rodata`)
@@ -75,6 +84,22 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
         let Some((disc_bits, _)) = func.scalar_int_info(disc_ty) else { continue; };
         if disc_bits > 64 { continue; }
         let cases_owned = cases.clone();
+        let bb = BlockId(bi as u32);
+        let checked_index = |func: &mut Function, min_k: u64, span: u64, u64_ty, bool_ty| {
+            let disc = if disc_bits == 64 {
+                discriminant
+            } else {
+                func.emit_cast(bb, CastKind::IntToInt, discriminant, u64_ty)
+            };
+            let idx = if min_k == 0 {
+                disc
+            } else {
+                let base = emit_scalar_const(func, bb, min_k, u64_ty);
+                func.emit_binop(bb, BinaryOp::Sub, disc, base, u64_ty)
+            };
+            let limit = emit_scalar_const(func, bb, span, u64_ty);
+            (idx, func.emit_binop(bb, BinaryOp::Lt, idx, limit, bool_ty))
+        };
 
         // --- Stage A: Constant-producing Switch (Linear / Scalar LUT / `&str` Slice LUT) ---
         if cases_owned.len() >= MIN_CASES {
@@ -158,7 +183,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                             {
                                 let u64_ty = intern_u64(func);
                                 let bool_ty = intern_bool(func);
-                                let bb = BlockId(bi as u32);
+
                                 let resolved_u64: Vec<u64> = table_vals
                                     .iter()
                                     .map(|slot| match slot.as_ref().or(default_const.as_ref()) {
@@ -174,19 +199,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                     .enumerate()
                                     .all(|(i, &v)| (v & res_mask) == (base_val.wrapping_add(i as u64) & res_mask));
 
-                                let disc64 = if disc_bits == 64 {
-                                    discriminant
-                                } else {
-                                    func.emit_cast(bb, CastKind::IntToInt, discriminant, u64_ty)
-                                };
-                                let idx = if min_k == 0 {
-                                    disc64
-                                } else {
-                                    let c_min = emit_scalar_const(func, bb, min_k, u64_ty);
-                                    func.emit_binop(bb, BinaryOp::Sub, disc64, c_min, u64_ty)
-                                };
-                                let c_span = emit_scalar_const(func, bb, span as u64, u64_ty);
-                                let in_range = func.emit_binop(bb, BinaryOp::Lt, idx, c_span, bool_ty);
+                                let (idx, in_range) = checked_index(func, min_k, span as u64, u64_ty, bool_ty);
 
                                 let bb_lut = func.new_block();
                                 func.blocks[bb_lut.index()].loop_depth = func.blocks[bi].loop_depth;
@@ -229,19 +242,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                         relocations: Vec::new(),
                                     });
                                     let ptr_ty = intern_ptr_u8(func);
-                                    let sym_id = func.intern_symbol(&lut_sym);
-                                    let base = func.append_inst(
-                                        bb_lut,
-                                        InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, sym_id.0, 0, 0),
-                                        ptr_ty,
-                                        ValueFact::NonNull,
-                                    );
-                                    let elem_ptr = func.append_inst(
-                                        bb_lut,
-                                        InstRec::index_addr(AliasDomain::READONLY_CONST, base, idx, elem_bytes),
-                                        ptr_ty,
-                                        ValueFact::NonNull,
-                                    );
+                                    let elem_ptr = table_element(func, bb_lut, &lut_sym, idx, elem_bytes, ptr_ty);
                                     func.emit_load(bb_lut, AliasDomain::READONLY_CONST, elem_ptr, 0, res_ty)
                                 };
                                 func.blocks[bb_lut.index()].term = match merge_kind {
@@ -309,7 +310,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                     relocations: Vec::new(),
                                 });
 
-                                let bb = BlockId(bi as u32);
+
                                 let bb_lut = func.new_block();
                                 func.blocks[bb_lut.index()].loop_depth = func.blocks[bi].loop_depth;
                                 let u64_ty = intern_u64(func);
@@ -321,34 +322,10 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                     _ => u64_ty,
                                 };
 
-                                let disc64 = if disc_bits == 64 {
-                                    discriminant
-                                } else {
-                                    func.emit_cast(bb, CastKind::IntToInt, discriminant, u64_ty)
-                                };
-                                let idx = if min_k == 0 {
-                                    disc64
-                                } else {
-                                    let c_min = emit_scalar_const(func, bb, min_k, u64_ty);
-                                    func.emit_binop(bb, BinaryOp::Sub, disc64, c_min, u64_ty)
-                                };
-                                let c_span = emit_scalar_const(func, bb, span as u64, u64_ty);
-                                let in_range = func.emit_binop(bb, BinaryOp::Lt, idx, c_span, bool_ty);
+                                let (idx, in_range) = checked_index(func, min_k, span as u64, u64_ty, bool_ty);
                                 func.blocks[bi].term = Terminator::branch(in_range, plain_target(bb_lut), otherwise);
 
-                                let psid = func.intern_symbol(&ptr_sym);
-                                let pbase = func.append_inst(
-                                    bb_lut,
-                                    InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, psid.0, 0, 0),
-                                    ptr_ty,
-                                    ValueFact::NonNull,
-                                );
-                                let pptr = func.append_inst(
-                                    bb_lut,
-                                    InstRec::index_addr(AliasDomain::READONLY_CONST, pbase, idx, 8),
-                                    ptr_ty,
-                                    ValueFact::NonNull,
-                                );
+                                let pptr = table_element(func, bb_lut, &ptr_sym, idx, 8, ptr_ty);
                                 let loaded_ptr = func.append_inst(
                                     bb_lut,
                                     InstRec::load(AliasDomain::READONLY_CONST, pptr, 0),
@@ -356,19 +333,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                     ValueFact::NonNull,
                                 );
 
-                                let lsid = func.intern_symbol(&len_sym);
-                                let lbase = func.append_inst(
-                                    bb_lut,
-                                    InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, lsid.0, 0, 0),
-                                    ptr_ty,
-                                    ValueFact::NonNull,
-                                );
-                                let lptr = func.append_inst(
-                                    bb_lut,
-                                    InstRec::index_addr(AliasDomain::READONLY_CONST, lbase, idx, len_bytes),
-                                    ptr_ty,
-                                    ValueFact::NonNull,
-                                );
+                                let lptr = table_element(func, bb_lut, &len_sym, idx, len_bytes, ptr_ty);
                                 let loaded_len_raw =
                                     func.emit_load(bb_lut, AliasDomain::READONLY_CONST, lptr, 0, len_elem_ty);
                                 let loaded_len = if len_bytes == 8 {
@@ -431,7 +396,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                 let residual: Vec<(u64, JumpTarget)> =
                     cases_owned.iter().copied().filter(|(k, _)| !hit_keys.contains(k)).collect();
 
-                let bb = BlockId(bi as u32);
+
                 let depth = func.blocks[bi].loop_depth;
                 let u64_ty = intern_u64(func);
                 let bool_ty = intern_bool(func);
@@ -456,19 +421,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                 let bb_mask = func.new_block();
                 func.blocks[bb_mask.index()].loop_depth = depth;
 
-                let disc64 = if disc_bits == 64 {
-                    discriminant
-                } else {
-                    func.emit_cast(bb, CastKind::IntToInt, discriminant, u64_ty)
-                };
-                let idx = if min_k == 0 {
-                    disc64
-                } else {
-                    let c_min = emit_scalar_const(func, bb, min_k, u64_ty);
-                    func.emit_binop(bb, BinaryOp::Sub, disc64, c_min, u64_ty)
-                };
-                let c64 = emit_scalar_const(func, bb, 64, u64_ty);
-                let in_64 = func.emit_binop(bb, BinaryOp::Lt, idx, c64, bool_ty);
+                let (idx, in_64) = checked_index(func, min_k, 64, u64_ty, bool_ty);
                 func.blocks[bi].term = Terminator::branch(in_64, plain_target(bb_mask), fallback_target);
 
                 let c_mask = emit_scalar_const(func, bb_mask, mask, u64_ty);

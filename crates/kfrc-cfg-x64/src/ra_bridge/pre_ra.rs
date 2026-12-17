@@ -596,163 +596,60 @@ pub(crate) fn expand_fixed_ops(mfunc: &mut MFunc) {
         let mut out = Vec::with_capacity(old.len() + 8);
         for inst in old {
             match inst {
-                MInst::CallDirect {
-                    symbol,
-                    args,
-                    stack_args,
-                    ret,
-                    ret2,
-                    xmm_args,
-                    xmm_rets,
-                    has_wide_vec_arg,
-                    varargs_al,
-                    preserve_most,
-                    extra_rets,
-                } => {
-                    emit_stack_args(&args, stack_args, &mut alloc_v, &mut max_outgoing_bytes, &mut out);
-                    let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
-                    for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
-                        let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
-                        out.push(MInst::mov(pr, a));
-                        phys_args.push(Reg::Phys(pr));
-                    }
-                    let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
-                    if !xmm_args.is_empty() {
-                        let mut xmm_pairs = Vec::with_capacity(xmm_args.len());
-                        for (x_idx, x_src) in xmm_args {
-                            let px = XmmOperand::Phys(XmmReg(x_idx));
-                            xmm_pairs.push((px, x_src));
-                            phys_xmm_args.push((x_idx, px));
+                mut call @ (MInst::CallDirect { .. } | MInst::CallIndirect { .. } | MInst::TailCallDirect { .. }) => {
+                    let mut returns = [None; 2];
+                    let mut vector_returns = Vec::new();
+                    let mut extra_returns = Vec::new();
+                    let (args, xmm_args, al) = match &mut call {
+                        MInst::CallDirect { args, stack_args, ret, ret2, xmm_args, xmm_rets, varargs_al, .. }
+                        | MInst::CallIndirect { args, stack_args, ret, ret2, xmm_args, xmm_rets, varargs_al, .. } => {
+                            emit_stack_args(args, std::mem::take(stack_args), &mut alloc_v, &mut max_outgoing_bytes, &mut out);
+                            returns = [*ret, *ret2];
+                            *ret = ret.map(|_| Reg::Phys(PReg::Rax));
+                            *ret2 = ret2.map(|_| Reg::Phys(PReg::Rdx));
+                            vector_returns = std::mem::take(xmm_rets);
+                            xmm_rets.extend(vector_returns.iter().map(|&(i, _)| (i, XmmOperand::Phys(XmmReg(i)))));
+                            (args, xmm_args, *varargs_al)
                         }
-                        out.push(MInst::ParallelCopyXmm(xmm_pairs));
+                        MInst::TailCallDirect { args, xmm_args, varargs_al, .. } => (args, xmm_args, *varargs_al),
+                        _ => unreachable!(),
+                    };
+                    args.truncate(SYSV_ARG_REGS.len());
+                    for (arg, &idx) in args.iter_mut().zip(SYSV_ARG_REGS.iter()) {
+                        let reg = PReg::from_u8(idx);
+                        out.push(MInst::mov(reg, *arg));
+                        *arg = Reg::Phys(reg);
                     }
-                    let phys_xmm_rets: Vec<(u8, XmmOperand)> =
-                        xmm_rets.iter().map(|&(x_idx, _)| (x_idx, XmmOperand::Phys(XmmReg(x_idx)))).collect();
-                    let phys_extra_rets: Vec<(PReg, Reg)> =
-                        extra_rets.iter().map(|&(pr, _)| (pr, Reg::Phys(pr))).collect();
-                    if let Some(al) = varargs_al {
+                    if !xmm_args.is_empty() {
+                        let pairs = xmm_args.iter_mut().map(|(i, src)| {
+                            let dst = XmmOperand::Phys(XmmReg(*i));
+                            (dst, std::mem::replace(src, dst))
+                        }).collect();
+                        out.push(MInst::ParallelCopyXmm(pairs));
+                    }
+                    // Preserve an indirect target in RAX before setting the varargs count in AL.
+                    if let MInst::CallIndirect { target, .. } = &mut call {
+                        out.push(MInst::mov(PReg::R10, *target));
+                        *target = Reg::Phys(PReg::R10);
+                    }
+                    if let MInst::CallDirect { extra_rets, .. } = &mut call {
+                        extra_returns = std::mem::take(extra_rets);
+                        extra_rets.extend(extra_returns.iter().map(|&(pr, _)| (pr, Reg::Phys(pr))));
+                    }
+                    if let Some(al) = al {
                         out.push(MInst::mov_imm(PReg::Rax, al as i64));
                     }
-                    out.push(MInst::CallDirect {
-                        symbol,
-                        args: phys_args,
-                        stack_args: Vec::new(),
-                        ret: ret.map(|_| Reg::Phys(PReg::Rax)),
-                        ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
-                        xmm_args: phys_xmm_args,
-                        xmm_rets: phys_xmm_rets,
-                        has_wide_vec_arg,
-                        varargs_al,
-                        preserve_most,
-                        extra_rets: phys_extra_rets,
-                    });
-                    if let Some(r) = ret {
-                        if r != Reg::Phys(PReg::Rax) {
-                            out.push(MInst::mov(r, PReg::Rax));
-                        }
-                    }
-                    if let Some(r2) = ret2 {
-                        if r2 != Reg::Phys(PReg::Rdx) {
-                            out.push(MInst::mov(r2, PReg::Rdx));
-                        }
-                    }
-                    for (pr, dst) in extra_rets {
+                    out.push(call);
+                    for (pr, dst) in [PReg::Rax, PReg::Rdx].into_iter().zip(returns)
+                        .filter_map(|(pr, dst)| dst.map(|r| (pr, r))).chain(extra_returns)
+                    {
                         if dst != Reg::Phys(pr) {
                             out.push(MInst::mov(dst, pr));
                         }
                     }
-                    for (x_idx, dst_x) in xmm_rets {
-                        emit_xmm_ret_move(dst_x, XmmOperand::Phys(XmmReg(x_idx)), &mut out);
+                    for (i, dst) in vector_returns {
+                        emit_xmm_ret_move(dst, XmmOperand::Phys(XmmReg(i)), &mut out);
                     }
-                }
-                MInst::CallIndirect {
-                    target,
-                    args,
-                    stack_args,
-                    ret,
-                    ret2,
-                    xmm_args,
-                    xmm_rets,
-                    has_wide_vec_arg,
-                    varargs_al,
-                } => {
-                    emit_stack_args(&args, stack_args, &mut alloc_v, &mut max_outgoing_bytes, &mut out);
-                    let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
-                    for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
-                        let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
-                        out.push(MInst::mov(pr, a));
-                        phys_args.push(Reg::Phys(pr));
-                    }
-                    let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
-                    if !xmm_args.is_empty() {
-                        let mut xmm_pairs = Vec::with_capacity(xmm_args.len());
-                        for (x_idx, x_src) in xmm_args {
-                            let px = XmmOperand::Phys(XmmReg(x_idx));
-                            xmm_pairs.push((px, x_src));
-                            phys_xmm_args.push((x_idx, px));
-                        }
-                        out.push(MInst::ParallelCopyXmm(xmm_pairs));
-                    }
-                    let phys_xmm_rets: Vec<(u8, XmmOperand)> =
-                        xmm_rets.iter().map(|&(x_idx, _)| (x_idx, XmmOperand::Phys(XmmReg(x_idx)))).collect();
-                    // Move indirect target to `R10` BEFORE setting `%al` in `Rax` so a target
-                    // residing in `Rax` is never clobbered by the SysV varargs `%al` write!
-                    out.push(MInst::mov(PReg::R10, target));
-                    if let Some(al) = varargs_al {
-                        out.push(MInst::mov_imm(PReg::Rax, al as i64));
-                    }
-                    out.push(MInst::CallIndirect {
-                        target: Reg::Phys(PReg::R10),
-                        args: phys_args,
-                        stack_args: Vec::new(),
-                        ret: ret.map(|_| Reg::Phys(PReg::Rax)),
-                        ret2: ret2.map(|_| Reg::Phys(PReg::Rdx)),
-                        xmm_args: phys_xmm_args,
-                        xmm_rets: phys_xmm_rets,
-                        has_wide_vec_arg,
-                        varargs_al,
-                    });
-                    if let Some(r) = ret {
-                        if r != Reg::Phys(PReg::Rax) {
-                            out.push(MInst::mov(r, PReg::Rax));
-                        }
-                    }
-                    if let Some(r2) = ret2 {
-                        if r2 != Reg::Phys(PReg::Rdx) {
-                            out.push(MInst::mov(r2, PReg::Rdx));
-                        }
-                    }
-                    for (x_idx, dst_x) in xmm_rets {
-                        emit_xmm_ret_move(dst_x, XmmOperand::Phys(XmmReg(x_idx)), &mut out);
-                    }
-                }
-                MInst::TailCallDirect { symbol, args, xmm_args, has_wide_vec_arg, varargs_al } => {
-                    let mut phys_args = Vec::with_capacity(args.len().min(SYSV_ARG_REGS.len()));
-                    for (i, &a) in args.iter().take(SYSV_ARG_REGS.len()).enumerate() {
-                        let pr = PReg::from_u8(SYSV_ARG_REGS[i]);
-                        out.push(MInst::mov(pr, a));
-                        phys_args.push(Reg::Phys(pr));
-                    }
-                    let mut phys_xmm_args = Vec::with_capacity(xmm_args.len());
-                    if !xmm_args.is_empty() {
-                        let mut xmm_pairs = Vec::with_capacity(xmm_args.len());
-                        for (x_idx, x_src) in xmm_args {
-                            let px = XmmOperand::Phys(XmmReg(x_idx));
-                            xmm_pairs.push((px, x_src));
-                            phys_xmm_args.push((x_idx, px));
-                        }
-                        out.push(MInst::ParallelCopyXmm(xmm_pairs));
-                    }
-                    if let Some(al) = varargs_al {
-                        out.push(MInst::mov_imm(PReg::Rax, al as i64));
-                    }
-                    out.push(MInst::TailCallDirect {
-                        symbol,
-                        args: phys_args,
-                        xmm_args: phys_xmm_args,
-                        has_wide_vec_arg,
-                        varargs_al,
-                    });
                 }
                 MInst::Simd128Xmm { op, dst, lhs, rhs, bitmask_dst, tmp1, tmp2, aux_xmm0: Some(wk) } => {
                     // `Sha256Rnds2` reads its 3rd input (`wk`) implicitly from hardware `xmm0`.

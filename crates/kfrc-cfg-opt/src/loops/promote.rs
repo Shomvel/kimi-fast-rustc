@@ -117,6 +117,64 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                 has_store: bool,
             }
 
+            impl FieldCand {
+                fn load(&self, f: &mut Function, bb: BlockId) -> ValueId {
+                    let fact = crate::forward::type_value_fact(f, self.ty);
+                    f.append_inst(bb, InstRec::load(self.domain, self.root, self.offset as u32), self.ty, fact)
+                }
+            }
+
+            fn initialize<W>(
+                f: &mut Function, fields: &[(FieldCand, W)], preheader: BlockId, header: BlockId, merge: Option<BlockId>,
+            ) -> (Vec<ValueId>, Vec<ValueId>) {
+                let mut initial = Vec::with_capacity(fields.len());
+                let mut params = Vec::with_capacity(fields.len());
+                let mut merged = Vec::with_capacity(merge.map_or(0, |_| fields.len()));
+                for (field, _) in fields {
+                    let value = field.load(f, preheader);
+                    initial.push(value);
+                    let fact = f.fact(value);
+                    let mut param = |bb| {
+                        let id = f.add_block_param(bb, field.ty);
+                        if fact != ValueFact::Unknown {
+                            f.facts_mut()[id.index()] = fact;
+                        }
+                        id
+                    };
+                    params.push(param(header));
+                    merged.extend(merge.map(param));
+                }
+                if let Terminator::Goto(mut t) = f.blocks[preheader.index()].term {
+                    t.args = f.extend_edge_args(t.args, &initial);
+                    f.blocks[preheader.index()].term = Terminator::Goto(t);
+                }
+                (params, merged)
+            }
+
+            fn patch_edges<W>(
+                f: &mut Function, src: BlockId, header: BlockId, merge: Option<BlockId>,
+                fields: &[(FieldCand, W)], values: &[ValueId], loop_blocks: &[BlockId],
+                unit_ty: kfrc_body::TyId, flush: bool,
+            ) {
+                // Extending arguments or creating the writeback block already advances cfg_epoch.
+                let mut term = std::mem::replace(&mut f.blocks[src.index()].term, Terminator::Unreachable);
+                for t in term.targets_mut() {
+                    if t.block == header || Some(t.block) == merge {
+                        t.args = f.extend_edge_args(t.args, values);
+                    } else if flush && !loop_blocks.contains(&t.block) {
+                        let exit = f.new_block();
+                        f.blocks[exit.index()].is_cold = f.blocks[t.block.index()].is_cold;
+                        f.blocks[exit.index()].loop_depth = f.blocks[t.block.index()].loop_depth;
+                        for ((field, _), &value) in fields.iter().zip(values) {
+                            f.emit_store(exit, field.domain, field.root, field.offset as u32, value, unit_ty);
+                        }
+                        f.blocks[exit.index()].term = Terminator::Goto(*t);
+                        *t = JumpTarget::empty(exit);
+                    }
+                }
+                f.blocks[src.index()].term = term;
+            }
+
             fn replace_load(f: &mut Function, load: ValueId, value: ValueId) {
                 *f.inst_mut(load) = if f.ty(load) == f.ty(value) {
                     InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, value.0, 0)
@@ -578,37 +636,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                     cold_fields.sort_by_key(|(c, _)| c.offset);
 
                     // Emit initial `Load`s in `preheader`, `BlockParam`s on `header`, and optional `merge_bb`.
-                    let mut pre_init_vals = Vec::with_capacity(cold_fields.len());
-                    let mut bp_vals = Vec::with_capacity(cold_fields.len());
-                    let mut merge_bp_vals = Vec::with_capacity(cold_fields.len());
-                    for (cand, _) in &cold_fields {
-                        let fact = crate::forward::type_value_fact(func, cand.ty);
-                        let init_v = func.append_inst(
-                            preheader,
-                            InstRec::load(cand.domain, cand.root, cand.offset as u32),
-                            cand.ty,
-                            fact,
-                        );
-                        let bp = func.add_block_param(header, cand.ty);
-                        if fact != ValueFact::Unknown {
-                            func.facts_mut()[bp.index()] = fact;
-                        }
-                        pre_init_vals.push(init_v);
-                        bp_vals.push(bp);
-                        if let Some(mbb) = merge_bb {
-                            let mbp = func.add_block_param(mbb, cand.ty);
-                            if fact != ValueFact::Unknown {
-                                func.facts_mut()[mbp.index()] = fact;
-                            }
-                            merge_bp_vals.push(mbp);
-                        }
-                    }
-                    if let Terminator::Goto(t) = func.blocks[preheader.index()].term {
-                        let mut new_args = func.edge_arg_slice(t.args).to_vec();
-                        new_args.extend_from_slice(&pre_init_vals);
-                        let nr = func.push_edge_args(&new_args);
-                        func.blocks[preheader.index()].term = Terminator::Goto(JumpTarget::new(t.block, nr));
-                    }
+                    let (bp_vals, merge_bp_vals) = initialize(func, &cold_fields, preheader, header, merge_bb);
 
                     // Track per-field value after writer (starts at `merge_bp` if `merge_bb.is_some()` else `bp`).
                     let mut after_writer: Vec<ValueId> =
@@ -677,55 +705,20 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                             }
                         });
                         if returns_to_loop {
-                            let mut rel = Vec::with_capacity(cold_fields.len());
-                            for (cand, _) in &cold_fields {
-                                let fact = crate::forward::type_value_fact(func, cand.ty);
-                                let lv = func.append_inst(
-                                    cb,
-                                    InstRec::load(cand.domain, cand.root, cand.offset as u32),
-                                    cand.ty,
-                                    fact,
-                                );
-                                rel.push(lv);
-                            }
+                            let rel = cold_fields.iter().map(|(field, _)| field.load(func, cb)).collect();
                             cold_reloaded.insert(cb, rel);
                         }
                     }
 
                     // Patch edges to `header`, `merge_bb`, and loop exits!
-                    let lb_list: Vec<BlockId> = loop_blocks.iter().copied().collect();
-                    for lb in lb_list {
+                    for &lb in &loop_blocks {
                         let is_cb = c_bbs.contains(&lb);
                         let edge_vals: Vec<ValueId> = if is_cb {
                             cold_reloaded.get(&lb).cloned().unwrap_or_default()
                         } else {
                             (0..cold_fields.len()).map(|ci| hot_val_at_end(lb, ci)).collect()
                         };
-                        let mut term = func.blocks[lb.index()].term.clone();
-                        let mut changed_term = false;
-                        let mut patch_target = |t: &mut JumpTarget| {
-                            if t.block == header || Some(t.block) == merge_bb {
-                                let mut args = func.edge_arg_slice(t.args).to_vec();
-                                args.extend_from_slice(&edge_vals);
-                                t.args = func.push_edge_args(&args);
-                                changed_term = true;
-                            } else if !is_cb && !loop_blocks.contains(&t.block) {
-                                let orig = *t;
-                                let wb_bb = func.new_block();
-                                func.blocks[wb_bb.index()].is_cold = func.blocks[orig.block.index()].is_cold;
-                                func.blocks[wb_bb.index()].loop_depth = func.blocks[orig.block.index()].loop_depth;
-                                for ((cand, _), &cv) in cold_fields.iter().zip(&edge_vals) {
-                                    func.emit_store(wb_bb, cand.domain, cand.root, cand.offset as u32, cv, unit_ty);
-                                }
-                                func.blocks[wb_bb.index()].term = Terminator::Goto(orig);
-                                *t = JumpTarget::empty(wb_bb);
-                                changed_term = true;
-                            }
-                        };
-                        term.for_each_target_mut(&mut patch_target);
-                        if changed_term {
-                            func.blocks[lb.index()].term = term;
-                        }
+                        patch_edges(func, lb, header, merge_bb, &cold_fields, &edge_vals, &loop_blocks, unit_ty, !is_cb);
                     }
 
                     for &lb in &loop_blocks {
@@ -743,13 +736,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
 
             // 0. Hoist read-only loop-invariant fields directly into `preheader` (e.g. `ChunksExact.chunk_size`)!
             for cand in &to_hoist_ro {
-                let fact = crate::forward::type_value_fact(func, cand.ty);
-                let init_v = func.append_inst(
-                    preheader,
-                    InstRec::load(cand.domain, cand.root, cand.offset as u32),
-                    cand.ty,
-                    fact,
-                );
+                let init_v = cand.load(func, preheader);
                 for &lbb in &cand.load_bbs {
                     let insts = func.blocks[lbb.index()].insts.clone();
                     for v in insts {
@@ -759,13 +746,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                             && rec.alias == cand.domain
                             && canonicalize_ptr_offset(func, ValueId(rec.a), rec.aux) == Some((cand.root, cand.offset))
                         {
-                            if func.ty(v) == cand.ty {
-                                func.insts_mut()[v.index()] =
-                                    InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, init_v.0, 0);
-                            } else {
-                                let crec = InstRec::cast(kfrc_body::CastKind::Transmute, init_v);
-                                *func.inst_mut(v) = crec;
-                            }
+                            replace_load(func, v, init_v);
                         }
                     }
                 }
@@ -781,29 +762,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
             }
 
             // 1. Emit initial `Load`s in `preheader`, add `BlockParam`s on `header`, append to preheader edge.
-            let mut pre_init_vals: Vec<ValueId> = Vec::with_capacity(to_promote.len());
-            let mut bp_vals: Vec<ValueId> = Vec::with_capacity(to_promote.len());
-            for (cand, _) in &to_promote {
-                let fact = crate::forward::type_value_fact(func, cand.ty);
-                let init_v = func.append_inst(
-                    preheader,
-                    InstRec::load(cand.domain, cand.root, cand.offset as u32),
-                    cand.ty,
-                    fact,
-                );
-                let bp = func.add_block_param(header, cand.ty);
-                if fact != ValueFact::Unknown {
-                    func.facts_mut()[bp.index()] = fact;
-                }
-                pre_init_vals.push(init_v);
-                bp_vals.push(bp);
-            }
-            if let Terminator::Goto(t) = func.blocks[preheader.index()].term {
-                let mut new_args = func.edge_arg_slice(t.args).to_vec();
-                new_args.extend_from_slice(&pre_init_vals);
-                let nr = func.push_edge_args(&new_args);
-                func.blocks[preheader.index()].term = Terminator::Goto(JumpTarget::new(t.block, nr));
-            }
+            let (bp_vals, _) = initialize(func, &to_promote, preheader, header, None);
 
             // 2. Rewrite matching `Load`s -> `Copy(cur)` and `Store`s -> update `after_writer[ci]` & mark dead!
             let mut after_writer = bp_vals.clone();
@@ -832,8 +791,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
             // 3. Patch all back-edges to `header` and insert writeback blocks on all exit edges
             //    leaving `loop_blocks` (selecting `after_writer[ci]` when `lb` is dominated by
             //    `w_bb`, otherwise `bp_vals[ci]`!)!
-            let lb_list: Vec<BlockId> = loop_blocks.iter().copied().collect();
-            for lb in lb_list {
+            for &lb in &loop_blocks {
                 let edge_vals: Vec<ValueId> = to_promote
                     .iter()
                     .enumerate()
@@ -852,31 +810,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                         }
                     }
                 }
-                let mut term = func.blocks[lb.index()].term.clone();
-                let mut changed_term = false;
-                let mut patch_target = |t: &mut JumpTarget| {
-                    if t.block == header {
-                        let mut args = func.edge_arg_slice(t.args).to_vec();
-                        args.extend_from_slice(&edge_vals);
-                        t.args = func.push_edge_args(&args);
-                        changed_term = true;
-                    } else if !loop_blocks.contains(&t.block) {
-                        let orig = *t;
-                        let wb_bb = func.new_block();
-                        func.blocks[wb_bb.index()].is_cold = func.blocks[orig.block.index()].is_cold;
-                        func.blocks[wb_bb.index()].loop_depth = func.blocks[orig.block.index()].loop_depth;
-                        for ((cand, _), &cv) in to_promote.iter().zip(&edge_vals) {
-                            func.emit_store(wb_bb, cand.domain, cand.root, cand.offset as u32, cv, unit_ty);
-                        }
-                        func.blocks[wb_bb.index()].term = Terminator::Goto(orig);
-                        *t = JumpTarget::empty(wb_bb);
-                        changed_term = true;
-                    }
-                };
-                term.for_each_target_mut(&mut patch_target);
-                if changed_term {
-                    func.blocks[lb.index()].term = term;
-                }
+                patch_edges(func, lb, header, None, &to_promote, &edge_vals, &loop_blocks, unit_ty, true);
             }
 
             for &lb in &loop_blocks {
