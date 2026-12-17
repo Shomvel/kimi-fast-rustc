@@ -627,6 +627,132 @@ fn test_v3_m4_owned_move_params_pea_forward_and_dse() {
 }
 
 #[test]
+fn owned_fields_use_both_the_pointer_offset_and_the_instruction_displacement() {
+    use kfrc_cfg::eval::{Memory, eval_function_with_memory};
+
+    for (base_off, store_off, load_off) in [(0, 8, 0), (0, 8, 8), (8, 0, 8), (8, 8, 16), (8, 8, 0)] {
+        let (types, word, ptr, _, _, unit) = make_m4_types();
+        let mut f = Function::new("owned_offsets", FunctionAbi::direct(1), word, types);
+        let base = f.add_param(ptr, ValueFact::NonNull, 0);
+        f.owned_move_params = 1;
+        let bb = f.new_block();
+        let alias = AliasDomain::unique(0);
+        let a = f.emit_scalar(bb, 51, word);
+        let b = f.emit_scalar(bb, 93, word);
+        let address = f.emit(bb, InstRec::field_addr(alias, base, base_off), ptr);
+        f.emit_store(bb, alias, base, 0, a, unit);
+        f.emit_store(bb, alias, address, store_off, b, unit);
+        let read = f.emit_load(bb, alias, base, load_off, word);
+        f.set_term(bb, Terminator::Return(Some(read)));
+        let run = |f: &Function| {
+            let mut mem = Memory::new();
+            let addr = mem.alloc(24, 8);
+            mem.write_bytes(addr, &[0; 24]).unwrap();
+            let args = [EvalValue::Scalar(addr)];
+            let r = eval_function_with_memory(f, &args, &HashMap::default(), &mut mem).unwrap();
+            (r.value, mem.read_bytes(addr, 24).unwrap().to_vec())
+        };
+        let expected = run(&f);
+        run_partial_escape_analysis(&mut f, &NoCallees);
+        verify_function(&f).unwrap();
+        assert_eq!(run(&f), expected, "base={base_off} store={store_off} load={load_off}");
+    }
+}
+
+#[test]
+fn sink_replays_the_dynamic_address_only_on_the_escaping_path() {
+    let (types, word, ptr, _, flag, _) = make_m4_types();
+    let mut f = Function::new("indexed_escape", FunctionAbi::direct(2), ptr, types);
+    let cond = f.add_param(flag, ValueFact::Unknown, 0);
+    let index = f.add_param(word, ValueFact::Unknown, 1);
+    let [entry, hot, cold] = std::array::from_fn(|_| f.new_block());
+    let size = f.emit_scalar(entry, 16, word);
+    let align = f.emit_scalar(entry, 8, word);
+    let id = f.add_heap_alloc(HeapAllocDecl {
+        kind: HeapAllocKind::BoxedObject,
+        elem_ty: None,
+        zeroed: false,
+        elem_needs_drop: false,
+        elidable_std_alloc: true,
+        alloc_sym: None,
+    });
+    let alias = AliasDomain::unique(0);
+    let base = f.emit(entry, InstRec::new(Opcode::HeapAlloc, alias, id, size.0, align.0), ptr);
+    let element = f.emit(entry, InstRec::index_addr(alias, base, index, 8), ptr);
+    f.set_term(entry, Terminator::branch(cond, JumpTarget::empty(hot), JumpTarget::empty(cold)));
+    let null = f.emit_scalar(hot, 0, ptr);
+    f.set_term(hot, Terminator::Return(Some(null)));
+    f.set_term(cold, Terminator::Return(Some(element)));
+    f.blocks[cold.index()].is_cold = true;
+    f.analyze_cfg_and_escapes();
+    let old = f.clone();
+    let stats = run_partial_escape_analysis(&mut f, &NoCallees);
+    verify_function(&f).unwrap();
+    assert_eq!(stats.sunk_allocs, 1);
+    let hot = eval_function(&f, &[EvalValue::Scalar(1), EvalValue::Scalar(0)], &HashMap::default()).unwrap();
+    assert_eq!(hot.stats.heap_allocs_executed, 0);
+    for i in [0, 1] {
+        let args = [EvalValue::Scalar(0), EvalValue::Scalar(i)];
+        let run = |f: &Function| eval_function(f, &args, &HashMap::default()).unwrap().value;
+        assert_eq!(run(&f), run(&old));
+    }
+}
+
+
+#[test]
+fn partial_store_keeps_the_other_half_on_both_read_and_escape() {
+    use kfrc_cfg::eval::{Memory, eval_function_with_memory};
+
+    for (offset, escape) in [(0, false), (0, true), (4, false), (4, true)] {
+        let (mut types, word, ptr, _, flag, unit) = make_m4_types();
+        let half = types.intern_int(IntegerWidth::W32, false);
+        let ret = if escape { ptr } else { half };
+        let mut f = Function::new("heap_partial", FunctionAbi::direct(1), ret, types);
+        let cond = f.add_param(flag, ValueFact::Unknown, 0);
+        let entry = f.new_block();
+        let size = f.emit_scalar(entry, 8, word);
+        let id = f.add_heap_alloc(HeapAllocDecl {
+            kind: HeapAllocKind::BoxedObject,
+            elem_ty: None,
+            zeroed: true,
+            elem_needs_drop: false,
+            elidable_std_alloc: true,
+            alloc_sym: None,
+        });
+        let alias = AliasDomain::unique(0);
+        let base = f.emit(entry, InstRec::new(Opcode::HeapAlloc, alias, id, size.0, size.0), ptr);
+        let a = f.emit_scalar(entry, 0x1122_3344_5566_7788, word);
+        let b = f.emit_scalar(entry, 0xdead_beef, half);
+        f.emit_store(entry, alias, base, 0, a, unit);
+        f.emit_store(entry, alias, base, offset, b, unit);
+        if escape {
+            let [hot, cold] = std::array::from_fn(|_| f.new_block());
+            f.set_term(entry, Terminator::branch(cond, JumpTarget::empty(hot), JumpTarget::empty(cold)));
+            let null = f.emit_scalar(hot, 0, ptr);
+            f.set_term(hot, Terminator::Return(Some(null)));
+            f.set_term(cold, Terminator::Return(Some(base)));
+            f.blocks[cold.index()].is_cold = true;
+        } else {
+            let other = f.emit_load(entry, alias, base, 4 - offset, half);
+            f.set_term(entry, Terminator::Return(Some(other)));
+        }
+        f.analyze_cfg_and_escapes();
+        let eval = |f: &Function| {
+            let mut mem = Memory::new();
+            let args = [EvalValue::Scalar(0)];
+            let r = eval_function_with_memory(f, &args, &HashMap::default(), &mut mem).unwrap();
+            let v = r.value.as_u64().unwrap();
+            if escape { mem.read_u64(v).unwrap() } else { v }
+        };
+        let expected = eval(&f);
+        run_partial_escape_analysis(&mut f, &NoCallees);
+        verify_function(&f).unwrap();
+        assert_eq!(eval(&f), expected, "offset={offset} escape={escape}");
+    }
+}
+
+
+#[test]
 fn test_v3_m4_owned_move_params_loop_carried_perceus_preheader_seed() {
     let (types, u64_ty, ptr_u64, _, bool_ty, unit_ty) = make_m4_types();
     let abi = FunctionAbi::direct(2);

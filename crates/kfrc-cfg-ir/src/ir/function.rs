@@ -1597,7 +1597,7 @@ impl Function {
 
     /// Copy a record within this graph. A new extra range must be allocated
     /// before remapping so the source instruction keeps its original arguments.
-    pub fn clone_inst(&mut self, block: BlockId, v: ValueId, map: impl FnMut(ValueId) -> ValueId) -> ValueId {
+    pub fn clone_record(&mut self, v: ValueId, map: impl FnMut(ValueId) -> ValueId) -> InstRec {
         let mut rec = self.inst(v);
         rec.flags &= !super::inst_flags::DEAD;
         if rec.op.uses_extra_slice() {
@@ -1607,6 +1607,11 @@ impl Function {
             self.bump_def_epoch();
         }
         Self::map_record(&mut rec, &mut self.extra, map);
+        rec
+    }
+
+    pub fn clone_inst(&mut self, block: BlockId, v: ValueId, map: impl FnMut(ValueId) -> ValueId) -> ValueId {
+        let rec = self.clone_record(v, map);
         self.append_inst(block, rec, self.ty(v), self.fact(v))
     }
 

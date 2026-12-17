@@ -73,8 +73,8 @@ struct FieldEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ObjState {
     /// Virtual object: live scalar field values by `(byte_off, byte_len)`.
-    /// `dirty_lost` is set if any predecessor write was dropped during a join merge (so sinking
-    /// will never omit a field writeback!).
+    /// A join or a partial overwrite dropped written bytes. They cannot
+    /// be assumed zero or omitted when materializing a sunk allocation.
     Virtual {
         fields: Vec<FieldEntry>,
         dirty_lost: bool,
@@ -85,9 +85,14 @@ enum ObjState {
 
 impl ObjState {
     fn write_field(&mut self, off: u32, len: u32, val: ValueId, ty: TyId) {
-        if let Self::Virtual { fields, .. } = self {
-            let end = off.saturating_add(len);
-            fields.retain(|f| f.off.saturating_add(f.len) <= off || f.off >= end);
+        if let Self::Virtual { fields, dirty_lost } = self {
+            let end = off + len;
+            fields.retain(|f| {
+                let old_end = f.off + f.len;
+                let overlap = f.off < end && off < old_end;
+                *dirty_lost |= overlap && (f.off < off || old_end > end);
+                !overlap
+            });
             fields.push(FieldEntry { off, len, val, ty });
         }
     }
@@ -151,12 +156,14 @@ fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
     None
 }
 
-fn scalar_byte_size(func: &Function, ty: TyId) -> Option<u32> {
-    let sa = func.types.size_align(ty)?;
-    if matches!(sa.size, 1 | 2 | 4 | 8) {
-        Some(sa.size as u32)
-    } else {
-        None
+impl DerivedPtr {
+    // The addressing mode can split the displacement between a pointer
+    // projection and the memory instruction. Compare absolute byte ranges.
+    fn access(self, f: &Function, r: InstRec, ty: TyId) -> Option<(u32, u32)> {
+        let off = self.offset?.checked_add(r.aux)?;
+        let n = u32::try_from(f.types.size_of(ty)?).ok()?;
+        off.checked_add(n)?;
+        matches!(n, 1 | 2 | 4 | 8).then_some((off, n))
     }
 }
 
@@ -659,8 +666,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                         Opcode::Load if derived.contains_key(&ValueId(rec.a)) => {
                             let dp = derived[&ValueId(rec.a)];
                             let load_ty = func.ty(v);
-                            let full_off = dp.offset.and_then(|o| o.checked_add(rec.aux));
-                            if let (Some(off), Some(len)) = (full_off, scalar_byte_size(func, load_ty)) {
+                            if let Some((off, len)) = dp.access(func, rec, load_ty) {
                                 if let Some((fv, fty)) = state.read_field(off, len) {
                                     if func.same_bank_and_scalar_width(load_ty, fty) {
                                         load_forwards.insert(v, Some((fv, fty)));
@@ -686,9 +692,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                                 let dp = derived[&ValueId(rec.a)];
                                 let val = ValueId(rec.b);
                                 let val_ty = func.ty(val);
-                                let full_off = dp.offset.and_then(|o| o.checked_add(rec.aux));
-                                if let (Some(off), Some(len)) =
-                                    (full_off, scalar_byte_size(func, val_ty))
+                                if let Some((off, len)) = dp.access(func, rec, val_ty)
                                     && off.saturating_add(len) <= cand.size
                                 {
                                     state.write_field(off, len, val, val_ty);
@@ -1033,8 +1037,6 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             continue;
         }
 
-        // Verify no store to `alloc_v` occurs in a non-dominating intermediate block that is neither
-        // dominating all sinks nor inside a sink subtree, and verify every hot path is clean.
         let in_any_sink_subtree = |bb: BlockId| sink_bbs.iter().any(|&eb| dom.dominates(eb, bb));
 
         // Require at least one block reachable from `alloc_bb` that is NOT in any sink subtree
@@ -1051,6 +1053,23 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
 
         // Verify all field values needed at each sink block are defined in blocks dominating `eb`,
         // and no load inside a sink subtree was missed.
+        // A dynamic address cannot be reconstructed from a displacement.
+        // Defer its original projection chain alongside the aggregate wrappers,
+        // in definition order, so only the paths that escape pay for it.
+        let mut replay = false;
+        for (&v, dp) in &derived {
+            if dp.offset.is_none() && !in_any_sink_subtree(dp.def_bb) {
+                deferred_wrappers.insert(v, dp.def_bb);
+                replay = true;
+            }
+        }
+        if replay {
+            deferred_order.clear();
+            for &bb in &dom.rpo {
+                deferred_order.extend(func.blocks[bb.index()].insts.iter().copied()
+                    .filter(|v| deferred_wrappers.contains_key(v)));
+            }
+        }
         let mut fields_valid = true;
         let def_block = func.definition_blocks(func.block_ids());
         let orig_sz_val = ValueId(func.inst(cand.alloc_v).a);
@@ -1171,6 +1190,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             let mut note = |op, wrappers: &mut HashSet<ValueId>| {
                 if op != cand.alloc_v
                     && let Some(&dp) = derived.get(&op)
+                    && dp.offset.is_some()
                     && !dom.dominates(eb, dp.def_bb)
                     && !used_pre_derived.iter().any(|&(id, _)| id == op)
                 {
@@ -1207,19 +1227,20 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 } else {
                     CastKind::Transmute
                 };
-                let new_dv = if dp.offset == Some(0) || dp.offset.is_none() {
+                let offset = dp.offset.expect("dynamic projections replay separately");
+                let new_dv = if offset == 0 {
                     func.alloc_value(
                         InstRec::new(Opcode::Cast, orig_alias, kfrc_cfg_ir::ir::encode_cast(cast_kind), new_alloc.0, 0),
                         dp.ty,
                     )
                 } else if is_ptr_ty {
                     func.alloc_value(
-                        InstRec::field_addr(orig_alias, new_alloc, dp.offset.unwrap_or(0)),
+                        InstRec::field_addr(orig_alias, new_alloc, offset),
                         dp.ty,
                     )
                 } else {
                     let fa = func.alloc_value(
-                        InstRec::field_addr(orig_alias, new_alloc, dp.offset.unwrap_or(0)),
+                        InstRec::field_addr(orig_alias, new_alloc, offset),
                         orig_ty,
                     );
                     prefix_insts.push(fa);
@@ -1231,36 +1252,13 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 prefix_insts.push(new_dv);
                 remap.insert(old_dv, new_dv);
             }
-            // Re-materialize any deferred pure escape wrappers (`MakeVariant`/`MakeAggregate`/`PackWords`)
-            // in topological def order inside `eb`.
             for &wv in &deferred_order {
                 if !used_pre_wrappers.contains(&wv) {
                     continue;
                 }
-                let wrec = func.inst(wv);
-                let wty = func.ty(wv);
-                let wfact = func.fact(wv);
-                let new_wv = match wrec.op {
-                    Opcode::MakeVariant | Opcode::MakeAggregate => {
-                        let ops: Vec<u32> = func
-                            .extra_slice(wrec.a, wrec.b)
-                            .iter()
-                            .map(|&raw| remap.get(&ValueId(raw)).map_or(raw, |nv| nv.0))
-                            .collect();
-                        let (s, l) = func.push_extra(&ops);
-                        func.alloc_inst(InstRec::new(wrec.op, wrec.alias, wrec.aux, s, l), wty, wfact)
-                    }
-                    Opcode::PackWords => {
-                        let a = remap.get(&ValueId(wrec.a)).map_or(wrec.a, |nv| nv.0);
-                        let b = remap.get(&ValueId(wrec.b)).map_or(wrec.b, |nv| nv.0);
-                        func.alloc_inst(
-                            InstRec::new(Opcode::PackWords, wrec.alias, wrec.aux, a, b),
-                            wty,
-                            wfact,
-                        )
-                    }
-                    _ => continue,
-                };
+                let r = func.clone_record(wv, |op| remap.get(&op).copied().unwrap_or(op));
+                let rec = InstRec::new(r.op, r.alias, r.aux, r.a, r.b);
+                let new_wv = func.alloc_inst(rec, func.ty(wv), func.fact(wv));
                 prefix_insts.push(new_wv);
                 remap.insert(wv, new_wv);
             }
@@ -1601,9 +1599,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                         if let Some(dp) = derived.get(&ValueId(rec.a)).copied() {
                             let val = ValueId(rec.b);
                             let val_ty = func.ty(val);
-                            if let (Some(off), Some(len)) =
-                                (dp.offset, scalar_byte_size(func, val_ty))
-                            {
+                            if let Some((off, len)) = dp.access(func, rec, val_ty) {
                                 let end = off.saturating_add(len);
                                 let mut kept = Vec::with_capacity(pending_stores.len() + 1);
                                 for (st_v, p_off, p_len) in pending_stores.drain(..) {
@@ -1638,9 +1634,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                     Opcode::Load => {
                         if let Some(dp) = derived.get(&ValueId(rec.a)).copied() {
                             let load_ty = func.ty(v);
-                            if let (Some(off), Some(len)) =
-                                (dp.offset, scalar_byte_size(func, load_ty))
-                            {
+                            if let Some((off, len)) = dp.access(func, rec, load_ty) {
                                 if let Some(fe) = fields
                                     .iter()
                                     .find(|f| f.off == off && f.len == len && f.ty == load_ty)
