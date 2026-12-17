@@ -605,7 +605,7 @@ impl LoopScev {
                 let (bound_v, eff_op) = if uses_iv_lhs {
                     (rhs, op)
                 } else {
-                    (lhs, flip_cmp(op))
+                    (lhs, op.swapped_predicate())
                 };
                 if def_in_loop.contains(&bound_v) {
                     continue;
@@ -613,7 +613,7 @@ impl LoopScev {
                 let stay_op = if stay_when_true {
                     eff_op
                 } else {
-                    invert_cmp(eff_op)
+                    eff_op.inverted_predicate().unwrap_or(eff_op)
                 };
                 let init_c = const_i64(func, init_v);
                 let bound_c = const_i64(func, bound_v);
@@ -1023,14 +1023,14 @@ fn preheader_checks_iv_bound(
     let eff_op = if lhs == iv_init && rhs == bound {
         op
     } else if rhs == iv_init && lhs == bound {
-        flip_cmp(op)
+        op.swapped_predicate()
     } else {
         return false;
     };
     let enter_op = if enter_on_true {
         eff_op
     } else {
-        invert_cmp(eff_op)
+        eff_op.inverted_predicate().unwrap_or(eff_op)
     };
     if iv_step > 0 {
         enter_op == BinaryOp::Lt || (guard_is_ne && enter_op == BinaryOp::Ne)
@@ -1204,26 +1204,4 @@ fn ptr_pointee_bytes(func: &Function, ptr_ty: TyId) -> i64 {
         .map(|sa| sa.size as i64)
         .filter(|&s| s > 0)
         .unwrap_or(1)
-}
-
-fn flip_cmp(op: BinaryOp) -> BinaryOp {
-    match op {
-        BinaryOp::Lt => BinaryOp::Gt,
-        BinaryOp::Le => BinaryOp::Ge,
-        BinaryOp::Gt => BinaryOp::Lt,
-        BinaryOp::Ge => BinaryOp::Le,
-        other => other,
-    }
-}
-
-fn invert_cmp(op: BinaryOp) -> BinaryOp {
-    match op {
-        BinaryOp::Lt => BinaryOp::Ge,
-        BinaryOp::Le => BinaryOp::Gt,
-        BinaryOp::Gt => BinaryOp::Le,
-        BinaryOp::Ge => BinaryOp::Lt,
-        BinaryOp::Eq => BinaryOp::Ne,
-        BinaryOp::Ne => BinaryOp::Eq,
-        other => other,
-    }
 }

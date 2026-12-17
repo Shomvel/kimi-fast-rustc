@@ -159,16 +159,7 @@ pub(super) fn eval_unsigned_loop_cond(
     cmp_op: BinaryOp,
     back_is_then: bool,
 ) -> bool {
-    let raw = match cmp_op {
-        BinaryOp::Lt => lhs < rhs,
-        BinaryOp::Le => lhs <= rhs,
-        BinaryOp::Gt => lhs > rhs,
-        BinaryOp::Ge => lhs >= rhs,
-        BinaryOp::Eq => lhs == rhs,
-        BinaryOp::Ne => lhs != rhs,
-        _ => return false,
-    };
-    if back_is_then { raw } else { !raw }
+    cmp_op.compare(lhs, rhs).is_some_and(|result| result == back_is_then)
 }
 
 /// Simulate up to `max_trips` iterations of an unsigned constant-step loop to compute
@@ -573,15 +564,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                 continue;
             }
             let cmp_op = decode_binop(crec.aux);
-            if !matches!(
-                cmp_op,
-                BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
-                    | BinaryOp::Eq
-                    | BinaryOp::Ne
-            ) {
+            if !cmp_op.is_predicate() {
                 continue;
             }
             let lhs_v = ValueId(crec.a);
@@ -766,10 +749,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                 continue;
             }
             let cmp_op = decode_binop(crec.aux);
-            if !matches!(
-                cmp_op,
-                BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Ne | BinaryOp::Eq
-            ) {
+            if !cmp_op.is_predicate() {
                 continue;
             }
             let find_div_iv = |cand_iv: ValueId, cand_lim: ValueId, iv_on_lhs: bool| {

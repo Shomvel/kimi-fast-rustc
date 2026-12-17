@@ -544,27 +544,11 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     let b = if *is_f32 {
                         let a = f32::from_bits(lv as u32);
                         let c = f32::from_bits(rv as u32);
-                        match op {
-                            kfrc_body::BinaryOp::Eq => a == c,
-                            kfrc_body::BinaryOp::Ne => a != c,
-                            kfrc_body::BinaryOp::Lt => a < c,
-                            kfrc_body::BinaryOp::Le => a <= c,
-                            kfrc_body::BinaryOp::Gt => a > c,
-                            kfrc_body::BinaryOp::Ge => a >= c,
-                            _ => false,
-                        }
+                        op.compare(a, c).unwrap_or(false)
                     } else {
                         let a = f64::from_bits(lv);
                         let c = f64::from_bits(rv);
-                        match op {
-                            kfrc_body::BinaryOp::Eq => a == c,
-                            kfrc_body::BinaryOp::Ne => a != c,
-                            kfrc_body::BinaryOp::Lt => a < c,
-                            kfrc_body::BinaryOp::Le => a <= c,
-                            kfrc_body::BinaryOp::Gt => a > c,
-                            kfrc_body::BinaryOp::Ge => a >= c,
-                            _ => false,
-                        }
+                        op.compare(a, c).unwrap_or(false)
                     };
                     regs[phys(*dst) as usize] = u64::from(b);
                 }

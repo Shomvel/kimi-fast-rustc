@@ -293,7 +293,7 @@ impl BlockRelations {
             return;
         }
         let raw = decode_binop(rec.aux);
-        let Some(inverse) = invert_cmp_op(raw) else { return };
+        let Some(inverse) = raw.inverted_predicate() else { return };
         let op = if taken { raw } else { inverse };
         let signed = rec.is_signed();
         let (a, b) = (ValueId(rec.a), ValueId(rec.b));
@@ -906,7 +906,7 @@ impl<'a> SemanticQuery<'a> {
                     }
                 }
             } else if let Some(d) = a_const {
-                let swapped = swap_cmp_op(op);
+                let swapped = op.swapped_predicate();
                 if r.is_not_eq_const(rhs, d)
                     && let Some(res) = cmp_implies(BinaryOp::Ne, swapped)
                 {
@@ -945,7 +945,7 @@ impl<'a> SemanticQuery<'a> {
             } else if let Some(d) = a_const
                 && let Some(b_max) = self.max_u_of(rhs, at_block, 3)
             {
-                let swapped = swap_cmp_op(op);
+                let swapped = op.swapped_predicate();
                 if b_max < d
                     && let Some(res) = cmp_implies(BinaryOp::Lt, swapped)
                 {
@@ -978,7 +978,7 @@ impl<'a> SemanticQuery<'a> {
                         return Some(res);
                     }
                 } else if let Some(d) = a_const {
-                    let swapped = swap_cmp_op(op);
+                    let swapped = op.swapped_predicate();
                     if d < u64::MAX
                         && self.proves_u_ge_const(rhs, d + 1, at_block)
                         && let Some(res) = cmp_implies(BinaryOp::Gt, swapped)
@@ -1032,7 +1032,7 @@ impl<'a> SemanticQuery<'a> {
                     && kb == lhs
                     && let (Some(c), Some(d)) =
                         (const_u64_with_vals(self.func, self.vals, ka), b_const)
-                    && let Some(res) = unsigned_const_bound_implies(swap_cmp_op(kop), c, op, d)
+                    && let Some(res) = unsigned_const_bound_implies(kop.swapped_predicate(), c, op, d)
                 {
                     return Some(res);
                 }
@@ -1874,31 +1874,9 @@ fn repeated_cmp(
     } else if a == lhs && b == rhs {
         cmp_implies(known, op)
     } else if a == rhs && b == lhs {
-        cmp_implies(swap_cmp_op(known), op)
+        cmp_implies(known.swapped_predicate(), op)
     } else {
         None
-    }
-}
-
-pub(crate) fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
-    Some(match op {
-        BinaryOp::Eq => BinaryOp::Ne,
-        BinaryOp::Ne => BinaryOp::Eq,
-        BinaryOp::Lt => BinaryOp::Ge,
-        BinaryOp::Le => BinaryOp::Gt,
-        BinaryOp::Gt => BinaryOp::Le,
-        BinaryOp::Ge => BinaryOp::Lt,
-        _ => return None,
-    })
-}
-
-pub(crate) fn swap_cmp_op(op: BinaryOp) -> BinaryOp {
-    match op {
-        BinaryOp::Lt => BinaryOp::Gt,
-        BinaryOp::Le => BinaryOp::Ge,
-        BinaryOp::Gt => BinaryOp::Lt,
-        BinaryOp::Ge => BinaryOp::Le,
-        other => other,
     }
 }
 
@@ -1928,15 +1906,7 @@ pub(crate) fn cmp_implies(known: BinaryOp, query: BinaryOp) -> Option<bool> {
 
 fn unsigned_const_bound_implies(known: BinaryOp, c: u64, query: BinaryOp, d: u64) -> Option<bool> {
     match known {
-        BinaryOp::Eq => Some(match query {
-            BinaryOp::Eq => c == d,
-            BinaryOp::Ne => c != d,
-            BinaryOp::Lt => c < d,
-            BinaryOp::Le => c <= d,
-            BinaryOp::Gt => c > d,
-            BinaryOp::Ge => c >= d,
-            _ => return None,
-        }),
+        BinaryOp::Eq => query.compare(c, d),
         BinaryOp::Ne if c == d => cmp_implies(BinaryOp::Ne, query),
         BinaryOp::Ne if c == 0 && d == 1 => cmp_implies(BinaryOp::Ge, query),
         BinaryOp::Ne if c == 0 && d == 0 => cmp_implies(BinaryOp::Gt, query),

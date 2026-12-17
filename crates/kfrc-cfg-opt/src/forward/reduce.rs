@@ -951,15 +951,7 @@ pub(super) fn reduce_single_inst(
             // 3) Signed `Gt/Ge/Lt/Le(cmp, 0 / -1 / 1)` -> direct `Gt/Ge/Lt/Le(a, b)`!
             // Collapses `Ord::cmp` & `PartialOrd` (`Option<Ordering>`) in `regex-automata` DFA
             // loops, `binary_search`, `sort`, `semver`, `unicode-*` into a single `cmp + jcc`!
-            if matches!(
-                op,
-                BinaryOp::Eq
-                    | BinaryOp::Ne
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
-                    | BinaryOp::Lt
-                    | BinaryOp::Le
-            ) {
+            if op.is_predicate() {
                 let cmp_and_const = if let Some(rc) = const_scalar_of(out, r) {
                     Some((l, rc, false))
                 } else if let Some(lc) = const_scalar_of(out, l) {
@@ -969,13 +961,7 @@ pub(super) fn reduce_single_inst(
                 };
                 if let Some((cmp_v, c, swapped)) = cmp_and_const {
                     let norm_op = if swapped {
-                        match op {
-                            BinaryOp::Gt => BinaryOp::Lt,
-                            BinaryOp::Ge => BinaryOp::Le,
-                            BinaryOp::Lt => BinaryOp::Gt,
-                            BinaryOp::Le => BinaryOp::Ge,
-                            other => other,
-                        }
+                        op.swapped_predicate()
                     } else {
                         op
                     };
@@ -1541,26 +1527,9 @@ pub(super) fn reduce_single_inst(
                                 out.types.shape(out.ty(ValueId(lrec.a))),
                                 TypeShape::Float { .. }
                             )
-                            && let Some(inv_op) = match decode_binop(lrec.aux) {
-                                BinaryOp::Eq => Some(BinaryOp::Ne),
-                                BinaryOp::Ne => Some(BinaryOp::Eq),
-                                BinaryOp::Lt => Some(BinaryOp::Ge),
-                                BinaryOp::Le => Some(BinaryOp::Gt),
-                                BinaryOp::Gt => Some(BinaryOp::Le),
-                                BinaryOp::Ge => Some(BinaryOp::Lt),
-                                _ => None,
-                            }
+                            && let Some(inv_op) = decode_binop(lrec.aux).inverted_predicate()
                         {
-                            let mut nrec = InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(inv_op),
-                                lrec.a,
-                                lrec.b,
-                            );
-                            if lrec.is_signed() {
-                                nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                            }
+                            let nrec = InstRec::binop(inv_op, lrec.is_signed(), lrec.a, lrec.b);
                             stats.constants_folded += 1;
                             return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                         }
@@ -1781,13 +1750,10 @@ pub(super) fn reduce_single_inst(
                     if let Some(c) = const_scalar_of(out, b) {
                         Some((a, cop, c, u32::from(bits)))
                     } else if let Some(c) = const_scalar_of(out, a) {
-                        let flipped = match cop {
-                            BinaryOp::Lt => BinaryOp::Gt,
-                            BinaryOp::Le => BinaryOp::Ge,
-                            BinaryOp::Gt => BinaryOp::Lt,
-                            BinaryOp::Ge => BinaryOp::Le,
-                            _ => return None,
-                        };
+                        if !matches!(cop, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
+                            return None;
+                        }
+                        let flipped = cop.swapped_predicate();
                         Some((b, flipped, c, u32::from(bits)))
                     } else {
                         None
@@ -2143,10 +2109,8 @@ pub(super) fn reduce_single_inst(
             } else {
                 (op, l, r)
             };
-            if matches!(
-                final_op,
-                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-            ) && let Some(b_res) = path_facts.eval_cmp(out, final_op, rec.is_signed(), ca, cb)
+            if final_op.is_predicate()
+                && let Some(b_res) = path_facts.eval_cmp(out, final_op, rec.is_signed(), ca, cb)
             {
                 stats.constants_folded += 1;
                 return emit_const_scalar(out, bb, u64::from(b_res), ty, gvn);
@@ -2211,26 +2175,9 @@ pub(super) fn reduce_single_inst(
                         out.types.shape(out.ty(ValueId(xrec.a))),
                         TypeShape::Float { .. }
                     )
-                    && let Some(inv_op) = match decode_binop(xrec.aux) {
-                        BinaryOp::Eq => Some(BinaryOp::Ne),
-                        BinaryOp::Ne => Some(BinaryOp::Eq),
-                        BinaryOp::Lt => Some(BinaryOp::Ge),
-                        BinaryOp::Le => Some(BinaryOp::Gt),
-                        BinaryOp::Gt => Some(BinaryOp::Le),
-                        BinaryOp::Ge => Some(BinaryOp::Lt),
-                        _ => None,
-                    }
+                    && let Some(inv_op) = decode_binop(xrec.aux).inverted_predicate()
                 {
-                    let mut nrec = InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(inv_op),
-                        xrec.a,
-                        xrec.b,
-                    );
-                    if xrec.is_signed() {
-                        nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                    }
+                    let nrec = InstRec::binop(inv_op, xrec.is_signed(), xrec.a, xrec.b);
                     stats.constants_folded += 1;
                     return emit_gvn_inst(out, bb, nrec, ty, fact, gvn, stats);
                 }
@@ -2345,27 +2292,10 @@ pub(super) fn reduce_single_inst(
                         && matches!(out.types.shape(out.ty(ValueId(crec.a))), TypeShape::Float { .. });
                     if crec.op == Opcode::BinOp
                         && !cmp_is_float
-                        && let Some(inv_op) = match decode_binop(crec.aux) {
-                            BinaryOp::Eq => Some(BinaryOp::Ne),
-                            BinaryOp::Ne => Some(BinaryOp::Eq),
-                            BinaryOp::Lt => Some(BinaryOp::Ge),
-                            BinaryOp::Le => Some(BinaryOp::Gt),
-                            BinaryOp::Gt => Some(BinaryOp::Le),
-                            BinaryOp::Ge => Some(BinaryOp::Lt),
-                            _ => None,
-                        }
+                        && let Some(inv_op) = decode_binop(crec.aux).inverted_predicate()
                     {
                         let bool_ty = out.types.intern_bool();
-                        let mut inv = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(inv_op),
-                            crec.a,
-                            crec.b,
-                        );
-                        if crec.is_signed() {
-                            inv.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                        }
+                        let inv = InstRec::binop(inv_op, crec.is_signed(), crec.a, crec.b);
                         let inv_v = emit_gvn_inst(
                             out,
                             bb,

@@ -160,9 +160,7 @@ impl<'a> BlockLowerCtx<'a> {
             Rvalue::BinaryOp(op, lhs, rhs) => {
                 let l = self.lower_operand(lhs)?;
                 let r = self.lower_operand(rhs)?;
-                if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
-                    | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Cmp)
-                {
+                if op.is_comparison() {
                     let wide = pointer_cmp::wide(self.func, self.func.ty(l));
                     if wide != pointer_cmp::wide(self.func, self.func.ty(r)) {
                         return Err(BuildError::new("comparison of wide and thin pointers"));

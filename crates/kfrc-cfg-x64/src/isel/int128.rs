@@ -15,16 +15,7 @@ impl<'a> IselCtx<'a> {
         let a_hi = self.vreg_hi_or_zero(lhs_id, out);
         let b_lo = self.vreg_of(rhs_id);
 
-        if matches!(
-            op,
-            BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::Cmp
-        ) {
+        if op.is_comparison() {
             let b_hi = self.vreg_hi_or_zero(rhs_id, out);
             match op {
                 BinaryOp::Eq | BinaryOp::Ne => {

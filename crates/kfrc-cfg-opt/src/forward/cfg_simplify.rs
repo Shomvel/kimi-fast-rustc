@@ -974,7 +974,7 @@ fn equivalent_comparison_arm(
         return false;
     }
     let (a_op, b_op) = (decode_binop(a.aux), decode_binop(b.aux));
-    if invert_cmp_op(b_op).is_none()
+    if b_op.inverted_predicate().is_none()
         || !matches!(
             f.types.shape(f.ty(ValueId(a.a))),
             TypeShape::Int { .. } | TypeShape::Char | TypeShape::Bool
@@ -983,14 +983,14 @@ fn equivalent_comparison_arm(
     {
         return false;
     }
-    let Some(inverted) = invert_cmp_op(a_op) else {
+    let Some(inverted) = a_op.inverted_predicate() else {
         return false;
     };
     let fact = if on_true { a_op } else { inverted };
     let fact = if a.a == b.a && a.b == b.b {
         fact
     } else if a.a == b.b && a.b == b.a {
-        swap_cmp_op(fact)
+        fact.swapped_predicate()
     } else {
         return false;
     };
@@ -1599,13 +1599,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
         let (x, c, norm_op) = if let Some(c) = const_scalar_of(func, rhs) {
             (strip_copies(func, lhs), c, op)
         } else if let Some(c) = const_scalar_of(func, lhs) {
-            let swapped = match op {
-                BinaryOp::Lt => BinaryOp::Gt,
-                BinaryOp::Le => BinaryOp::Ge,
-                BinaryOp::Gt => BinaryOp::Lt,
-                BinaryOp::Ge => BinaryOp::Le,
-                _ => return None,
-            };
+            let swapped = op.swapped_predicate();
             (strip_copies(func, rhs), c, swapped)
         } else {
             return None;
@@ -1907,15 +1901,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                                 break;
                             }
                         } else if !peeled_cmp
-                            && matches!(
-                                op,
-                                BinaryOp::Eq
-                                    | BinaryOp::Ne
-                                    | BinaryOp::Lt
-                                    | BinaryOp::Le
-                                    | BinaryOp::Gt
-                                    | BinaryOp::Ge
-                            )
+                            && op.is_predicate()
                         {
                             peeled_cmp = true;
                             if const_scalar_of(func, rr).is_some() {

@@ -109,15 +109,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                 Opcode::Discriminant | Opcode::Copy | Opcode::Cast => ValueId(crec.a) == pv,
                 Opcode::BinOp => {
                     let op = decode_binop(crec.aux);
-                    matches!(
-                        op,
-                        BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge
-                    ) && ((ValueId(crec.a) == pv && scalar_const_u64(func, ValueId(crec.b)).is_some())
+                    op.is_predicate() && ((ValueId(crec.a) == pv && scalar_const_u64(func, ValueId(crec.b)).is_some())
                         || (ValueId(crec.b) == pv && scalar_const_u64(func, ValueId(crec.a)).is_some()))
                 }
                 _ => false,

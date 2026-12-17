@@ -1,5 +1,5 @@
 use super::*;
-pub(super) use crate::semantic::dom_rel::{cmp_implies, invert_cmp_op, swap_cmp_op};
+pub(super) use crate::semantic::dom_rel::cmp_implies;
 
 /// Dominator-scoped path-sensitive facts inherited down the dominator tree and refined on
 /// single-predecessor `Branch` / `Switch` edges and `Assume` instructions.

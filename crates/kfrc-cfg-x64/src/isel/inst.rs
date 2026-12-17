@@ -393,15 +393,7 @@ impl<'a> IselCtx<'a> {
                                     let u = self.func.inst(ValueId(uid));
                                     !u.is_dead()
                                         && u.op == Opcode::BinOp
-                                        && matches!(
-                                            decode_binop(u.aux),
-                                            BinaryOp::Eq
-                                                | BinaryOp::Ne
-                                                | BinaryOp::Lt
-                                                | BinaryOp::Le
-                                                | BinaryOp::Gt
-                                                | BinaryOp::Ge
-                                        )
+                                        && decode_binop(u.aux).is_predicate()
                                         && (u.a == v.0 || u.b == v.0)
                                         && self.is_32_cmp(self.func.ty(ValueId(u.a)), u.is_signed())
                                 })
@@ -552,15 +544,7 @@ impl<'a> IselCtx<'a> {
                     let dst = self.vreg_of(v);
                     let lhs_f = self.ensure_float_vreg(lhs_id, is_f32, out);
                     let rhs_f = self.ensure_float_vreg(rhs_id, is_f32, out);
-                    if matches!(
-                        op,
-                        BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge
-                    ) {
+                    if op.is_predicate() {
                         out.push(MInst::FloatCmpXmm {
                             op,
                             is_f32,

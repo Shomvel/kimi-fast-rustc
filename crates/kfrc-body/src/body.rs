@@ -258,6 +258,56 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// Comparisons with a boolean result, excluding three-way `Cmp`.
+    #[inline]
+    pub const fn is_predicate(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge)
+    }
+
+    #[inline]
+    pub const fn is_comparison(self) -> bool {
+        self.is_predicate() || matches!(self, Self::Cmp)
+    }
+
+    /// Complement on a total order. Float callers must account for NaN.
+    #[inline]
+    pub const fn inverted_predicate(self) -> Option<Self> {
+        Some(match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+            _ => return None,
+        })
+    }
+
+    /// Reverse a predicate's operand order. Leave other operations intact.
+    #[inline]
+    pub const fn swapped_predicate(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            other => other,
+        }
+    }
+
+    #[inline]
+    pub fn compare<T: PartialOrd>(self, a: T, b: T) -> Option<bool> {
+        Some(match self {
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            _ => return None,
+        })
+    }
+
     /// Wrapping operation producing the value field of a checked result.
     pub const fn checked_value_op(self) -> Option<Self> {
         Some(match self {
@@ -1519,4 +1569,20 @@ impl Body {
             }
         }
     }
+}
+
+#[test]
+fn comparison_predicates_preserve_polarity_and_unordered_floats() {
+    use BinaryOp::*;
+    for op in [Eq, Ne, Ge, Gt, Le, Lt] {
+        let inverse = op.inverted_predicate().unwrap();
+        for b in [-1, 0, 1] {
+            assert_eq!(op.compare(0, b), op.swapped_predicate().compare(b, 0));
+            assert_ne!(op.compare(0, b), inverse.compare(0, b));
+        }
+        assert_eq!(op.compare(f32::NAN, 0.0), Some(op == Ne));
+    }
+    assert!(Cmp.is_comparison() && !Cmp.is_predicate());
+    assert_eq!(Cmp.inverted_predicate(), None);
+    assert_eq!(Add.compare(0, 0), None);
 }

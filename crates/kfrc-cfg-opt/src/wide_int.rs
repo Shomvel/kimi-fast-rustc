@@ -26,10 +26,7 @@ pub(crate) fn compare(
     a: ValueId,
     b: ValueId,
 ) -> Option<bool> {
-    if !matches!(
-        op,
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le
-    ) || f.scalar_int_info(f.ty(a))?.0 != 128
+    if !op.is_predicate() || f.scalar_int_info(f.ty(a))?.0 != 128
         || f.scalar_int_info(f.ty(b))?.0 != 128
     {
         return None;

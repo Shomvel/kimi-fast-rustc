@@ -6,6 +6,7 @@
 
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 use kfrc_cfg_ir::PassEnv;
+use kfrc_cfg_ir::eval::{eval_binop, mask_or_sext};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     ConstData, Function, InstRec, JumpTarget, Opcode, SymbolId, Terminator, ValueFact, ValueId, decode_binop,
@@ -15,142 +16,47 @@ use kfrc_cfg_ir::pointer::scalar_const_u64;
 
 #[inline]
 fn bit_mask(bits: u8) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else if bits == 0 {
-        0
-    } else {
-        (1u64 << bits) - 1
-    }
+    mask_or_sext(u64::MAX, bits, false)
 }
 
 #[inline]
 fn sign_extend(val: u64, bits: u8) -> i64 {
-    if bits >= 64 {
-        val as i64
-    } else if bits == 0 {
-        0
-    } else {
-        let shift = 64 - u32::from(bits);
-        ((val << shift) as i64) >> shift
-    }
+    mask_or_sext(val, bits, true) as i64
 }
 
-/// Evaluate a scalar integer `BinOp` on two 64-bit constants without ever folding a trap.
+/// Match scalar IR arithmetic while declining operations that can trap.
+/// Normalize the shift count as an unsigned operand of its original width.
 fn eval_const_scalar_binop(
-    bop: BinaryOp,
+    op: BinaryOp,
     signed: bool,
     op_bits: u8,
     dst_bits: u8,
     ca: u64,
     cb: u64,
 ) -> Option<u64> {
-    if op_bits == 0 || op_bits > 64 || dst_bits == 0 || dst_bits > 64 {
+    if !(1..=64).contains(&op_bits) || !(1..=64).contains(&dst_bits) {
         return None;
     }
-    let op_m = bit_mask(op_bits);
-    let ua = ca & op_m;
-    let ub = cb & op_m;
-    match bop {
-        BinaryOp::Eq => return Some(u64::from(ua == ub)),
-        BinaryOp::Ne => return Some(u64::from(ua != ub)),
-        BinaryOp::Lt => {
-            let r = if signed {
-                sign_extend(ua, op_bits) < sign_extend(ub, op_bits)
-            } else {
-                ua < ub
-            };
-            return Some(u64::from(r));
+    let a = mask_or_sext(ca, op_bits, signed);
+    let shift = matches!(
+        op,
+        BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked
+    );
+    let b = mask_or_sext(cb, op_bits, signed && !shift);
+    if !op.is_predicate() {
+        if op_bits != dst_bits || op == BinaryOp::Cmp || op == BinaryOp::Offset
+            || op.checked_value_op().is_some()
+            || (shift && b >= u64::from(op_bits))
+        {
+            return None;
         }
-        BinaryOp::Le => {
-            let r = if signed {
-                sign_extend(ua, op_bits) <= sign_extend(ub, op_bits)
-            } else {
-                ua <= ub
-            };
-            return Some(u64::from(r));
+        // Shift MIN to avoid negating i64::MIN when folding a 64-bit division.
+        if op.may_trap() && signed && a as i64 == i64::MIN >> (64 - op_bits) && b == u64::MAX {
+            return None;
         }
-        BinaryOp::Gt => {
-            let r = if signed {
-                sign_extend(ua, op_bits) > sign_extend(ub, op_bits)
-            } else {
-                ua > ub
-            };
-            return Some(u64::from(r));
-        }
-        BinaryOp::Ge => {
-            let r = if signed {
-                sign_extend(ua, op_bits) >= sign_extend(ub, op_bits)
-            } else {
-                ua >= ub
-            };
-            return Some(u64::from(r));
-        }
-        _ => {}
     }
-
-    if op_bits != dst_bits {
-        return None;
-    }
-    let dst_m = bit_mask(dst_bits);
-    let raw = match bop {
-        BinaryOp::Add | BinaryOp::AddUnchecked => ua.wrapping_add(ub),
-        BinaryOp::Sub | BinaryOp::SubUnchecked => ua.wrapping_sub(ub),
-        BinaryOp::Mul | BinaryOp::MulUnchecked => ua.wrapping_mul(ub),
-        BinaryOp::BitAnd => ua & ub,
-        BinaryOp::BitOr | BinaryOp::BitOrDisjoint => ua | ub,
-        BinaryOp::BitXor => ua ^ ub,
-        BinaryOp::Shl | BinaryOp::ShlUnchecked => {
-            if ub >= u64::from(dst_bits) {
-                return None;
-            }
-            ua.wrapping_shl(ub as u32)
-        }
-        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
-            if ub >= u64::from(dst_bits) {
-                return None;
-            }
-            if signed {
-                (sign_extend(ua, dst_bits) >> (ub as u32)) as u64
-            } else {
-                ua >> (ub as u32)
-            }
-        }
-        BinaryOp::Div | BinaryOp::DivExact => {
-            if ub == 0 {
-                return None;
-            }
-            if signed {
-                let sa = sign_extend(ua, dst_bits);
-                let sb = sign_extend(ub, dst_bits);
-                let min_s = -(1i64 << (dst_bits - 1));
-                if sa == min_s && sb == -1 {
-                    return None;
-                }
-                sa.wrapping_div(sb) as u64
-            } else {
-                ua / ub
-            }
-        }
-        BinaryOp::Rem => {
-            if ub == 0 {
-                return None;
-            }
-            if signed {
-                let sa = sign_extend(ua, dst_bits);
-                let sb = sign_extend(ub, dst_bits);
-                let min_s = -(1i64 << (dst_bits - 1));
-                if sa == min_s && sb == -1 {
-                    return None;
-                }
-                sa.wrapping_rem(sb) as u64
-            } else {
-                ua % ub
-            }
-        }
-        _ => return None,
-    };
-    Some(raw & dst_m)
+    // Division by zero yields a trap in the interpreter, so leave it alone.
+    eval_binop(op, a, b, signed).ok().map(|v| v & bit_mask(dst_bits))
 }
 
 #[inline]
@@ -213,10 +119,7 @@ fn select_branch(f: &Function, v: ValueId, yes: JumpTarget, no: JumpTarget) -> O
             return None;
         }
         let op = decode_binop(cmp.aux);
-        if !matches!(
-            op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        ) {
+        if !op.is_predicate() {
             return None;
         }
         let at_zero = |x| {
@@ -242,19 +145,6 @@ fn select_branch(f: &Function, v: ValueId, yes: JumpTarget, no: JumpTarget) -> O
         (true, true) => Some(Terminator::Goto(yes)),
         (false, false) => Some(Terminator::Goto(no)),
         (t, _) => Some(Terminator::branch_on(guard, t, yes, no)),
-    }
-}
-
-#[inline]
-fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
-    match op {
-        BinaryOp::Eq => Some(BinaryOp::Ne),
-        BinaryOp::Ne => Some(BinaryOp::Eq),
-        BinaryOp::Lt => Some(BinaryOp::Ge),
-        BinaryOp::Le => Some(BinaryOp::Gt),
-        BinaryOp::Gt => Some(BinaryOp::Le),
-        BinaryOp::Ge => Some(BinaryOp::Lt),
-        _ => None,
     }
 }
 
@@ -557,7 +447,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                             if !arec.is_dead()
                                 && !arec.is_pinned()
                                 && arec.op == Opcode::BinOp
-                                && let Some(inv_op) = invert_cmp_op(decode_binop(arec.aux))
+                                && let Some(inv_op) = decode_binop(arec.aux).inverted_predicate()
                             {
                                 let ca_v = alias_map[arec.a as usize];
                                 let cb_v = alias_map[arec.b as usize];
@@ -799,7 +689,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                     let orec = func.inst(other);
                                     if !orec.is_dead()
                                         && orec.op == Opcode::BinOp
-                                        && let Some(inv_op) = invert_cmp_op(decode_binop(orec.aux))
+                                        && let Some(inv_op) = decode_binop(orec.aux).inverted_predicate()
                                     {
                                         let oa = alias_map[orec.a as usize];
                                         let ob = alias_map[orec.b as usize];
@@ -993,9 +883,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     && matches!(func.types.shape(func.ty(d)), TypeShape::Bool | TypeShape::Int { .. })
                     && func.scalar_int_info(func.ty(d)).is_some_and(|(bits, _)| bits <= 64)
                     && func.inst(d).op == Opcode::BinOp
-                    && matches!(decode_binop(func.inst(d).aux),
-                        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
-                        | BinaryOp::Gt | BinaryOp::Ge)
+                    && decode_binop(func.inst(d).aux).is_predicate()
                 {
                     // Layout lowering can represent a comparison as a pointer-sized
                     // discriminant. Its value is still exactly 0 or 1.
@@ -1138,15 +1026,7 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
             let is_compare = |v| {
                 let r = func.inst(v);
                 r.op == Opcode::BinOp
-                    && matches!(
-                        decode_binop(r.aux),
-                        BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge
-                    )
+                    && decode_binop(r.aux).is_predicate()
                     && func
                         .scalar_int_info(func.ty(ValueId(r.a)))
                         .is_some_and(|(w, _)| w <= 64)
@@ -1307,4 +1187,20 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // Extract exact post-`fsched` single-block slot lifetimes, then erase every
     // remaining `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
     super::storage::finish_storage(func);
+}
+
+#[test]
+fn signed_division_folding_rejects_only_the_trapping_pairs() {
+    use BinaryOp::*;
+    for bits in [8, 16, 32, 64] {
+        let min = 1u64 << (bits - 1);
+        let minus_one = bit_mask(bits);
+        for op in [Div, DivExact, Rem] {
+            let fold = |a, b| eval_const_scalar_binop(op, true, bits, bits, a, b);
+            assert_eq!(fold(min, minus_one), None);
+            assert_eq!(fold(1, 0), None);
+            assert_eq!(fold(min, 2), Some(if op == Rem { 0 } else { min | (min >> 1) }));
+            assert_eq!(fold(min + 1, minus_one), Some(if op == Rem { 0 } else { min - 1 }));
+        }
+    }
 }

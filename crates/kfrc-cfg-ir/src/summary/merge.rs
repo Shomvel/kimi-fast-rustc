@@ -208,16 +208,7 @@ impl<'a> CanonView<'a> {
             }
             Opcode::BinOp => {
                 let op = crate::ir::decode_binop(rec.aux);
-                let is_cmp = matches!(
-                    op,
-                    kfrc_body::BinaryOp::Eq
-                        | kfrc_body::BinaryOp::Ne
-                        | kfrc_body::BinaryOp::Lt
-                        | kfrc_body::BinaryOp::Le
-                        | kfrc_body::BinaryOp::Gt
-                        | kfrc_body::BinaryOp::Ge
-                        | kfrc_body::BinaryOp::Cmp
-                );
+                let is_cmp = op.is_comparison();
                 let lhs_ty = f.ty(crate::ir::ValueId(rec.a));
                 let (flag, width_tag) = if is_cmp {
                     let f32_or_narrow = match f.scalar_int_info(lhs_ty) {

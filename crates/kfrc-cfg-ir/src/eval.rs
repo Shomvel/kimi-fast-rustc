@@ -1075,28 +1075,8 @@ pub fn eval_binop_typed(
     } else {
         mask_or_sext(r, bits, signed)
     };
-    let raw = match op {
-        BinaryOp::Shl | BinaryOp::ShlUnchecked => ln.wrapping_shl(rn as u32),
-        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
-            if signed {
-                (ln as i64).wrapping_shr(rn as u32) as u64
-            } else {
-                ln.wrapping_shr(rn as u32)
-            }
-        }
-        _ => eval_binop(op, ln, rn, signed)?,
-    };
-    let is_bool_or_cmp = matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::Ne
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge
-            | BinaryOp::Cmp
-    );
-    if is_bool_or_cmp {
+    let raw = eval_binop(op, ln, rn, signed)?;
+    if op.is_comparison() {
         Ok(raw)
     } else {
         Ok(mask_or_sext(raw, bits, signed))

@@ -136,10 +136,7 @@ fn rewrite_incoming<T: Copy>(
 
 /// Evaluate a constant integer comparison at exact `bits` width and signedness.
 pub(super) fn eval_const_int_cmp(op: BinaryOp, signed: bool, bits: u8, lhs: u64, rhs: u64) -> Option<bool> {
-    if !matches!(
-        op,
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-    ) {
+    if !op.is_predicate() {
         return None;
     }
     kfrc_cfg_ir::eval::eval_binop_typed(op, lhs, rhs, bits, signed)
@@ -164,9 +161,7 @@ pub(super) fn fold_const_block_param_cmps(func: &mut Function, stats: &mut Forwa
         for &v in &block.insts {
             let r = func.inst(v);
             if r.op != Opcode::BinOp || r.is_dead()
-                || !matches!(decode_binop(r.aux),
-                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
-                    | BinaryOp::Gt | BinaryOp::Ge)
+                || !decode_binop(r.aux).is_predicate()
             {
                 continue;
             }
@@ -273,15 +268,7 @@ fn fold_integer_edges(
                 continue;
             }
             let op = decode_binop(crec.aux);
-            if !matches!(
-                op,
-                BinaryOp::Eq
-                    | BinaryOp::Ne
-                    | BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
-            ) {
+            if !op.is_predicate() {
                 continue;
             }
             let (bp_is_lhs, const_k) = if ValueId(crec.a) == bp && ValueId(crec.b) != bp {
