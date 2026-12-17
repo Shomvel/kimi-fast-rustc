@@ -113,31 +113,13 @@ fn collect_pure_simd_leaves(
             }
             true
         }
-        TypeShape::Tuple(elems) => {
-            let Some(agg) = func.types.aggregate(ty) else {
-                return false;
-            };
-            if agg.fields.len() != elems.len() || elems.is_empty() || elems.len() > 16 {
-                return false;
-            }
-            for fl in &agg.fields {
-                let Some(off) = base_off.checked_add(fl.offset as u32) else {
-                    return false;
-                };
-                if !collect_pure_simd_leaves(func, fl.ty, off, depth + 1, out) {
-                    return false;
-                }
-            }
-            true
-        }
-        TypeShape::Adt { .. } => {
-            if func.types.semantic().is_enum(ty) || func.types.semantic().is_union(ty) {
-                return false;
-            }
-            let Some(agg) = func.types.aggregate(ty) else {
-                return false;
-            };
-            if agg.fields.is_empty() || agg.fields.len() > 16 {
+        TypeShape::Tuple(_) | TypeShape::Adt { .. } => {
+            let Some(agg) = func.types.aggregate(ty) else { return false };
+            let count = agg.fields.len();
+            if !(1..=16).contains(&count) || match func.types.shape(ty) {
+                TypeShape::Tuple(elems) => count != elems.len(),
+                _ => func.types.semantic().is_enum(ty) || func.types.semantic().is_union(ty),
+            } {
                 return false;
             }
             for fl in &agg.fields {
@@ -486,15 +468,7 @@ impl SplitAccess {
                             exact_slot_off[v.index()] = Some((si, 0));
                         }
                     }
-                    Opcode::Copy => {
-                        exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
-                    }
-                    Opcode::Cast
-                        if matches!(
-                            decode_cast(rec.aux),
-                            CastKind::PtrToPtr | CastKind::Transmute
-                        ) =>
-                    {
+                    _ if rec.is_copy_or_pointer_cast() => {
                         exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
                     }
                     Opcode::MakeAggregate if rec.b == 1 => {
@@ -538,34 +512,14 @@ impl SplitAccess {
                         if rec.b >= 3 && !blk.is_cold && copy_blocks.last() != Some(&bb) {
                             copy_blocks.push(bb);
                         }
-                        if gate_subword {
-                            let sl = func.extra_slice(rec.a, rec.b);
-                            if sl.len() >= 3 {
-                                let dst_s = exact_slot_off[sl[0] as usize];
-                                let src_s = exact_slot_off[sl[1] as usize];
-                                let total_opt = const_scalar_of(func, ValueId(sl[2]))
-                                    .and_then(|c| c.checked_mul(u64::from(rec.aux)))
-                                    .and_then(|t| u32::try_from(t).ok())
-                                    .filter(|&t| t > 0);
-                                let mark_if_unsplittable = |si: usize, other: Option<(usize, u32)>| {
-                                    match total_opt {
-                                        None => true,
-                                        Some(t) if t > 64 => !slot_is_pure_simd_agg[si],
-                                        Some(t) if t > 32 => {
-                                            !slot_is_pure_simd_agg[si] && other.is_none()
-                                        }
-                                        Some(_) => false,
-                                    }
-                                };
-                                if let Some((dsi, _)) = dst_s
-                                    && mark_if_unsplittable(dsi, src_s)
-                                {
-                                    slot_has_unsplittable_copy[dsi] = true;
-                                }
-                                if let Some((ssi, _)) = src_s
-                                    && mark_if_unsplittable(ssi, dst_s)
-                                {
-                                    slot_has_unsplittable_copy[ssi] = true;
+                        if gate_subword && rec.b >= 3 {
+                            let (dst, src, total) = copy_operands(func, rec);
+                            let [to, from] = [dst, src].map(|v| exact_slot_off[v.index()]);
+                            for (slot, other) in [(to, from), (from, to)] {
+                                if let Some((si, _)) = slot {
+                                    slot_has_unsplittable_copy[si] |= total.is_none_or(|n| {
+                                        !slot_is_pure_simd_agg[si] && (n > 64 || (n > 32 && other.is_none()))
+                                    });
                                 }
                             }
                         }
@@ -587,9 +541,7 @@ impl SplitAccess {
                         if let Some(off) = base_off.checked_add(rec.aux)
                             && matches!(sz, 1 | 2 | 4 | 8 | 16 | 32 | 64)
                         {
-                            if !slot_acc[si].iter().any(|&(o, s, _)| o == off && s == sz) {
-                                slot_acc[si].push((off, sz, ty));
-                            }
+                            insert_slice(&mut slot_acc[si], (off, sz, ty));
                         } else {
                             slot_has_non_pow2_access[si] = true;
                         }
@@ -618,212 +570,424 @@ impl SplitAccess {
     }
 }
 
-/// LLVM-style `CopyBytes`-Splitting & 16B-Pair-Splitting SROA pre-pass:
-/// 1. Splits 16-byte `Load`/`Store` on a local slot into two 8-byte word accesses whenever
-///    that slot also has overlapping `<= 8`-byte field accesses (e.g. `&[u8]` / `Range` / `Option`).
-/// 2. Splits constant-size `CopyBytes(dst, src, N)` (`1 <= N <= 64`) touching at least one local
-///    slot into exact per-field `Load`s followed by `Store`s (filling any padding gaps with
-///    aligned `{8,4,2,1}` integer chunks so every byte is preserved), eliminating the `CopyBytes`
-///    blocker so `promote_local_slots_once` can promote the entire temporary copy chain into SSA!
+type Slice = (u32, u32, TyId);
+type SlotOffset = Option<(usize, u32)>;
+
+fn compound(f: &Function, ty: TyId) -> bool {
+    !matches!(f.types.shape(ty), TypeShape::Array { .. } | TypeShape::Int { .. } | TypeShape::Simd { .. })
+}
+
+fn insert_slice(out: &mut Vec<Slice>, (off, n, ty): Slice) {
+    if !out.iter().any(|&(o, size, _)| (o, size) == (off, n)) {
+        out.push((off, n, ty));
+    }
+}
+
+fn disjoint(fields: &mut [Slice]) -> bool {
+    fields.sort_by_key(|x| x.0);
+    fields.windows(2).all(|w| w[0].0.saturating_add(w[0].1) <= w[1].0)
+}
+
+// Prefer the union of both access patterns. Conflicting views fall back to
+// the most detailed disjoint one, taking source types in case of a tie.
+fn copy_fields(mut src: Vec<Slice>, mut dst: Vec<Slice>, allow_empty: bool) -> Option<Vec<Slice>> {
+    if !src.is_empty() && !dst.is_empty() {
+        let mut both = src.clone();
+        for &field in &dst {
+            insert_slice(&mut both, field);
+        }
+        if disjoint(&mut both) {
+            return Some(both);
+        }
+        if dst.len() > src.len() {
+            std::mem::swap(&mut src, &mut dst);
+        }
+    } else if allow_empty && src.is_empty() && dst.is_empty() {
+        return Some(src);
+    }
+    for mut fields in [src, dst] {
+        if !fields.is_empty() && disjoint(&mut fields) {
+            return Some(fields);
+        }
+    }
+    None
+}
+
+struct SplitPolicy {
+    words: [TyId; 4],
+    pure_simd: Vec<bool>,
+    aligned_gaps: bool,
+    field_align: bool,
+    wide_subword: bool,
+}
+
+impl SplitPolicy {
+    fn new(f: &mut Function) -> Self {
+        use kfrc_body::IntegerWidth::*;
+        let env = PassEnv::get();
+        Self {
+            words: [W8, W16, W32, W64].map(|w| f.types.intern_int(w, false)),
+            pure_simd: f.slots.iter().map(|s| {
+                (1..=256).contains(&s.size) && is_pure_simd_agg(f, s.ty, 0)
+            }).collect(),
+            aligned_gaps: !env.is_disabled("sroa_aligned_gaps"),
+            field_align: !env.is_disabled("sroa_copy_field_align"),
+            wide_subword: !env.is_disabled("sroa_subword_4_8"),
+        }
+    }
+
+    fn word(&self, n: u32) -> TyId {
+        self.words[n.ilog2() as usize]
+    }
+
+    // Preserve the payload boundary after a leading discriminant. Gaps at
+    // offset zero and byte arrays still use the widest possible chunks.
+    fn fill_gaps(&self, fields: Vec<Slice>, total: u32, align: u32) -> Vec<Slice> {
+        let mut full = Vec::with_capacity(fields.len() + 4);
+        let mut cursor = 0;
+        let gap = |out: &mut Vec<Slice>, mut from: u32, to: u32| {
+            let pad = self.aligned_gaps && align >= 4 && (1..align).contains(&from) && to >= align;
+            while from < to {
+                let mut n = 8;
+                while n > to - from || (pad && !from.is_multiple_of(n)) {
+                    n /= 2;
+                }
+                out.push((from, n, self.word(n)));
+                from += n;
+            }
+        };
+        for (off, n, ty) in fields {
+            gap(&mut full, cursor, off);
+            full.push((off, n, ty));
+            cursor = off + n;
+        }
+        gap(&mut full, cursor, total);
+        full
+    }
+
+    fn gather(&self, f: &Function, a: &SplitAccess, slot: SlotOffset,
+              total: u32, snapshot: Option<TyId>) -> Vec<Slice> {
+        let Some((si, base)) = slot else { return Vec::new() };
+        if let Some(ty) = snapshot {
+            return vec![(0, total, ty)];
+        }
+        // The access table already has a unique entry per (offset, width).
+        let mut out: Vec<_> = a.slot_acc[si].iter().filter_map(|&(o, n, ty)| {
+            (o >= base && o.saturating_add(n) <= base + total).then(|| (o - base, n, ty))
+        }).collect();
+        if !out.is_empty() || base != 0 {
+            return out;
+        }
+        let ty = f.slots[si].ty;
+        if self.pure_simd[si] {
+            if collect_pure_simd_leaves(f, ty, 0, 0, &mut out)
+                && out.iter().all(|&(o, n, _)| o.saturating_add(n) <= total)
+            {
+                return out;
+            }
+            out.clear();
+        }
+        if self.field_align && matches!(total, 3 | 5 | 6 | 7) && compound(f, ty) {
+            let seed = |field: kfrc_body::FieldLayout| {
+                let o = u32::try_from(field.offset).ok()?;
+                let n = u32::try_from(f.types.size_of(field.ty)?).ok()?;
+                (matches!(n, 1 | 2 | 4 | 8) && o.checked_add(n)? <= total).then_some((o, n, field.ty))
+            };
+            if let Some(tag) = f.types.enum_layout(ty).and_then(|e| e.tag).and_then(seed) {
+                out.push(tag);
+            } else if !f.types.is_union(ty) && let Some(agg) = f.types.aggregate(ty)
+                && (2..=8).contains(&agg.fields.len())
+            {
+                out.extend(agg.fields.iter().copied().filter_map(seed));
+                if !disjoint(&mut out) {
+                    out.clear();
+                }
+            }
+        }
+        out
+    }
+
+    // Narrow integer-like loads and stores must agree on the split point.
+    // Never partition a pointer, a signed subfield or a straddling access.
+    fn half_width(&self, f: &Function, a: &SplitAccess, si: usize, off: u32,
+                  ty: TyId, disp: u32) -> Option<u32> {
+        let (width @ (2 | 4 | 8), _, 0) = single_reg_layout(f, ty)? else { return None };
+        let slot = &f.slots[si];
+        if a.slot_non_promotable[si] || f.types.shape(ty).is_address()
+            || (a.gate_subword && (a.slot_has_unsplittable_copy[si] || a.slot_has_non_pow2_access[si]))
+            || (width > 2 && (!self.wide_subword || !compound(f, slot.ty)
+                || matches!(f.types.shape(ty), TypeShape::Array { .. } | TypeShape::Simd { .. })
+                || off.checked_add(width)? > slot.size))
+        {
+            return None;
+        }
+        let half = width / 2;
+        disp.checked_add(half)?;
+        let mid = off + half;
+        let mut narrower = false;
+        for &(o, n, field) in &a.slot_acc[si] {
+            if o >= off + width || o + n <= off {
+                continue;
+            }
+            let pointer = f.types.shape(field).is_address();
+            if width > 2 && n == 8 && pointer {
+                return None;
+            }
+            if n < width {
+                if (width > 2 && f.scalar_int_info(field).is_some_and(|(_, signed)| signed))
+                    || (o < mid && o + n > mid) || o < off || !(o - off).is_multiple_of(n)
+                {
+                    return None;
+                }
+                narrower = true;
+            } else if a.gate_subword && (n > width || pointer
+                || single_reg_layout(f, field).is_none_or(|(w, _, bank)| w != n || bank != 0))
+            {
+                return None;
+            }
+        }
+        narrower.then_some(half)
+    }
+}
+
+struct Builder<'a> {
+    f: &'a mut Function,
+    insts: &'a mut Vec<ValueId>,
+}
+
+impl Builder<'_> {
+    fn emit(&mut self, rec: InstRec, ty: TyId) -> ValueId {
+        let v = self.f.alloc_value(rec, ty);
+        self.insts.push(v);
+        v
+    }
+
+    fn cast(&mut self, v: ValueId, kind: CastKind, ty: TyId) -> ValueId {
+        if self.f.ty(v) == ty { v } else { self.emit(InstRec::cast(kind, v), ty) }
+    }
+
+    fn repr_cast(&self, from: TyId, to: TyId) -> CastKind {
+        if self.f.scalar_int_info(from).is_some() && self.f.scalar_int_info(to).is_some() {
+            CastKind::IntToInt
+        } else {
+            CastKind::Transmute
+        }
+    }
+
+    fn reinterpret(&mut self, v: ValueId, ty: TyId) -> ValueId {
+        self.cast(v, self.repr_cast(self.f.ty(v), ty), ty)
+    }
+
+    fn bin(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TyId) -> ValueId {
+        self.emit(InstRec::binop(op, false, lhs.0, rhs.0), ty)
+    }
+
+    fn shift(&mut self, op: BinaryOp, value: ValueId, bytes: u32, ty: TyId) -> ValueId {
+        let bits = self.f.alloc_scalar(u128::from(bytes * 8), ty);
+        self.insts.push(bits);
+        self.bin(op, value, bits, ty)
+    }
+
+    fn store_pair(&mut self, r: InstRec, stride: u32, words: [ValueId; 2], ty: TyId) {
+        for (delta, word) in [0, stride].into_iter().zip(words) {
+            self.emit(InstRec::store(r.alias, ValueId(r.a), r.aux + delta, word), ty);
+        }
+    }
+
+    fn split_access(&mut self, p: &SplitPolicy, a: &SplitAccess, v: ValueId, r: InstRec) -> Option<()> {
+        let (si, base) = a.exact_slot_off[r.a as usize]?;
+        let off = base.checked_add(r.aux)?;
+        let store = r.op == Opcode::Store;
+        let value = if store { ValueId(r.b) } else { v };
+        let ty = self.f.ty(value);
+        let op = self.f.inst(value).op;
+        let fields = &a.slot_acc[si];
+        if store && !a.slot_non_promotable[si] && r.alias.is_local() {
+            let init = match op {
+                Opcode::MakeAggregate if off.checked_add(16).is_some_and(|end| end <= self.f.slots[si].size)
+                    && fields.iter().any(|&(o, n, _)| n <= 8 && o >= off && o < off + 16) =>
+                    aggregate_store_words(self.f, value, off, fields).map(|words| (8, words)),
+                Opcode::Const if off == 0 =>
+                    packed_i32_initializer(self.f, si, value, fields, self.insts).map(|words| (4, words)),
+                _ => None,
+            };
+            if let Some((stride, words)) = init {
+                self.store_pair(r, stride, words, self.f.ty(v));
+                return Some(());
+            }
+        }
+        if matches!(op, Opcode::MakeVariant | Opcode::MakeAggregate) {
+            return None;
+        }
+
+        // A 16-byte pair already has two registers. Smaller values must
+        // pass the subword legality checks before any instructions are added.
+        let pair = is_aggregate_word_pair(self.f, ty)
+            && fields.iter().any(|&(o, n, _)| n <= 8 && o < off + 16 && o + n > off);
+        let stride = if pair {
+            8
+        } else {
+            if op == Opcode::CheckedBinOp || (!store && r.is_pinned()) {
+                return None;
+            }
+            p.half_width(self.f, a, si, off, ty, r.aux)?
+        };
+        let half = p.word(stride);
+        if store {
+            let words = if pair {
+                [0, 1].map(|i| self.emit(InstRec::extract_word(value, i), half))
+            } else {
+                let full = p.word(2 * stride);
+                let bits = self.reinterpret(value, full);
+                let lo = self.cast(bits, CastKind::IntToInt, half);
+                let hi = self.shift(BinaryOp::Shr, bits, stride, full);
+                [lo, self.cast(hi, CastKind::IntToInt, half)]
+            };
+            self.store_pair(r, stride, words, half);
+        } else {
+            let [lo, hi] = [0, stride].map(|d| {
+                self.emit(InstRec::load(r.alias, ValueId(r.a), r.aux + d), half)
+            });
+            let packed = if pair {
+                InstRec::pack_words(lo, hi)
+            } else {
+                let full = p.word(2 * stride);
+                let [lo, hi] = [lo, hi].map(|x| self.cast(x, CastKind::IntToInt, full));
+                let hi = self.shift(BinaryOp::Shl, hi, stride, full);
+                let bits = InstRec::binop(BinaryOp::BitOr, false, lo.0, hi.0);
+                if ty == full { bits } else {
+                    let combined = self.emit(bits, full);
+                    InstRec::cast(self.repr_cast(full, ty), combined)
+                }
+            };
+            *self.f.inst_mut(v) = packed;
+            self.insts.push(v);
+        }
+        Some(())
+    }
+
+    fn split_copy(&mut self, p: &SplitPolicy, a: &SplitAccess, r: InstRec,
+                  snapshots: &HashMap<usize, TyId>, guided: bool) -> Option<()> {
+        let f = &*self.f;
+        let (dst, src, total) = copy_operands(f, r);
+        let total = total.filter(|&t| t <= 256)?;
+        let [from, to] = [src, dst].map(|addr| a.exact_slot_off[addr.index()]);
+        let [read, write] = [from, to].map(|s| s.is_some_and(|(si, _)| !a.slot_non_promotable[si]));
+        if !read && !write {
+            return None;
+        }
+        let snapshot = to.or(from).and_then(|(si, _)| snapshots.get(&si).copied());
+        let [source, dest] = [from, to].map(|slot| p.gather(f, a, slot, total, snapshot));
+        let vector_copy = |fields: &[Slice]| {
+            fields.len() <= 16
+                && fields.iter().all(|&(_, n, ty)| matches!(n, 16 | 32 | 64) && f.vec_width_bits(ty).is_some())
+                && fields.iter().map(|s| s.1).sum::<u32>() == total
+        };
+        // Larger non-vector copies need two private slots. Leave sparse
+        // 49..64-byte source layouts for memcpyopt.
+        if total > 32 && !vector_copy(&source) && !vector_copy(&dest)
+            && !(total <= 64 && read && write
+                && (total <= 48 || from.is_some_and(|(si, _)| a.slot_acc[si].len() >= 2)))
+        {
+            return None;
+        }
+
+        let fallback = !guided && from.is_some() && to.is_some() && total <= 32;
+        let fields = copy_fields(source, dest, fallback)?;
+        let used = fields.iter().map(|s| s.1).sum::<u32>();
+        let alignment = |slot: SlotOffset, private: bool| {
+            let Some((si, 0)) = slot else { return 0 };
+            let decl = &f.slots[si];
+            if !private || !compound(f, decl.ty) {
+                0
+            } else if decl.align >= 8 {
+                8
+            } else if p.field_align && decl.align >= 4 && !fields.is_empty() && total.is_multiple_of(4) {
+                4
+            } else {
+                0
+            }
+        };
+        let align = alignment(from, read).max(alignment(to, write));
+        let plan = p.fill_gaps(fields, total, align);
+        // Avoid paying for many small or misaligned loads of unused padding.
+        if total >= 32 && used <= total / 2
+            && (plan.len() > (total / 8) as usize + 1
+                || plan.iter().any(|&(off, n, _)| n >= 4 && !off.is_multiple_of(n)))
+        {
+            return None;
+        }
+
+        let [src_alias, dst_alias] = [from, to].map(|s| {
+            s.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| f.slots[si].alias)
+        });
+        // A raw copy can overlay bool, pointer and integer fields in different
+        // variants. Keep float/vector banks and opaque snapshots intact.
+        let first = self.insts.len();
+        for (off, n, ty) in plan {
+            let shape = self.f.types.shape(ty);
+            let preserve = snapshot.is_some() || self.f.vec_width_bits(ty).is_some()
+                || matches!((n, shape), (4, TypeShape::Float { bits: 32 }) | (8, TypeShape::Float { bits: 64 }));
+            let split = !preserve && n == 16 && self.f.types.vector_layout(ty).is_none()
+                && (matches!(shape, TypeShape::Reference { .. }) || self.f.types.enum_layout(ty).is_some());
+            let raw = if split { p.word(8) } else if !preserve && matches!(n, 1 | 2 | 4 | 8) {
+                p.word(n)
+            } else { ty };
+            self.emit(InstRec::load(src_alias, src, off), raw);
+            if split {
+                self.emit(InstRec::load(src_alias, src, off + 8), raw);
+            }
+        }
+        // Preserve all reads before the first write, even for aliases.
+        for i in first..self.insts.len() {
+            let load = self.insts[i];
+            let off = self.f.inst(load).aux;
+            self.emit(InstRec::store(dst_alias, dst, off, load), self.f.ty(load));
+        }
+        Some(())
+    }
+}
+
+fn copy_operands(f: &Function, rec: InstRec) -> (ValueId, ValueId, Option<u32>) {
+    let args = f.extra_slice(rec.a, rec.b);
+    let bytes = const_scalar_of(f, ValueId(args[2]))
+        .and_then(|count| count.checked_mul(u64::from(rec.aux)))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    (ValueId(args[0]), ValueId(args[1]), bytes)
+}
+
+
+/// Split overlapping word pairs and constant-size copies before slot promotion.
 fn sroa_split_slot_copies_and_pairs(
     func: &mut Function,
     stats: &mut ForwardStats,
     rpo: &[BlockId],
 ) -> bool {
-    let n_slots = func.slots.len();
-    if n_slots == 0 {
+    if func.slots.is_empty() {
         return false;
     }
     let mut changed_any = false;
-    let u8_ty = func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
-    let u16_ty = func.types.intern_int(kfrc_body::IntegerWidth::W16, false);
-    let u32_ty = func.types.intern_int(kfrc_body::IntegerWidth::W32, false);
-    let u64_ty = func.types.intern_int(kfrc_body::IntegerWidth::W64, false);
-
-    // Run up to 3 guided passes so multi-hop copy chains (`A -> B -> C`) propagate exact
-    // field layouts hop-by-hop before any unguided fallback runs.
+    // Up to three guided rounds propagate layouts along copy chains.
     // Splitting changes instructions, never the CFG or slot declarations.
-    let slot_is_pure_simd_agg: Vec<bool> = func
-        .slots
-        .iter()
-        .map(|s| s.size > 0 && s.size <= 256 && is_pure_simd_agg(func, s.ty, 0))
-        .collect();
+    let policy = SplitPolicy::new(func);
     let mut new_insts = Vec::new();
     let mut guided_left = 3;
     let mut unchanged = None;
     loop {
         let guided_only = guided_left != 0;
         let fallback = unchanged.is_some();
-        let analysis = unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, rpo, &slot_is_pure_simd_agg));
-        let SplitAccess {
-            exact_slot_off, slot_acc, slot_non_promotable, slot_has_unsplittable_copy,
-            slot_has_non_pow2_access, copy_blocks, gate_subword,
-        } = &analysis;
-        let gate_subword = *gate_subword;
+        let analysis = unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, rpo, &policy.pure_simd));
+        let copy_blocks = &analysis.copy_blocks;
         let scan_pairs = !fallback && analysis.needs_pair_scan();
         if !scan_pairs && copy_blocks.is_empty() {
             break;
         }
         let snapshots = if !guided_only && !PassEnv::get().is_disabled("sroa_word_snapshot") {
-            private_word_snapshots(func, rpo, exact_slot_off, slot_non_promotable)
+            private_word_snapshots(func, rpo, &analysis.exact_slot_off, &analysis.slot_non_promotable)
         } else {
             HashMap::default()
         };
-        let is_disjoint = |slices: &[(u32, u32, TyId)]| -> bool {
-            let mut tmp: Vec<(u32, u32)> = slices.iter().map(|&(o, s, _)| (o, s)).collect();
-            tmp.sort_by_key(|&(o, _)| o);
-            for w in tmp.windows(2) {
-                if w[0].0.saturating_add(w[0].1) > w[1].0 {
-                    return false;
-                }
-            }
-            true
-        };
-
-        let allow_aligned_gaps = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_aligned_gaps");
-        let allow_copy_field_align =
-            !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_copy_field_align");
-        let fill_gaps = |mut slices: Vec<(u32, u32, TyId)>,
-                         total: u32,
-                         align_pad_target: u32|
-         -> Vec<(u32, u32, TyId)> {
-            slices.sort_by_key(|&(o, _, _)| o);
-            let mut full = Vec::with_capacity(slices.len() + 4);
-            let mut cursor = 0u32;
-            let push_gap = |full: &mut Vec<(u32, u32, TyId)>, mut from: u32, to: u32| {
-                // Step up through 2/4/8B alignment after a leading enum discriminant
-                // (`from in 1..align_pad_target, to >= align_pad_target`) on a 4B/8B-aligned
-                // compound struct/enum slot so payload words at +4/+8/+16 are never straddled,
-                // while leaving byte-array `[u8; N]` copies and offset-0 gaps on full 8B chunks.
-                let align_this_gap = allow_aligned_gaps
-                    && align_pad_target >= 4
-                    && from > 0
-                    && from < align_pad_target
-                    && to >= align_pad_target;
-                while from < to {
-                    let rem = to - from;
-                    let (sz, ty) = if align_this_gap {
-                        if rem >= 8 && (from & 7) == 0 {
-                            (8, u64_ty)
-                        } else if rem >= 4 && (from & 3) == 0 {
-                            (4, u32_ty)
-                        } else if rem >= 2 && (from & 1) == 0 {
-                            (2, u16_ty)
-                        } else {
-                            (1, u8_ty)
-                        }
-                    } else if rem >= 8 {
-                        (8, u64_ty)
-                    } else if rem >= 4 {
-                        (4, u32_ty)
-                    } else if rem >= 2 {
-                        (2, u16_ty)
-                    } else {
-                        (1, u8_ty)
-                    };
-                    full.push((from, sz, ty));
-                    from += sz;
-                }
-            };
-            for (o, s, ty) in slices {
-                if o > cursor {
-                    push_gap(&mut full, cursor, o);
-                }
-                full.push((o, s, ty));
-                cursor = o + s;
-            }
-            if cursor < total {
-                push_gap(&mut full, cursor, total);
-            }
-            full
-        };
-
-        let allow_subword_4_8 = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_4_8");
-        let subword_split_params =
-            |func: &Function, si: usize, off: u32, acc_ty: TyId, aux: u32| -> Option<(u32, TyId, TyId, u128)> {
-                let is_ptr_ty = |ty: TyId| -> bool {
-                    func.types.shape(ty).is_address()
-                };
-                if slot_non_promotable[si]
-                    || is_ptr_ty(acc_ty)
-                    || (gate_subword
-                        && (slot_has_unsplittable_copy[si] || slot_has_non_pow2_access[si]))
-                {
-                    return None;
-                }
-                let Some((width, _, 0)) = single_reg_layout(func, acc_ty) else {
-                    return None;
-                };
-                if !matches!(width, 2 | 4 | 8) {
-                    return None;
-                }
-                if width > 2 {
-                    if !allow_subword_4_8 {
-                        return None;
-                    }
-                    // Split compound 4B/8B aggregate/enum slots (`Adt`/`Tuple`), leaving
-                    // arrays/SIMD (`[u32; 4]`) intact and pure `Int` slots to `subword.rs`.
-                    if matches!(
-                        func.types.shape(func.slots[si].ty),
-                        TypeShape::Int { .. } | TypeShape::Array { .. } | TypeShape::Simd { .. }
-                    ) || matches!(
-                        func.types.shape(acc_ty),
-                        TypeShape::Array { .. } | TypeShape::Simd { .. }
-                    ) || off
-                        .checked_add(width)
-                        .is_none_or(|end| end > func.slots[si].size)
-                    {
-                        return None;
-                    }
-                    if slot_acc[si].iter().any(|&(o, s, t)| {
-                        o < off + width
-                            && o + s > off
-                            && ((s == 8 && is_ptr_ty(t))
-                                || (s < width
-                                    && func.scalar_int_info(t).is_some_and(|(_, signed)| signed)))
-                    }) {
-                        return None;
-                    }
-                }
-                if gate_subword
-                    && slot_acc[si].iter().any(|&(o, s, t)| {
-                        o < off + width
-                            && o + s > off
-                            && (s > width
-                                || (s == width
-                                    && (is_ptr_ty(t)
-                                        || single_reg_layout(func, t)
-                                            .is_none_or(|(w, _, d)| w != s || d != 0))))
-                    })
-                {
-                    return None;
-                }
-                let half_sz = width / 2;
-                aux.checked_add(half_sz)?;
-                let has_narrower = slot_acc[si]
-                    .iter()
-                    .any(|&(o, s, _)| s < width && o < off + width && o + s > off);
-                if !has_narrower {
-                    return None;
-                }
-                // Refuse to split if any narrower access is misaligned or straddles `off + half_sz`.
-                let mid = off + half_sz;
-                if slot_acc[si].iter().any(|&(o, s, _)| {
-                    s < width
-                        && o < off + width
-                        && o + s > off
-                        && ((o < mid && o + s > mid) || o < off || (o - off) % s != 0)
-                }) {
-                    return None;
-                }
-                match width {
-                    2 => Some((1, u16_ty, u8_ty, 8)),
-                    4 => Some((2, u32_ty, u16_ty, 16)),
-                    8 => Some((4, u64_ty, u32_ty, 32)),
-                    _ => None,
-                }
-            };
-
         let mut iter_changed = false;
         for &bb in if scan_pairs { rpo } else { copy_blocks } {
             let len = func.blocks[bb.index()].insts.len();
@@ -831,485 +995,33 @@ fn sroa_split_slot_copies_and_pairs(
             new_insts.reserve(len);
             let mut block_modified = false;
 
+            let cold = func.blocks[bb.index()].is_cold;
             for pos in 0..len {
                 let v = func.blocks[bb.index()].insts[pos];
                 let rec = func.inst(v);
-                if rec.is_dead() {
+                let mut b = Builder { f: func, insts: &mut new_insts };
+                let changed = !rec.is_dead() && match rec.op {
+                    Opcode::Store | Opcode::Load => b.split_access(&policy, &analysis, v, rec).is_some(),
+                    Opcode::CopyBytes if rec.b >= 3 && !cold => {
+                        b.split_copy(&policy, &analysis, rec, &snapshots, guided_only).is_some()
+                    }
+                    _ => false,
+                };
+                if changed {
+                    block_modified = true;
+                    if rec.op != Opcode::Load {
+                        func.inst_mut(v).mark_dead();
+                        if rec.op == Opcode::CopyBytes {
+                            stats.dead_insts_removed += 1;
+                        }
+                    }
+                } else {
                     new_insts.push(v);
-                    continue;
                 }
-
-                // 1) 16-byte Pair-Splitting SROA when a local slot has overlapping <=8B accesses!
-                if rec.op == Opcode::Store
-                    && let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                    && let Some(off) = base_off.checked_add(rec.aux)
-                {
-                    let val_id = ValueId(rec.b);
-                    let val_ty = func.ty(val_id);
-                    let val_op = func.inst(val_id).op;
-                    let split = if slot_non_promotable[si] || !rec.alias.is_local() {
-                        None
-                    } else if val_op == Opcode::MakeAggregate
-                        && off.checked_add(16).is_some_and(|end| end <= func.slots[si].size)
-                        && slot_acc[si].iter().any(|&(o, s, _)| s <= 8 && o >= off && o < off + 16)
-                    {
-                        aggregate_store_words(func, val_id, off, &slot_acc[si]).map(|words| (8, words))
-                    } else if off == 0 && val_op == Opcode::Const {
-                        packed_i32_initializer(func, si, val_id, &slot_acc[si], &mut new_insts)
-                            .map(|words| (4, words))
-                    } else { None };
-                    if let Some((stride, words)) = split {
-                        let store_ty = func.ty(v);
-                        for (delta, word) in [0, stride].into_iter().zip(words) {
-                            let store = InstRec::store(rec.alias, ValueId(rec.a), rec.aux + delta, word);
-                            new_insts.push(func.alloc_inst(store, store_ty, ValueFact::Unknown));
-                        }
-                        func.inst_table.get_mut(v).mark_dead();
-                        block_modified = true;
-                        iter_changed = true;
-                        continue;
-                    }
-                    if is_aggregate_word_pair(func, val_ty)
-                        && !matches!(val_op, Opcode::MakeVariant | Opcode::MakeAggregate)
-                        && slot_acc[si]
-                            .iter()
-                            .any(|&(o, s, _)| s <= 8 && o < off + 16 && o + s > off)
-                    {
-                        let w0 = func.alloc_value(InstRec::extract_word(val_id, 0), u64_ty);
-                        let w1 = func.alloc_value(InstRec::extract_word(val_id, 1), u64_ty);
-                        let s0 = func.alloc_value(
-                            InstRec::store(rec.alias, ValueId(rec.a), rec.aux, w0),
-                            u64_ty,
-                        );
-                        let s1 = func.alloc_value(
-                            InstRec::store(rec.alias, ValueId(rec.a), rec.aux + 8, w1),
-                            u64_ty,
-                        );
-                        func.inst_table.get_mut(v).mark_dead();
-                        new_insts.push(w0);
-                        new_insts.push(w1);
-                        new_insts.push(s0);
-                        new_insts.push(s1);
-                        block_modified = true;
-                        iter_changed = true;
-                        continue;
-                    }
-                    // 1b) Sub-word (`2`/`4`/`8`-byte) Pair-Splitting SROA when a promotable local
-                    //     slot has overlapping narrower field accesses (e.g. `Option<u8>` 2B,
-                    //     `Option<u16>` 4B, `Result<u32, Error>` / `ControlFlow<Error, u32>` 8B).
-                    if !matches!(
-                        val_op,
-                        Opcode::MakeVariant | Opcode::MakeAggregate | Opcode::CheckedBinOp
-                    )
-                        && let Some((half_sz, full_int_ty, half_int_ty, shift_bits)) =
-                            subword_split_params(func, si, off, val_ty, rec.aux)
-                    {
-                        let full_v = if val_ty == full_int_ty {
-                            val_id
-                        } else {
-                            let ckind = if func.scalar_int_info(val_ty).is_some() {
-                                CastKind::IntToInt
-                            } else {
-                                CastKind::Transmute
-                            };
-                            let fv = func.alloc_value(InstRec::cast(ckind, val_id), full_int_ty);
-                            new_insts.push(fv);
-                            fv
-                        };
-                        let lo = func.alloc_value(InstRec::cast(CastKind::IntToInt, full_v), half_int_ty);
-                        let scid = func.add_const(ConstData::Scalar(shift_bits));
-                        let sh_c = func.alloc_inst(
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, scid.0, 0, 0),
-                            full_int_ty,
-                            ValueFact::Const(shift_bits as u64),
-                        );
-                        let hi_full = func.alloc_value(
-                            InstRec::binop(BinaryOp::Shr, false, full_v.0, sh_c.0),
-                            full_int_ty,
-                        );
-                        let hi = func.alloc_value(InstRec::cast(CastKind::IntToInt, hi_full), half_int_ty);
-                        let s0 = func.alloc_value(
-                            InstRec::store(rec.alias, ValueId(rec.a), rec.aux, lo),
-                            half_int_ty,
-                        );
-                        let s1 = func.alloc_value(
-                            InstRec::store(rec.alias, ValueId(rec.a), rec.aux + half_sz, hi),
-                            half_int_ty,
-                        );
-                        func.inst_table.get_mut(v).mark_dead();
-                        new_insts.extend([lo, sh_c, hi_full, hi, s0, s1]);
-                        block_modified = true;
-                        iter_changed = true;
-                        continue;
-                    }
-                }
-                if rec.op == Opcode::Load
-                    && let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                    && let Some(off) = base_off.checked_add(rec.aux)
-                {
-                    let load_ty = func.ty(v);
-                    if is_aggregate_word_pair(func, load_ty)
-                        && slot_acc[si]
-                            .iter()
-                            .any(|&(o, s, _)| s <= 8 && o < off + 16 && o + s > off)
-                    {
-                        let w0 =
-                            func.alloc_value(InstRec::load(rec.alias, ValueId(rec.a), rec.aux), u64_ty);
-                        let w1 = func.alloc_value(
-                            InstRec::load(rec.alias, ValueId(rec.a), rec.aux + 8),
-                            u64_ty,
-                        );
-                        func.insts_mut()[v.index()] =
-                            InstRec::pack_words(w0, w1);
-                        new_insts.push(w0);
-                        new_insts.push(w1);
-                        new_insts.push(v);
-                        block_modified = true;
-                        iter_changed = true;
-                        continue;
-                    }
-                    if !rec.is_pinned()
-                        && let Some((half_sz, full_int_ty, half_int_ty, shift_bits)) =
-                            subword_split_params(func, si, off, load_ty, rec.aux)
-                    {
-                        let b0 = func.alloc_value(
-                            InstRec::load(rec.alias, ValueId(rec.a), rec.aux),
-                            half_int_ty,
-                        );
-                        let b1 = func.alloc_value(
-                            InstRec::load(rec.alias, ValueId(rec.a), rec.aux + half_sz),
-                            half_int_ty,
-                        );
-                        let lo = func.alloc_value(InstRec::cast(CastKind::IntToInt, b0), full_int_ty);
-                        let hi0 = func.alloc_value(InstRec::cast(CastKind::IntToInt, b1), full_int_ty);
-                        let scid = func.add_const(ConstData::Scalar(shift_bits));
-                        let sh_c = func.alloc_inst(
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, scid.0, 0, 0),
-                            full_int_ty,
-                            ValueFact::Const(shift_bits as u64),
-                        );
-                        let hi = func.alloc_value(
-                            InstRec::binop(BinaryOp::Shl, false, hi0.0, sh_c.0),
-                            full_int_ty,
-                        );
-                        new_insts.extend([b0, b1, lo, hi0, sh_c, hi]);
-                        if load_ty == full_int_ty {
-                            func.insts_mut()[v.index()] =
-                                InstRec::binop(BinaryOp::BitOr, false, lo.0, hi.0);
-                        } else {
-                            let packed = func.alloc_value(
-                                InstRec::binop(BinaryOp::BitOr, false, lo.0, hi.0),
-                                full_int_ty,
-                            );
-                            let ckind = if func.scalar_int_info(load_ty).is_some() {
-                                CastKind::IntToInt
-                            } else {
-                                CastKind::Transmute
-                            };
-                            new_insts.push(packed);
-                            func.insts_mut()[v.index()] = InstRec::cast(ckind, packed);
-                        }
-                        new_insts.push(v);
-                        block_modified = true;
-                        iter_changed = true;
-                        continue;
-                    }
-                }
-
-                // 2) Constant-size `CopyBytes` Splitting SROA (only on non-cold blocks, <= 32B,
-                //    when at least one side is a promotable local slot — avoiding `.text` bloat
-                //    on large escaped/sret error structs!).
-                if rec.op == Opcode::CopyBytes && rec.b >= 3 && !func.blocks[bb.index()].is_cold {
-                    let args = func.extra_slice(rec.a, rec.b);
-                    let dst = ValueId(args[0]);
-                    let src = ValueId(args[1]);
-                    let count = ValueId(args[2]);
-                    let total_opt = const_scalar_of(func, count)
-                        .and_then(|c| c.checked_mul(u64::from(rec.aux)));
-                    if let Some(total_u64) = total_opt
-                        && total_u64 >= 1
-                        && total_u64 <= 256
-                    {
-                        let total = total_u64 as u32;
-                        let dst_slot = exact_slot_off[dst.index()];
-                        let src_slot = exact_slot_off[src.index()];
-                        let dst_promotable =
-                            dst_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
-                        let src_promotable =
-                            src_slot.is_some_and(|(si, _)| !slot_non_promotable[si]);
-                        // Preserve the original read and write points. The external
-                        // addresses may overlap or change contents between copies.
-                        let snapshot = dst_slot.or(src_slot).and_then(|(si, _)| snapshots.get(&si));
-                        let gather = |slot_opt: Option<(usize, u32)>| -> Vec<(u32, u32, TyId)> {
-                            let mut out = Vec::new();
-                            if let Some((si, base)) = slot_opt {
-                                if let Some(&ty) = snapshot {
-                                    return vec![(0, total, ty)];
-                                }
-                                for &(o, s, ty) in &slot_acc[si] {
-                                    if o >= base && o.saturating_add(s) <= base + total {
-                                        let rel = o - base;
-                                        if !out.iter().any(|&(ro, rs, _)| ro == rel && rs == s) {
-                                            out.push((rel, s, ty));
-                                        }
-                                    }
-                                }
-                                if out.is_empty() && base == 0 && slot_is_pure_simd_agg[si] {
-                                    let mut leaves = Vec::new();
-                                    if collect_pure_simd_leaves(func, func.slots[si].ty, 0, 0, &mut leaves)
-                                        && leaves.iter().all(|&(o, s, _)| o.saturating_add(s) <= total)
-                                    {
-                                        out = leaves;
-                                    }
-                                }
-                                if out.is_empty()
-                                    && base == 0
-                                    && allow_copy_field_align
-                                    && matches!(total, 3 | 5 | 6 | 7)
-                                    && !matches!(
-                                        func.types.shape(func.slots[si].ty),
-                                        TypeShape::Array { .. }
-                                            | TypeShape::Int { .. }
-                                            | TypeShape::Simd { .. }
-                                    )
-                                {
-                                    let sty = func.slots[si].ty;
-                                    if let Some(el) = func.types.enum_layout(sty)
-                                        && let Some(tag) = el.tag
-                                        && let Some(tsa) = func.types.size_align(tag.ty)
-                                        && let Ok(toff) = u32::try_from(tag.offset)
-                                        && let Ok(tsz) = u32::try_from(tsa.size)
-                                        && matches!(tsz, 1 | 2 | 4 | 8)
-                                        && toff.checked_add(tsz).is_some_and(|e| e <= total)
-                                    {
-                                        out.push((toff, tsz, tag.ty));
-                                    } else if !func.types.is_union(sty)
-                                        && let Some(agg) = func.types.aggregate(sty)
-                                        && (2..=8).contains(&agg.fields.len())
-                                    {
-                                        let mut field_seeds = Vec::with_capacity(agg.fields.len());
-                                        for f in &agg.fields {
-                                            if let Some(fsa) = func.types.size_align(f.ty)
-                                                && let Ok(foff) = u32::try_from(f.offset)
-                                                && let Ok(fsz) = u32::try_from(fsa.size)
-                                                && matches!(fsz, 1 | 2 | 4 | 8)
-                                                && foff.checked_add(fsz).is_some_and(|e| e <= total)
-                                            {
-                                                field_seeds.push((foff, fsz, f.ty));
-                                            }
-                                        }
-                                        if !field_seeds.is_empty() && is_disjoint(&field_seeds) {
-                                            out = field_seeds;
-                                        }
-                                    }
-                                }
-                            }
-                            out
-                        };
-                        let src_rel = gather(src_slot);
-                        let dst_rel = gather(dst_slot);
-                        let pure_simd_only = |v: &[(u32, u32, TyId)]| -> bool {
-                            !v.is_empty()
-                                && v.len() <= 16
-                                && v.iter().all(|&(_, s, ty)| {
-                                    func.vec_width_bits(ty).is_some() && matches!(s, 16 | 32 | 64)
-                                })
-                                && v.iter().map(|&(_, s, _)| s).sum::<u32>() == total
-                        };
-                        let is_pure_simd_copy = (dst_promotable || src_promotable)
-                            && (pure_simd_only(&src_rel) || pure_simd_only(&dst_rel));
-                        let any_promotable = if is_pure_simd_copy {
-                            true
-                        } else if total <= 32 {
-                            dst_promotable || src_promotable
-                        } else if total <= 64 {
-                            // For 33..=64B structs (e.g. `ChunksExact` = 40B, `Split` = 40B,
-                            // `Version` = 48B), split when BOTH sides are unescaped promotable
-                            // local slots and either `<= 48B` or multi-field (`>= 2` accessed
-                            // fields on `src`), leaving sparse 64B narrow-copy structs to `memcpyopt`.
-                            dst_promotable
-                                && src_promotable
-                                && (total <= 48
-                                    || src_slot.is_some_and(|(si, _)| slot_acc[si].len() >= 2))
-                        } else {
-                            false
-                        };
-                        if any_promotable {
-                            let plan_seeds: Option<Vec<(u32, u32, TyId)>> = match (!src_rel.is_empty(), !dst_rel.is_empty()) {
-                                (true, true) => {
-                                    let mut union = src_rel.clone();
-                                    for &(ro, rs, ty) in &dst_rel {
-                                        if !union
-                                            .iter()
-                                            .any(|&(uo, us, _)| uo == ro && us == rs)
-                                        {
-                                            union.push((ro, rs, ty));
-                                        }
-                                    }
-                                    if is_disjoint(&union) {
-                                        Some(union)
-                                    } else if is_disjoint(&src_rel) && is_disjoint(&dst_rel) {
-                                        if dst_rel.len() > src_rel.len() {
-                                            Some(dst_rel)
-                                        } else {
-                                            Some(src_rel)
-                                        }
-                                    } else if is_disjoint(&src_rel) {
-                                        Some(src_rel)
-                                    } else if is_disjoint(&dst_rel) {
-                                        Some(dst_rel)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                (true, false) if is_disjoint(&src_rel) => Some(src_rel),
-                                (false, true) if is_disjoint(&dst_rel) => Some(dst_rel),
-                                (false, false)
-                                    if !guided_only
-                                        && src_slot.is_some()
-                                        && dst_slot.is_some()
-                                        && total <= 32 =>
-                                {
-                                    Some(Vec::new())
-                                }
-                                _ => None,
-                            };
-
-                            if let Some(seeds) = plan_seeds {
-                                // Split raw copies to expose fields that can actually be
-                                // promoted. When most bytes have no field uses, filling a
-                                // tag-adjacent gap with misaligned words can cost more than
-                                // moving the whole aggregate in two or more 16-byte chunks.
-                                // Keep small returns and densely used field layouts eligible.
-                                let field_bytes: u32 = seeds.iter().map(|&(_, width, _)| width).sum();
-                                let compound_align_target = |slot_opt: Option<(usize, u32)>,
-                                                             promotable: bool|
-                                 -> u32 {
-                                    if !promotable {
-                                        return 0;
-                                    }
-                                    let Some((si, base)) = slot_opt else {
-                                        return 0;
-                                    };
-                                    if base != 0
-                                        || matches!(
-                                            func.types.shape(func.slots[si].ty),
-                                            TypeShape::Array { .. }
-                                                | TypeShape::Int { .. }
-                                                | TypeShape::Simd { .. }
-                                        )
-                                    {
-                                        return 0;
-                                    }
-                                    if func.slots[si].align >= 8 {
-                                        8
-                                    } else if allow_copy_field_align
-                                        && func.slots[si].align >= 4
-                                        && !seeds.is_empty()
-                                        && total.is_multiple_of(4)
-                                    {
-                                        4
-                                    } else {
-                                        0
-                                    }
-                                };
-                                let align_pad_target = compound_align_target(dst_slot, dst_promotable)
-                                    .max(compound_align_target(src_slot, src_promotable));
-                                let plan = fill_gaps(seeds, total, align_pad_target);
-                                if total >= 2 * 16
-                                    && field_bytes <= total / 2
-                                    && (plan.len() > (total / 8) as usize + 1
-                                        || plan.iter().any(|&(off, width, _)| {
-                                            width >= 4 && !off.is_multiple_of(width)
-                                        }))
-                                {
-                                    new_insts.push(v);
-                                    continue;
-                                }
-                                let src_alias = src_slot.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| {
-                                    func.slots[si].alias
-                                });
-                                let dst_alias = dst_slot.map_or(AliasDomain::SHARED_UNKNOWN, |(si, _)| {
-                                    func.slots[si].alias
-                                });
-                                // `CopyBytes` is an untyped byte-for-byte copy (often copying
-                                // enums/unions such as `FlagValue { Switch(bool), Value(OsString) }`
-                                // where one variant has `bool`/`&T` at the same offset another
-                                // variant has a raw pointer or integer!). Always copy chunks using
-                                // raw validity-free types (`u8`/`u16`/`u32`/`u64`, preserving only
-                                // `f32`/`f64` and Bank-1 `TypeShape::Simd`) so sub-word forwarding
-                                // NEVER masks `ptr & 1` via `bool` or splits SIMD vectors!
-                                let mut raw_plan: Vec<(u32, u32, TyId)> =
-                                    Vec::with_capacity(plan.len() + 2);
-                                for &(rel_o, sz, chunk_ty) in &plan {
-                                    if snapshot.is_some() || func.vec_width_bits(chunk_ty).is_some() {
-                                        raw_plan.push((rel_o, sz, chunk_ty));
-                                        continue;
-                                    }
-                                    let is_f32 = matches!(
-                                        func.types.shape(chunk_ty),
-                                        TypeShape::Float { bits: 32 }
-                                    );
-                                    let is_f64 = matches!(
-                                        func.types.shape(chunk_ty),
-                                        TypeShape::Float { bits: 64 }
-                                    );
-                                    match sz {
-                                        1 => raw_plan.push((rel_o, 1, u8_ty)),
-                                        2 => raw_plan.push((rel_o, 2, u16_ty)),
-                                        4 => raw_plan.push((
-                                            rel_o,
-                                            4,
-                                            if is_f32 { chunk_ty } else { u32_ty },
-                                        )),
-                                        8 => raw_plan.push((
-                                            rel_o,
-                                            8,
-                                            if is_f64 { chunk_ty } else { u64_ty },
-                                        )),
-                                        16 if !func.types.vector_layout(chunk_ty).is_some()
-                                            && (matches!(
-                                                func.types.shape(chunk_ty),
-                                                TypeShape::Reference { .. }
-                                            ) || func.types.enum_layout(chunk_ty).is_some()) =>
-                                        {
-                                            raw_plan.push((rel_o, 8, u64_ty));
-                                            raw_plan.push((rel_o + 8, 8, u64_ty));
-                                        }
-                                        _ => raw_plan.push((rel_o, sz, chunk_ty)),
-                                    }
-                                }
-                                // Emit ALL loads before ALL stores (safe even if src/dst ever alias!).
-                                let mut loaded: Vec<(u32, ValueId, TyId)> =
-                                    Vec::with_capacity(raw_plan.len());
-                                for &(rel_o, _, chunk_ty) in &raw_plan {
-                                    let lv =
-                                        func.alloc_value(InstRec::load(src_alias, src, rel_o), chunk_ty);
-                                    new_insts.push(lv);
-                                    loaded.push((rel_o, lv, chunk_ty));
-                                }
-                                for (rel_o, lv, chunk_ty) in loaded {
-                                    let sv = func.alloc_value(
-                                        InstRec::store(dst_alias, dst, rel_o, lv),
-                                        chunk_ty,
-                                    );
-                                    new_insts.push(sv);
-                                }
-                                func.inst_table.get_mut(v).mark_dead();
-                                stats.dead_insts_removed += 1;
-                                block_modified = true;
-                                iter_changed = true;
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                new_insts.push(v);
             }
-
             if block_modified {
                 std::mem::swap(&mut func.blocks[bb.index()].insts, &mut new_insts);
+                iter_changed = true;
             }
         }
 

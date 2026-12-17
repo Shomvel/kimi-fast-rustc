@@ -495,3 +495,24 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
         refuse(missing);
     }
 }
+
+#[test]
+fn conflicting_copy_layouts_prefer_more_fields_then_source_types() {
+    let (mut f, _) = copy_through_tagged_slot(16, true, false);
+    let byte = f.types.intern_int(IntegerWidth::W8, false);
+    let word = f.types.intern_int(IntegerWidth::W64, false);
+    let float = f.types.intern_float(64);
+    let coarse = vec![(0, 8, word), (8, 8, float)];
+    let other = vec![(8, 8, word), (0, 1, byte)];
+    let fine = vec![(0, 1, byte), (1, 1, byte), (8, 8, word)];
+    let conflict = vec![(0, 1, byte), (0, 8, float)];
+    assert_eq!(copy_fields(coarse.clone(), other, false), Some(coarse.clone()));
+    assert_eq!(copy_fields(coarse, fine.clone(), false), Some(fine));
+    assert!(copy_fields(conflict, vec![], true).is_none());
+
+    let mut policy = SplitPolicy::new(&mut f);
+    policy.aligned_gaps = true;
+    let plan = policy.fill_gaps(vec![(0, 1, byte)], 16, 8);
+    let spans: Vec<_> = plan.iter().map(|&(off, n, _)| (off, n)).collect();
+    assert_eq!(spans, [(0, 1), (1, 1), (2, 2), (4, 4), (8, 8)]);
+}

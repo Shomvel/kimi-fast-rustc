@@ -1,7 +1,7 @@
 //! Normalize overlapping, integer-only accesses to one initialized word. The
 //! next mem2reg round then builds ordinary SSA, including joins between stores.
 use super::*;
-use kfrc_body::{IntegerWidth, SizeAlign};
+use kfrc_body::IntegerWidth;
 
 type Store = (BlockId, ValueId, ValueId, usize, u32, u32);
 type Load = (BlockId, ValueId, usize, u32, u32);
@@ -145,57 +145,16 @@ fn unsigned(f: &mut Function, bytes: u32) -> TyId {
         8 => IntegerWidth::W64,
         _ => unreachable!(),
     };
-    f.types.intern(
-        TypeShape::Int {
-            width,
-            signed: false,
-        },
-        Some(SizeAlign {
-            size: bytes.into(),
-            align: u64::from(bytes),
-        }),
-    )
-}
-
-struct Builder<'a> {
-    f: &'a mut Function,
-    insts: &'a mut Vec<ValueId>,
+    f.types.intern_int(width, false)
 }
 
 impl Builder<'_> {
-    fn emit(&mut self, rec: InstRec, ty: TyId) -> ValueId {
-        let v = self.f.alloc_inst(rec, ty, ValueFact::Unknown);
-        self.insts.push(v);
-        v
-    }
     fn literal(&mut self, n: u64, ty: TyId) -> ValueId {
         let c = self.f.add_const(ConstData::Scalar(n.into()));
         self.emit(
             InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
             ty,
         )
-    }
-    fn cast(&mut self, v: ValueId, kind: CastKind, ty: TyId) -> ValueId {
-        if self.f.ty(v) == ty {
-            return v;
-        }
-        self.emit(
-            InstRec::cast(kind, v),
-            ty,
-        )
-    }
-    fn reinterpret(&mut self, v: ValueId, ty: TyId) -> ValueId {
-        let kind = if self.f.scalar_int_info(self.f.ty(v)).is_some()
-            && self.f.scalar_int_info(ty).is_some()
-        {
-            CastKind::IntToInt
-        } else {
-            CastKind::Transmute
-        };
-        self.cast(v, kind, ty)
-    }
-    fn bin(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TyId) -> ValueId {
-        self.emit(InstRec::binop(op, false, lhs.0, rhs.0), ty)
     }
     fn apply(&mut self, v: ValueId, a: Access) {
         let rec = self.f.inst(v);
@@ -209,10 +168,7 @@ impl Builder<'_> {
             if let Some(value) = a.single_value {
                 this.reinterpret(value, word)
             } else {
-                this.emit(
-                    InstRec::load(rec.alias, a.addr, a.disp),
-                    word,
-                )
+                this.emit(InstRec::load(rec.alias, a.addr, a.disp), word)
             }
         };
         if rec.op == Opcode::Load {
@@ -274,7 +230,7 @@ pub(super) fn rewrite(f: &mut Function, rpo: &[BlockId], plans: &HashMap<ValueId
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, Mutability, RecordedTypes};
+    use kfrc_body::{FunctionAbi, Mutability, RecordedTypes, SizeAlign};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
     use kfrc_cfg_ir::ir::{BlockId, JumpTarget, StackSlotDecl};
     use kfrc_cfg_ir::verify::verify_function;
