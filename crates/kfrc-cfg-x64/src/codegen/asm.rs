@@ -8,6 +8,69 @@ use kfrc_body::CodeRelocationKind;
 
 use crate::isel::PReg;
 
+pub const GPRS: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+    "r13", "r14", "r15",
+];
+const R32: [&str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d",
+    "r12d", "r13d", "r14d", "r15d",
+];
+const R16: [&str; 16] = [
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w",
+    "r13w", "r14w", "r15w",
+];
+const R8L: [&str; 16] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b",
+    "r13b", "r14b", "r15b",
+];
+pub const R8H: [&str; 4] = ["ah", "ch", "dh", "bh"];
+
+/// Assembly names are indexed by hardware register number, including
+/// RSP/RBP. Each allocator applies its own register exclusions.
+pub fn gpr_name(index: usize, modifier: char) -> Option<&'static str> {
+    match modifier {
+        'r' => GPRS.get(index),
+        'e' => R32.get(index),
+        'x' => R16.get(index),
+        'l' => R8L.get(index),
+        'h' => R8H.get(index),
+        _ => None,
+    }.copied()
+}
+
+/// Parse a lowercase GPR name. High-byte aliases need separate handling
+/// because their register codes conflict with REX prefixes.
+pub fn gpr_encoding(name: &str) -> Option<(u8, u8)> {
+    for (names, bytes) in [(&GPRS, 8), (&R32, 4), (&R16, 2), (&R8L, 1)] {
+        if let Some(n) = names.iter().position(|&s| s == name) {
+            return Some((n as u8, bytes));
+        }
+    }
+    None
+}
+
+pub fn fixed_instruction(mnemonic: &str) -> Option<&'static [u8]> {
+    Some(match mnemonic {
+        "nop" => &[0x90],
+        "pause" => &[0xF3, 0x90],
+        "lfence" => &[0x0F, 0xAE, 0xE8],
+        "mfence" => &[0x0F, 0xAE, 0xF0],
+        "sfence" => &[0x0F, 0xAE, 0xF8],
+        "rdtsc" => &[0x0F, 0x31],
+        "rdtscp" => &[0x0F, 0x01, 0xF9],
+        "cpuid" => &[0x0F, 0xA2],
+        "xgetbv" => &[0x0F, 0x01, 0xD0],
+        "syscall" => &[0x0F, 0x05],
+        "ud2" => &[0x0F, 0x0B],
+        "int3" => &[0xCC],
+        "cld" => &[0xFC],
+        "std" => &[0xFD],
+        "vzeroupper" => &[0xC5, 0xF8, 0x77],
+        _ => return None,
+    })
+}
+
 /// Callee symbol prefix carrying an assembled x86-64 inline asm descriptor.
 pub const X86_ASM_PREFIX: &str = "__kfrc_x86_asm_";
 

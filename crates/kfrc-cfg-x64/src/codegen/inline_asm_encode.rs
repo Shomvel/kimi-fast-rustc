@@ -40,87 +40,18 @@ pub fn encode_inline_asm(rendered: &str, att_syntax: bool) -> (Vec<u8>, Vec<Code
     assembled
 }
 
-/// Parse a register token (`rax`, `eax`, `ax`, `al`, `%rax`, `xmm0`, `%xmm0`, ...).
-/// Returns `(reg_num 0..15, width_bytes)` for GPRs.
-fn parse_gpr(tok: &str, att: bool) -> Option<(u8, u8)> {
+fn register_name(tok: &str, att: bool) -> Option<&str> {
     let s = tok.trim();
-    let s = if att { s.strip_prefix('%')? } else { s };
-    let lower = s.to_ascii_lowercase();
-    Some(match lower.as_str() {
-        "rax" => (0, 8),
-        "rcx" => (1, 8),
-        "rdx" => (2, 8),
-        "rbx" => (3, 8),
-        "rsp" => (4, 8),
-        "rbp" => (5, 8),
-        "rsi" => (6, 8),
-        "rdi" => (7, 8),
-        "r8" => (8, 8),
-        "r9" => (9, 8),
-        "r10" => (10, 8),
-        "r11" => (11, 8),
-        "r12" => (12, 8),
-        "r13" => (13, 8),
-        "r14" => (14, 8),
-        "r15" => (15, 8),
-        "eax" => (0, 4),
-        "ecx" => (1, 4),
-        "edx" => (2, 4),
-        "ebx" => (3, 4),
-        "esp" => (4, 4),
-        "ebp" => (5, 4),
-        "esi" => (6, 4),
-        "edi" => (7, 4),
-        "r8d" => (8, 4),
-        "r9d" => (9, 4),
-        "r10d" => (10, 4),
-        "r11d" => (11, 4),
-        "r12d" => (12, 4),
-        "r13d" => (13, 4),
-        "r14d" => (14, 4),
-        "r15d" => (15, 4),
-        "ax" => (0, 2),
-        "cx" => (1, 2),
-        "dx" => (2, 2),
-        "bx" => (3, 2),
-        "sp" => (4, 2),
-        "bp" => (5, 2),
-        "si" => (6, 2),
-        "di" => (7, 2),
-        "r8w" => (8, 2),
-        "r9w" => (9, 2),
-        "r10w" => (10, 2),
-        "r11w" => (11, 2),
-        "r12w" => (12, 2),
-        "r13w" => (13, 2),
-        "r14w" => (14, 2),
-        "r15w" => (15, 2),
-        "al" => (0, 1),
-        "cl" => (1, 1),
-        "dl" => (2, 1),
-        "bl" => (3, 1),
-        "spl" => (4, 1),
-        "bpl" => (5, 1),
-        "sil" => (6, 1),
-        "dil" => (7, 1),
-        "r8b" => (8, 1),
-        "r9b" => (9, 1),
-        "r10b" => (10, 1),
-        "r11b" => (11, 1),
-        "r12b" => (12, 1),
-        "r13b" => (13, 1),
-        "r14b" => (14, 1),
-        "r15b" => (15, 1),
-        _ => return None,
-    })
+    if att { s.strip_prefix('%') } else { Some(s) }
+}
+
+fn parse_gpr(tok: &str, att: bool) -> Option<(u8, u8)> {
+    super::asm::gpr_encoding(&register_name(tok, att)?.to_ascii_lowercase())
 }
 
 fn parse_xmm(tok: &str, att: bool) -> Option<u8> {
-    let s = tok.trim();
-    let s = if att { s.strip_prefix('%')? } else { s };
-    let lower = s.to_ascii_lowercase();
-    let rest = lower.strip_prefix("xmm")?;
-    let idx: u8 = rest.parse().ok()?;
+    let name = register_name(tok, att)?.to_ascii_lowercase();
+    let idx: u8 = name.strip_prefix("xmm")?.parse().ok()?;
     (idx < 16).then_some(idx)
 }
 
@@ -167,31 +98,25 @@ fn try_encode_fast(rendered: &str, att: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Only the low-byte registers SPL..DIL require an otherwise empty REX.
+fn gpr_prefix(out: &mut Vec<u8>, width: u8, reg: u8, rm: u8) {
+    if width == 2 {
+        out.push(0x66);
+    }
+    emit_rex(out, width == 8, reg, rm, width == 1 && (reg >= 4 || rm >= 4));
+}
+
 fn encode_fast_stmt(stmt: &str, att: bool, out: &mut Vec<u8>) -> Option<()> {
     let mut parts = stmt.splitn(2, char::is_whitespace);
     let mnem = parts.next()?.trim().to_ascii_lowercase();
     let rest = parts.next().unwrap_or("").trim();
 
     if rest.is_empty() {
-        match mnem.as_str() {
-            "nop" => out.push(0x90),
-            "pause" => out.extend_from_slice(&[0xF3, 0x90]),
-            "syscall" => out.extend_from_slice(&[0x0F, 0x05]),
-            "cpuid" => out.extend_from_slice(&[0x0F, 0xA2]),
-            "xgetbv" => out.extend_from_slice(&[0x0F, 0x01, 0xD0]),
-            "rdtsc" => out.extend_from_slice(&[0x0F, 0x31]),
-            "rdtscp" => out.extend_from_slice(&[0x0F, 0x01, 0xF9]),
-            "mfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
-            "lfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
-            "sfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
-            "ud2" => out.extend_from_slice(&[0x0F, 0x0B]),
-            "int3" => out.push(0xCC),
-            "cld" => out.push(0xFC),
-            "std" => out.push(0xFD),
-            "vzeroupper" => out.extend_from_slice(&[0xC5, 0xF8, 0x77]),
-            "endbr64" => out.extend_from_slice(&[0xF3, 0x0F, 0x1E, 0xFA]),
-            _ => return None,
-        }
+        let bytes = match mnem.as_str() {
+            "endbr64" => &[0xF3, 0x0F, 0x1E, 0xFA][..],
+            name => super::asm::fixed_instruction(name)?,
+        };
+        out.extend_from_slice(bytes);
         return Some(());
     }
 
@@ -206,26 +131,8 @@ fn encode_fast_stmt(stmt: &str, att: bool, out: &mut Vec<u8>) -> Option<()> {
                 "mul" | "mulq" | "mull" | "mulw" | "mulb" => 4u8,
                 _ => return None,
             };
-            match w {
-                8 => {
-                    emit_rex(out, true, 0, r, false);
-                    out.extend_from_slice(&[0xF7, modrm(ext, r)]);
-                }
-                4 => {
-                    emit_rex(out, false, 0, r, false);
-                    out.extend_from_slice(&[0xF7, modrm(ext, r)]);
-                }
-                2 => {
-                    out.push(0x66);
-                    emit_rex(out, false, 0, r, false);
-                    out.extend_from_slice(&[0xF7, modrm(ext, r)]);
-                }
-                1 => {
-                    emit_rex(out, false, 0, r, r >= 4);
-                    out.extend_from_slice(&[0xF6, modrm(ext, r)]);
-                }
-                _ => return None,
-            }
+            gpr_prefix(out, w, 0, r);
+            out.extend_from_slice(&[if w == 1 { 0xF6 } else { 0xF7 }, modrm(ext, r)]);
             Some(())
         }
         2 => {
@@ -272,133 +179,30 @@ fn encode_fast_stmt(stmt: &str, att: bool, out: &mut Vec<u8>) -> Option<()> {
             } else {
                 mnem.as_str()
             };
-            match base_mnem {
-                "mov" => {
-                    match dw {
-                        8 => {
-                            emit_rex(out, true, s, d, false);
-                            out.extend_from_slice(&[0x89, modrm(s, d)]);
-                        }
-                        4 => {
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[0x89, modrm(s, d)]);
-                        }
-                        2 => {
-                            out.push(0x66);
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[0x89, modrm(s, d)]);
-                        }
-                        1 => {
-                            emit_rex(out, false, s, d, s >= 4 || d >= 4);
-                            out.extend_from_slice(&[0x88, modrm(s, d)]);
-                        }
-                        _ => return None,
-                    }
-                    Some(())
+            if matches!(base_mnem, "cmovnz" | "cmovne" | "cmovz" | "cmove") {
+                if dw == 1 {
+                    return None;
                 }
-                "xchg" => {
-                    match dw {
-                        8 => {
-                            emit_rex(out, true, s, d, false);
-                            out.extend_from_slice(&[0x87, modrm(s, d)]);
-                        }
-                        4 => {
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[0x87, modrm(s, d)]);
-                        }
-                        2 => {
-                            out.push(0x66);
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[0x87, modrm(s, d)]);
-                        }
-                        1 => {
-                            emit_rex(out, false, s, d, s >= 4 || d >= 4);
-                            out.extend_from_slice(&[0x86, modrm(s, d)]);
-                        }
-                        _ => return None,
-                    }
-                    Some(())
-                }
-                "test" => {
-                    match dw {
-                        8 => {
-                            emit_rex(out, true, s, d, false);
-                            out.extend_from_slice(&[0x85, modrm(s, d)]);
-                        }
-                        4 => {
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[0x85, modrm(s, d)]);
-                        }
-                        2 => {
-                            out.push(0x66);
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[0x85, modrm(s, d)]);
-                        }
-                        1 => {
-                            emit_rex(out, false, s, d, s >= 4 || d >= 4);
-                            out.extend_from_slice(&[0x84, modrm(s, d)]);
-                        }
-                        _ => return None,
-                    }
-                    Some(())
-                }
-                "cmovnz" | "cmovne" | "cmovz" | "cmove" => {
-                    let op2 = if matches!(base_mnem, "cmovnz" | "cmovne") {
-                        0x45
-                    } else {
-                        0x44
-                    };
-                    match dw {
-                        8 => {
-                            emit_rex(out, true, d, s, false);
-                            out.extend_from_slice(&[0x0F, op2, modrm(d, s)]);
-                        }
-                        4 => {
-                            emit_rex(out, false, d, s, false);
-                            out.extend_from_slice(&[0x0F, op2, modrm(d, s)]);
-                        }
-                        2 => {
-                            out.push(0x66);
-                            emit_rex(out, false, d, s, false);
-                            out.extend_from_slice(&[0x0F, op2, modrm(d, s)]);
-                        }
-                        _ => return None,
-                    }
-                    Some(())
-                }
-                "xor" | "add" | "sub" | "and" | "or" => {
-                    let (op8, op_full) = match base_mnem {
-                        "add" => (0x00u8, 0x01u8),
-                        "or" => (0x08, 0x09),
-                        "and" => (0x20, 0x21),
-                        "sub" => (0x28, 0x29),
-                        "xor" => (0x30, 0x31),
-                        _ => unreachable!(),
-                    };
-                    match dw {
-                        8 => {
-                            emit_rex(out, true, s, d, false);
-                            out.extend_from_slice(&[op_full, modrm(s, d)]);
-                        }
-                        4 => {
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[op_full, modrm(s, d)]);
-                        }
-                        2 => {
-                            out.push(0x66);
-                            emit_rex(out, false, s, d, false);
-                            out.extend_from_slice(&[op_full, modrm(s, d)]);
-                        }
-                        1 => {
-                            emit_rex(out, false, s, d, s >= 4 || d >= 4);
-                            out.extend_from_slice(&[op8, modrm(s, d)]);
-                        }
-                        _ => return None,
-                    }
-                    Some(())
-                }
-                _ => None,
+                let op = if matches!(base_mnem, "cmovnz" | "cmovne") { 0x45 } else { 0x44 };
+                gpr_prefix(out, dw, d, s);
+                out.extend_from_slice(&[0x0F, op, modrm(d, s)]);
+            } else {
+                // These reg-to-r/m opcodes encode byte vs wider in bit 0.
+                let byte_op = match base_mnem {
+                    "add" => 0x00,
+                    "or" => 0x08,
+                    "and" => 0x20,
+                    "sub" => 0x28,
+                    "xor" => 0x30,
+                    "test" => 0x84,
+                    "xchg" => 0x86,
+                    "mov" => 0x88,
+                    _ => return None,
+                };
+                gpr_prefix(out, dw, s, d);
+                out.extend_from_slice(&[byte_op | u8::from(dw != 1), modrm(s, d)]);
             }
+            Some(())
         }
         3 => {
             // FMA3 scalar ops (`libm::fma_with_fma`): `vfmadd{132,213,231}{sd,ss}`
@@ -411,19 +215,9 @@ fn encode_fast_stmt(stmt: &str, att: bool, out: &mut Vec<u8>) -> Option<()> {
                 "vfmadd231sd" => (0xB9u8, 1u8),
                 _ => return None,
             };
-            let (dst, src1, src2) = if att {
-                (
-                    parse_xmm(ops[2], true)?,
-                    parse_xmm(ops[1], true)?,
-                    parse_xmm(ops[0], true)?,
-                )
-            } else {
-                (
-                    parse_xmm(ops[0], false)?,
-                    parse_xmm(ops[1], false)?,
-                    parse_xmm(ops[2], false)?,
-                )
-            };
+            let dst = parse_xmm(ops[if att { 2 } else { 0 }], att)?;
+            let src1 = parse_xmm(ops[1], att)?;
+            let src2 = parse_xmm(ops[if att { 0 } else { 2 }], att)?;
             // VEX.LIG.66.0F38.W{0|1} opcode /r
             let r = u8::from(dst < 8);
             let b = u8::from(src2 < 8);
@@ -648,4 +442,28 @@ fn parse_elf64_text_and_relocs(obj: &[u8]) -> Result<AsmCacheEntry, String> {
     }
 
     Ok((text_bytes, relocs))
+}
+
+#[test]
+fn gpr_operands_keep_width_and_encoding_direction() {
+    for n in 0..16 {
+        for (modifier, bytes) in [('r', 8), ('e', 4), ('x', 2), ('l', 1)] {
+            let name = super::asm::gpr_name(n, modifier).unwrap();
+            let expected = Some((n as u8, bytes));
+            assert_eq!(parse_gpr(name, false), expected);
+            assert_eq!(parse_gpr(&format!("%{}", name.to_ascii_uppercase()), true), expected);
+        }
+    }
+    for (intel, att, bytes) in [
+        ("mov spl, al", "movb %al, %spl", &[0x40, 0x88, 0xc4][..]),
+        ("test r8w, cx", "testw %cx, %r8w", &[0x66, 0x41, 0x85, 0xc8]),
+        ("cmovne r9, rdx", "cmovneq %rdx, %r9", &[0x4c, 0x0f, 0x45, 0xca]),
+        ("div r15b", "divb %r15b", &[0x41, 0xf6, 0xf7]),
+    ] {
+        assert_eq!(try_encode_fast(intel, false).as_deref(), Some(bytes));
+        assert_eq!(try_encode_fast(att, true).as_deref(), Some(bytes));
+    }
+    for unsupported in ["mov ah, al", "mov r8d, r9", "cmovne al, bl"] {
+        assert_eq!(try_encode_fast(unsupported, false), None);
+    }
 }

@@ -29,7 +29,10 @@ use kfrc_body::{
     Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue, ScalarAbi, StatementKind,
     Terminator, TyId, UnwindAction,
 };
-use kfrc_cfg::codegen::asm::{AsmArg, AsmDesc, AsmReloc, AsmRet, X86_ASM_MAX_ALIGN, format_symbol};
+use kfrc_cfg::codegen::asm::{
+    AsmArg, AsmDesc, AsmReloc, AsmRet, GPRS, R8H, X86_ASM_MAX_ALIGN, fixed_instruction,
+    format_symbol, gpr_encoding, gpr_name,
+};
 use kfrc_cfg::codegen::isel::PReg;
 use rustc_ast::{InlineAsmOptions, InlineAsmTemplatePiece};
 use rustc_middle::mir;
@@ -38,13 +41,11 @@ use rustc_target::asm::{InlineAsmRegClass, InlineAsmRegOrRegClass, X86InlineAsmR
 
 use super::Converter;
 
-const GPRS: [&str; 16] = [
-    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
-    "r14", "r15",
-];
-const GPR32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
-const GPR16: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
-const GPR8: [&str; 8] = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
+const WORD: PassMode = PassMode::DirectScalar(ScalarAbi {
+    bits: 64,
+    extension: kfrc_body::CastExtension::None,
+    is_float: false,
+});
 
 // Caller-saved first; RSP (4), RBP (5), and R11 (11, parallel-move scratch) excluded from auto pool.
 const POOL: [u32; 13] = [10, 8, 9, 1, 6, 7, 0, 2, 3, 12, 13, 14, 15];
@@ -107,20 +108,8 @@ impl AsmReg {
                 Some(format!("{prefix}{}", self.n))
             }
             RegKind::Gpr { byte } => {
-                let n = self.n as usize;
-                Some(
-                    match modifier.unwrap_or(if byte { 'l' } else { 'r' }) {
-                        'r' => GPRS[n].into(),
-                        'e' if n < 8 => GPR32[n].into(),
-                        'e' => format!("r{n}d"),
-                        'x' if n < 8 => GPR16[n].into(),
-                        'x' => format!("r{n}w"),
-                        'l' if n < 8 => GPR8[n].into(),
-                        'l' => format!("r{n}b"),
-                        'h' if n < 4 => ["ah", "ch", "dh", "bh"][n].into(),
-                        _ => return None,
-                    },
-                )
+                let modifier = modifier.unwrap_or(if byte { 'l' } else { 'r' });
+                gpr_name(self.n as usize, modifier).map(str::to_owned)
             }
         }
     }
@@ -149,19 +138,11 @@ fn parse_explicit_reg(name: &str) -> Option<AsmReg> {
             });
         }
     }
-    for n in 0..16 {
-        let r = AsmReg {
-            kind: RegKind::Gpr { byte: false },
-            n,
-        };
-        if ['r', 'e', 'x', 'l']
-            .iter()
-            .any(|&m| r.name(Some(m)).as_deref() == Some(name))
-        {
-            return (n != 4 && n != 5).then_some(r);
-        }
-    }
-    None
+    let (n, _) = gpr_encoding(name)?;
+    (n != 4 && n != 5).then_some(AsmReg {
+        kind: RegKind::Gpr { byte: false },
+        n: n.into(),
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -182,7 +163,7 @@ fn parse_explicit_clobber(name: &str) -> Option<Clobber> {
             RegKind::Gpr { .. } => Clobber::Tracked(r),
         });
     }
-    if let Some(n) = ["ah", "ch", "dh", "bh"].iter().position(|&r| r == name) {
+    if let Some(n) = R8H.iter().position(|&r| r == name) {
         return Some(Clobber::Tracked(AsmReg {
             kind: RegKind::Gpr { byte: false },
             n: n as u32,
@@ -289,22 +270,8 @@ fn fast_assemble_fixed(body: &str) -> Option<kfrc_object::ExtractedX86Asm> {
         .join(" ");
     let bytes: &[u8] = match norm.as_str() {
         "" => &[],
-        "nop" => &[0x90],
-        "pause" => &[0xF3, 0x90],
-        "lfence" => &[0x0F, 0xAE, 0xE8],
-        "mfence" => &[0x0F, 0xAE, 0xF0],
-        "sfence" => &[0x0F, 0xAE, 0xF8],
-        "rdtsc" => &[0x0F, 0x31],
-        "rdtscp" => &[0x0F, 0x01, 0xF9],
-        "cpuid" => &[0x0F, 0xA2],
-        "xgetbv" => &[0x0F, 0x01, 0xD0],
-        "syscall" => &[0x0F, 0x05],
-        "ud2" => &[0x0F, 0x0B],
-        "int3" | "int 3" => &[0xCC],
-        "cld" => &[0xFC],
-        "std" => &[0xFD],
-        "vzeroupper" => &[0xC5, 0xF8, 0x77],
-        _ => return None,
+        "int 3" => &[0xCC],
+        name => fixed_instruction(name)?,
     };
     Some(kfrc_object::ExtractedX86Asm {
         code: bytes.to_vec(),
@@ -388,7 +355,64 @@ struct SymOperand {
     name: String,
 }
 
+fn asm_alignment(extracted: &kfrc_object::ExtractedX86Asm) -> Result<u32, String> {
+    let align = extracted.align as u32;
+    if extracted.align <= 1 {
+        Ok(0)
+    } else if align.is_power_of_two() && align <= X86_ASM_MAX_ALIGN {
+        Ok(align)
+    } else {
+        Err("terminator \"InlineAsm\" (align > 64)".to_owned())
+    }
+}
+
+fn word_cast(ty: Ty<'_>) -> CastKind {
+    if ty.is_raw_ptr() || ty.is_ref() || ty.is_fn_ptr() {
+        CastKind::Transmute
+    } else {
+        CastKind::IntToInt
+    }
+}
+
 impl<'tcx> Converter<'tcx> {
+    /// Both calling sequences append one argument per referenced symbol,
+    /// preserving the first relocation's argument index for subsequent uses.
+    fn asm_relocations(
+        &mut self,
+        extracted: &kfrc_object::ExtractedX86Asm,
+        syms: &[SymOperand],
+        u64_ty: TyId,
+        args: &mut Vec<AsmArg>,
+        operands: &mut Vec<Operand>,
+    ) -> Result<Vec<AsmReloc>, String> {
+        let mut symbols = HashMap::default();
+        let mut relocs = Vec::with_capacity(extracted.relocs.len());
+        for &(offset, kind, ref name, addend) in &extracted.relocs {
+            let arg = if let Some(&idx) = symbols.get(name.as_str()) {
+                idx
+            } else {
+                let Some(sym) = syms.iter().find(|s| s.name == *name) else {
+                    return Err(format!("terminator \"InlineAsm\" (unresolved reloc symbol `{name}`)"));
+                };
+                let idx = args.len();
+                args.push(AsmArg::Sym);
+                let constant = self.builder.add_constant(Constant {
+                    ty: u64_ty,
+                    kind: ConstantKind::Address { symbol: sym.name.clone(), addend: 0 },
+                });
+                operands.push(Operand::Constant(constant));
+                symbols.insert(name.as_str(), idx);
+                idx
+            };
+            let kind = match kind {
+                'c' => CodeRelocationKind::Call,
+                'g' => CodeRelocationKind::GotPcRelative,
+                _ => CodeRelocationKind::PcRelative,
+            };
+            relocs.push(AsmReloc { offset, kind, arg, addend });
+        }
+        Ok(relocs)
+    }
     pub(super) fn convert_inline_asm(
         &mut self,
         template: &[InlineAsmTemplatePiece],
@@ -651,37 +675,17 @@ impl<'tcx> Converter<'tcx> {
 
         if can_direct {
             // Fast direct-register in-place path!
-            let extracted = if syms.is_empty() && !att {
-                if let Some(fast) = fast_assemble_fixed(&body) {
-                    Arc::new(fast)
-                } else {
-                    let asm_src = format!("\t.intel_syntax noprefix\n{body}\n");
-                    assemble_x86_64(&asm_src).map_err(|e| format!("InlineAsm: {e}"))?
-                }
+            let extracted = if syms.is_empty() && !att && let Some(fast) = fast_assemble_fixed(&body) {
+                Arc::new(fast)
             } else {
-                let prefix = if att {
-                    "\t.att_syntax prefix\n"
-                } else {
-                    "\t.intel_syntax noprefix\n"
-                };
-                let asm_src = format!("{prefix}{body}\n");
+                let syntax = if att { ".att_syntax prefix" } else { ".intel_syntax noprefix" };
+                let asm_src = format!("\t{syntax}\n{body}\n");
                 assemble_x86_64(&asm_src).map_err(|e| format!("InlineAsm: {e}"))?
             };
-
-            let align = if extracted.align > 1 {
-                let a = extracted.align as u32;
-                if a.is_power_of_two() && a <= X86_ASM_MAX_ALIGN {
-                    a
-                } else {
-                    return Err("terminator \"InlineAsm\" (align > 64)".to_owned());
-                }
-            } else {
-                0
-            };
+            let align = asm_alignment(&extracted)?;
 
             let mut asm_args: Vec<AsmArg> = Vec::new();
             let mut call_args: Vec<Operand> = Vec::new();
-            let mut abi_args: Vec<PassMode> = Vec::new();
 
             for &(_, reg, ref val, val_ty) in &in_indices {
                 let casted = self.cast_to_u64_operand(val.clone(), val_ty, u64_ty)?;
@@ -690,50 +694,9 @@ impl<'tcx> Converter<'tcx> {
                     is_32: false,
                 });
                 call_args.push(casted);
-                abi_args.push(PassMode::DirectScalar(ScalarAbi {
-                    bits: 64,
-                    extension: kfrc_body::CastExtension::None,
-                    is_float: false,
-                }));
             }
-
-            // Append symbol operands needed by relocations.
-            let mut sym_arg_idx: HashMap<String, usize> = HashMap::default();
-            let mut asm_relocs: Vec<AsmReloc> = Vec::new();
-            for &(off, kc, ref sym_name, addend) in &extracted.relocs {
-                let arg_i = if let Some(&idx) = sym_arg_idx.get(sym_name) {
-                    idx
-                } else {
-                    let Some(sym_op) = syms.iter().find(|s| s.name == *sym_name) else {
-                        return Err(format!(
-                            "terminator \"InlineAsm\" (unresolved reloc symbol `{sym_name}`)"
-                        ));
-                    };
-                    let idx = asm_args.len();
-                    let sym_const = self.make_sym_operand(sym_op, u64_ty)?;
-                    asm_args.push(AsmArg::Sym);
-                    call_args.push(sym_const);
-                    abi_args.push(PassMode::DirectScalar(ScalarAbi {
-                        bits: 64,
-                        extension: kfrc_body::CastExtension::None,
-                        is_float: false,
-                    }));
-                    sym_arg_idx.insert(sym_name.clone(), idx);
-                    idx
-                };
-                let kind = match kc {
-                    'c' => CodeRelocationKind::Call,
-                    'p' => CodeRelocationKind::PcRelative,
-                    'g' => CodeRelocationKind::GotPcRelative,
-                    _ => CodeRelocationKind::PcRelative,
-                };
-                asm_relocs.push(AsmReloc {
-                    offset: off,
-                    kind,
-                    arg: arg_i,
-                    addend,
-                });
-            }
+            let asm_relocs =
+                self.asm_relocations(&extracted, &syms, u64_ty, &mut asm_args, &mut call_args)?;
 
             let mut asm_rets: Vec<AsmRet> = Vec::new();
             let (dest_place, ret_mode, post_cast) = if let Some(&(_, reg, ref dst, out_ty)) =
@@ -746,11 +709,7 @@ impl<'tcx> Converter<'tcx> {
                 let tmp = self.builder.add_unnamed(u64_ty, Mutability::Mut);
                 (
                     Place::local(tmp),
-                    PassMode::DirectScalar(ScalarAbi {
-                        bits: 64,
-                        extension: kfrc_body::CastExtension::None,
-                        is_float: false,
-                    }),
+                    WORD,
                     Some((tmp, dst.clone(), out_ty)),
                 )
             } else {
@@ -769,42 +728,24 @@ impl<'tcx> Converter<'tcx> {
                 align,
             };
             let sym_name = format_symbol(&desc);
-            let callee =
-                self.builder.add_function(unit_ty, sym_name, FunctionAbi::fixed(abi_args, ret_mode));
-
-            if let Some((tmp_local, dst_place, out_ty)) = post_cast {
-                if noreturn {
-                    return Ok(Terminator::Call {
-                        callee: Operand::Constant(callee),
-                        args: call_args,
-                        destination: dest_place,
-                        target: None,
-                        unwind: UnwindAction::Unreachable,
-                    });
-                }
-                let orig_target = BlockId(targets[0].as_u32());
-                let cast_stmt = self.make_assign_from_u64(tmp_local, dst_place, out_ty);
-                let cast_blk = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
-                self.pending_blocks
-                    .push((vec![cast_stmt], Terminator::Goto(orig_target)));
-                return Ok(Terminator::Call {
-                    callee: Operand::Constant(callee),
-                    args: call_args,
-                    destination: dest_place,
-                    target: Some(cast_blk),
-                    unwind: UnwindAction::Unreachable,
-                });
-            }
-
+            let abi = FunctionAbi::fixed(vec![WORD; call_args.len()], ret_mode);
+            let callee = self.builder.add_function(unit_ty, sym_name, abi);
+            let target = if noreturn {
+                None
+            } else {
+                let next = BlockId(targets[0].as_u32());
+                Some(if let Some((tmp, dst, ty)) = post_cast {
+                    let cast = self.make_assign_from_u64(tmp, dst, ty);
+                    self.asm_continuation(vec![cast], next)
+                } else {
+                    next
+                })
+            };
             return Ok(Terminator::Call {
                 callee: Operand::Constant(callee),
                 args: call_args,
                 destination: dest_place,
-                target: if noreturn {
-                    None
-                } else {
-                    Some(BlockId(targets[0].as_u32()))
-                },
+                target,
                 unwind: UnwindAction::Unreachable,
             });
         }
@@ -932,16 +873,7 @@ impl<'tcx> Converter<'tcx> {
         }
 
         let extracted = assemble_x86_64(&full_asm).map_err(|e| format!("InlineAsm: {e}"))?;
-        let align = if extracted.align > 1 {
-            let a = extracted.align as u32;
-            if a.is_power_of_two() && a <= X86_ASM_MAX_ALIGN {
-                a
-            } else {
-                return Err("terminator \"InlineAsm\" (align > 64)".to_owned());
-            }
-        } else {
-            0
-        };
+        let align = asm_alignment(&extracted)?;
 
         // Allocate `[u64; total_words]` local buffer in `kfrc-body`.
         let buf_arr_ty = self.ty(Ty::new_array(self.tcx, self.tcx.types.u64, total_words as u64));
@@ -980,48 +912,8 @@ impl<'tcx> Converter<'tcx> {
             is_32: false,
         }];
         let mut call_args = vec![Operand::Copy(Place::local(buf_ptr_local))];
-        let mut abi_args = vec![PassMode::DirectScalar(ScalarAbi {
-            bits: 64,
-            extension: kfrc_body::CastExtension::None,
-            is_float: false,
-        })];
-
-        let mut sym_arg_idx: HashMap<String, usize> = HashMap::default();
-        let mut asm_relocs: Vec<AsmReloc> = Vec::new();
-        for &(off, kc, ref sym_name, addend) in &extracted.relocs {
-            let arg_i = if let Some(&idx) = sym_arg_idx.get(sym_name) {
-                idx
-            } else {
-                let Some(sym_op) = syms.iter().find(|s| s.name == *sym_name) else {
-                    return Err(format!(
-                        "terminator \"InlineAsm\" (unresolved reloc symbol `{sym_name}`)"
-                    ));
-                };
-                let idx = asm_args.len();
-                let sym_const = self.make_sym_operand(sym_op, u64_ty)?;
-                asm_args.push(AsmArg::Sym);
-                call_args.push(sym_const);
-                abi_args.push(PassMode::DirectScalar(ScalarAbi {
-                    bits: 64,
-                    extension: kfrc_body::CastExtension::None,
-                    is_float: false,
-                }));
-                sym_arg_idx.insert(sym_name.clone(), idx);
-                idx
-            };
-            let kind = match kc {
-                'c' => CodeRelocationKind::Call,
-                'p' => CodeRelocationKind::PcRelative,
-                'g' => CodeRelocationKind::GotPcRelative,
-                _ => CodeRelocationKind::PcRelative,
-            };
-            asm_relocs.push(AsmReloc {
-                offset: off,
-                kind,
-                arg: arg_i,
-                addend,
-            });
-        }
+        let asm_relocs =
+            self.asm_relocations(&extracted, &syms, u64_ty, &mut asm_args, &mut call_args)?;
 
         // Clobber every GPR touched by the template (inputs, outputs, explicit clobbers).
         let mut all_clobbers = clobber_gprs;
@@ -1048,17 +940,18 @@ impl<'tcx> Converter<'tcx> {
         let callee = self.builder.add_function(
             unit_ty,
             sym_name,
-            FunctionAbi::fixed(abi_args, PassMode::Ignore),
+            FunctionAbi::fixed(vec![WORD; call_args.len()], PassMode::Ignore),
         );
 
+        let call = |target| Terminator::Call {
+            callee: Operand::Constant(callee),
+            args: call_args,
+            destination: Place::local(sink),
+            target,
+            unwind: UnwindAction::Unreachable,
+        };
         if noreturn {
-            return Ok(Terminator::Call {
-                callee: Operand::Constant(callee),
-                args: call_args,
-                destination: Place::local(sink),
-                target: None,
-                unwind: UnwindAction::Unreachable,
-            });
+            return Ok(call(None));
         }
 
         let orig_target = BlockId(targets[0].as_u32());
@@ -1085,17 +978,13 @@ impl<'tcx> Converter<'tcx> {
             ));
             unpack_stmts.push(self.make_assign_from_u64(tmp, dst.clone(), out_ty));
         }
-        let unpack_blk = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
-        self.pending_blocks
-            .push((unpack_stmts, Terminator::Goto(orig_target)));
+        Ok(call(Some(self.asm_continuation(unpack_stmts, orig_target))))
+    }
 
-        Ok(Terminator::Call {
-            callee: Operand::Constant(callee),
-            args: call_args,
-            destination: Place::local(sink),
-            target: Some(unpack_blk),
-            unwind: UnwindAction::Unreachable,
-        })
+    fn asm_continuation(&mut self, stmts: Vec<StatementKind>, next: BlockId) -> BlockId {
+        let id = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
+        self.pending_blocks.push((stmts, Terminator::Goto(next)));
+        id
     }
 
     fn cast_to_u64_operand(
@@ -1108,11 +997,7 @@ impl<'tcx> Converter<'tcx> {
         if src_ty == u64_ty {
             return Ok(val);
         }
-        let kind = if val_ty.is_raw_ptr() || val_ty.is_ref() || val_ty.is_fn_ptr() {
-            CastKind::Transmute
-        } else {
-            CastKind::IntToInt
-        };
+        let kind = word_cast(val_ty);
         let tmp = self.builder.add_unnamed(u64_ty, Mutability::Not);
         self.builder.assign(Place::local(tmp), Rvalue::Cast(kind, val, u64_ty));
         Ok(Operand::Copy(Place::local(tmp)))
@@ -1132,26 +1017,11 @@ impl<'tcx> Converter<'tcx> {
                 Rvalue::Use(Operand::Copy(Place::local(src_local))),
             );
         }
-        let kind = if out_ty.is_raw_ptr() || out_ty.is_ref() || out_ty.is_fn_ptr() {
-            CastKind::Transmute
-        } else {
-            CastKind::IntToInt
-        };
+        let kind = word_cast(out_ty);
         StatementKind::Assign(
             dst,
             Rvalue::Cast(kind, Operand::Copy(Place::local(src_local)), dst_ty),
         )
-    }
-
-    fn make_sym_operand(&mut self, sym: &SymOperand, u64_ty: TyId) -> Result<Operand, String> {
-        let c = self.builder.add_constant(Constant {
-            ty: u64_ty,
-            kind: ConstantKind::Address {
-                symbol: sym.name.clone(),
-                addend: 0,
-            },
-        });
-        Ok(Operand::Constant(c))
     }
 }
 
