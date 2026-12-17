@@ -516,3 +516,66 @@ fn conflicting_copy_layouts_prefer_more_fields_then_source_types() {
     let spans: Vec<_> = plan.iter().map(|&(off, n, _)| (off, n)).collect();
     assert_eq!(spans, [(0, 1), (1, 1), (2, 2), (4, 4), (8, 8)]);
 }
+
+#[test]
+fn a_cold_address_use_materializes_before_the_first_load() {
+    let mut types = RecordedTypes::new();
+    let ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr = types.intern_thin_ptr(ty, Mutability::Mut);
+    let flag = types.intern_bool();
+    let unit = types.intern_unit();
+    let mut f = Function::new("cold_slot", FunctionAbi::direct(2), ty, types);
+    let value = f.add_param(ty, ValueFact::Unknown, 0);
+    let cond = f.add_param(flag, ValueFact::Unknown, 1);
+    let [entry, hot, cold] = std::array::from_fn(|_| f.new_block());
+    let local = AliasDomain::local(0);
+    let slot = f.add_slot(StackSlotDecl::new(ty, 8, 8, local));
+    let addr = f.emit_slot_addr(entry, slot, local, ptr);
+    let store = f.emit_store(entry, local, addr, 0, value, unit);
+    f.set_term(entry, Terminator::branch(cond, JumpTarget::empty(hot), JumpTarget::empty(cold)));
+    let forwarded = f.emit_load(hot, local, addr, 0, ty);
+    f.set_term(hot, Terminator::Return(Some(forwarded)));
+    let selected = f.emit(cold, InstRec::select(cond, addr, addr), ptr);
+    let loaded = f.emit_load(cold, local, selected, 0, ty);
+    f.set_term(cold, Terminator::Return(Some(loaded)));
+    f.blocks[cold.index()].is_cold = true;
+    let graph = SlotGraph::new(&f);
+    assert!(promote_local_slots_once(&mut f, &mut ForwardStats::default(), &graph));
+    verify_function(&f).unwrap();
+    assert!(f.inst(store).is_dead());
+    assert_eq!(f.inst(forwarded).op, Opcode::Copy);
+    let head = &f.blocks[cold.index()].insts[..2];
+    assert_eq!(f.inst(head[0]).op, Opcode::SlotAddr);
+    assert_eq!(f.inst(head[1]).op, Opcode::Store);
+    assert_eq!(f.inst(head[1]).b, value.0);
+    for take_hot in [0, 1] {
+        let args = [EvalValue::Scalar(0x8080), EvalValue::Scalar(take_hot)];
+        let result = eval_function_with_memory(&f, &args, &HashMap::default(), &mut Memory::new()).unwrap();
+        assert_eq!(result.value, args[0]);
+    }
+}
+
+#[test]
+fn retire_only_the_markers_of_the_promoted_slot() {
+    let mut types = RecordedTypes::new();
+    let ty = types.intern_int(IntegerWidth::W64, false);
+    let unit = types.intern_unit();
+    let ptr = types.intern_thin_ptr(ty, Mutability::Mut);
+    let mut f = Function::new("slot_markers", FunctionAbi::direct(0), unit, types);
+    let bb = f.new_block();
+    let [gone, keep] = [0, 1].map(|i| {
+        let alias = AliasDomain::local(i);
+        let slot = f.add_slot(StackSlotDecl::new(ty, 8, 8, alias));
+        f.slots[slot.index()].is_indirect_ret = i == 1;
+        let live = f.emit(bb, InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0), unit);
+        let addr = f.emit_slot_addr(bb, slot, alias, ptr);
+        let escape = f.emit(bb, InstRec::new(Opcode::Escape, alias, 0, addr.0, 0), unit);
+        let dead = f.emit(bb, InstRec::new(Opcode::StorageDead, alias, slot.0, 0, 0), unit);
+        [live, escape, dead]
+    });
+    f.set_term(bb, Terminator::Return(None));
+    let graph = SlotGraph::new(&f);
+    assert!(promote_local_slots_once(&mut f, &mut ForwardStats::default(), &graph));
+    assert!(gone.iter().all(|&v| f.inst(v).is_dead()));
+    assert!(keep.iter().all(|&v| !f.inst(v).is_dead()));
+}

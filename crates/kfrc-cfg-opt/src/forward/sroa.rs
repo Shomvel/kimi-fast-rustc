@@ -401,6 +401,40 @@ fn private_word_snapshots(
     }).collect()
 }
 
+// Both analyses propagate exact slot addresses in definition order. The
+// promotion walk also tracks inexact pointers and typed reference chains.
+fn projected_offset(f: &Function, rec: InstRec, base: SlotOffset) -> SlotOffset {
+    let (si, off) = base?;
+    let delta = if rec.op == Opcode::IndexAddr {
+        let idx = const_scalar_of(f, ValueId(rec.b))?;
+        u32::try_from(idx.checked_mul(u64::from(rec.aux))?).ok()?
+    } else {
+        rec.aux
+    };
+    Some((si, off.checked_add(delta)?))
+}
+
+fn wrapper_operand(f: &Function, r: InstRec) -> Option<ValueId> {
+    match r.op {
+        Opcode::MakeAggregate if r.b == 1 => Some(ValueId(f.extra_slice(r.a, 1)[0])),
+        Opcode::Field if r.aux == 0 => Some(ValueId(r.a)),
+        _ => None,
+    }
+}
+
+// Only the returned value and arguments passed to successor blocks escape.
+// A branch condition or switch discriminant is consumed in the current block.
+fn escaping_values(f: &Function, term: &Terminator, mut visit: impl FnMut(ValueId)) {
+    if let Terminator::Return(Some(rv)) = *term {
+        visit(rv);
+    }
+    for t in term.targets() {
+        for &arg in f.edge_arg_slice(t.args) {
+            visit(arg);
+        }
+    }
+}
+
 struct SplitAccess {
     exact_slot_off: Vec<Option<(usize, u32)>>,
     slot_acc: Vec<Vec<(u32, u32, TyId)>>,
@@ -461,6 +495,12 @@ impl SplitAccess {
         for &bb in rpo {
             let blk = &func.blocks[bb.index()];
             for (v, rec) in func.live_insts(&blk.insts) {
+                if let Some(arg) = wrapper_operand(func, rec) {
+                    if func.types.size_of(func.ty(v)) == func.types.size_of(func.ty(arg)) {
+                        exact_slot_off[v.index()] = exact_slot_off[arg.index()];
+                    }
+                    continue;
+                }
                 match rec.op {
                     Opcode::SlotAddr => {
                         let si = rec.aux as usize;
@@ -471,41 +511,12 @@ impl SplitAccess {
                     _ if rec.is_copy_or_pointer_cast() => {
                         exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
                     }
-                    Opcode::MakeAggregate if rec.b == 1 => {
-                        let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-                        if func.types.size_of(func.ty(v))
-                            == func.types.size_of(func.ty(f0))
-                        {
-                            exact_slot_off[v.index()] = exact_slot_off[f0.index()];
-                        }
-                    }
-                    Opcode::Field if rec.aux == 0 => {
-                        let base = ValueId(rec.a);
-                        if func.types.size_of(func.ty(v))
-                            == func.types.size_of(func.ty(base))
-                        {
-                            exact_slot_off[v.index()] = exact_slot_off[base.index()];
-                        }
-                    }
-                    Opcode::FieldAddr => {
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                            && let Some(off) = base_off.checked_add(rec.aux)
-                        {
-                            exact_slot_off[v.index()] = Some((si, off));
-                        }
-                    }
-                    Opcode::IndexAddr => {
-                        if let Some((si, base_off)) = exact_slot_off[rec.a as usize]
-                            && let Some(idx) = const_scalar_of(func, ValueId(rec.b))
-                            && let Some(delta) = idx.checked_mul(u64::from(rec.aux))
-                            && let Ok(delta32) = u32::try_from(delta)
-                            && let Some(off) = base_off.checked_add(delta32)
-                        {
-                            exact_slot_off[v.index()] = Some((si, off));
-                        } else {
-                            // A dynamic or overflowing index is an opaque use of its base.
+                    Opcode::FieldAddr | Opcode::IndexAddr => {
+                        let addr = projected_offset(func, rec, exact_slot_off[rec.a as usize]);
+                        if addr.is_none() && rec.op == Opcode::IndexAddr {
                             mark_escapes(rec, &exact_slot_off, &mut slot_non_promotable);
                         }
+                        exact_slot_off[v.index()] = addr;
                     }
                     Opcode::Escape => {}
                     Opcode::CopyBytes => {
@@ -549,16 +560,9 @@ impl SplitAccess {
                     _ => mark_escapes(rec, &exact_slot_off, &mut slot_non_promotable),
                 }
             }
-            if let Terminator::Return(Some(rv)) = blk.term
-                && let Some((si, _)) = exact_slot_off[rv.index()]
-            {
-                slot_non_promotable[si] = true;
-            }
-            blk.term.for_each_target(|t| {
-                for &arg in func.edge_arg_slice(t.args) {
-                    if let Some((si, _)) = exact_slot_off[arg.index()] {
-                        slot_non_promotable[si] = true;
-                    }
+            escaping_values(func, &blk.term, |v| {
+                if let Some((si, _)) = exact_slot_off[v.index()] {
+                    slot_non_promotable[si] = true;
                 }
             });
         }
@@ -613,6 +617,17 @@ fn copy_fields(mut src: Vec<Slice>, mut dst: Vec<Slice>, allow_empty: bool) -> O
     None
 }
 
+fn word_width(bytes: u32) -> kfrc_body::IntegerWidth {
+    use kfrc_body::IntegerWidth::*;
+    match bytes {
+        1 => W8,
+        2 => W16,
+        4 => W32,
+        8 => W64,
+        _ => unreachable!(),
+    }
+}
+
 struct SplitPolicy {
     words: [TyId; 4],
     pure_simd: Vec<bool>,
@@ -623,10 +638,9 @@ struct SplitPolicy {
 
 impl SplitPolicy {
     fn new(f: &mut Function) -> Self {
-        use kfrc_body::IntegerWidth::*;
         let env = PassEnv::get();
         Self {
-            words: [W8, W16, W32, W64].map(|w| f.types.intern_int(w, false)),
+            words: [1, 2, 4, 8].map(|n| f.types.intern_int(word_width(n), false)),
             pure_simd: f.slots.iter().map(|s| {
                 (1..=256).contains(&s.size) && is_pure_simd_agg(f, s.ty, 0)
             }).collect(),
@@ -1173,6 +1187,42 @@ fn enum_word_join(
     Some(EnumWord::Tags(tags))
 }
 
+fn forward_load(f: &mut Function, stats: &mut ForwardStats, load: ValueId, src: ValueId, bitcast: bool) {
+    if bitcast {
+        *f.inst_mut(load) = InstRec::cast(CastKind::Transmute, src);
+        f.set_fact(load, ValueFact::Unknown);
+    } else {
+        *f.inst_mut(load) = InstRec::new(Opcode::Copy, f.value_ptr_alias(src), 0, src.0, 0);
+        f.set_fact(load, f.fact(src));
+    }
+    stats.loads_forwarded += 1;
+}
+
+// The escaping address might already be cast. Materialize through the
+// original slot's pointee type and alias at the publication point.
+fn materialize_slot(
+    f: &mut Function, si: usize, off: u32, value: ValueId, store_ty: Option<TyId>,
+    sites: impl IntoIterator<Item = (BlockId, usize)>,
+) {
+    let slot = &f.slots[si];
+    let alias = slot.alias;
+    let ptr = f.types.intern(
+        TypeShape::PlaceAddress { pointee: slot.ty },
+        Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
+    );
+    let ty = store_ty.unwrap_or_else(|| f.types.intern_unit());
+    for (bb, pos) in sites {
+        let rec = InstRec::new(Opcode::SlotAddr, alias, si as u32, 0, 0);
+        let addr = f.alloc_inst(rec, ptr, ValueFact::NonNull);
+        let write = f.alloc_value(InstRec::store(alias, addr, off, value), ty);
+        f.blocks[bb.index()].insts.splice(pos..pos, [addr, write]);
+    }
+}
+
+fn overlaps((a, n): (u32, u32), (b, m): (u32, u32)) -> bool {
+    a < b.saturating_add(m) && b < a.saturating_add(n)
+}
+
 fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph: &SlotGraph) -> bool {
     let n_slots = func.slots.len();
     let SlotGraph { dom, preds, reachable: in_rpo, has_loop } = graph;
@@ -1203,16 +1253,9 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             ineligible[si] = true;
         }
     }
-    let typed_ref_pointee_size = |func: &Function, ty: TyId| -> Option<u32> {
-        if let TypeShape::Reference { pointee, .. } = func.types.shape(ty)
-            && let Some(sa) = func.types.size_align(*pointee)
-            && sa.size > 0
-            && sa.size <= u32::MAX as u64
-        {
-            Some(sa.size as u32)
-        } else {
-            None
-        }
+    let typed_ref_pointee_size = |ty: TyId| {
+        let TypeShape::Reference { pointee, .. } = func.types.shape(ty) else { return None };
+        u32::try_from(func.types.size_of(*pointee)?).ok().filter(|&n| n != 0)
     };
     // `(bb, inst, val, pos, byte_off, byte_size)`
     let mut stores_of_slot: Vec<Vec<(BlockId, ValueId, ValueId, usize, u32, u32)>> =
@@ -1225,17 +1268,22 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
     // `Option<u8>` in `for j in 0..32u8`) without injecting phantom loop-header phis!
     let mut storage_lives_of_slot: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); n_slots];
 
-    let same_size = |x, y| {
-        matches!(
-            (func.types.size_align(func.ty(x)), func.types.size_align(func.ty(y))),
-            (Some(a), Some(b)) if a.size == b.size
-        )
+    let wrapper = |v, rec| {
+        let arg = wrapper_operand(func, rec)?;
+        let size = func.types.size_of(func.ty(v))?;
+        (size == func.types.size_of(func.ty(arg))?).then_some(arg)
     };
+    let reference = |v| matches!(func.types.shape(func.ty(v)), TypeShape::Reference { .. });
     // SSA definitions dominate their uses. Propagate origins and classify
     // their consumers in one RPO walk, including each terminator last.
     for &bb in &dom.rpo {
         let block = &func.blocks[bb.index()];
         for (pos, v, rec) in func.live_positions(&block.insts) {
+            if let Some(field) = wrapper(v, rec) {
+                exact_slot_off[v.index()] = exact_slot_off[field.index()];
+                any_slot_ptr[v.index()] = any_slot_ptr[field.index()];
+                continue;
+            }
             match rec.op {
                 Opcode::SlotAddr => {
                     let si = rec.aux as usize;
@@ -1245,60 +1293,22 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                         strict_field_ref[v.index()] = true;
                     }
                 }
-                Opcode::Copy => {
-                    exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
-                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
-                    strict_field_ref[v.index()] = strict_field_ref[rec.a as usize];
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
-                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
-                    // C7: Never propagate `strict_field_ref` through `Cast(Transmute)` or raw
-                    // pointer casts; only preserve across pure `&mut T -> &T` reference reborrows.
-                    if decode_cast(rec.aux) == CastKind::PtrToPtr
-                        && strict_field_ref[rec.a as usize]
-                        && matches!(
-                            func.types.shape(func.ty(ValueId(rec.a))),
-                            TypeShape::Reference { .. }
-                        )
-                        && matches!(func.types.shape(func.ty(v)), TypeShape::Reference { .. })
-                    {
-                        strict_field_ref[v.index()] = true;
-                    }
-                }
-                Opcode::MakeAggregate if rec.b == 1 && {
-                    let field = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-                    same_size(v, field)
-                } => {
-                    let field = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-                    exact_slot_off[v.index()] = exact_slot_off[field.index()];
-                    any_slot_ptr[v.index()] = any_slot_ptr[field.index()];
-                }
-                Opcode::Field if rec.aux == 0 && same_size(v, ValueId(rec.a)) => {
-                    exact_slot_off[v.index()] = exact_slot_off[rec.a as usize];
-                    any_slot_ptr[v.index()] = any_slot_ptr[rec.a as usize];
+                _ if rec.is_copy_or_pointer_cast() => {
+                    let base = rec.a as usize;
+                    exact_slot_off[v.index()] = exact_slot_off[base];
+                    any_slot_ptr[v.index()] = any_slot_ptr[base];
+                    strict_field_ref[v.index()] = strict_field_ref[base]
+                        && (rec.op == Opcode::Copy || (rec.cast_kind() == Some(CastKind::PtrToPtr)
+                            && reference(ValueId(rec.a)) && reference(v)));
                 }
                 Opcode::FieldAddr | Opcode::IndexAddr => {
                     let base = rec.a as usize;
                     any_slot_ptr[v.index()] = any_slot_ptr[base];
-                    let Some((si, base_off)) = exact_slot_off[base] else { continue };
-                    let delta = if rec.op == Opcode::FieldAddr {
-                        Some(rec.aux)
-                    } else {
-                        const_scalar_of(func, ValueId(rec.b))
-                            .and_then(|idx| idx.checked_mul(u64::from(rec.aux)))
-                            .and_then(|n| u32::try_from(n).ok())
-                    };
-                    if let Some(off) = delta.and_then(|n| base_off.checked_add(n)) {
-                        exact_slot_off[v.index()] = Some((si, off));
-                        strict_field_ref[v.index()] = strict_field_ref[base];
-                    } else {
-                        ineligible[si] = true;
+                    if let Some((si, _)) = exact_slot_off[base] {
+                        let addr = projected_offset(func, rec, exact_slot_off[base]);
+                        exact_slot_off[v.index()] = addr;
+                        strict_field_ref[v.index()] = addr.is_some() && strict_field_ref[base];
+                        ineligible[si] |= addr.is_none();
                     }
                 }
                 Opcode::Escape => {}
@@ -1308,43 +1318,26 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                     }
                 }
                 Opcode::StorageDead => {}
-                Opcode::Store => {
-                    if let Some(si) = any_slot_ptr[rec.b as usize] {
-                        if !allow_late
+                Opcode::Store | Opcode::Load => {
+                    let store = rec.op == Opcode::Store;
+                    if store && let Some(si) = any_slot_ptr[rec.b as usize] {
+                        ineligible[si] |= !allow_late
                             || exact_slot_off[rec.b as usize] != Some((si, 0))
                             || !matches!(func.types.shape(func.slots[si].ty), TypeShape::Int { .. })
-                            || publish.insert(si, (bb, v)).is_some()
-                        {
-                            ineligible[si] = true;
-                        }
+                            || publish.insert(si, (bb, v)).is_some();
                     }
-                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
-                        // `exact_slot_off[rec.a]` already proves the store targets unescaped local
-                        // slot `si` at a constant offset; even if an inlined `&mut self` method
-                        // left `rec.alias == AliasDomain::SHARED_UNKNOWN`, slot `si` can still be
-                        // promoted whenever no pointer to `si` escaped anywhere in the function.
-                        if let Some(off) = base_off.checked_add(rec.aux) {
-                            let sz = func
-                                .types
-                                .size_align(func.ty(ValueId(rec.b)))
-                                .map_or(8, |sa| sa.size.max(1) as u32);
-                            stores_of_slot[si].push((bb, v, ValueId(rec.b), pos, off, sz));
+                    // An exact slot proof is sufficient even after inlining
+                    // has weakened the recorded alias to SHARED_UNKNOWN.
+                    let base = rec.a as usize;
+                    if let Some((si, off)) = projected_offset(func, rec, exact_slot_off[base]) {
+                        let val = if store { ValueId(rec.b) } else { v };
+                        let sz = func.types.size_of(func.ty(val)).map_or(8, |size| size.max(1) as u32);
+                        if store {
+                            stores_of_slot[si].push((bb, v, val, pos, off, sz));
                         } else {
-                            ineligible[si] = true;
-                        }
-                    } else if let Some(si) = any_slot_ptr[rec.a as usize] {
-                        ineligible[si] = true;
-                    }
-                }
-                Opcode::Load => {
-                    if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
-                        if let Some(off) = base_off.checked_add(rec.aux) {
-                            let sz = func.types.size_of(func.ty(v)).map_or(8, |size| size.max(1) as u32);
                             loads_of_slot[si].push((bb, v, pos, off, sz));
-                        } else {
-                            ineligible[si] = true;
                         }
-                    } else if let Some(si) = any_slot_ptr[rec.a as usize] {
+                    } else if let Some(si) = any_slot_ptr[base] {
                         ineligible[si] = true;
                     }
                 }
@@ -1362,7 +1355,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                                 && let Some((esi, off)) = exact_slot_off[op.index()]
                                 && esi == si
                                 && off > 0
-                                && let Some(psz) = typed_ref_pointee_size(func, func.ty(op))
+                                && let Some(psz) = typed_ref_pointee_size(func.ty(op))
                                 && off.saturating_add(psz) <= func.slots[si].size
                             {
                                 // Rust `&s.field` / `&mut s.field` provenance covers only `[off, off+psz)`:
@@ -1390,16 +1383,9 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 }
             }
         }
-        if let Terminator::Return(Some(rv)) = block.term
-            && let Some(si) = any_slot_ptr[rv.index()]
-        {
-            ineligible[si] = true;
-        }
-        block.term.for_each_target(|t| {
-            for &arg in func.edge_arg_slice(t.args) {
-                if let Some(si) = any_slot_ptr[arg.index()] {
-                    ineligible[si] = true;
-                }
+        escaping_values(func, &block.term, |v| {
+            if let Some(si) = any_slot_ptr[v.index()] {
+                ineligible[si] = true;
             }
         });
     }
@@ -1479,33 +1465,19 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             continue;
         }
 
-        // Collect all accessed `(offset, size)` sub-fields and verify pairwise disjointness!
-        let mut fields: Vec<(u32, u32)> = Vec::new();
-        for &(_, _, _, _, off, sz) in &stores_of_slot[si] {
-            if !fields.contains(&(off, sz)) {
-                fields.push((off, sz));
+        // Preserve first-use order for block parameters (stores before loads).
+        let stores = &stores_of_slot[si];
+        let loads = &loads_of_slot[si];
+        let mut fields = Vec::new();
+        let mut has_overlap = false;
+        for field in stores.iter().map(|s| (s.4, s.5)).chain(loads.iter().map(|l| (l.3, l.4))) {
+            if !fields.contains(&field) {
+                has_overlap |= fields.iter().any(|&prev| overlaps(prev, field));
+                fields.push(field);
             }
         }
-        for &(_, _, _, off, sz) in &loads_of_slot[si] {
-            if !fields.contains(&(off, sz)) {
-                fields.push((off, sz));
-            }
-        }
-        let mut overlaps = false;
-        for i in 0..fields.len() {
-            for j in (i + 1)..fields.len() {
-                let (o1, s1) = fields[i];
-                let (o2, s2) = fields[j];
-                if o1 < o2.saturating_add(s2) && o2 < o1.saturating_add(s1) {
-                    overlaps = true;
-                    break;
-                }
-            }
-            if overlaps {
-                break;
-            }
-        }
-        if overlaps {
+
+        if has_overlap {
             if !has_field_escapes && !has_cold_escapes {
                 subword::plan(func, dom, si, &mut fields, &stores_of_slot[si], &loads_of_slot[si],
                               &storage_lives_of_slot[si], &mut subword_plans);
@@ -1516,58 +1488,37 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
         // For Cold-Branch Materialization (Lightweight PEA): verify every cold block touching
         // or escaping `si` is a direct cold-entry block (all reachable preds are non-cold) and
         // no store to `si` occurs inside any cold block!
-        let cold_pea_entries: Option<Vec<BlockId>> = if has_cold_escapes {
-            let mut cold_blks = cold_escape_blocks[si].clone();
-            let mut cold_store = false;
-            for &(s_bb, _, _, _, _, _) in &stores_of_slot[si] {
-                if func.blocks[s_bb.index()].is_cold {
-                    cold_store = true;
-                    break;
-                }
-            }
-            for &(l_bb, _, _, _, _) in &loads_of_slot[si] {
-                if func.blocks[l_bb.index()].is_cold && !cold_blks.contains(&l_bb) {
-                    cold_blks.push(l_bb);
-                }
-            }
-            let all_direct_entries = !cold_store
-                && cold_blks.iter().all(|&cb| {
-                    let rpreds: Vec<BlockId> = preds[cb.index()]
-                        .iter()
-                        .copied()
-                        .filter(|p| in_rpo[p.index()])
-                        .collect();
-                    !rpreds.is_empty() && rpreds.iter().all(|p| !func.blocks[p.index()].is_cold)
-                });
-            if all_direct_entries {
-                Some(cold_blks)
-            } else {
+        let entries = &mut cold_escape_blocks[si];
+        if has_cold_escapes {
+            let cold = |bb: BlockId| func.blocks[bb.index()].is_cold;
+            if stores.iter().any(|s| cold(s.0)) {
                 continue;
             }
-        } else {
-            None
-        };
-
+            for &(bb, ..) in loads {
+                if cold(bb) && !entries.contains(&bb) {
+                    entries.push(bb);
+                }
+            }
+            if !entries.iter().all(|bb| {
+                let mut incoming = preds[bb.index()].iter().copied().filter(|p| in_rpo[p.index()]);
+                incoming.clone().next().is_some() && incoming.all(|p| !cold(p))
+            }) {
+                continue;
+            }
+        }
+        let private = !has_field_escapes && !has_cold_escapes;
         // Promote each disjoint `(off, sz)` field independently!
-        let mut all_fields_promoted = !has_field_escapes && !has_cold_escapes && publication.is_none();
+        let mut all_fields_promoted = private && publication.is_none();
         for &(foff, fsz) in &fields {
-            if escaped_ranges[si]
-                .iter()
-                .any(|&(eo, es)| foff < eo.saturating_add(es) && eo < foff.saturating_add(fsz))
-            {
-                all_fields_promoted = false;
+            if escaped_ranges[si].iter().any(|&range| overlaps((foff, fsz), range)) {
                 continue;
             }
-            let fstores: Vec<(BlockId, ValueId, ValueId, usize)> = stores_of_slot[si]
-                .iter()
-                .filter(|x| x.4 == foff && x.5 == fsz)
-                .map(|&(b, inst, sv, pos, _, _)| (b, inst, sv, pos))
-                .collect();
-            let floads: Vec<(BlockId, ValueId, usize)> = loads_of_slot[si]
-                .iter()
-                .filter(|x| x.3 == foff && x.4 == fsz)
-                .map(|&(b, inst, pos, _, _)| (b, inst, pos))
-                .collect();
+            let fstores: Vec<_> = stores.iter().filter_map(|&(b, inst, sv, pos, off, sz)| {
+                ((off, sz) == (foff, fsz)).then_some((b, inst, sv, pos))
+            }).collect();
+            let mut floads: Vec<_> = loads.iter().filter_map(|&(b, inst, pos, off, sz)| {
+                ((off, sz) == (foff, fsz)).then_some((b, inst, pos))
+            }).collect();
 
             // A dominating store may supply the same bits viewed through a
             // different enum type. Keep that bitcast explicit; a Copy would
@@ -1585,81 +1536,17 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             } else {
                 None
             };
-            if mixed_enum && enum_word.is_none() && (cold_pea_entries.is_some() || fstores.len() != 1) {
+            if has_cold_escapes {
+                // Retain loads in the cold blocks, where the original slot
+                // must be materialized before any instruction can read it.
+                if fstores.len() != 1 || mixed_enum {
+                    continue;
+                }
+                floads.retain(|l| !func.blocks[l.0.index()].is_cold);
+            } else if mixed_enum && enum_word.is_none() && fstores.len() != 1 {
                 all_fields_promoted = false;
                 continue;
-            }
-
-            if let Some(ref c_entries) = cold_pea_entries {
-                // Lightweight Cold-Branch PEA: sink single dominating hot store into each
-                // direct cold-entry block and forward all hot loads directly to `stored_val`!
-                if fstores.len() == 1 {
-                    let (s_bb, s_inst, stored_val, s_pos) = fstores[0];
-                    let slot_ty = func.ty(stored_val);
-                    let slot_layout = single_reg_layout(func, slot_ty);
-                    let is_fat_ptr_16 = |ty: TyId| -> bool {
-                        func.types.shape(ty).is_rust_pointer() && func.types.size_of(ty) == Some(16)
-                    };
-                    let hot_loads: Vec<(BlockId, ValueId, usize)> = floads
-                        .iter()
-                        .copied()
-                        .filter(|&(lb, _, _)| !func.blocks[lb.index()].is_cold)
-                        .collect();
-                    let compat = hot_loads.iter().all(|&(_, li, _)| {
-                        let ty = func.ty(li);
-                        ty == slot_ty
-                            || (is_fat_ptr_16(slot_ty) && is_fat_ptr_16(ty))
-                            || matches!(
-                                (slot_layout, single_reg_layout(func, ty)),
-                                (Some(l1), Some(l2)) if (l1.0 <= 8 || l1.2 == 2) && l1 == l2
-                            )
-                    });
-                    let dom_all = compat
-                        && hot_loads.iter().all(|&(l_bb, _, l_pos)| {
-                            (l_bb == s_bb && s_pos < l_pos)
-                                || (l_bb != s_bb && dom.dominates(s_bb, l_bb))
-                        })
-                        && c_entries.iter().all(|&cb| cb != s_bb && dom.dominates(s_bb, cb));
-                    if dom_all {
-                        let slot_ty_ptr = func.types.intern(
-                            TypeShape::PlaceAddress {
-                                pointee: func.slots[si].ty,
-                            },
-                            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-                        );
-                        let unit_ty = func.types.intern_unit();
-                        let s_alias = func.slots[si].alias;
-                        for &(_, l_inst, _) in &hot_loads {
-                            let alias = func.value_ptr_alias(stored_val);
-                            func.insts_mut()[l_inst.index()] =
-                                InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
-                            func.facts_mut()[l_inst.index()] = func.fact(stored_val);
-                            stats.loads_forwarded += 1;
-                        }
-                        for &cb in c_entries {
-                            let sa_v = func.alloc_inst(
-                                InstRec::new(Opcode::SlotAddr, s_alias, si as u32, 0, 0),
-                                slot_ty_ptr,
-                                ValueFact::NonNull,
-                            );
-                            let st_v = func.alloc_value(
-                                InstRec::store(s_alias, sa_v, foff, stored_val),
-                                unit_ty,
-                            );
-                            let mut new_insts = Vec::with_capacity(func.blocks[cb.index()].insts.len() + 2);
-                            new_insts.push(sa_v);
-                            new_insts.push(st_v);
-                            new_insts.extend_from_slice(&func.blocks[cb.index()].insts);
-                            func.blocks[cb.index()].insts = new_insts;
-                        }
-                        func.insts_mut()[s_inst.index()].mark_dead();
-                        promoted_any = true;
-                    }
-                }
-                continue;
-            }
-
-            if floads.is_empty() {
+            } else if floads.is_empty() {
                 for &(_, s_inst, _, _) in &fstores {
                     func.insts_mut()[s_inst.index()].mark_dead();
                     stats.dead_insts_removed += 1;
@@ -1670,8 +1557,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 // Unescaped local slot field with zero writes anywhere in the function
                 // (e.g. enum padding bytes exposed by 4B/8B sub-word SROA): raw integer
                 // reads observe uninitialized stack bytes and legally fold to `0`.
-                let can_zero_undef_int = !has_field_escapes
-                    && !has_cold_escapes
+                let can_zero_undef_int = private
                     && floads.iter().all(|&(_, l_inst, _)| {
                         !func.inst(l_inst).is_pinned()
                             && matches!(func.types.shape(func.ty(l_inst)), TypeShape::Int { .. })
@@ -1693,46 +1579,21 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
 
             let slot_ty = func.ty(fstores[0].2);
             let slot_layout = single_reg_layout(func, slot_ty);
-            let is_fat_ptr_16 = |ty: TyId| -> bool {
-                func.types.shape(ty).is_rust_pointer() && func.types.size_of(ty) == Some(16)
+            let fat_ptr = |ty| func.types.shape(ty).is_rust_pointer() && func.types.size_of(ty) == Some(16);
+            let allow_signedness_cast = !has_cold_escapes && !PassEnv::get().is_disabled("phi_three_way_cmp");
+            let compatible = |ty, read: bool| {
+                if ty == slot_ty || (fat_ptr(slot_ty) && fat_ptr(ty)) {
+                    return true;
+                }
+                let Some(layout) = slot_layout else { return false };
+                let Some(other) = single_reg_layout(func, ty) else { return false };
+                // Two-word aggregates require identity. A byte load can
+                // change signedness only via the explicit transmute below.
+                ((layout.0 <= 8 || layout.2 == 2) && layout == other)
+                    || (read && allow_signedness_cast && matches!((layout, other), ((1, _, 0), (1, _, 0))))
             };
-            let allow_signedness_cast =
-                !kfrc_cfg_ir::PassEnv::get().is_disabled("phi_three_way_cmp");
-            let types_compatible = |ty: TyId| -> bool {
-                if ty == slot_ty {
-                    return true;
-                }
-                if is_fat_ptr_16(slot_ty) && is_fat_ptr_16(ty) {
-                    // `*const [T]` / `*mut [T]` <-> `&[T]` / `&mut [T]` share identical
-                    // 2-word `(data_ptr, metadata)` register-pair layout!
-                    return true;
-                }
-                if let (Some(l1), Some(l2)) = (slot_layout, single_reg_layout(func, ty)) {
-                    // Same-width Bank-1 `TypeShape::Simd` vectors (`l1.2 == 2`) are bit-compatible;
-                    // for 2-word (> 8B) non-vector non-fat-ptr types require exact `ty == slot_ty`;
-                    // for 1-word (<= 8B) types require exact `(size, signed, bank_tag)`.
-                    (l1.0 <= 8 || l1.2 == 2) && l1 == l2
-                } else {
-                    false
-                }
-            };
-            let load_compatible = |ty: TyId| -> bool {
-                if types_compatible(ty) {
-                    return true;
-                }
-                if allow_signedness_cast
-                    && let (Some(l1), Some(l2)) = (slot_layout, single_reg_layout(func, ty))
-                    && l1.2 == 0
-                    && l2.2 == 0
-                    && l1.0 == 1
-                    && l2.0 == 1
-                {
-                    return true;
-                }
-                false
-            };
-            let all_compat = fstores.iter().all(|&(_, _, sv, _)| types_compatible(func.ty(sv)))
-                && floads.iter().all(|&(_, li, _)| load_compatible(func.ty(li)));
+            let all_compat = fstores.iter().all(|s| compatible(func.ty(s.2), false))
+                && floads.iter().all(|l| compatible(func.ty(l.1), true));
             // Literal tags are rebuilt from complete physical bits, so
             // the signedness of the original operands is immaterial.
             if !all_compat && !matches!(enum_word, Some(EnumWord::Tags(_))) {
@@ -1740,43 +1601,28 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 continue;
             }
 
-            // Fast path: single dominating store -> direct `Copy(stored_val)`!
-            if fstores.len() == 1 {
-                let (s_bb, s_inst, stored_val, s_pos) = fstores[0];
-                let all_dominated = floads.iter().all(|&(l_bb, _, l_pos)| {
-                    (l_bb == s_bb && s_pos < l_pos) || (l_bb != s_bb && dom.dominates(s_bb, l_bb))
-                });
-                if all_dominated {
-                    for &(_, l_inst, _) in &floads {
-                        let needs_transmute = (mixed_enum && func.ty(l_inst) != func.ty(stored_val))
-                            || (allow_signedness_cast
-                                && single_reg_layout(func, func.ty(l_inst))
-                                    != single_reg_layout(func, func.ty(stored_val)));
-                        if needs_transmute {
-                            func.insts_mut()[l_inst.index()] =
-                                InstRec::cast(CastKind::Transmute, stored_val);
-                            func.facts_mut()[l_inst.index()] = ValueFact::Unknown;
-                        } else {
-                            let alias = func.value_ptr_alias(stored_val);
-                            func.insts_mut()[l_inst.index()] =
-                                InstRec::new(Opcode::Copy, alias, 0, stored_val.0, 0);
-                            func.facts_mut()[l_inst.index()] = func.fact(stored_val);
-                        }
-                        stats.loads_forwarded += 1;
-                    }
-                    func.insts_mut()[s_inst.index()].mark_dead();
-                    promoted_any = true;
-                    continue;
+            // A single dominating definition can replace every hot load.
+            // An escaping cold path needs a store at each direct cold entry.
+            if let [(bb, store, value, pos)] = fstores[..]
+                && floads.iter().all(|&(lb, _, lp)| {
+                    if lb == bb { pos < lp } else { dom.dominates(bb, lb) }
+                })
+                && entries.iter().all(|&cb| cb != bb && dom.dominates(bb, cb))
+            {
+                for &(_, load, _) in &floads {
+                    let ty = func.ty(load);
+                    let cast = (mixed_enum && ty != slot_ty)
+                        || (allow_signedness_cast && single_reg_layout(func, ty) != slot_layout);
+                    forward_load(func, stats, load, value, cast);
                 }
-            }
-
-            if mixed_enum && enum_word.is_none() {
-                all_fields_promoted = false;
+                if has_cold_escapes {
+                    materialize_slot(func, si, foff, value, None, entries.iter().map(|&cb| (cb, 0)));
+                }
+                func.inst_mut(store).mark_dead();
+                promoted_any = true;
                 continue;
             }
-
-            // General path: multi-store single-register scalar/pointer field -> SSA BlockParams!
-            if slot_layout.is_none() {
+            if has_cold_escapes || (mixed_enum && enum_word.is_none()) || slot_layout.is_none() {
                 all_fields_promoted = false;
                 continue;
             }
@@ -1791,20 +1637,15 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             // to `Const(0)` of neutral raw integer type). Stopping backward `live_in` at
             // `StorageLive(si)` promotes loop-local `Option<u8>` / `Option<T>` payloads cleanly
             // without injecting loop-carried phis!
-            let use_sl_kills = !has_field_escapes
-                && !has_cold_escapes
-                && !storage_lives_of_slot[si].is_empty()
-                && matches!(
-                    slot_layout,
-                    Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
-                );
+            let can_reset = private && matches!(slot_layout, Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2)));
+            let resets = if can_reset { &storage_lives_of_slot[si][..] } else { &[] };
             let mut block_exit_is_sl_undef = vec![false; n_blocks];
-            if use_sl_kills {
+            if !resets.is_empty() {
                 let mut last_store = vec![None; n_blocks];
                 for &(bb, _, _, pos) in &fstores {
                     last_store[bb.index()] = Some(pos);
                 }
-                for &(bb, pos) in &storage_lives_of_slot[si] {
+                for &(bb, pos) in resets {
                     block_exit_is_sl_undef[bb.index()] = last_store[bb.index()].is_none_or(|st| pos > st);
                 }
             }
@@ -1818,7 +1659,6 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 work.push(bb);
             }
             use reaching::Source;
-            let resets = if use_sl_kills { &storage_lives_of_slot[si][..] } else { &[] };
             let sources = || reaching::sources(&dom.rpo_pos, &fstores, resets, &floads);
             for (bb, _, source) in sources() {
                 match source {
@@ -1844,32 +1684,16 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             });
             let is_small_gpr_scalar = func.slots[si].size <= 16
                 && matches!(slot_layout, Some((1 | 2 | 4 | 8, _, 0)));
-            let sl_bounded_ok = all_live_defined
-                && (!used_sl_undef
-                    || is_small_gpr_scalar
-                    || (live_in_count <= 3 && !live_in_hits_loop_header && !live_in[0]));
-            if (publication.is_some() || enum_word.is_some()) && (!all_live_defined || used_sl_undef) {
-                all_fields_promoted = false;
-                continue;
-            }
-            let can_fill_undef = !has_field_escapes
-                && !has_cold_escapes
-                && (if is_small_gpr_scalar {
-                    live_in_count <= 6
-                } else {
-                    matches!(
-                        slot_layout,
-                        Some((1 | 2 | 4 | 8, _, _) | (16 | 32 | 64, _, 2))
-                    ) && live_in_count <= 3
-                        && !live_in_hits_loop_header
-                        && !live_in[0]
-                });
-            if !sl_bounded_ok && !can_fill_undef {
-                all_fields_promoted = false;
-                continue;
-            }
+            // Entry undef needs the stricter fill budget. A lifetime reset
+            // can also stop liveness at a small scalar or a short acyclic slice.
+            let short = live_in_count <= 3 && !live_in_hits_loop_header && all_live_defined;
+            let bounded = all_live_defined && (!used_sl_undef || is_small_gpr_scalar || short);
+            let can_fill = if is_small_gpr_scalar { private && live_in_count <= 6 } else { can_reset && short };
             let needs_undef_zero = !all_live_defined || used_sl_undef;
-
+            if (needs_undef_zero && (publication.is_some() || enum_word.is_some())) || (!bounded && !can_fill) {
+                all_fields_promoted = false;
+                continue;
+            }
             let uniform_stores = !needs_undef_zero
                 && fstores.iter().all(|&(_, _, sv, _)| func.ty(sv) == slot_ty);
             let uniform_reads = floads.iter().all(|&(_, li, _)| func.ty(li) == slot_ty);
@@ -1888,27 +1712,12 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 (slot_ty, ValueFact::NonNull)
             } else if uniform_stores && uniform_reads {
                 (slot_ty, type_value_fact(func, slot_ty))
-            } else if let Some((_, _, 1 | 2)) = slot_layout {
-                (slot_ty, ValueFact::Unknown)
-            } else if let Some((sz, signed, 0)) = slot_layout {
+            } else if let Some((sz @ (1 | 2 | 4 | 8), signed, 0)) = slot_layout {
                 let signed = signed && !needs_undef_zero && enum_word.is_none();
-                let neutral = match sz {
-                    1 => func.types.intern_int(kfrc_body::IntegerWidth::W8, signed),
-                    2 => func.types.intern_int(kfrc_body::IntegerWidth::W16, signed),
-                    4 => func.types.intern_int(kfrc_body::IntegerWidth::W32, signed),
-                    8 => func.types.intern_int(kfrc_body::IntegerWidth::W64, signed),
-                    _ => slot_ty,
-                };
-                (neutral, ValueFact::Unknown)
+                let ty = func.types.intern_int(word_width(sz), signed);
+                (ty, ValueFact::Unknown)
             } else {
-                // 16B fat pointer mixing `&[T]` and `*const [T]`: prefer raw pointer if present.
-                let raw_fat = fstores
-                    .iter()
-                    .map(|&(_, _, sv, _)| func.ty(sv))
-                    .chain(floads.iter().map(|&(_, li, _)| func.ty(li)))
-                    .find(|&t| matches!(func.types.shape(t), TypeShape::RawPointer { .. }))
-                    .unwrap_or(slot_ty);
-                (raw_fat, ValueFact::Unknown)
+                (slot_ty, ValueFact::Unknown)
             };
             // Reaching definitions above proved a store on every path.
             // Only the last store on each edge is observable at the join.
@@ -1974,22 +1783,8 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
 
             if let Some((bb, inst)) = publication {
                 let value = entry_val[bb.index()].expect("defined at publication");
-                // The escaped address may have been cast to a different pointer
-                // type. Reuse the original slot with its own pointee and alias.
-                let alias = func.slots[si].alias;
-                let ptr_ty = func.types.intern(
-                    TypeShape::PlaceAddress { pointee: func.slots[si].ty },
-                    Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-                );
-                let addr = func.alloc_inst(
-                    InstRec::new(Opcode::SlotAddr, alias, si as u32, 0, 0),
-                    ptr_ty,
-                    ValueFact::NonNull,
-                );
-                let write = func.alloc_value(InstRec::store(alias, addr, 0, value), func.ty(fstores[0].1));
-                let block = &mut func.blocks[bb.index()];
-                let pos = block.insts.iter().position(|&v| v == inst).unwrap();
-                block.insts.splice(pos..pos, [addr, write]);
+                let pos = func.blocks[bb.index()].insts.iter().position(|&v| v == inst).unwrap();
+                materialize_slot(func, si, 0, value, Some(func.ty(fstores[0].1)), [(bb, pos)]);
             }
             for &(_, inst, _, _) in &fstores {
                 func.inst_table.get_mut(inst).mark_dead();
@@ -2003,16 +1798,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 let needs_transmute = enum_word.is_some() || (allow_signedness_cast
                     && single_reg_layout(func, func.ty(v))
                         != single_reg_layout(func, func.ty(src)));
-                if needs_transmute {
-                    func.insts_mut()[v.index()] = InstRec::cast(CastKind::Transmute, src);
-                    func.facts_mut()[v.index()] = ValueFact::Unknown;
-                } else {
-                    let alias = func.value_ptr_alias(src);
-                    func.insts_mut()[v.index()] =
-                        InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
-                    func.facts_mut()[v.index()] = func.fact(src);
-                }
-                stats.loads_forwarded += 1;
+                forward_load(func, stats, v, src, needs_transmute);
                 promoted_any = true;
             }
         }
@@ -2029,16 +1815,12 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             if rec.is_dead() {
                 continue;
             }
-            if rec.op == Opcode::Escape
-                && (rec.a as usize) < any_slot_ptr.len()
-                && let Some(si) = any_slot_ptr[rec.a as usize]
-                && func.is_slot_retired(SlotId(si as u32))
-            {
-                func.inst_table.get_mut(v).mark_dead();
-            } else if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
-                && (rec.aux as usize) < n_slots
-                && func.is_slot_retired(SlotId(rec.aux))
-            {
+            let slot = match rec.op {
+                Opcode::Escape => any_slot_ptr.get(rec.a as usize).copied().flatten(),
+                Opcode::StorageLive | Opcode::StorageDead => Some(rec.aux as usize),
+                _ => None,
+            };
+            if slot.is_some_and(|si| si < n_slots && func.is_slot_retired(SlotId(si as u32))) {
                 func.inst_table.get_mut(v).mark_dead();
             }
         }

@@ -1,7 +1,6 @@
 //! Normalize overlapping, integer-only accesses to one initialized word. The
 //! next mem2reg round then builds ordinary SSA, including joins between stores.
 use super::*;
-use kfrc_body::IntegerWidth;
 
 type Store = (BlockId, ValueId, ValueId, usize, u32, u32);
 type Load = (BlockId, ValueId, usize, u32, u32);
@@ -138,14 +137,7 @@ pub(super) fn plan(
 }
 
 fn unsigned(f: &mut Function, bytes: u32) -> TyId {
-    let width = match bytes {
-        1 => IntegerWidth::W8,
-        2 => IntegerWidth::W16,
-        4 => IntegerWidth::W32,
-        8 => IntegerWidth::W64,
-        _ => unreachable!(),
-    };
-    f.types.intern_int(width, false)
+    f.types.intern_int(word_width(bytes), false)
 }
 
 impl Builder<'_> {
@@ -230,7 +222,7 @@ pub(super) fn rewrite(f: &mut Function, rpo: &[BlockId], plans: &HashMap<ValueId
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, Mutability, RecordedTypes, SizeAlign};
+    use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
     use kfrc_cfg_ir::ir::{BlockId, JumpTarget, StackSlotDecl};
     use kfrc_cfg_ir::verify::verify_function;
