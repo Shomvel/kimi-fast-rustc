@@ -84,11 +84,8 @@ pub(super) fn run_narrow_and_inplace_copies(
     // 1. Identify all ValueIds derived purely from each SlotId (plus constant offset).
     let val_slot = slot_offsets(func, rpo);
     let mut info = vec![SlotSummary::default(); n_slots];
-    let mark_inelig = |v: ValueId, val_slot: &[Option<(SlotId, u64)>], info: &mut [SlotSummary]| {
-        if v.is_valid()
-            && v.index() < val_slot.len()
-            && let Some((sid, _)) = val_slot[v.index()]
-        {
+    let mark_inelig = |v: ValueId, info: &mut [SlotSummary]| {
+        if let Some(&Some((sid, _))) = val_slot.get(v.index()) {
             info[sid.index()].ineligible = true;
         }
     };
@@ -97,19 +94,7 @@ pub(super) fn run_narrow_and_inplace_copies(
     for (bi, block) in func.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
         // Any slot pointer flowing into a terminator (Return / edge args) is ineligible.
-        match &block.term {
-            Terminator::Return(Some(rv)) => mark_inelig(*rv, &val_slot, &mut info),
-            Terminator::Branch { cond, .. } => mark_inelig(*cond, &val_slot, &mut info),
-            Terminator::Switch { discriminant, .. } => {
-                mark_inelig(*discriminant, &val_slot, &mut info)
-            }
-            _ => {}
-        }
-        block.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                mark_inelig(a, &val_slot, &mut info);
-            }
-        });
+        func.for_each_term_operand(&block.term, |op| mark_inelig(op, &mut info));
 
         for (ii, &v) in block.insts.iter().enumerate() {
             let rec = func.inst(v);
@@ -117,12 +102,8 @@ pub(super) fn run_narrow_and_inplace_copies(
                 continue;
             }
             match rec.op {
-                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => {}
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) => {}
+                Opcode::SlotAddr => {}
+                _ if projection_offset(rec).is_some() => {}
                 Opcode::StorageLive | Opcode::StorageDead => {
                     // A lifetime boundary between the first write and the
                     // snapshot can discard the very bytes being forwarded.
@@ -133,7 +114,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                 }
                 Opcode::Store => {
                     // Storing the slot's ADDRESS as a value escapes it!
-                    mark_inelig(ValueId(rec.b), &val_slot, &mut info);
+                    mark_inelig(ValueId(rec.b), &mut info);
                     if let Some((sid, base_off)) = val_slot[rec.a as usize] {
                         let ss = &mut info[sid.index()];
                         if ss.seen_copy_read {
@@ -169,7 +150,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         let dst_v = ValueId(args[0]);
                         let src_v = ValueId(args[1]);
                         let len_v = ValueId(args[2]);
-                        mark_inelig(len_v, &val_slot, &mut info);
+                        mark_inelig(len_v, &mut info);
                         let mut handled_dst_subcopy = false;
                         if allow_subcopy
                             && let Some((dsid, doff)) = val_slot[dst_v.index()]
@@ -200,7 +181,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         }
                         if !handled_dst_subcopy {
                             // Writing to a slot via unhandled CopyBytes makes it ineligible.
-                            mark_inelig(dst_v, &val_slot, &mut info);
+                            mark_inelig(dst_v, &mut info);
                         }
                         if let Some((sid, src_off)) = val_slot[src_v.index()] {
                             let ss = &mut info[sid.index()];
@@ -224,7 +205,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         }
                     } else {
                         for &raw in args {
-                            mark_inelig(ValueId(raw), &val_slot, &mut info);
+                            mark_inelig(ValueId(raw), &mut info);
                         }
                     }
                 }
@@ -232,7 +213,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                     // Any Load, IndexAddr, Call, Escape, BinOp, MakeAggregate, etc. using a slot
                     // pointer makes that slot ineligible.
                     func.for_each_operand(v, |op| {
-                        mark_inelig(op, &val_slot, &mut info);
+                        mark_inelig(op, &mut info);
                     });
                 }
             }
@@ -557,127 +538,38 @@ pub(super) fn run_narrow_and_inplace_copies(
 /// `CopyBytes(sret + 0, tmp + 0, N)` (`N == tmp.size`), redirect every `SlotAddr(tmp)` directly
 /// to `Copy(sret)` (updating `AliasDomain::local(tmp)` -> `AliasDomain::unique(0)`), kill the
 /// `CopyBytes`, and zero `func.slots[tmp].size`!
-pub(super) fn run_sret_nrvo(
-    func: &mut Function,
-    stats: &mut MemcpyOptStats,
-    rpo: &[BlockId],
-) {
+pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId]) {
     let nrvo_fix = !kfrc_cfg_ir::PassEnv::get().is_disabled("sret_nrvo_fix");
-    let (sret_size, sret_align) = if nrvo_fix {
-        let Some(sz) = kfrc_cfg_ir::abi::sret_return_size(func) else {
+    if func.slots.is_empty() {
+        return;
+    }
+    let (sret_p, sret_size, sret_align) = if nrvo_fix {
+        let Some(layout) = caller_sret_layout(func) else {
             return;
         };
-        let al = match func.types.shape(func.return_ty) {
-            TypeShape::PlaceAddress { pointee } => {
-                func.types.size_align(*pointee).map_or(1, |sa| sa.align)
-            }
-            _ => func.types.size_align(func.return_ty).map_or(1, |sa| sa.align),
-        };
-        (sz, al)
+        layout
     } else {
         if func.abi.ret != kfrc_body::PassMode::Indirect || func.param_values.is_empty() {
             return;
         }
-        let sz = func
-            .types
-            .size_align(func.return_ty)
-            .map_or(u64::MAX, |sa| sa.size);
-        let al = func
-            .types
-            .size_align(func.return_ty)
-            .map_or(u64::MAX, |sa| sa.align);
-        (sz, al)
+        let layout = func.types.size_align(func.return_ty);
+        (
+            func.param_values[0],
+            layout.map_or(u64::MAX, |sa| sa.size),
+            layout.map_or(u64::MAX, |sa| sa.align),
+        )
     };
-    let sret_p = func.param_values[0];
-    let n_slots = func.slots.len();
-    if n_slots == 0 {
-        return;
-    }
-
-    let mut sret_off: Vec<Option<u64>> = vec![None; func.num_insts()];
-    let mut slot_off: Vec<Option<(usize, u64)>> = vec![None; func.num_insts()];
-    sret_off[sret_p.index()] = Some(0);
-    for &bb in rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::SlotAddr => {
-                    let si = rec.aux as usize;
-                    if si < n_slots {
-                        slot_off[v.index()] = Some((si, 0));
-                    }
-                }
-                Opcode::Copy => {
-                    if (rec.a as usize) < sret_off.len() {
-                        sret_off[v.index()] = sret_off[rec.a as usize];
-                        slot_off[v.index()] = slot_off[rec.a as usize];
-                    }
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    if (rec.a as usize) < sret_off.len() {
-                        sret_off[v.index()] = sret_off[rec.a as usize];
-                        slot_off[v.index()] = slot_off[rec.a as usize];
-                    }
-                }
-                Opcode::FieldAddr => {
-                    if (rec.a as usize) < sret_off.len() {
-                        if let Some(o) = sret_off[rec.a as usize] {
-                            sret_off[v.index()] = o.checked_add(u64::from(rec.aux));
-                        }
-                        if let Some((si, o)) = slot_off[rec.a as usize]
-                            && let Some(no) = o.checked_add(u64::from(rec.aux))
-                        {
-                            slot_off[v.index()] = Some((si, no));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
+    let offsets = ReturnOffsets::trace(func, rpo, Some(sret_p), None);
     let mut sret_other_use = false;
     let mut nrvo_cand: Option<(usize, ValueId, BlockId)> = None;
     let mut return_blocks = 0u32;
     for (bi, block) in func.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
-        match &block.term {
-            Terminator::Return(rv) => {
-                return_blocks += 1;
-                if let Some(rv) = rv
-                    && *rv != sret_p
-                    && rv.index() < sret_off.len()
-                    && sret_off[rv.index()].is_some()
-                {
-                    sret_other_use = true;
-                }
-            }
-            Terminator::Branch { cond, .. } => {
-                if cond.index() < sret_off.len() && sret_off[cond.index()].is_some() {
-                    sret_other_use = true;
-                }
-            }
-            Terminator::Switch { discriminant, .. } => {
-                if discriminant.index() < sret_off.len() && sret_off[discriminant.index()].is_some()
-                {
-                    sret_other_use = true;
-                }
-            }
-            _ => {}
-        }
-        block.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                if a.index() < sret_off.len() && sret_off[a.index()].is_some() {
-                    sret_other_use = true;
-                }
+        let returning = matches!(block.term, Terminator::Return(_));
+        return_blocks += u32::from(returning);
+        func.for_each_term_operand(&block.term, |v| {
+            if !(returning && v == sret_p) && offsets.caller(v).is_some() {
+                sret_other_use = true;
             }
         });
         for &v in &block.insts {
@@ -686,50 +578,39 @@ pub(super) fn run_sret_nrvo(
                 continue;
             }
             match rec.op {
-                Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) => {}
+                Opcode::Escape => {}
+                _ if projection_offset(rec).is_some() => {}
                 Opcode::CopyBytes => {
                     let args = func.extra_slice(rec.a, rec.b);
                     if args.len() >= 3 {
                         let dst_v = ValueId(args[0]);
                         let src_v = ValueId(args[1]);
-                        if sret_off[src_v.index()].is_some() {
-                            sret_other_use = true;
+                        if offsets.caller(src_v).is_some() {
+                            return;
                         }
-                        if let Some(doff) = sret_off[dst_v.index()] {
-                            if doff == 0
-                                && nrvo_cand.is_none()
-                                && let Some((si, soff)) = slot_off[src_v.index()]
-                                && soff == 0
-                                && !func.is_slot_retired(SlotId(si as u32))
-                                && (nrvo_fix || !func.slots[si].is_indirect_ret)
-                                && func.slots[si].size >= 16
-                                && u64::from(func.slots[si].size) <= sret_size
-                                && u64::from(func.slots[si].align) <= sret_align
-                                && const_copy_bytes(func, rec)
-                                    == Some(u64::from(func.slots[si].size))
+                        if let Some(doff) = offsets.caller(dst_v) {
+                            let Some((sid, 0)) = offsets.slot(src_v) else {
+                                return;
+                            };
+                            let slot = &func.slots[sid.index()];
+                            if doff != 0
+                                || nrvo_cand.is_some()
+                                || func.is_slot_retired(sid)
+                                || (!nrvo_fix && slot.is_indirect_ret)
+                                || slot.size < 16
+                                || u64::from(slot.size) > sret_size
+                                || u64::from(slot.align) > sret_align
+                                || const_copy_bytes(func, rec) != Some(u64::from(slot.size))
                             {
-                                nrvo_cand = Some((si, v, bb));
-                            } else {
-                                sret_other_use = true;
+                                return;
                             }
+                            nrvo_cand = Some((sid.index(), v, bb));
                         }
                     }
                 }
-                _ => {
-                    func.for_each_operand(v, |op| {
-                        if op.is_valid()
-                            && op.index() < sret_off.len()
-                            && sret_off[op.index()].is_some()
-                        {
-                            sret_other_use = true;
-                        }
-                    });
-                }
+                _ => func.for_each_rec_operand(rec, |op| {
+                    sret_other_use |= offsets.caller(op).is_some();
+                }),
             }
         }
     }
@@ -764,9 +645,9 @@ pub(super) fn run_sret_nrvo(
         }
         let mut touches_si = false;
         func.for_each_operand(v, |op| {
-            if op.is_valid()
-                && op.index() < slot_off.len()
-                && slot_off[op.index()].is_some_and(|(s, _)| s == target_si)
+            if offsets
+                .slot(op)
+                .is_some_and(|(s, _)| s.index() == target_si)
             {
                 touches_si = true;
             }
@@ -778,14 +659,7 @@ pub(super) fn run_sret_nrvo(
 
     let old_dom = func.slots[target_si].alias;
     let sret_ty = func.ty(sret_p);
-    let new_dom = {
-        let d = func.inst(sret_p).alias;
-        if d.is_none() {
-            AliasDomain::unique(0)
-        } else {
-            d
-        }
-    };
+    let new_dom = sret_alias(func, sret_p);
     func.insts_mut()[copy_v.index()].mark_dead();
     for block in &func.blocks {
         for &v in &block.insts {

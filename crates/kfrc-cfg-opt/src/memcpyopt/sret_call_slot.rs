@@ -21,6 +21,15 @@ enum ElideDest {
     CallerSret { sret_p: ValueId, off: u64 },
 }
 
+impl ElideDest {
+    fn alias(self, f: &Function) -> AliasDomain {
+        match self {
+            Self::LocalSlot { sid, .. } => f.slots[sid.index()].alias,
+            Self::CallerSret { sret_p, .. } => sret_alias(f, sret_p),
+        }
+    }
+}
+
 pub(super) fn run_sret_call_slot_elision(
     func: &mut Function,
     stats: &mut MemcpyOptStats,
@@ -47,34 +56,12 @@ pub(super) fn run_sret_call_slot_elision(
     any_changed
 }
 
-fn run_one_round(
-    func: &mut Function,
-    stats: &mut MemcpyOptStats,
-    rpo: &[BlockId],
-) -> bool {
+fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId]) -> bool {
     let n_slots = func.slots.len();
-    let n_insts = func.num_insts();
-
-    let caller_sret: Option<(ValueId, u64, u64)> =
-        kfrc_cfg_ir::abi::sret_return_size(func).and_then(|sz| {
-            let sp = *func.param_values.first()?;
-            let align = match func.types.shape(func.return_ty) {
-                TypeShape::PlaceAddress { pointee } => {
-                    func.types.size_align(*pointee).map_or(1, |sa| sa.align)
-                }
-                _ => func.types.size_align(func.return_ty).map_or(1, |sa| sa.align),
-            };
-            Some((sp, sz, align))
-        });
-
-    // 1. Trace every SSA value's `(SlotId, const_off)` and `(caller_sret, const_off)`,
-    //    plus SSA uses and defining `(BlockId, inst_pos)`.
-    let mut val_slot: Vec<Option<(SlotId, u64)>> = vec![None; n_insts];
-    let mut val_sret_off: Vec<Option<u64>> = vec![None; n_insts];
-    let mut used = vec![false; n_insts];
-    if let Some((sp, _, _)) = caller_sret {
-        val_sret_off[sp.index()] = Some(0);
-    }
+    let caller_sret = caller_sret_layout(func);
+    let mut used = vec![false; func.num_insts()];
+    let offsets = ReturnOffsets::trace(func, rpo, caller_sret.map(|c| c.0), Some(&mut used));
+    let multi_arm = !kfrc_cfg_ir::PassEnv::get().is_disabled("sret_multi_arm");
 
     // Track per-slot real uses and escapes.
     #[derive(Default)]
@@ -92,149 +79,61 @@ fn run_one_round(
     // Precompute predecessor counts for single-pred Goto chains.
     let pred_cnt = func.incoming_counts(func.block_ids());
 
-    // Pass 1a: pointer provenance + SSA uses in definition order.
-    for &bb in rpo {
-        let block = &func.blocks[bb.index()];
-        let mut note = |op: ValueId| {
-            if let Some(bit) = used.get_mut(op.index()) {
-                *bit = true;
-            }
-        };
-        func.for_each_term_operand(&block.term, &mut note);
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            func.for_each_operand(v, &mut note);
-            match rec.op {
-                Opcode::SlotAddr => {
-                    let si = rec.aux as usize;
-                    if si < n_slots {
-                        val_slot[v.index()] = Some((SlotId(rec.aux), 0));
-                    }
-                }
-                Opcode::Copy => {
-                    if (rec.a as usize) < n_insts {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                        val_sret_off[v.index()] = val_sret_off[rec.a as usize];
-                    }
-                }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    if (rec.a as usize) < n_insts {
-                        val_slot[v.index()] = val_slot[rec.a as usize];
-                        val_sret_off[v.index()] = val_sret_off[rec.a as usize];
-                    }
-                }
-                Opcode::FieldAddr => {
-                    if (rec.a as usize) < n_insts {
-                        if let Some((sid, o)) = val_slot[rec.a as usize]
-                            && let Some(no) = o.checked_add(u64::from(rec.aux))
-                        {
-                            val_slot[v.index()] = Some((sid, no));
-                        }
-                        if let Some(o) = val_sret_off[rec.a as usize]
-                            && let Some(no) = o.checked_add(u64::from(rec.aux))
-                        {
-                            val_sret_off[v.index()] = Some(no);
-                        }
-                    }
-                }
-                _ => {}
-            }
+    // 1. Classify uses. A pointer escaping as a value also counts as a read.
+    impl SlotUses {
+        fn escape(&mut self, bb: BlockId, pos: usize) {
+            self.other_use = true;
+            self.escapes.push((bb, pos));
+            self.reads.push((bb, pos));
         }
     }
-
-    // Pass 1b: classify every use of every slot and caller sret.
     for (bi, block) in func.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
-        let term_pos = block.insts.len();
-        let mut mark_term_val = |op: ValueId, is_ret_sret: bool| {
-            if !op.is_valid() || op.index() >= n_insts {
-                return;
-            }
-            if let Some((sid, _)) = val_slot[op.index()] {
-                let su = &mut slot_uses[sid.index()];
-                su.other_use = true;
-                su.escapes.push((bb, term_pos));
-                su.reads.push((bb, term_pos));
-            }
-            if !is_ret_sret && val_sret_off[op.index()].is_some() {
-                sret_escaped = true;
+        let escape = |op: ValueId, pos, uses: &mut [SlotUses], escaped: &mut bool| {
+            if let Some((sid, _)) = offsets.slot(op) {
+                uses[sid.index()].escape(bb, pos);
+            } else if offsets.caller(op).is_some() {
+                *escaped = true;
             }
         };
-        match &block.term {
-            Terminator::Return(Some(v)) => {
-                let is_ret_sret = caller_sret.is_some_and(|(sp, _, _)| *v == sp);
-                mark_term_val(*v, is_ret_sret);
-            }
-            Terminator::Branch { cond, .. } => mark_term_val(*cond, false),
-            Terminator::Switch { discriminant, .. } => mark_term_val(*discriminant, false),
-            _ => {}
-        }
-        block.term.for_each_target(|t| {
-            for &a in func.edge_arg_slice(t.args) {
-                mark_term_val(a, false);
+        func.for_each_term_operand(&block.term, |op| {
+            if !matches!(block.term, Terminator::Return(_)) || caller_sret.is_none_or(|c| c.0 != op)
+            {
+                escape(op, block.insts.len(), &mut slot_uses, &mut sret_escaped);
             }
         });
-
         for (ii, &v) in block.insts.iter().enumerate() {
             let rec = func.inst(v);
-            if rec.is_dead() {
+            if rec.is_dead() || projection_offset(rec).is_some() {
                 continue;
             }
             match rec.op {
-                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Escape => {}
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) => {}
+                Opcode::SlotAddr | Opcode::Escape | Opcode::StorageDead => {}
                 Opcode::StorageLive => {
                     let si = rec.aux as usize;
                     if si < n_slots {
                         slot_uses[si].storage_live_in.push((bb, ii, v));
                     }
                 }
-                Opcode::StorageDead => {}
                 Opcode::Call => {
-                    let enable_multi_arm =
-                        !kfrc_cfg_ir::PassEnv::get().is_disabled("sret_multi_arm");
                     let args = func.extra_slice(rec.a, rec.b);
-                    let is_sret_call = matches!(
-                        func.types.shape(func.ty(v)),
-                        TypeShape::PlaceAddress { .. }
-                    );
+                    let is_sret_call =
+                        matches!(func.types.shape(func.ty(v)), TypeShape::PlaceAddress { .. });
                     for (ai, &raw) in args.iter().enumerate() {
                         let op = ValueId(raw);
-                        if !op.is_valid() || op.index() >= n_insts {
-                            continue;
-                        }
-                        if !(enable_multi_arm && ai == 0 && is_sret_call)
-                            && val_sret_off[op.index()].is_some()
-                        {
+                        let output = is_sret_call && ai == 0;
+                        if !(multi_arm && output) && offsets.caller(op).is_some() {
                             sret_escaped = true;
                         }
-                        if let Some((sid, off)) = val_slot[op.index()] {
+                        if let Some((sid, off)) = offsets.slot(op) {
                             let su = &mut slot_uses[sid.index()];
-                            if ai == 0 && is_sret_call && off == 0 && su.sret_call.is_none() {
+                            if output && off == 0 && su.sret_call.is_none() {
                                 su.sret_call = Some((bb, ii, v));
-                            } else if enable_multi_arm && ai == 0 && is_sret_call {
-                                // Wave 21 (`sret_multi_arm`): write-only `sret` out-param on
-                                // another arm does not escape or read the destination slot; keep
-                                // `other_use = true` so this slot is not itself treated as a
-                                // single-call temp, without blocking sibling arms from eliding
-                                // into it.
+                            } else if multi_arm && output {
+                                // Another arm writes the slot without reading or escaping it.
                                 su.other_use = true;
                             } else {
-                                su.other_use = true;
-                                su.escapes.push((bb, ii));
-                                su.reads.push((bb, ii));
+                                su.escape(bb, ii);
                             }
                         }
                     }
@@ -245,21 +144,21 @@ fn run_one_round(
                         let dst_v = ValueId(args[0]);
                         let src_v = ValueId(args[1]);
                         let len_v = ValueId(args[2]);
-                        if let Some((dsid, _)) = val_slot[dst_v.index()] {
+                        if let Some((dsid, _)) = offsets.slot(dst_v) {
                             slot_uses[dsid.index()].other_use = true;
                         }
-                        if let Some((lsid, _)) = val_slot[len_v.index()] {
+                        if let Some((lsid, _)) = offsets.slot(len_v) {
                             slot_uses[lsid.index()].other_use = true;
                             slot_uses[lsid.index()].escapes.push((bb, ii));
                         }
-                        if val_sret_off[len_v.index()].is_some() {
+                        if offsets.caller(len_v).is_some() {
                             sret_escaped = true;
                         }
-                        if let Some((ssid, soff)) = val_slot[src_v.index()] {
+                        if let Some((ssid, soff)) = offsets.slot(src_v) {
                             let su = &mut slot_uses[ssid.index()];
                             su.reads.push((bb, ii));
-                            let same_slot = val_slot[dst_v.index()]
-                                .is_some_and(|(dsid, _)| dsid == ssid);
+                            let same_slot =
+                                offsets.slot(dst_v).is_some_and(|(dsid, _)| dsid == ssid);
                             if !same_slot
                                 && soff == 0
                                 && su.copy_read.is_none()
@@ -273,55 +172,27 @@ fn run_one_round(
                         }
                     } else {
                         for &raw in args {
-                            let op = ValueId(raw);
-                            if let Some((sid, _)) = val_slot[op.index()] {
-                                slot_uses[sid.index()].other_use = true;
-                                slot_uses[sid.index()].escapes.push((bb, ii));
-                                slot_uses[sid.index()].reads.push((bb, ii));
+                            if let Some((sid, _)) = offsets.slot(ValueId(raw)) {
+                                slot_uses[sid.index()].escape(bb, ii);
                             }
                         }
                     }
                 }
-                Opcode::Load => {
-                    let addr = ValueId(rec.a);
-                    if let Some((sid, _)) = val_slot[addr.index()] {
+                Opcode::Load | Opcode::Store => {
+                    if let Some((sid, _)) = offsets.slot(ValueId(rec.a)) {
                         let su = &mut slot_uses[sid.index()];
                         su.other_use = true;
-                        su.reads.push((bb, ii));
-                    }
-                }
-                Opcode::Store => {
-                    let addr = ValueId(rec.a);
-                    let val = ValueId(rec.b);
-                    if let Some((sid, _)) = val_slot[addr.index()] {
-                        slot_uses[sid.index()].other_use = true;
-                    }
-                    if let Some((vsid, _)) = val_slot[val.index()] {
-                        let su = &mut slot_uses[vsid.index()];
-                        su.other_use = true;
-                        su.escapes.push((bb, ii));
-                        su.reads.push((bb, ii));
-                    }
-                    if val_sret_off[val.index()].is_some() {
-                        sret_escaped = true;
-                    }
-                }
-                _ => {
-                    func.for_each_operand(v, |op| {
-                        if !op.is_valid() || op.index() >= n_insts {
-                            return;
-                        }
-                        if let Some((sid, _)) = val_slot[op.index()] {
-                            let su = &mut slot_uses[sid.index()];
-                            su.other_use = true;
-                            su.escapes.push((bb, ii));
+                        if rec.op == Opcode::Load {
                             su.reads.push((bb, ii));
                         }
-                        if val_sret_off[op.index()].is_some() {
-                            sret_escaped = true;
-                        }
-                    });
+                    }
+                    if rec.op == Opcode::Store {
+                        escape(ValueId(rec.b), ii, &mut slot_uses, &mut sret_escaped);
+                    }
                 }
+                _ => func.for_each_rec_operand(rec, |op| {
+                    escape(op, ii, &mut slot_uses, &mut sret_escaped);
+                }),
             }
         }
     }
@@ -335,6 +206,7 @@ fn run_one_round(
         slot_a: SlotId,
         bb_call: BlockId,
         call_v: ValueId,
+        call_pos: usize,
         copy_v: ValueId,
         dest: ElideDest,
         move_storage_live: Option<ValueId>,
@@ -369,33 +241,20 @@ fn run_one_round(
         }
 
         // Verify straight-line or single-predecessor Goto chain from bb_call to bb_copy.
-        let mut chain: Vec<BlockId> = Vec::new();
-        if bb_call == bb_copy {
-            if call_pos >= copy_pos {
-                continue;
+        let mut chain = vec![bb_call];
+        let mut cur = bb_call;
+        while cur != bb_copy && chain.len() <= 4 {
+            let Terminator::Goto(jt) = func.blocks[cur.index()].term else {
+                break;
+            };
+            if pred_cnt[jt.block.index()] != 1 || chain.contains(&jt.block) {
+                break;
             }
-            chain.push(bb_call);
-        } else {
-            let mut cur = bb_call;
-            let mut ok = false;
+            cur = jt.block;
             chain.push(cur);
-            for _ in 0..4 {
-                let Terminator::Goto(jt) = func.blocks[cur.index()].term else {
-                    break;
-                };
-                if pred_cnt[jt.block.index()] != 1 || chain.contains(&jt.block) {
-                    break;
-                }
-                cur = jt.block;
-                chain.push(cur);
-                if cur == bb_copy {
-                    ok = true;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
+        }
+        if cur != bb_copy || (bb_call == bb_copy && call_pos >= copy_pos) {
+            continue;
         }
 
         // Classify destination `dst_v`.
@@ -403,7 +262,7 @@ fn run_one_round(
         let call_args = func.extra_slice(call_rec.a, call_rec.b);
         let mut move_storage_live: Option<ValueId> = None;
 
-        let dest = if let Some((ds, doff)) = val_slot[dst_v.index()] {
+        let dest = if let Some((ds, doff)) = offsets.slot(dst_v) {
             if ds == slot_a
                 || func.is_slot_retired(ds)
                 || used_dest_slots.contains(&ds)
@@ -419,7 +278,7 @@ fn run_one_round(
             // `ds` must NOT be passed in `call_args[1..]`.
             if call_args[1..]
                 .iter()
-                .any(|&raw| val_slot[raw as usize].is_some_and(|(s, _)| s == ds))
+                .any(|&raw| offsets.slot(ValueId(raw)).is_some_and(|(s, _)| s == ds))
             {
                 continue;
             }
@@ -474,7 +333,7 @@ fn run_one_round(
                 continue;
             }
             ElideDest::LocalSlot { sid: ds, off: doff }
-        } else if let Some(doff) = val_sret_off[dst_v.index()]
+        } else if let Some(doff) = offsets.caller(dst_v)
             && let Some((sp, sret_sz, sret_align)) = caller_sret
         {
             if used_caller_sret
@@ -488,7 +347,7 @@ fn run_one_round(
             }
             if call_args[1..]
                 .iter()
-                .any(|&raw| val_sret_off[raw as usize].is_some())
+                .any(|&raw| offsets.caller(ValueId(raw)).is_some())
             {
                 continue;
             }
@@ -502,153 +361,69 @@ fn run_one_round(
 
         // 3. Verify no intervening instruction strictly between `call_v` and `copy_v` reads or
         //    clobbers `dest` (or emits StorageDead on `ds`).
-        let dst_dom = match dest {
-            ElideDest::LocalSlot { sid, .. } => func.slots[sid.index()].alias,
-            ElideDest::CallerSret { sret_p, .. } => {
-                let d = func.inst(sret_p).alias;
-                if d.is_none() {
-                    AliasDomain::unique(0)
-                } else {
-                    d
-                }
-            }
-        };
-        let mut intervening_hazard = false;
-        for (ci, &blk_id) in chain.iter().enumerate() {
-            let insts = &func.blocks[blk_id.index()].insts;
-            let start = if ci == 0 { call_pos + 1 } else { 0 };
-            let end = if ci + 1 == chain.len() {
+        let dst_dom = dest.alias(func);
+        let hazard = chain.iter().any(|&bb| {
+            let block = &func.blocks[bb.index()];
+            let start = if bb == bb_call { call_pos + 1 } else { 0 };
+            let end = if bb == bb_copy {
                 copy_pos
             } else {
-                insts.len()
+                block.insts.len()
             };
-            let esc = func.blocks[blk_id.index()].escape_out;
-            for &mid_v in &insts[start..end] {
-                let mr = func.inst(mid_v);
-                if mr.is_dead() {
-                    continue;
-                }
-                match mr.op {
-                    Opcode::StorageDead => {
-                        if let ElideDest::LocalSlot { sid, .. } = dest
-                            && mr.aux == sid.0
-                        {
-                            intervening_hazard = true;
-                            break;
+            let touches = |ptr: ValueId, alias: AliasDomain, write: bool| {
+                match dest {
+                    ElideDest::LocalSlot { sid, .. } => {
+                        if let Some((slot, _)) = offsets.slot(ptr) {
+                            return sid == slot;
                         }
                     }
-                    Opcode::Load => {
-                        let ptr = ValueId(mr.a);
-                        let m_dom = func.memory_access_alias(mr);
-                        let touches_dst = match dest {
-                            ElideDest::LocalSlot { sid, .. } => {
-                                if let Some((ps, _)) = val_slot[ptr.index()] {
-                                    ps == sid
-                                } else {
-                                    m_dom.is_shared_unknown()
-                                        || write_may_clobber_read(dst_dom, m_dom, esc)
-                                }
-                            }
-                            ElideDest::CallerSret { .. } => {
-                                val_sret_off[ptr.index()].is_some()
-                                    || m_dom.is_shared_unknown()
-                                    || write_may_clobber_read(dst_dom, m_dom, esc)
-                            }
-                        };
-                        if touches_dst {
-                            intervening_hazard = true;
-                            break;
-                        }
-                    }
-                    Opcode::Store => {
-                        let ptr = ValueId(mr.a);
-                        let m_dom = func.memory_access_alias(mr);
-                        let touches_dst = match dest {
-                            ElideDest::LocalSlot { sid, .. } => {
-                                if let Some((ps, _)) = val_slot[ptr.index()] {
-                                    ps == sid
-                                } else {
-                                    m_dom.is_shared_unknown()
-                                        || write_may_clobber_read(m_dom, dst_dom, esc)
-                                }
-                            }
-                            ElideDest::CallerSret { .. } => {
-                                val_sret_off[ptr.index()].is_some()
-                                    || m_dom.is_shared_unknown()
-                                    || write_may_clobber_read(m_dom, dst_dom, esc)
-                            }
-                        };
-                        if touches_dst {
-                            intervening_hazard = true;
-                            break;
-                        }
-                    }
-                    Opcode::CopyBytes => {
-                        let margs = func.extra_slice(mr.a, mr.b);
-                        let dst_hit = margs.first().is_some_and(|&a| match dest {
-                            ElideDest::LocalSlot { sid, .. } => val_slot[a as usize].map_or_else(
-                                || {
-                                    let w_dom = func.memory_access_alias(mr);
-                                    w_dom.is_shared_unknown()
-                                        || write_may_clobber_read(w_dom, dst_dom, esc)
-                                },
-                                |(s, _)| s == sid,
-                            ),
-                            ElideDest::CallerSret { .. } => {
-                                let w_dom = func.memory_access_alias(mr);
-                                val_sret_off[a as usize].is_some()
-                                    || w_dom.is_shared_unknown()
-                                    || write_may_clobber_read(w_dom, dst_dom, esc)
-                            }
-                        });
-                        let src_hit = mr.op == Opcode::CopyBytes
-                            && margs.get(1).is_some_and(|&a| match dest {
-                                ElideDest::LocalSlot { sid, .. } => val_slot[a as usize]
-                                    .map_or_else(
-                                        || {
-                                            let r_dom = func.ptr_access_alias(ValueId(a));
-                                            r_dom.is_shared_unknown()
-                                                || write_may_clobber_read(dst_dom, r_dom, esc)
-                                        },
-                                        |(s, _)| s == sid,
-                                    ),
-                                ElideDest::CallerSret { .. } => {
-                                    let r_dom = func.ptr_access_alias(ValueId(a));
-                                    val_sret_off[a as usize].is_some()
-                                        || r_dom.is_shared_unknown()
-                                        || write_may_clobber_read(dst_dom, r_dom, esc)
-                                }
-                            });
-                        if dst_hit || src_hit {
-                            intervening_hazard = true;
-                            break;
-                        }
-                    }
-                    Opcode::Call
-                    | Opcode::CallIndirect
-                    | Opcode::InlineAsm
-                    | Opcode::HeapFree => {
-                        if !crate::is_allocation(func, mid_v) {
-                            intervening_hazard = true;
-                            break;
-                        }
-                    }
+                    ElideDest::CallerSret { .. } if offsets.caller(ptr).is_some() => return true,
                     _ => {}
                 }
-            }
-            if intervening_hazard {
-                break;
-            }
-        }
-        if intervening_hazard {
+                // A read can observe the new destination. A write can
+                // overwrite it. Alias checks are directional.
+                let (writer, reader) = if write {
+                    (alias, dst_dom)
+                } else {
+                    (dst_dom, alias)
+                };
+                alias.is_shared_unknown()
+                    || write_may_clobber_read(writer, reader, block.escape_out)
+            };
+            block.insts[start..end].iter().any(|&v| {
+                let r = func.inst(v);
+                if r.is_dead() {
+                    return false;
+                }
+                match r.op {
+                    Opcode::StorageDead => {
+                        matches!(dest, ElideDest::LocalSlot { sid, .. } if sid.0 == r.aux)
+                    }
+                    Opcode::Load | Opcode::Store => touches(
+                        ValueId(r.a),
+                        func.memory_access_alias(r),
+                        r.op == Opcode::Store,
+                    ),
+                    Opcode::CopyBytes => {
+                        let args = func.extra_slice(r.a, r.b);
+                        args.first().is_some_and(|&a| {
+                            touches(ValueId(a), func.memory_access_alias(r), true)
+                        }) || args.get(1).is_some_and(|&a| {
+                            touches(ValueId(a), func.ptr_access_alias(ValueId(a)), false)
+                        })
+                    }
+                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::HeapFree => {
+                        !crate::is_allocation(func, v)
+                    }
+                    _ => false,
+                }
+            })
+        });
+        if hazard {
             continue;
         }
 
-        // Also avoid rewriting if `bb_call` already has a `StorageDead(ds)` before `call_v`
-        // when we're moving `StorageLive(ds)` before `call_v` — actually moving `StorageLive(ds)`
-        // before `call_v` is still after any earlier `StorageDead(ds)`? Not if `StorageDead` is
-        // between `call_v` and `sl_v`, which we already rejected above! Just ensure no `ds` access
-        // exists in `bb_call` BEFORE `call_v` when `move_storage_live.is_some()`.
+        // Hoisting StorageLive must not extend a previous lifetime.
         if move_storage_live.is_some()
             && let ElideDest::LocalSlot { sid, .. } = dest
         {
@@ -661,10 +436,7 @@ fn run_one_round(
                     }
                     let mut hit = pr.op == Opcode::StorageDead && pr.aux == sid.0;
                     func.for_each_operand(pv, |op| {
-                        if op.is_valid()
-                            && op.index() < val_slot.len()
-                            && val_slot[op.index()].is_some_and(|(s, _)| s == sid)
-                        {
+                        if offsets.slot(op).is_some_and(|(s, _)| s == sid) {
                             hit = true;
                         }
                     });
@@ -687,6 +459,7 @@ fn run_one_round(
             slot_a,
             bb_call,
             call_v,
+            call_pos,
             copy_v,
             dest,
             move_storage_live,
@@ -700,40 +473,31 @@ fn run_one_round(
     // 4. Apply all planned rewrites grouped by `bb_call`.
     let unit_ty = func.types.intern_unit();
     let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
-    let ptr_u8_ty = func.types.intern_thin_ptr(u8_ty, kfrc_body::Mutability::Mut);
+    let ptr_u8_ty = func
+        .types
+        .intern_thin_ptr(u8_ty, kfrc_body::Mutability::Mut);
 
-    let mut by_block: HashMap<BlockId, Vec<PlannedRewrite>> = HashMap::default();
-    let mut kill_sl: HashSet<ValueId> = HashSet::default();
-    for p in planned {
-        if let Some(sl) = p.move_storage_live {
-            kill_sl.insert(sl);
-        }
-        by_block.entry(p.bb_call).or_default().push(p);
-    }
-
-    let mut sorted_blocks: Vec<_> = by_block.into_iter().collect();
-    sorted_blocks.sort_by_key(|(bb, _)| bb.0);
-
-    let mut retired_slots: Vec<SlotId> = Vec::new();
-    for (bb, rewrites) in sorted_blocks {
-        let mut by_call: HashMap<ValueId, PlannedRewrite> = HashMap::default();
-        for rw in rewrites {
-            by_call.insert(rw.call_v, rw);
-        }
-        let old_insts = func.blocks[bb.index()].insts.clone();
-        let mut new_insts = Vec::with_capacity(old_insts.len() + by_call.len() * 3);
+    // Emit in original block/instruction order so newly allocated ValueIds
+    // remain deterministic. Each call has at most one return slot.
+    planned.sort_unstable_by_key(|rw| (rw.bb_call.0, rw.call_pos));
+    let moved: HashSet<_> = planned.iter().filter_map(|p| p.move_storage_live).collect();
+    for group in planned.chunk_by(|a, b| a.bb_call == b.bb_call) {
+        let bb = group[0].bb_call;
+        let mut calls = group.iter().peekable();
+        let old_insts = std::mem::take(&mut func.blocks[bb.index()].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + group.len() * 3);
         for v in old_insts {
-            if kill_sl.contains(&v) {
+            if !moved.is_empty() && moved.contains(&v) {
                 func.insts_mut()[v.index()].mark_dead();
                 continue;
             }
-            if let Some(rw) = by_call.remove(&v) {
+            if let Some(rw) = calls.next_if(|rw| rw.call_v == v) {
                 let call_rec = func.inst(rw.call_v);
                 let old_args: Vec<u32> = func.extra_slice(call_rec.a, call_rec.b).to_vec();
                 let old_arg0_ty = func.ty(ValueId(old_args[0]));
-                let (base_v, base_dom, off) = match rw.dest {
+                let base_dom = rw.dest.alias(func);
+                let (base_v, off) = match rw.dest {
                     ElideDest::LocalSlot { sid, off } => {
-                        let dom = func.slots[sid.index()].alias;
                         if rw.move_storage_live.is_some() {
                             let sl = func.alloc_value(
                                 InstRec::new(Opcode::StorageLive, AliasDomain::NONE, sid.0, 0, 0),
@@ -746,22 +510,14 @@ fn run_one_round(
                             .types
                             .intern_shape(TypeShape::PlaceAddress { pointee: slot_ty });
                         let sa = func.alloc_inst(
-                            InstRec::new(Opcode::SlotAddr, dom, sid.0, 0, 0),
+                            InstRec::new(Opcode::SlotAddr, base_dom, sid.0, 0, 0),
                             sa_ty,
                             ValueFact::NonNull,
                         );
                         new_insts.push(sa);
-                        (sa, dom, off)
+                        (sa, off)
                     }
-                    ElideDest::CallerSret { sret_p, off } => {
-                        let d = func.inst(sret_p).alias;
-                        let dom = if d.is_none() {
-                            AliasDomain::unique(0)
-                        } else {
-                            d
-                        };
-                        (sret_p, dom, off)
-                    }
+                    ElideDest::CallerSret { sret_p, off } => (sret_p, off),
                 };
                 let ptr_v = if off == 0 {
                     base_v
@@ -778,7 +534,13 @@ fn run_one_round(
                     ptr_v
                 } else {
                     let cast = func.alloc_inst(
-                        InstRec::new(Opcode::Cast, base_dom, encode_cast(CastKind::PtrToPtr), ptr_v.0, 0),
+                        InstRec::new(
+                            Opcode::Cast,
+                            base_dom,
+                            encode_cast(CastKind::PtrToPtr),
+                            ptr_v.0,
+                            0,
+                        ),
                         old_arg0_ty,
                         ValueFact::NonNull,
                     );
@@ -791,15 +553,14 @@ fn run_one_round(
                 func.insts_mut()[rw.call_v.index()].a = ea;
                 func.insts_mut()[rw.call_v.index()].b = eb;
                 func.insts_mut()[rw.copy_v.index()].mark_dead();
-                retired_slots.push(rw.slot_a);
                 stats.narrow_or_inplace_copies += 1;
             }
             new_insts.push(v);
         }
         func.blocks[bb.index()].insts = new_insts;
     }
-    for sid in retired_slots {
-        func.retire_slot_and_erase_markers(sid);
+    for rw in planned {
+        func.retire_slot_and_erase_markers(rw.slot_a);
     }
     true
 }
