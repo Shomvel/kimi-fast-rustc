@@ -38,6 +38,19 @@ impl UseBlocks {
     }
 }
 
+// Bypassing a block is safe only if no successor reads its parameters directly.
+fn params_only_in_term(f: &Function, params: &[ValueId], term: &Terminator) -> bool {
+    params.iter().all(|&p| {
+        let mut uses = 0usize;
+        f.for_each_term_operand(term, |v| uses += usize::from(v == p));
+        f.inst(p).uses as usize <= uses
+    })
+}
+
+fn substitute(params: &[ValueId], args: &[ValueId], v: ValueId) -> ValueId {
+    params.iter().position(|&p| p == v).map_or(v, |i| args[i])
+}
+
 /// Thread jumps through empty `Goto`-forwarding blocks (`mid(p0..): goto dst(args)`).
 /// Eliminates chained trampoline jumps and redundant block-param copies across nested `if`/`match`!
 pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
@@ -54,7 +67,7 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
         func.recompute_uses_in(&rpo);
     }
     let n = func.blocks.len();
-    let mut forward_info: Vec<Option<(BlockId, Vec<ValueId>, Vec<ValueId>)>> = vec![None; n];
+    let mut forward_info = vec![None; n];
     for (bi, blk) in func.blocks.iter().enumerate() {
         if bi == 0 {
             continue;
@@ -63,15 +76,8 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
             && t.block.index() != bi
             && blk.insts.iter().all(|&v| func.inst(v).is_dead())
         {
-            let t_args = func.edge_arg_slice(t.args);
-            // Every BlockParam of `mid` must ONLY be used inside `mid`'s `Goto` edge args
-            // (never directly read in a dominated successor, which would lose dominance after threading!).
-            let params_only_forwarded = blk.params.iter().all(|&p| {
-                let in_args = t_args.iter().filter(|&&a| a == p).count();
-                (func.inst(p).uses as usize) <= in_args
-            });
-            if params_only_forwarded {
-                forward_info[bi] = Some((t.block, blk.params.clone(), t_args.to_vec()));
+            if params_only_in_term(func, &blk.params, &blk.term) {
+                forward_info[bi] = Some(t);
             }
         }
     }
@@ -84,32 +90,24 @@ pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
             if forward_info[t.block.index()].is_none() {
                 return;
             }
-            let mut cur_blk = t.block;
-            let mut cur_args = func.edge_arg_slice(t.args).to_vec();
+            let mut cur = t.block;
+            let mut args = func.edge_arg_slice(t.args).to_vec();
+            let mut scratch = Vec::new();
             let mut changed = false;
             for _ in 0..8 {
-                let Some((next_blk, ref mid_params, ref mid_args)) = forward_info[cur_blk.index()]
-                else {
-                    break;
-                };
-                if next_blk == cur_blk || mid_params.len() != cur_args.len() {
+                let Some(next) = forward_info[cur.index()] else { break };
+                let params = &func.blocks[cur.index()].params;
+                if params.len() != args.len() {
                     break;
                 }
-                let mut next_args = Vec::with_capacity(mid_args.len());
-                for &ma in mid_args {
-                    if let Some(pos) = mid_params.iter().position(|&p| p == ma) {
-                        next_args.push(cur_args[pos]);
-                    } else {
-                        next_args.push(ma);
-                    }
-                }
-                cur_blk = next_blk;
-                cur_args = next_args;
+                scratch.clear();
+                scratch.extend(func.edge_arg_slice(next.args).iter().map(|&v| substitute(params, &args, v)));
+                std::mem::swap(&mut args, &mut scratch);
+                cur = next.block;
                 changed = true;
             }
             if changed {
-                t.block = cur_blk;
-                t.args = func.push_edge_args(&cur_args);
+                *t = func.edge(cur, &args);
             }
         });
     }
@@ -129,8 +127,7 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
     let rpo = func.compute_rpo();
     func.recompute_uses_in(&rpo);
     let n = func.blocks.len();
-    // `(cond_param_idx, join_params, then_target, else_target)`
-    let mut branch_info: Vec<Option<(usize, Vec<ValueId>, JumpTarget, JumpTarget)>> = vec![None; n];
+    let mut branch_info = vec![None; n];
     for (bi, blk) in func.blocks.iter().enumerate() {
         if bi == 0 || blk.params.is_empty() {
             continue;
@@ -141,18 +138,8 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
             && then_target.block.index() != bi
             && else_target.block.index() != bi
         {
-            let t_args = func.edge_arg_slice(then_target.args);
-            let e_args = func.edge_arg_slice(else_target.args);
-            // Every BlockParam of `bi` must ONLY be used inside `bi`'s own Branch terminator
-            // (never read directly in a dominated successor, which would break dominance!).
-            let params_only_local = blk.params.iter().all(|&p| {
-                let mut local_uses = usize::from(p == cond);
-                local_uses += t_args.iter().filter(|&&a| a == p).count();
-                local_uses += e_args.iter().filter(|&&a| a == p).count();
-                (func.inst(p).uses as usize) <= local_uses
-            });
-            if params_only_local {
-                branch_info[bi] = Some((cond_pi, blk.params.clone(), then_target, else_target));
+            if params_only_in_term(func, &blk.params, &blk.term) {
+                branch_info[bi] = Some((cond_pi, then_target, else_target));
             }
         }
     }
@@ -164,30 +151,23 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
         let Terminator::Goto(t) = func.blocks[bb.index()].term else {
             continue;
         };
-        let Some((cond_pi, ref join_params, then_t, else_t)) = branch_info[t.block.index()] else {
+        let Some((cond_pi, then_t, else_t)) = branch_info[t.block.index()] else {
             continue;
         };
-        let args = func.edge_arg_slice(t.args).to_vec();
+        let join_params = &func.blocks[t.block.index()].params;
+        let args = func.edge_arg_slice(t.args);
         if args.len() != join_params.len() {
             continue;
         }
         let subst_target = |func: &mut Function, target: JumpTarget| -> JumpTarget {
-            let old_a = func.edge_arg_slice(target.args);
-            if old_a.is_empty() {
+            if target.args.is_empty() {
                 return target;
             }
-            let mapped: Vec<ValueId> = old_a
-                .iter()
-                .map(|&a| {
-                    if let Some(pos) = join_params.iter().position(|&p| p == a) {
-                        args[pos]
-                    } else {
-                        a
-                    }
-                })
-                .collect();
-            let range = func.push_edge_args(&mapped);
-            JumpTarget::new(target.block, range)
+            let params = &func.blocks[t.block.index()].params;
+            let incoming = func.edge_arg_slice(t.args);
+            let mapped: Vec<_> = func.edge_arg_slice(target.args).iter()
+                .map(|&v| substitute(params, incoming, v)).collect();
+            func.edge(target.block, &mapped)
         };
         let cond_arg = args[cond_pi];
         if let Some(cv) = const_scalar_of(func, cond_arg) {

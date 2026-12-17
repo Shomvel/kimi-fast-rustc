@@ -2620,26 +2620,21 @@ pub(super) fn reduce_single_inst(
         _ => {
             let mut nrec = rec;
             if rec.op.uses_extra_slice() {
-                let mapped: Vec<u32> = input
-                    .extra_slice(rec.a, rec.b)
-                    .iter()
-                    .map(|&raw| resolve_val(val_map, ValueId(raw)).0)
-                    .collect();
-                let (start, len) = out.push_extra(&mapped);
-                nrec.a = start;
-                nrec.b = len;
+                let ops = input.extra_slice(rec.a, rec.b);
+                (nrec.a, nrec.b) = out.import_operands(ops, |v| resolve_val(val_map, v));
+                let mapped = out.extra_slice(nrec.a, nrec.b);
                 if rec.op == Opcode::Call {
                     let callee = input.callees[rec.aux as usize].clone();
                     if callee.atomic_kind.is_none()
-                        && mapped.len() == 3
+                        && let &[dst, src, len] = mapped
                         && matches!(callee.symbol.as_str(), "memcpy" | "memmove" | "memset")
                         && let Some(inlined_v) = try_inline_mem_intrinsic_call(
                             out,
                             bb,
                             &callee.symbol,
-                            ValueId(mapped[0]),
-                            ValueId(mapped[1]),
-                            ValueId(mapped[2]),
+                            ValueId(dst),
+                            ValueId(src),
+                            ValueId(len),
                             ty,
                             rewrite.gvn,
                             mem_cache,
@@ -2649,6 +2644,7 @@ pub(super) fn reduce_single_inst(
                     {
                         return inlined_v;
                     }
+                    let mapped = out.extra_slice(nrec.a, nrec.b);
                     let summary = if callee.atomic_kind.is_none() {
                         callees.get_summary(&callee.symbol)
                     } else {
@@ -2673,7 +2669,7 @@ pub(super) fn reduce_single_inst(
                         }
                         if let Some(rule) = s.fast_exit
                             && out.word_int_info(ty).is_some()
-                            && eval_fast_exit_proven(out, &mapped, rule)
+                            && eval_fast_exit_proven(out, mapped, rule)
                         {
                             return rewrite.fold_const(out, rule.ret_val);
                         }
@@ -2681,7 +2677,7 @@ pub(super) fn reduce_single_inst(
                     let ipa_fnattr = !kfrc_cfg_ir::PassEnv::get().is_disabled("ipa_fnattr");
                     let nocapture_mask = summary.map_or(0, |s| s.nocapture_mask);
                     let no_write = summary.map_or_else(
-                        || ipa_fnattr && crate::is_allocator_call(out, &callee, &mapped, ty),
+                        || ipa_fnattr && crate::is_allocator_call(out, &callee, mapped, ty),
                         |s| s.no_write,
                     );
                     let is_wide_ret = matches!(
@@ -2730,9 +2726,10 @@ pub(super) fn reduce_single_inst(
                         );
                     }
                 }
+                let mapped = out.extra_slice(nrec.a, nrec.b);
                 if matches!(rec.op, Opcode::CallIndirect | Opcode::InlineAsm | Opcode::HeapFree) {
                     if rec.op != Opcode::HeapFree {
-                        for &arg_raw in &mapped {
+                        for &arg_raw in mapped {
                             cur_escape.mark_escaped(out.value_ptr_alias(ValueId(arg_raw)));
                         }
                     }
@@ -2763,7 +2760,7 @@ pub(super) fn reduce_single_inst(
                 } else if rec.op == Opcode::IntIntrinsic {
                     use kfrc_body::IntegerIntrinsic::{SaturatingAdd, SaturatingSub};
                     if !PassEnv::get().is_disabled("wave6_algebra")
-                        && let &[a, b] = mapped.as_slice()
+                        && let &[a, b] = mapped
                         && let Some((bits, signed)) = out.scalar_int_info(ty)
                         && bits <= 64
                         && let Some(intr @ (SaturatingAdd | SaturatingSub)) =
