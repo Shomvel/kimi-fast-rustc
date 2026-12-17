@@ -11,7 +11,7 @@ use crate::semantic::facts::{compare_ranges, signed_limits};
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    JumpTarget, ConstData, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop,
     decode_cast, decode_unop,
 };
 
@@ -111,6 +111,28 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         let widen_to_type = iterations >= 4;
         let widen_to_bottom = iterations >= MAX_ROUNDS - 2;
 
+        // Instructions and block arguments advance through the same widening rounds.
+        let merge = |v: ValueId, slot: &mut SemanticVal, incoming: SemanticVal| {
+            let cur = *slot;
+            if cur == SemanticVal::Bottom || cur == incoming {
+                return false;
+            }
+            let joined = cur.join(incoming);
+            if joined == cur {
+                return false;
+            }
+            *slot = if cur == SemanticVal::Top {
+                incoming
+            } else if widen_to_bottom {
+                SemanticVal::Bottom
+            } else if widen_to_type && semantic_v2 {
+                cur.widen(incoming, seed_from_ty(func, func.ty(v)))
+            } else {
+                joined
+            };
+            *slot != cur
+        };
+
         for &bb in &rpo {
             if iterations == 1 {
                 visited[bb.index()] = true;
@@ -139,25 +161,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                     continue;
                 }
                 let next = eval_inst_lattice(func, v, &vals, semantic_v2);
-                if cur == next {
-                    continue;
-                }
-                let joined = cur.join(next);
-                let merged = if joined == cur {
-                    cur
-                } else if cur == SemanticVal::Top {
-                    next
-                } else if widen_to_bottom {
-                    SemanticVal::Bottom
-                } else if widen_to_type && semantic_v2 {
-                    cur.widen(next, seed_from_ty(func, func.ty(v)))
-                } else {
-                    joined
-                };
-                if merged != cur {
-                    vals[v.index()] = merged;
-                    changed = true;
-                }
+                changed |= merge(v, &mut vals[v.index()], next);
             }
             if assumed_false {
                 for (x, original) in scoped_inputs.drain(..).rev() {
@@ -167,118 +171,37 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
             }
 
             // Propagate reachability and block-argument values along feasible outgoing edges only.
-            let mut propagate_edge = |target_bb: BlockId,
-                                  args: &[ValueId],
-                                  reachable: &mut [bool],
-                                  vals: &mut [SemanticVal],
-                                  changed: &mut bool| {
-                if iterations == 1 && visited[target_bb.index()] {
-                    back_edge = true;
-                }
-                if !reachable[target_bb.index()] {
-                    reachable[target_bb.index()] = true;
-                    *changed = true;
-                }
-                let dst_params = &func.blocks[target_bb.index()].params;
-                for (&pid, &aid) in dst_params.iter().zip(args.iter()) {
-                    let incoming = vals[aid.index()];
-                    let cur = vals[pid.index()];
-                    if cur == SemanticVal::Bottom || cur == incoming {
-                        continue;
-                    }
-                    let joined = cur.join(incoming);
-                    let merged = if joined == cur {
-                        cur
-                    } else if cur == SemanticVal::Top {
-                        incoming
-                    } else if widen_to_bottom {
-                        SemanticVal::Bottom
-                    } else if widen_to_type && semantic_v2 {
-                        cur.widen(incoming, seed_from_ty(func, func.ty(pid)))
-                    } else {
-                        joined
-                    };
-                    if merged != cur {
-                        vals[pid.index()] = merged;
-                        *changed = true;
-                    }
+            let mut propagate = |edge: &JumpTarget, vals: &mut [SemanticVal]| {
+                let dst = edge.block.index();
+                back_edge |= iterations == 1 && visited[dst];
+                changed |= !reachable[dst];
+                reachable[dst] = true;
+                let args = func.edge_arg_slice(edge.args);
+                for (&param, &arg) in func.blocks[dst].params.iter().zip(args) {
+                    let incoming = vals[arg.index()];
+                    changed |= merge(param, &mut vals[param.index()], incoming);
                 }
             };
 
             match &block.term {
-                Terminator::Goto(t) => {
-                    propagate_edge(
-                        t.block,
-                        func.edge_arg_slice(t.args),
-                        &mut reachable,
-                        &mut vals,
-                        &mut changed,
-                    );
-                }
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => {
+                Terminator::Goto(t) => propagate(t, &mut vals),
+                Terminator::Branch { cond, then_target, else_target } => {
                     let cv = vals[cond.index()];
                     match cv.as_const() {
-                        Some(0) => propagate_edge(
-                            else_target.block,
-                            func.edge_arg_slice(else_target.args),
-                            &mut reachable,
-                            &mut vals,
-                            &mut changed,
-                        ),
-                        Some(_) => propagate_edge(
-                            then_target.block,
-                            func.edge_arg_slice(then_target.args),
-                            &mut reachable,
-                            &mut vals,
-                            &mut changed,
-                        ),
+                        Some(0) => propagate(else_target, &mut vals),
+                        Some(_) => propagate(then_target, &mut vals),
                         None if cv != SemanticVal::Top => {
-                            propagate_edge(
-                                then_target.block,
-                                func.edge_arg_slice(then_target.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
-                            propagate_edge(
-                                else_target.block,
-                                func.edge_arg_slice(else_target.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
+                            propagate(then_target, &mut vals);
+                            propagate(else_target, &mut vals);
                         }
                         None => {}
                     }
                 }
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
+                Terminator::Switch { discriminant, cases, otherwise } => {
                     let dv = vals[discriminant.index()];
                     if let Some(d) = dv.as_const() {
-                        if let Some(&(_, t)) = cases.iter().find(|&&(k, _)| k == d) {
-                            propagate_edge(
-                                t.block,
-                                func.edge_arg_slice(t.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
-                        } else {
-                            propagate_edge(
-                                otherwise.block,
-                                func.edge_arg_slice(otherwise.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
-                        }
+                        let edge = cases.iter().find(|(k, _)| *k == d).map_or(otherwise, |(_, t)| t);
+                        propagate(edge, &mut vals);
                     } else if dv != SemanticVal::Top {
                         // Prune unreachable enum `Switch` arms using producer-certified
                         // `inhabited_variants` (e.g. `Result<T, Infallible>`).
@@ -347,13 +270,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                             if !key_feasible(k) {
                                 continue;
                             }
-                            propagate_edge(
-                                t.block,
-                                func.edge_arg_slice(t.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
+                            propagate(&t, &mut vals);
                         }
                         let otherwise_reachable = match inhabited_discs {
                             Some(ref inh) => inh
@@ -389,13 +306,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                             None => true,
                         };
                         if otherwise_reachable {
-                            propagate_edge(
-                                otherwise.block,
-                                func.edge_arg_slice(otherwise.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
+                            propagate(otherwise, &mut vals);
                         }
                     }
                 }
