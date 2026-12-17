@@ -64,7 +64,7 @@ fn candidate(f: &Function, bb: BlockId) -> Option<Plan> {
     let dst_slot = &f.slots[to.aux as usize];
     let src_slot = &f.slots[from.aux as usize];
     let bytes = const_copy_bytes(f, r)?;
-    let width = f.types.size_align(f.ty(tag))?.size;
+    let width = f.types.size_of(f.ty(tag))?;
     if width == 0
         || bytes <= width
         || u64::from(load.aux) + width > bytes
@@ -181,7 +181,7 @@ fn forward_snapshot(
             if inst.op != Opcode::Load || inst.a != dst || inst.is_pinned() {
                 break;
             }
-            if f.types.size_align(f.ty(v))?.size > size.saturating_sub(u64::from(inst.aux)) {
+            if f.types.size_of(f.ty(v))? > size.saturating_sub(u64::from(inst.aux)) {
                 return None;
             }
             reads.push(v);

@@ -91,7 +91,7 @@ pub(super) fn materialize_compact_results(f: &mut Function) {
             continue;
         }
         let ty = f.ty(v);
-        if !f.types.size_align(ty).is_some_and(|s| s.size <= 8) {
+        if !f.types.size_of(ty).is_some_and(|size| size <= 8) {
             continue;
         }
         let (Some(value), Some(flag)) = (f.types.field(ty, None, 0), f.types.field(ty, None, 1))

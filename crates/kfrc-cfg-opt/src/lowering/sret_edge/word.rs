@@ -15,7 +15,7 @@ fn unsigned_bits(f: &Function, v: ValueId) -> Option<u8> {
         return None;
     };
     let bits = width.bits(64);
-    (matches!(bits, 8 | 16 | 32 | 64) && f.types.size_align(ty)?.size * 8 == u64::from(bits))
+    (matches!(bits, 8 | 16 | 32 | 64) && f.types.size_of(ty)? * 8 == u64::from(bits))
         .then_some(bits)
 }
 

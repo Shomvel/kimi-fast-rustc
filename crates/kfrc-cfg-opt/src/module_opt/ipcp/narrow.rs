@@ -26,7 +26,7 @@ fn shape(f: &Function, v: ValueId, abi: ScalarAbi) -> Option<bool> {
     if abi.is_float
         || !abi.is_supported()
         || !matches!(abi.bits, 1 | 8 | 16 | 32)
-        || f.types.size_align(f.ty(v))?.size != u64::from(abi.storage_bits() / 8)
+        || f.types.size_of(f.ty(v))? != u64::from(abi.storage_bits() / 8)
     {
         return None;
     }

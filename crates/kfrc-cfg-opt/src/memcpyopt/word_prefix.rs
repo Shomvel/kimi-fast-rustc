@@ -40,7 +40,7 @@ fn producer(f: &Function, insts: &[ValueId], copy: ValueId) -> Option<(ValueId, 
     {
         return None;
     }
-    let bytes = f.types.size_align(ty)?.size;
+    let bytes = f.types.size_of(ty)?;
     if !matches!(bytes, 2 | 4 | 8)
         || n >= bytes
         || f.scalar_int_info(ty)?.0 as u64 != bytes * 8

@@ -89,7 +89,7 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
                 if r.a == tag.a
                     && r.alias == tag.alias
                     && matches!(f.types.shape(f.ty(v)), TypeShape::Int { .. })
-                    && u64::from(r.aux).checked_add(f.types.size_align(f.ty(v))?.size)?
+                    && u64::from(r.aux).checked_add(f.types.size_of(f.ty(v))?)?
                         <= u64::from(slot.size) =>
             {
                 ()

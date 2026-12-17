@@ -31,9 +31,7 @@ fn machine_type_tag(f: &Function, t: TyId) -> u32 {
         TypeShape::Char => 0x4002,
         _ => f.scalar_int_info(t).map_or_else(
             || {
-                f.types
-                    .size_align(t)
-                    .map_or(0, |sa| 0x2000 | (sa.size.min(255) as u32))
+                f.types.size_of(t).map_or(0, |size| 0x2000 | (size.min(255) as u32))
             },
             |(b, s)| (u32::from(b) << 1) | u32::from(s),
         ),
@@ -529,7 +527,7 @@ impl FunctionSummary {
                         kfrc_body::TypeShape::PlaceAddress { pointee } => *pointee,
                         _ => func.return_ty,
                     };
-                    func.types.size_align(ret_ty).map(|sa| sa.size as u32)
+                    func.types.size_of(ret_ty).map(|size| size as u32)
                 })
                 .unwrap_or(16)
                 .min(u16::MAX as u32) as u16;
@@ -764,7 +762,7 @@ impl FunctionSummary {
         // Check return properties (identity param passthrough and return facts).
         let mut ret_param: Option<Option<u32>> = None;
         let mut ret_fact: Option<ValueFact> = None;
-        let ret_is_float = matches!(func.types.shape(func.return_ty), kfrc_body::TypeShape::Float { .. });
+        let ret_is_float = func.types.shape(func.return_ty).is_float();
         for block in &func.blocks {
             if let Terminator::Return(Some(rv)) = block.term {
                 let rf = if ret_is_float {
@@ -1082,9 +1080,9 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
                     let dst_ty = func.ty(v);
                     let [f0, f1] = func.types.abi_pair(src_ty)?;
                     let off = crate::abi::field_byte_offset_in(&func.types, src_ty, None, r.aux)?;
-                    let dst_sz = func.types.size_align(dst_ty)?.size;
-                    let f0_sz = func.types.size_align(f0.ty).map_or(8, |sa| sa.size);
-                    let f1_sz = func.types.size_align(f1.ty).map_or(8, |sa| sa.size);
+                    let dst_sz = func.types.size_of(dst_ty)?;
+                    let f0_sz = func.types.size_of(f0.ty).unwrap_or(8);
+                    let f1_sz = func.types.size_of(f1.ty).unwrap_or(8);
                     if off == f0.offset && dst_sz == f0_sz {
                         word = Some(0);
                         v = src_v;
@@ -1104,8 +1102,8 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     let a = crate::ir::ValueId(crec.a);
     let b = crate::ir::ValueId(crec.b);
     // L5: Exclude IEEE-754 float comparisons and sign-extend narrow signed constants (`i8`/`i16`/`i32`).
-    if matches!(func.types.shape(func.ty(a)), kfrc_body::TypeShape::Float { .. })
-        || matches!(func.types.shape(func.ty(b)), kfrc_body::TypeShape::Float { .. })
+    if func.types.shape(func.ty(a)).is_float()
+        || func.types.shape(func.ty(b)).is_float()
     {
         return None;
     }
@@ -1230,10 +1228,7 @@ fn extract_block_return_fact(func: &Function, block: &crate::ir::BlockData, rv: 
         Opcode::Const => {
             if let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
                 && *c <= u128::from(u64::MAX)
-                && !matches!(
-                    func.types.shape(func.ty(resolved)),
-                    kfrc_body::TypeShape::Float { .. }
-                )
+                && !func.types.shape(func.ty(resolved)).is_float()
             {
                 ValueFact::Const(*c as u64)
             } else {
@@ -1442,10 +1437,7 @@ pub fn compute_module_fnattrs(
                 continue;
             }
             let func = &irs[sym];
-            if matches!(
-                func.types.shape(func.return_ty),
-                kfrc_body::TypeShape::Float { .. }
-            ) {
+            if func.types.shape(func.return_ty).is_float() {
                 continue;
             }
             let mut srcs = Vec::new();
@@ -1560,7 +1552,7 @@ pub fn mem_access_bytes(func: &Function, ty: TyId) -> u32 {
     if let Some(bits) = func.vec_width_bits(ty) {
         return u32::from(bits / 8);
     }
-    let sa = func.types.size_align(ty).map_or(8, |s| s.size);
+    let sa = func.types.size_of(ty).unwrap_or(8);
     if sa == 0 {
         0
     } else if sa > 8 && sa <= 16 {

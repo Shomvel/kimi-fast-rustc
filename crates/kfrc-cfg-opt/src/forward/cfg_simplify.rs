@@ -679,7 +679,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                         cmp: None,
                     }
                 } else if matches!(trec.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
-                    && !matches!(func.types.shape(func.ty(ValueId(trec.a))), TypeShape::Float { .. })
+                    && !func.types.shape(func.ty(ValueId(trec.a))).is_float()
                 {
                     let op = decode_binop(trec.aux);
                     let lhs = ValueId(trec.a);
@@ -930,12 +930,7 @@ pub(super) fn is_single_reg_scalar_or_ptr(func: &Function, ty: TyId) -> bool {
     if func.scalar_int_info(ty).is_some() {
         return true;
     }
-    matches!(
-        func.types.shape(ty),
-        TypeShape::Reference { .. }
-            | TypeShape::RawPointer { .. }
-            | TypeShape::PlaceAddress { .. }
-    ) && func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
+    func.types.shape(ty).is_address() && func.types.size_of(ty).is_some_and(|size| size <= 8)
 }
 
 /// A short-circuit expression can repeat the branch comparison on a shared arm:
@@ -1235,10 +1230,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 ArmInst::Const(old_v, data, ty) => {
                     let fact = match data {
                         ConstData::Scalar(c)
-                            if !func
-                                .types
-                                .size_align(ty)
-                                .is_some_and(|sa| sa.size > 8) =>
+                            if !func.types.is_wider_than_word(ty) =>
                         {
                             ValueFact::from_scalar(c)
                         }
@@ -1362,7 +1354,7 @@ pub(super) fn excludes_zero_word(f: &Function, ty: TyId, variant: u32) -> bool {
     let kfrc_body::TagEncoding::Niche {
         untagged_variant, niche_variants, niche_start: 0
     } = &layout.encoding else { return false };
-    let word = |ty| f.types.size_align(ty).is_some_and(|sa| sa.size == 8);
+    let word = |ty| f.types.size_of(ty) == Some(8);
     variant == *untagged_variant && !niche_variants.contains(untagged_variant)
         && !niche_variants.is_empty() && word(ty)
         && layout.tag.is_some_and(|t| t.offset == 0 && word(t.ty))
@@ -1394,9 +1386,9 @@ fn reads_absent_reference(f: &Function, target: JumpTarget) -> bool {
         return false;
     };
     excludes_zero_word(f, f.ty(param), r.aux)
-        && f.types.size_align(f.ty(field)).is_some_and(|sa| sa.size == 8)
+        && f.types.size_of(f.ty(field)) == Some(8)
         && pointee == f.ty(read)
-        && f.types.size_align(pointee).is_some_and(|sa| sa.size > 0)
+        && f.types.size_of(pointee).is_some_and(|size| size > 0)
 }
 
 /// Prune `Branch` / `Switch` arms that target pure `Terminator::Unreachable` blocks

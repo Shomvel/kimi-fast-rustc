@@ -134,8 +134,8 @@ impl SingleBlock {
         };
         let is_word = |ty| {
             func.scalar_int_info(ty) == Some((64, false))
-                || (func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
-                    && !matches!(func.types.shape(ty), TypeShape::Float { .. }))
+                || (func.types.size_of(ty) == Some(8)
+                    && !func.types.shape(ty).is_float())
         };
         let try_pair = |next, bound| {
             if defs.contains(&bound) || !is_word(func.ty(next)) || !is_word(func.ty(bound)) {

@@ -30,16 +30,13 @@ pub(super) fn recognize(func: &Function, bp: ValueId, cmp: ValueId) -> Option<Te
     }
     let ty = func.ty(bp);
     let tag = func.types.enum_layout(ty)?.tag.as_ref()?;
-    let size = func.types.size_align(ty)?.size;
+    let size = func.types.size_of(ty)?;
     let k = ValueId(if c.a == bp.0 { c.b } else { c.a });
     if tag.offset != 0
         || !matches!(size, 1 | 2 | 4 | 8)
-        || func.types.size_align(tag.ty)?.size != size
+        || func.types.size_of(tag.ty)? != size
         || !matches!(func.types.shape(tag.ty), TypeShape::Int { .. })
-        || !matches!(
-            func.types.shape(func.ty(k)),
-            TypeShape::Int { signed: false, .. }
-        )
+        || !func.types.shape(func.ty(k)).is_unsigned_int()
         || u64::from(func.scalar_int_info(func.ty(k))?.0) != size * 8
     {
         return None;

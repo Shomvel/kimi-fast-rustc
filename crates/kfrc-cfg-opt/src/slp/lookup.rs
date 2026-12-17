@@ -177,7 +177,7 @@ fn table_bytes(f: &Function, table: ValueId) -> Option<u64> {
         return None;
     };
     (f.scalar_int_info(element) == Some((8, false))
-        && off.checked_add(length)? <= f.types.size_align(ty)?.size)
+        && off.checked_add(length)? <= f.types.size_of(ty)?)
         .then_some(length)
 }
 

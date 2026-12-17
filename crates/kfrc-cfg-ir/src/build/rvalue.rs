@@ -39,7 +39,7 @@ impl<'a> BlockLowerCtx<'a> {
         if let Some((_, true)) = self.func.scalar_int_info(self.func.ty(lhs)) {
             rec.flags |= inst_flags::SIGNED;
         }
-        let is_float = matches!(self.func.types.shape(ty), TypeShape::Float { .. });
+        let is_float = self.func.types.shape(ty).is_float();
         if !is_float && matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
             rec.flags |= inst_flags::PINNED;
         }
@@ -71,11 +71,7 @@ impl<'a> BlockLowerCtx<'a> {
                 ))
             }
             Rvalue::Ref(_kind, place) => {
-                let is_fat_dst = self
-                    .func
-                    .types
-                    .size_align(dst_ty)
-                    .is_some_and(|sa| sa.size > 8);
+                let is_fat_dst = self.func.types.is_wider_than_word(dst_ty);
                 let projs = self.body.projection(place.projection);
                 if is_fat_dst
                     && projs.len() == 1
@@ -105,11 +101,7 @@ impl<'a> BlockLowerCtx<'a> {
                 Ok(self.func.append_inst(self.bb, rec, dst_ty, ValueFact::NonNull))
             }
             Rvalue::RawPointer(_, place) => {
-                let is_fat_dst = self
-                    .func
-                    .types
-                    .size_align(dst_ty)
-                    .is_some_and(|sa| sa.size > 8);
+                let is_fat_dst = self.func.types.is_wider_than_word(dst_ty);
                 let projs = self.body.projection(place.projection);
                 if is_fat_dst
                     && projs.len() == 1
@@ -241,11 +233,7 @@ impl<'a> BlockLowerCtx<'a> {
                             ));
                         }
                         let elem_ty = self.operand_ty(&ops[0]);
-                        let elem_sz = self
-                            .func
-                            .types
-                            .size_align(elem_ty)
-                            .map_or(0, |sa| sa.size);
+                        let elem_sz = self.func.types.size_of(elem_ty).unwrap_or(0);
                         let splat_op = match (vec_bits, elem_sz) {
                             (128 | 256, 1) => Some(kfrc_body::SimdOp::Splat8),
                             (128, 2) => Some(kfrc_body::SimdOp::Splat16),
@@ -289,15 +277,8 @@ impl<'a> BlockLowerCtx<'a> {
                     }
                     AggregateKind::Tuple
                         if vals.len() == 2
-                            && matches!(
-                                self.func.types.shape(dst_ty),
-                                TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
-                            )
-                            && self
-                                .func
-                                .types
-                                .size_align(dst_ty)
-                                .is_some_and(|sa| sa.size > 8) =>
+                            && self.func.types.shape(dst_ty).is_rust_pointer()
+                            && self.func.types.is_wider_than_word(dst_ty) =>
                     {
                         let ptr_alias = self.func.value_ptr_alias(ValueId(vals[0]));
                         Ok(self.func.emit(
@@ -326,7 +307,7 @@ impl<'a> BlockLowerCtx<'a> {
                         ));
                     }
                     let elem_ty = self.operand_ty(op);
-                    let elem_sz = self.func.types.size_align(elem_ty).map_or(0, |sa| sa.size);
+                    let elem_sz = self.func.types.size_of(elem_ty).unwrap_or(0);
                     if let Some(sop) = match (vec_bits, elem_sz) {
                         (128 | 256, 1) => Some(kfrc_body::SimdOp::Splat8),
                         (128, 2) => Some(kfrc_body::SimdOp::Splat16),
@@ -487,11 +468,7 @@ impl<'a> BlockLowerCtx<'a> {
                 let c = self.body.constant(*cid);
                 let (data, fact) = match &c.kind {
                     ConstantKind::Scalar(bits) => {
-                        if self
-                            .func
-                            .types
-                            .size_align(c.ty)
-                            .is_some_and(|sa| sa.size > 8)
+                        if self.func.types.is_wider_than_word(c.ty)
                         {
                             // Never truncate 128-bit (`u128`/`i128`) scalars into 64-bit `ValueFact::Const`!
                             (ConstData::Scalar(*bits), ValueFact::Unknown)

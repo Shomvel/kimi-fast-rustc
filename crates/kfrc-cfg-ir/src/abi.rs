@@ -125,10 +125,7 @@ fn sret_is_word_clean(func: &Function) -> bool {
             if rec.op == Opcode::Store && is_sret_ptr[rec.a as usize] {
                 if !rec.aux.is_multiple_of(8)
                     || is_sret_ptr[rec.b as usize]
-                    || func
-                        .types
-                        .size_align(func.ty(ValueId(rec.b)))
-                        .is_none_or(|sa| sa.size != 8)
+                    || func.types.size_of(func.ty(ValueId(rec.b))) != Some(8)
                 {
                     return false;
                 }

@@ -12,7 +12,7 @@ fn text(f: &Function, base: ValueId, len: ValueId) -> Option<()> {
     let view = ValueId(f.inst(len).a);
     if !extract(f, len, view, 1)
         || !extract(f, base, view, 0)
-        || f.types.size_align(f.ty(view))?.size != 16
+        || f.types.size_of(f.ty(view))? != 16
     {
         return None;
     }
@@ -41,7 +41,7 @@ fn text(f: &Function, base: ValueId, len: ValueId) -> Option<()> {
         return None;
     };
     (f.inst(input).op == Opcode::Param
-        && f.types.size_align(f.ty(input))?.size == 16
+        && f.types.size_of(f.ty(input))? == 16
         && matches!(f.types.shape(*pointee), TypeShape::Str))
     .then_some(())
 }

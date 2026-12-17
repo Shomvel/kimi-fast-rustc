@@ -72,7 +72,7 @@ fn repeatable(f: &Function) -> bool {
             if r.is_pinned()
                 || r.op.has_side_effects()
                 || matches!(r.op, Opcode::TlsAddr | Opcode::FloatIntrinsic)
-                || matches!(f.types.shape(f.ty(v)), TypeShape::Float { .. })
+                || f.types.shape(f.ty(v)).is_float()
             {
                 return false;
             }

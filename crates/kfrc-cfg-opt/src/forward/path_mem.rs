@@ -218,7 +218,7 @@ fn slice_data(f: &Function, mut v: ValueId) -> Option<ValueId> {
         let (TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. })
             = f.types.shape(ty) else { return None };
         if !matches!(f.types.shape(*pointee), TypeShape::Slice { .. } | TypeShape::Str)
-            || f.types.size_align(ty)?.size != 16
+            || f.types.size_of(ty)? != 16
         {
             return None;
         }
@@ -272,8 +272,8 @@ pub(super) fn reads_literal_storage(f: &Function, mut base: ValueId) -> bool {
             },
             Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => { base = ValueId(r.a); continue; }
             Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
-                && f.types.size_align(f.ty(base)).is_some_and(|l| l.size == 8)
-                && f.types.size_align(f.ty(ValueId(r.a))).is_some_and(|l| l.size == 8) =>
+                && f.types.size_of(f.ty(base)) == Some(8)
+                && f.types.size_of(f.ty(ValueId(r.a))) == Some(8) =>
             {
                 base = ValueId(r.a);
                 continue;
@@ -592,7 +592,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
     let n = const_scalar_of(out, len_v)?;
     let is_cold = out.blocks[bb.index()].is_cold;
     let ret_val = |out: &mut Function, dst: ValueId, ret_ty: TyId| -> ValueId {
-        if out.types.size_align(ret_ty).is_some_and(|sa| sa.size == 0) {
+        if out.types.size_of(ret_ty) == Some(0) {
             let cid = out.add_const(ConstData::ZeroSized);
             out.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), ret_ty)
         } else if out.ty(dst) == ret_ty {

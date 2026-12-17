@@ -109,8 +109,8 @@ pub(super) fn sink_result_lanes(f: &mut Function) {
         };
         if load.aux as u64 != tag_info.offset
             || load.alias != decl.alias
-            || f.types.size_align(tag_info.ty).map(|s| s.size)
-                != f.types.size_align(f.ty(tag)).map(|s| s.size)
+            || f.types.size_of(tag_info.ty)
+                != f.types.size_of(f.ty(tag))
         {
             continue;
         }

@@ -9,7 +9,7 @@
 //!    `Load`/`Store` extraction + 1B `AliasDomain` zero-runtime-alias proof).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp};
+use kfrc_body::{BinaryOp, CastKind, TyId, TypeOracle, UnaryOp};
 use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
@@ -352,7 +352,7 @@ impl LoopScev {
                         let ptr = ValueId(rec.a);
                         let elem_ty = func.ty(v);
                         if let Some(elem_bytes) =
-                            func.types.size_align(elem_ty).map(|sa| sa.size as u32)
+                            func.types.size_of(elem_ty).map(|size| size as u32)
                             && elem_bytes > 0
                             && let Some((base_ptr, init_offset, stride_bytes)) =
                                 scev.analyze_ptr_expr(func, ptr, &def_in_loop, 0)
@@ -374,7 +374,7 @@ impl LoopScev {
                         let ptr = ValueId(rec.a);
                         let val_ty = func.ty(ValueId(rec.b));
                         if let Some(elem_bytes) =
-                            func.types.size_align(val_ty).map(|sa| sa.size as u32)
+                            func.types.size_of(val_ty).map(|size| size as u32)
                             && elem_bytes > 0
                             && let Some((base_ptr, init_offset, stride_bytes)) =
                                 scev.analyze_ptr_expr(func, ptr, &def_in_loop, 0)
@@ -470,10 +470,7 @@ impl LoopScev {
                     CastKind::PtrToPtr => self.get_or_eval(func, src, depth + 1),
                     CastKind::IntToInt => {
                         let inner = self.get_or_eval(func, src, depth + 1);
-                        let dst_bits = func
-                            .types
-                            .size_align(func.ty(v))
-                            .map_or(64, |sa| (sa.size * 8) as u8);
+                        let dst_bits = func.types.size_of(func.ty(v)).map_or(64, |size| (size * 8) as u8);
                         if rec.is_signed() {
                             self.intern(ScevExpr::SignExt(inner, dst_bits))
                         } else {
@@ -727,10 +724,7 @@ pub(super) fn run_scev_bce(
         let iv_init_p = peel_copies(func, iv_init);
         let bound_p = peel_copies(func, bound_v);
         let iv_ty = func.ty(iv_bp);
-        let iv_is_unsigned = matches!(
-            func.types.shape(iv_ty),
-            TypeShape::Int { signed: false, .. }
-        );
+        let iv_is_unsigned = func.types.shape(iv_ty).is_unsigned_int();
 
         // Safe either when:
         // (a) Unrotated `while` loop (`header != latch`) where `header` branches on the loop

@@ -102,7 +102,7 @@ pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
         ValueFact::Const(c) => *c,
         _ => func.scalar_literal(v)?.try_into().ok()?,
     };
-    if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size > 8) {
+    if func.types.is_wider_than_word(func.ty(v)) {
         return None;
     }
     Some(bits)

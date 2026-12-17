@@ -560,7 +560,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
             let crec = func.inst(cond);
             if crec.op != Opcode::BinOp
                 || crec.is_signed()
-                || matches!(func.types.shape(func.ty(ValueId(crec.a))), TypeShape::Float { .. })
+                || func.types.shape(func.ty(ValueId(crec.a))).is_float()
             {
                 continue;
             }

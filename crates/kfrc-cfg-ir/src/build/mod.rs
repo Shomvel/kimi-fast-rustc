@@ -151,10 +151,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 let pty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: ty });
                 let al = AliasDomain::unique(unique_counter);
                 unique_counter += 1;
-                let db = func
-                    .types
-                    .size_align(ty)
-                    .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32);
+                let db = func.types.size_of(ty).map_or(0, |size| size.min(u64::from(u32::MAX)) as u32);
                 (pty, al, ValueFact::NonNull, db)
             } else {
                 let al = assign_param_alias(&func, ty, &mut unique_counter, &mut frozen_counter);
@@ -243,7 +240,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             let alias = func.slots[slot.index()].alias;
             let addr = func.emit_slot_addr(entry_bb, slot, alias, addr_ty);
             if matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
-                let sz = func.types.size_align(arg_ty).map_or(0, |sa| sa.size);
+                let sz = func.types.size_of(arg_ty).unwrap_or(0);
                 if sz > 0 {
                     let cnt = func.emit_scalar(entry_bb, u128::from(sz), usize_ty);
                     let (start, len) = func.push_extra(&[addr.0, pval.0, cnt.0]);
@@ -395,7 +392,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     None
                 } else if let Some(sret_ptr) = sret_param {
                     if let Some(slot) = local_slots[0] {
-                        let sz = func.types.size_align(return_ty).map_or(0, |sa| sa.size);
+                        let sz = func.types.size_of(return_ty).unwrap_or(0);
                         if sz > 0 {
                             let alias = func.slots[slot.index()].alias;
                             let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
@@ -802,13 +799,11 @@ fn is_unsigned_scalar_ty(func: &Function, ty: TyId, depth: u8) -> bool {
                 && let Some(sa) = func.types.size_align(ty)
             {
                 let mut non_zst = layout.fields.iter().filter(|f| {
-                    func.types
-                        .size_align(f.ty)
-                        .is_some_and(|fsa| fsa.size > 0)
+                    func.types.size_of(f.ty).is_some_and(|size| size > 0)
                 });
                 if let (Some(f0), None) = (non_zst.next(), non_zst.next())
                     && f0.offset == 0
-                    && func.types.size_align(f0.ty).map(|s| s.size) == Some(sa.size)
+                    && func.types.size_of(f0.ty) == Some(sa.size)
                 {
                     return is_unsigned_scalar_ty(func, f0.ty, depth - 1);
                 }
@@ -823,7 +818,7 @@ fn is_unsigned_scalar_ty(func: &Function, ty: TyId, depth: u8) -> bool {
 /// (`rust-semantics.md` §A2 + L19: signed narrow NonZero/enums emit ONLY `NonNull`, NEVER
 /// `UnsignedRange`; `MaybeUninit`/`union` returns `Unknown`).
 fn param_fact(func: &Function, ty: TyId) -> ValueFact {
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) || func.types.is_union(ty) {
+    if func.types.shape(ty).is_float() || func.types.is_union(ty) {
         return ValueFact::Unknown;
     }
     if let Some(vr) = func.types.scalar_valid_range(ty)

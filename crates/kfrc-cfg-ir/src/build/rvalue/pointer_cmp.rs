@@ -4,10 +4,7 @@
 use super::*;
 
 pub(super) fn wide(f: &Function, ty: TyId) -> bool {
-    matches!(
-        f.types.shape(ty),
-        TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-    ) && f.types.semantic().thin_pointee(ty).is_none()
+    f.types.shape(ty).is_rust_pointer() && f.types.semantic().thin_pointee(ty).is_none()
 }
 
 pub(super) fn emit(

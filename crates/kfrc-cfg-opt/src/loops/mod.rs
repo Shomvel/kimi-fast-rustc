@@ -378,10 +378,7 @@ fn is_owned_move_param_ptr(func: &Function, mut ptr: ValueId) -> bool {
             }
             _ if rec.is_copy_or_pointer_cast() => ptr = ValueId(rec.a),
             Opcode::Field
-                if func
-                    .types
-                    .size_align(func.ty(ptr))
-                    .is_some_and(|sa| sa.size == 8)
+                if func.types.size_of(func.ty(ptr)) == Some(8)
                     && func
                         .types
                         .aggregate(func.ty(ValueId(rec.a)))

@@ -59,11 +59,9 @@ fn mem_range_may_alias(
         return false;
     }
     let size_b = if rb.op == Opcode::Load {
-        func.types.size_align(func.ty(inst_b)).map_or(8, |sa| sa.size) as i64
+        func.types.size_of(func.ty(inst_b)).unwrap_or(8) as i64
     } else {
-        func.types
-            .size_align(func.ty(ValueId(rb.b)))
-            .map_or(8, |sa| sa.size) as i64
+        func.types.size_of(func.ty(ValueId(rb.b))).unwrap_or(8) as i64
     };
     let (base_b, off_b) = decompose_addr(func, ValueId(rb.a), rb.aux);
     if base_a == base_b {
@@ -201,7 +199,7 @@ fn build_tree(
         let combined_alias = func.memory_access_alias(func.inst(lanes[0]));
         for (k, &v) in lanes.iter().enumerate() {
             let r = func.inst(v);
-            let sz = func.types.size_align(func.ty(v)).map_or(0, |sa| sa.size);
+            let sz = func.types.size_of(func.ty(v)).unwrap_or(0);
             if sz != u64::from(elem_bytes) {
                 ok = false;
                 break;
@@ -262,7 +260,7 @@ fn build_tree(
                 let r = func.inst(v);
                 r.op == Opcode::BinOp
                     && decode_binop(r.aux) == bop
-                    && func.types.size_align(func.ty(v)).map_or(0, |sa| sa.size) == u64::from(elem_bytes)
+                    && func.types.size_of(func.ty(v)).unwrap_or(0) == u64::from(elem_bytes)
             })
         {
             let lhs_lanes: Vec<ValueId> = lanes.iter().map(|&v| ValueId(func.inst(v).a)).collect();
@@ -596,7 +594,7 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
                 if rec.op != Opcode::Load {
                     continue;
                 }
-                let load_bytes = func.types.size_align(func.ty(v)).map_or(8, |sa| sa.size);
+                let load_bytes = func.types.size_of(func.ty(v)).unwrap_or(8);
                 if load_bytes <= 8 {
                     let (base, _) = decompose_addr(func, ValueId(rec.a), rec.aux);
                     let brec = func.inst(base);

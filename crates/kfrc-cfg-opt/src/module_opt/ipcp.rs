@@ -213,7 +213,7 @@ fn is_trackable_direct_param(f: &Function, k: usize, pv: ValueId) -> bool {
         .args
         .get(k)
         .is_some_and(|m| matches!(m, PassMode::Direct));
-    let sz = f.types.size_align(f.ty(pv)).map_or(0, |sa| sa.size);
+    let sz = f.types.size_of(f.ty(pv)).unwrap_or(0);
     let is_int_or_ptr = matches!(
         f.types.shape(f.ty(pv)),
         TypeShape::Int { .. }
@@ -230,7 +230,7 @@ fn is_trackable_pair_param(f: &Function, k: usize, pv: ValueId) -> bool {
         .args
         .get(k)
         .is_some_and(|m| matches!(m, PassMode::Pair | PassMode::ScalarPair(_)));
-    let sz = f.types.size_align(f.ty(pv)).map_or(0, |sa| sa.size);
+    let sz = f.types.size_of(f.ty(pv)).unwrap_or(0);
     is_pair && sz == 16
 }
 
@@ -307,7 +307,7 @@ fn propagate(
             let count = match site {
                 Site::Param { .. } => &mut stats.sym_args_propagated,
                 Site::Return { .. } => {
-                    if f.types.size_align(ty).is_none_or(|sa| sa.size != 8) {
+                    if f.types.size_of(ty) != Some(8) {
                         return false;
                     }
                     &mut stats.sym_returns_propagated
@@ -330,7 +330,7 @@ fn propagate(
                     ValueFact::UnsignedRange { min, max }
                 }
                 (IpLattice::SymSet(_) | IpLattice::Range { non_null: true, .. }, _)
-                    if matches!(f.types.shape(ty), TypeShape::RawPointer { .. } | TypeShape::Reference { .. }) =>
+                    if f.types.shape(ty).is_rust_pointer() =>
                 {
                     ValueFact::NonNull
                 }
@@ -606,14 +606,9 @@ pub fn run_module_ipsccp(
                                         == Some(is_hi as usize)
                                         && peel_copy_cast(f, ValueId(rec.a)) == pv
                                         && rec.op != Opcode::SliceLen
-                                        && !matches!(
-                                            f.types.shape(f.ty(u)),
-                                            TypeShape::Float { .. }
-                                        );
+                                        && !f.types.shape(f.ty(u)).is_float();
                                     if matches_word
-                                        && f.types
-                                            .size_align(f.ty(u))
-                                            .is_some_and(|sa| sa.size == 8)
+                                        && f.types.size_of(f.ty(u)) == Some(8)
                                     {
                                         sites.push((BlockId(bi as u32), u));
                                     }

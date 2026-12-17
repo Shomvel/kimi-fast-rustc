@@ -655,10 +655,7 @@ impl Function {
                 };
                 derived.insert(pv, (dom, true));
             } else if (self.owned_move_params & bit) != 0 {
-                let is_word_ptr = self
-                    .types
-                    .size_align(self.ty(pv))
-                    .is_some_and(|sa| sa.size == 8);
+                let is_word_ptr = self.types.size_of(self.ty(pv)) == Some(8);
                 if !is_word_ptr {
                     continue;
                 }
@@ -708,10 +705,7 @@ impl Function {
                             let ok = ck == kfrc_body::CastKind::PtrToPtr
                                 || (!is_frozen
                                     && ck == kfrc_body::CastKind::Transmute
-                                    && self
-                                        .types
-                                        .size_align(self.ty(v))
-                                        .is_some_and(|sa| sa.size == 8));
+                                    && self.types.size_of(self.ty(v)) == Some(8));
                             if ok {
                                 if rec.alias.is_shared_unknown() || rec.alias.is_none() {
                                     self.inst_table.get_mut(v).alias = dom;
@@ -733,10 +727,7 @@ impl Function {
                     Opcode::Field => {
                         if let Some(&(dom, is_frozen)) = derived.get(&ValueId(rec.a)) {
                             let src_ty = self.ty(ValueId(rec.a));
-                            let is_8b = self
-                                .types
-                                .size_align(self.ty(v))
-                                .is_some_and(|sa| sa.size == 8);
+                            let is_8b = self.types.size_of(self.ty(v)) == Some(8);
                             // 1) Frozen fat slice `&[T]` (`T: Freeze`) data pointer extraction
                             //    (`field.0` from `slice::as_ptr`) preserves `Frozen` domain!
                             // 2) Owned move param (`Box<T>` -> `Unique<T>` -> `NonNull<T>` -> `*const T`)
@@ -744,13 +735,7 @@ impl Function {
                             let ok = if is_frozen {
                                 rec.aux == 0
                                     && is_8b
-                                    && matches!(
-                                        self.types.shape(src_ty),
-                                        TypeShape::Reference {
-                                            mutability: kfrc_body::Mutability::Not,
-                                            ..
-                                        }
-                                    )
+                                    && self.types.shape(src_ty).is_shared_ref()
                             } else {
                                 is_8b
                                     && self
@@ -1066,8 +1051,8 @@ impl Function {
             | (TypeShape::Int { width, .. }, TypeShape::Char) => width.bits(64) == 32,
             (TypeShape::Bool, TypeShape::Char) | (TypeShape::Char, TypeShape::Bool) => false,
             _ => {
-                let ds = self.types.size_align(dst_ty).map(|s| s.size);
-                let ss = self.types.size_align(src_ty).map(|s| s.size);
+                let ds = self.types.size_of(dst_ty);
+                let ss = self.types.size_of(src_ty);
                 ds.is_some() && ds == ss
             }
         }
@@ -2375,7 +2360,7 @@ pub fn vec_width_bits_in(types: &RecordedTypes, ty: TyId) -> Option<u16> {
             TypeShape::Int { width, .. } => u16::from(width.bits(64)),
             TypeShape::Float { bits } => u16::from(*bits),
             TypeShape::Bool => 8,
-            _ => (types.size_align(*element)?.size * 8) as u16,
+            _ => (types.size_of(*element)? * 8) as u16,
         };
         let total = elem_bits.checked_mul(*lanes)?;
         if matches!(total, 128 | 256 | 512) {

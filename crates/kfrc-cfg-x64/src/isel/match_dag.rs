@@ -133,7 +133,7 @@ fn add_index(
     r: InstRec,
     absorbed: &mut Vec<ValueId>,
 ) -> Option<(ValueId, ValueId, u8)> {
-    let word = |v| f.types.size_align(f.ty(v)).is_some_and(|sa| sa.size == 8);
+    let word = |v| f.types.size_of(f.ty(v)) == Some(8);
     let op = decode_binop(r.aux);
     if !matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset) || !word(addr) {
         return None;
@@ -753,10 +753,7 @@ pub(super) fn match_block_dag(
                 //   - `Add(Add(a, Shl(b, 1..=3)), imm32)` -> `lea [a + b*scale + imm32]`
                 if !matched
                     && matches!(bop, BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset)
-                    && func
-                        .types
-                        .size_align(func.ty(v))
-                        .is_some_and(|sa| sa.size == 8)
+                    && func.types.size_of(func.ty(v)) == Some(8)
                     && func.scalar_int_info(func.ty(v)).is_some_and(|(bits, _)| bits == 64)
                 {
                     let a_id = ValueId(rec.a);

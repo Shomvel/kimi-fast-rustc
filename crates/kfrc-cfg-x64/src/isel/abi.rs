@@ -358,11 +358,7 @@ impl<'a> IselCtx<'a> {
             is_f32: false,
         });
         let has_hi = self.val_to_vreg_hi[v.index()].is_some()
-            || self
-                .func
-                .types
-                .size_align(self.func.ty(v))
-                .is_some_and(|sa| sa.size > 8);
+            || self.func.types.is_wider_than_word(self.func.ty(v));
         if bits == 128 && has_hi {
             let hi_g = self.ensure_gpr_hi_vreg(v, out);
             let dst = self.alloc_xmm_vreg(RegClass::Vec128);
@@ -613,7 +609,7 @@ impl<'a> IselCtx<'a> {
             let mode = modes.get(i).copied();
             let ty = self.func.ty(av);
             if mode == Some(PassMode::Ignore)
-                || (mode.is_none() && self.func.types.size_align(ty).is_some_and(|sa| sa.size == 0))
+                || (mode.is_none() && self.func.types.size_of(ty) == Some(0))
             {
                 continue;
             }
@@ -623,7 +619,7 @@ impl<'a> IselCtx<'a> {
                 Some(PassMode::Direct) => self.is_128_int(ty).map(|_| 16),
                 Some(PassMode::DirectScalar(s)) if s.is_float || (1..=64).contains(&s.bits) || s.bits == 128 => None,
                 None | Some(PassMode::Indirect | PassMode::DirectScalar(_))
-                    if self.func.types.size_align(ty).is_none_or(|sa| sa.size > 8)
+                    if self.func.types.size_of(ty).is_none_or(|size| size > 8)
                         && (self.val_to_vreg_hi[av.index()].is_some()
                             || self.vec_class_of_ty(ty) == Some(RegClass::Vec128)) =>
                 {

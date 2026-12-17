@@ -43,12 +43,7 @@ fn byte_address(f: &Function, load: InstRec) -> Option<(ValueId, u64)> {
     let mut ptr = ValueId(load.a);
     let mut offset = u64::from(load.aux);
     for _ in 0..8 {
-        if !matches!(
-            f.types.shape(f.ty(ptr)),
-            TypeShape::RawPointer { .. }
-                | TypeShape::Reference { .. }
-                | TypeShape::PlaceAddress { .. }
-        ) {
+        if !f.types.shape(f.ty(ptr)).is_address() {
             return None;
         }
         let r = f.inst(ptr);

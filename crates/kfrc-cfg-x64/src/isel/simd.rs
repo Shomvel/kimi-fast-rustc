@@ -350,7 +350,7 @@ impl<'a> IselCtx<'a> {
         if sop == Simd128Op::ExtractLane0 {
             let dst_ty = self.func.ty(v);
             let src_x = self.ensure_vec_vreg(a_id, width_bits, out);
-            if matches!(self.func.types.shape(dst_ty), TypeShape::Float { .. }) {
+            if self.func.types.shape(dst_ty).is_float() {
                 let dst_x = self.vreg_of(v);
                 out.push(MInst::MovXmm {
                     dst: XmmOperand::Virt(dst_x),

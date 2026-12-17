@@ -9,7 +9,7 @@ use kfrc_cfg_ir::ir::{BlockId, Function, InstRec, Opcode, Terminator, ValueFact,
 
 fn word(f: &Function, v: ValueId) -> bool {
     matches!(integer(f, v), Some((64, _)))
-        && f.types.size_align(f.ty(v)).is_some_and(|layout| layout.size == 8)
+        && f.types.size_of(f.ty(v)) == Some(8)
 }
 
 fn field(f: &Function, addr: ValueId, base: ValueId) -> bool {
@@ -48,7 +48,7 @@ fn incoming(f: &Function, bb: BlockId, base: ValueId, other: ValueId) -> Option<
                 || pair.op != Opcode::PackWords
                 || pair.aux != 0
                 || pair.is_dead()
-                || f.types.size_align(f.ty(value))?.size != 16
+                || f.types.size_of(f.ty(value))? != 16
             {
                 return None;
             }

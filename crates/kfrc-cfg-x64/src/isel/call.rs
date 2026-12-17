@@ -257,11 +257,7 @@ impl<'a> IselCtx<'a> {
                 let is_pair_ret = matches!(ret_mode, PassMode::Pair | PassMode::ScalarPair(_))
                     || matches!(ret_mode, PassMode::Cast(c) if c.lanes[1].is_some())
                     || matches!(conv, CallingConv::DualChannelResult { .. })
-                    || self
-                        .func
-                        .types
-                        .size_align(self.func.ty(v))
-                        .is_some_and(|sa| sa.size > 8 && sa.size <= 16);
+                    || self.func.types.size_of(self.func.ty(v)).is_some_and(|size| size > 8 && size <= 16);
                 let hi_opt = if is_pair_ret {
                     let hi = self.alloc_vreg();
                     self.val_to_vreg_hi[v.index()] = Some(hi);

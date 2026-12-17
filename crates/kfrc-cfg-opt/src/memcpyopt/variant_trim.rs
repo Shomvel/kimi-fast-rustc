@@ -22,7 +22,7 @@ pub(crate) fn variant_active_byte_end(
     if func.types.is_union(ty) {
         return None;
     }
-    let total_sz = func.types.size_align(ty)?.size;
+    let total_sz = func.types.size_of(ty)?;
     let el = func.types.enum_layout(ty)?;
     let tag_fl = el.tag?;
     let agg = func.types.aggregate(ty)?;
@@ -30,10 +30,10 @@ pub(crate) fn variant_active_byte_end(
         return None;
     }
     let v_fields = agg.variants.get(v_idx as usize)?;
-    let tag_sz = func.types.size_align(tag_fl.ty)?.size;
+    let tag_sz = func.types.size_of(tag_fl.ty)?;
     let mut max_end = tag_fl.offset.checked_add(tag_sz)?;
     for fl in v_fields {
-        let f_sz = func.types.size_align(fl.ty)?.size;
+        let f_sz = func.types.size_of(fl.ty)?;
         if f_sz > 0 {
             let fend = fl.offset.checked_add(f_sz)?;
             if fend > max_end {
@@ -154,8 +154,8 @@ pub(super) fn run_variant_copy_trim(
                         && let Some(el) = func.types.enum_layout(func.slots[sid.index()].ty)
                         && let Some(tag_fl) = el.tag
                         && off == tag_fl.offset
-                        && func.types.size_align(func.ty(v)).map(|s| s.size)
-                            == func.types.size_align(tag_fl.ty).map(|s| s.size)
+                        && func.types.size_of(func.ty(v))
+                            == func.types.size_of(tag_fl.ty)
                     {
                         slot_tag_loads[sid.index()].push((bb, v));
                     }
@@ -260,15 +260,15 @@ pub(super) fn run_variant_copy_trim(
                                     local_variant.insert(sid, v_idx);
                                 } else if let Some(tag_fl) = el.tag
                                     && off == tag_fl.offset
-                                    && func.types.size_align(func.ty(val)).map(|s| s.size)
-                                        == func.types.size_align(tag_fl.ty).map(|s| s.size)
+                                    && func.types.size_of(func.ty(val))
+                                        == func.types.size_of(tag_fl.ty)
                                     && let Some(c) = query.val_facts(val, Some(bb)).as_const()
                                     && let Some(v_idx) = variant_from_tag_value(el, c)
                                 {
                                     local_variant.insert(sid, v_idx);
                                 } else if el.tag.is_some_and(|tf| {
-                                    let tsz = func.types.size_align(tf.ty).map_or(8, |s| s.size);
-                                    let vsz = func.types.size_align(func.ty(val)).map_or(8, |s| s.size);
+                                    let tsz = func.types.size_of(tf.ty).unwrap_or(8);
+                                    let vsz = func.types.size_of(func.ty(val)).unwrap_or(8);
                                     off < tf.offset.saturating_add(tsz)
                                         && off.saturating_add(vsz) > tf.offset
                                 }) {

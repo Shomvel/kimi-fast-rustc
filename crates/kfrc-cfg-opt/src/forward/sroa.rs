@@ -22,12 +22,7 @@ pub(super) fn single_reg_layout(func: &Function, ty: TyId) -> Option<(u32, bool,
     if let Some((bits, signed)) = func.scalar_int_info(ty) {
         return Some((u32::from(bits.div_ceil(8)), signed, 0));
     }
-    if matches!(
-        func.types.shape(ty),
-        TypeShape::Reference { .. }
-            | TypeShape::RawPointer { .. }
-            | TypeShape::PlaceAddress { .. }
-    ) && let Some(sa) = func.types.size_align(ty)
+    if func.types.shape(ty).is_address() && let Some(sa) = func.types.size_align(ty)
         && sa.size <= 8
     {
         return Some((sa.size.max(1) as u32, false, 0));
@@ -161,14 +156,14 @@ fn collect_pure_simd_leaves(
 
 fn integer_word(f: &Function, ty: TyId, bytes: u64) -> bool {
     matches!(f.types.shape(ty), TypeShape::Int { width, .. } if u64::from(width.bits(64)) == 8 * bytes)
-        && f.types.size_align(ty).is_some_and(|sa| sa.size == bytes)
+        && f.types.size_of(ty).is_some_and(|size| size == bytes)
 }
 
 // No payload, padding, or offset between the integer and the whole object.
 fn whole_integer_tag(f: &Function, ty: TyId) -> Option<(TyId, &kfrc_body::TagEncoding)> {
     let layout = f.types.enum_layout(ty)?;
     let tag = layout.tag?;
-    let bytes = f.types.size_align(ty)?.size;
+    let bytes = f.types.size_of(ty)?;
     (tag.offset == 0 && bytes <= 8 && integer_word(f, tag.ty, bytes))
         .then_some((tag.ty, &layout.encoding))
 }
@@ -264,7 +259,7 @@ fn aggregate_store_words(func: &Function, value: ValueId, offset: u32,
         return None;
     }
     let ty = func.ty(value);
-    if func.types.size_align(ty)?.size != 16 || func.types.semantic().is_opaque_union(ty) {
+    if func.types.size_of(ty)? != 16 || func.types.semantic().is_opaque_union(ty) {
         return None;
     }
     let fields = &func.types.aggregate(ty)?.fields;
@@ -283,8 +278,8 @@ fn aggregate_store_words(func: &Function, value: ValueId, offset: u32,
     let args = func.extra_slice(make.a, make.b);
     let (a, b) = (ValueId(args[0]), ValueId(args[1]));
     for (field, arg) in [(first, a), (second, b)] {
-        if func.types.size_align(field.ty)?.size != 8
-            || func.types.size_align(func.ty(arg))?.size != 8
+        if func.types.size_of(field.ty)? != 8
+            || func.types.size_of(func.ty(arg))? != 8
             || single_reg_layout(func, func.ty(arg))?.2 != 0
         {
             return None;
@@ -308,7 +303,7 @@ fn packed_i32_initializer(
         || func.types.semantic().maybe_uninit_inner(decl.ty).is_some()
         || !matches!(func.types.shape(decl.ty), TypeShape::Adt { .. } | TypeShape::Tuple(_))
         || !matches!(func.types.shape(func.ty(value)), TypeShape::Int { .. })
-        || func.types.size_align(func.ty(value))?.size != 8
+        || func.types.size_of(func.ty(value))? != 8
     {
         return None;
     }
@@ -319,7 +314,7 @@ fn packed_i32_initializer(
         let off = i as u32 * 4;
         let field = fields.iter().find(|f| f.offset == u64::from(off))?;
         if !matches!(func.types.shape(field.ty), TypeShape::Int { .. })
-            || func.types.size_align(field.ty)?.size != 4 { return None; }
+            || func.types.size_of(field.ty)? != 4 { return None; }
         *ty = accesses.iter().find_map(|&(o, size, ty)|
             (o == off && size == 4 && matches!(func.types.shape(ty), TypeShape::Int { .. })).then_some(ty))?;
     }
@@ -504,16 +499,16 @@ impl SplitAccess {
                     }
                     Opcode::MakeAggregate if rec.b == 1 => {
                         let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-                        if func.types.size_align(func.ty(v)).map(|s| s.size)
-                            == func.types.size_align(func.ty(f0)).map(|s| s.size)
+                        if func.types.size_of(func.ty(v))
+                            == func.types.size_of(func.ty(f0))
                         {
                             exact_slot_off[v.index()] = exact_slot_off[f0.index()];
                         }
                     }
                     Opcode::Field if rec.aux == 0 => {
                         let base = ValueId(rec.a);
-                        if func.types.size_align(func.ty(v)).map(|s| s.size)
-                            == func.types.size_align(func.ty(base)).map(|s| s.size)
+                        if func.types.size_of(func.ty(v))
+                            == func.types.size_of(func.ty(base))
                         {
                             exact_slot_off[v.index()] = exact_slot_off[base.index()];
                         }
@@ -747,12 +742,7 @@ fn sroa_split_slot_copies_and_pairs(
         let subword_split_params =
             |func: &Function, si: usize, off: u32, acc_ty: TyId, aux: u32| -> Option<(u32, TyId, TyId, u128)> {
                 let is_ptr_ty = |ty: TyId| -> bool {
-                    matches!(
-                        func.types.shape(ty),
-                        TypeShape::Reference { .. }
-                            | TypeShape::RawPointer { .. }
-                            | TypeShape::PlaceAddress { .. }
-                    )
+                    func.types.shape(ty).is_address()
                 };
                 if slot_non_promotable[si]
                     || is_ptr_ty(acc_ty)
@@ -1427,7 +1417,7 @@ fn enum_word_join(
     let ty = f.ty(load);
     let layout = f.types.enum_layout(ty)?;
     let is_zero = |v: ValueId| {
-        matches!(f.types.shape(f.ty(v)), TypeShape::Int { signed: false, .. })
+        f.types.shape(f.ty(v)).is_unsigned_int()
             && f.scalar_literal(v) == Some(0)
     };
     if bytes == 8
@@ -1441,10 +1431,7 @@ fn enum_word_join(
         && stores.iter().any(|&(_, _, v, _)| is_zero(v))
         && stores.iter().all(|&(_, _, v, _)| {
             is_zero(v)
-                || matches!(
-                    f.types.shape(f.ty(v)),
-                    TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-                )
+                || f.types.shape(f.ty(v)).is_rust_pointer()
         })
     {
         return Some(EnumWord::Nullable);
@@ -1640,10 +1627,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 Opcode::Load => {
                     if let Some((si, base_off)) = exact_slot_off[rec.a as usize] {
                         if let Some(off) = base_off.checked_add(rec.aux) {
-                            let sz = func
-                                .types
-                                .size_align(func.ty(v))
-                                .map_or(8, |sa| sa.size.max(1) as u32);
+                            let sz = func.types.size_of(func.ty(v)).map_or(8, |size| size.max(1) as u32);
                             loads_of_slot[si].push((bb, v, pos, off, sz));
                         } else {
                             ineligible[si] = true;
@@ -1902,10 +1886,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                     let slot_ty = func.ty(stored_val);
                     let slot_layout = single_reg_layout(func, slot_ty);
                     let is_fat_ptr_16 = |ty: TyId| -> bool {
-                        matches!(
-                            func.types.shape(ty),
-                            TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
-                        ) && func.types.size_align(ty).is_some_and(|sa| sa.size == 16)
+                        func.types.shape(ty).is_rust_pointer() && func.types.size_of(ty) == Some(16)
                     };
                     let hot_loads: Vec<(BlockId, ValueId, usize)> = floads
                         .iter()
@@ -2001,10 +1982,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             let slot_ty = func.ty(fstores[0].2);
             let slot_layout = single_reg_layout(func, slot_ty);
             let is_fat_ptr_16 = |ty: TyId| -> bool {
-                matches!(
-                    func.types.shape(ty),
-                    TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
-                ) && func.types.size_align(ty).is_some_and(|sa| sa.size == 16)
+                func.types.shape(ty).is_rust_pointer() && func.types.size_of(ty) == Some(16)
             };
             let allow_signedness_cast =
                 !kfrc_cfg_ir::PassEnv::get().is_disabled("phi_three_way_cmp");

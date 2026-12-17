@@ -18,7 +18,7 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    BinaryOp, CastKind, IntegerWidth, Mutability, TyId, TypeOracle, TypeShape,
+    BinaryOp, CastKind, IntegerWidth, Mutability, TyId, TypeOracle,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
@@ -198,11 +198,8 @@ fn collect_derived_ptrs(
                     }
                     Opcode::Cast
                         if decode_cast(rec.aux) == CastKind::Transmute
-                            && func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8)
-                            && func
-                                .types
-                                .size_align(func.ty(ValueId(rec.a)))
-                                .is_some_and(|sa| sa.size == 8) =>
+                            && func.types.size_of(func.ty(v)) == Some(8)
+                            && func.types.size_of(func.ty(ValueId(rec.a))) == Some(8) =>
                     {
                         map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
                     }
@@ -210,14 +207,14 @@ fn collect_derived_ptrs(
                     // `Unique<T>(NonNull<T>, PhantomData<T>)`, and `Box<T, Global>(Unique<T>, Global)`:
                     // 8-byte aggregate with exactly one non-ZST 8-byte pointer field + ZSTs.
                     Opcode::MakeAggregate
-                        if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8) =>
+                        if func.types.size_of(func.ty(v)) == Some(8) =>
                     {
                         let fields = func.extra_slice(rec.a, rec.b);
                         let mut ptr_off: Option<Option<u32>> = None;
                         let mut valid_wrapper = true;
                         for &raw in fields {
                             let fv = ValueId(raw);
-                            let sz = func.types.size_align(func.ty(fv)).map_or(8, |sa| sa.size);
+                            let sz = func.types.size_of(func.ty(fv)).unwrap_or(8);
                             if sz == 0 {
                                 continue;
                             }
@@ -231,11 +228,8 @@ fn collect_derived_ptrs(
                         if valid_wrapper { ptr_off } else { None }
                     }
                     Opcode::Field
-                        if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8)
-                            && func
-                                .types
-                                .size_align(func.ty(ValueId(rec.a)))
-                                .is_some_and(|sa| sa.size == 8) =>
+                        if func.types.size_of(func.ty(v)) == Some(8)
+                            && func.types.size_of(func.ty(ValueId(rec.a))) == Some(8) =>
                     {
                         map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
                     }
@@ -1207,12 +1201,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 }
             }
             for (old_dv, dp) in used_pre_derived {
-                let is_ptr_ty = matches!(
-                    func.types.shape(dp.ty),
-                    TypeShape::RawPointer { .. }
-                        | TypeShape::Reference { .. }
-                        | TypeShape::PlaceAddress { .. }
-                );
+                let is_ptr_ty = func.types.shape(dp.ty).is_address();
                 let cast_kind = if is_ptr_ty {
                     CastKind::PtrToPtr
                 } else {
@@ -1398,10 +1387,7 @@ fn collect_owned_param_derived(
                         let ck = decode_cast(rec.aux);
                         if ck == CastKind::PtrToPtr
                             || (ck == CastKind::Transmute
-                                && func
-                                    .types
-                                    .size_align(func.ty(v))
-                                    .is_some_and(|sa| sa.size == 8))
+                                && func.types.size_of(func.ty(v)) == Some(8))
                         {
                             map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
                         } else {
@@ -1409,10 +1395,7 @@ fn collect_owned_param_derived(
                         }
                     }
                     Opcode::Field
-                        if func
-                            .types
-                            .size_align(func.ty(v))
-                            .is_some_and(|sa| sa.size == 8)
+                        if func.types.size_of(func.ty(v)) == Some(8)
                             && func
                                 .types
                                 .aggregate(func.ty(ValueId(rec.a)))
@@ -1481,10 +1464,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
             continue;
         }
         let param_v = func.param_values[pi];
-        if !func
-            .types
-            .size_align(func.ty(param_v))
-            .is_some_and(|sa| sa.size == 8)
+        if func.types.size_of(func.ty(param_v)) != Some(8)
         {
             continue;
         }

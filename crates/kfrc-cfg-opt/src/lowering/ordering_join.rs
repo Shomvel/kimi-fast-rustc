@@ -13,7 +13,7 @@ use kfrc_cfg_ir::{
 };
 
 fn byte(f: &Function, v: ValueId) -> bool {
-    f.types.size_align(f.ty(v)).is_some_and(|sa| sa.size == 1)
+    f.types.size_of(f.ty(v)) == Some(1)
 }
 
 // Strip only operations that preserve the entire low byte. ABI lowering

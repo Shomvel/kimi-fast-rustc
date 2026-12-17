@@ -82,7 +82,7 @@ fn formal(f: &Function, arg: usize) -> Option<Formal> {
         || f.owned_move_params & (1 << arg) != 0
         || f.inst(p).uses != 1
         || f.inst(p).is_pinned()
-        || f.types.size_align(f.ty(p))?.size != 8
+        || f.types.size_of(f.ty(p))? != 8
         || matches!(f.types.shape(f.ty(p)), TypeShape::PlaceAddress { .. })
     {
         return None;
@@ -91,7 +91,7 @@ fn formal(f: &Function, arg: usize) -> Option<Formal> {
         let r = f.inst(v);
         r.op == Opcode::Load && r.a == p.0 && r.aux == 0 && !r.is_pinned() && !r.is_dead()
     })?;
-    if integer(f, load)?.0 != 64 || f.types.size_align(f.ty(load))?.size != 8 || !only_uses(f, p, 1)
+    if integer(f, load)?.0 != 64 || f.types.size_of(f.ty(load))? != 8 || !only_uses(f, p, 1)
     {
         return None;
     }
@@ -155,7 +155,7 @@ fn actual(f: &Function, call: ValueId, callee: &Function, formal: &Formal) -> Op
     let (bb, pos, store, value) = store?;
     let (dest, at) = site?;
     if integer(f, value)? != integer(callee, formal.load)?
-        || f.types.size_align(f.ty(value))?.size != 8
+        || f.types.size_of(f.ty(value))? != 8
         || !only_uses(f, address, 2)
         || !(if bb == dest {
             pos < at

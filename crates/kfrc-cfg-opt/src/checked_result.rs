@@ -132,7 +132,7 @@ fn prove(caller: &mut Function, f: &Function) -> Option<Checked> {
     let TypeShape::PlaceAddress { pointee } = *f.types.shape(f.return_ty) else {
         return None;
     };
-    let bytes = u32::try_from(f.types.size_align(pointee)?.size).ok()?;
+    let bytes = u32::try_from(f.types.size_of(pointee)?).ok()?;
     let (&last, init) = overflow.insts.split_last()?;
     let (dst, tmp) = copy(f, last, bytes)?;
     if dst != out || bytes < 16 {

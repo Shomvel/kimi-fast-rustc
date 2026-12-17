@@ -473,11 +473,7 @@ impl<'a> IselCtx<'a> {
                         .func
                         .scalar_int_info(self.func.ty(src_id))
                         .is_some_and(|(_, src_signed)| src_signed)
-                    && self
-                        .func
-                        .types
-                        .size_align(self.func.ty(v))
-                        .is_some_and(|sa| sa.size == 4);
+                    && self.func.types.size_of(self.func.ty(v)) == Some(4);
                 let need_zext_32 = matches!(rec.cast_kind(), Some(CastKind::IntToInt | CastKind::Transmute))
                     && (self.func.scalar_int_info(self.func.ty(v)) == Some((32, false))
                         || dst_is_4b_adt_from_signed)
@@ -494,11 +490,7 @@ impl<'a> IselCtx<'a> {
                         .scalar_int_info(self.func.ty(src_id))
                         .is_none_or(|(sb, ss)| ss || sb > 32);
                 let dst_keeps_hi = rec.op != Opcode::Cast
-                    || self
-                        .func
-                        .types
-                        .size_align(self.func.ty(v))
-                        .is_none_or(|sa| sa.size > 8);
+                    || self.func.types.size_of(self.func.ty(v)).is_none_or(|size| size > 8);
                 if let Some(mask) = need_trunc_mask {
                     let dst = self.vreg_of(v);
                     out.push(MInst::alu_imm32(AluOp::And, dst, src, mask));

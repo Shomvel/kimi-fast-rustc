@@ -36,10 +36,7 @@ fn ptr_from_param_mask(func: &Function, mut ptr: ValueId, mask: u64) -> bool {
                 ptr = ValueId(rec.a);
             }
             Opcode::Field
-                if func
-                    .types
-                    .size_align(func.ty(ptr))
-                    .is_some_and(|sa| sa.size == 8)
+                if func.types.size_of(func.ty(ptr)) == Some(8)
                     && func
                         .types
                         .aggregate(func.ty(ValueId(rec.a)))
@@ -384,7 +381,7 @@ pub fn run_loop_carried_perceus(
                         continue;
                     }
                     if let Some(et) = decl.elem_ty
-                        && func.types.size_align(et).is_none_or(|sa| sa.size == 0)
+                        && func.types.size_of(et).is_none_or(|size| size == 0)
                     {
                         continue;
                     }

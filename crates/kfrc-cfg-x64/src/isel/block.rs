@@ -230,7 +230,7 @@ impl<'a> IselCtx<'a> {
             for &v in &block.insts {
                 let r = self.func.inst(v);
                 if r.is_dead() || r.op != Opcode::Select || self.is_bank1_val(v)
-                    || self.func.types.size_align(self.func.ty(v)).is_some_and(|sa| sa.size > max_sel_sz) { continue }
+                    || self.func.types.size_of(self.func.ty(v)).is_some_and(|size| size > max_sel_sz) { continue }
                 let c = ValueId(r.aux);
                 let cmp = self.func.inst(c);
                 let cmp_lhs_ty = self.func.ty(ValueId(cmp.a));
@@ -238,7 +238,7 @@ impl<'a> IselCtx<'a> {
                     !self.is_bank1_val(ValueId(cmp.a))
                         && self.float_bits_of_ty(cmp_lhs_ty).is_none()
                         && self.is_128_int(cmp_lhs_ty).is_none()
-                        && self.func.types.size_align(cmp_lhs_ty).is_some_and(|sa| sa.size <= 8)
+                        && self.func.types.size_of(cmp_lhs_ty).is_some_and(|size| size <= 8)
                 } else {
                     matches!(self.func.types.shape(cmp_lhs_ty), TypeShape::Int { .. })
                         && self.is_128_int(cmp_lhs_ty).is_none()
@@ -329,11 +329,7 @@ impl<'a> IselCtx<'a> {
             if !rec.is_dead()
                 && rec.op == Opcode::Select
                 && !self.is_bank1_val(v)
-                && self
-                    .func
-                    .types
-                    .size_align(self.func.ty(v))
-                    .is_none_or(|sa| sa.size <= max_sel_sz)
+                && self.func.types.size_of(self.func.ty(v)).is_none_or(|size| size <= max_sel_sz)
             {
                 let mut c = ValueId(rec.aux);
                 let mut invert = false;
@@ -413,11 +409,7 @@ impl<'a> IselCtx<'a> {
                     let mode = callee.abi.args.get(ai).copied();
                     if mode == Some(PassMode::Ignore)
                         || (mode.is_none()
-                            && self
-                                .func
-                                .types
-                                .size_align(self.func.ty(av))
-                                .is_some_and(|sa| sa.size == 0))
+                            && self.func.types.size_of(self.func.ty(av)) == Some(0))
                     {
                         continue;
                     }
@@ -848,7 +840,7 @@ impl<'a> IselCtx<'a> {
                 block.insts.len()
             } else if let Some((&sel_v, _)) = fused_select_cmps.iter().find(|&(_, &(c, _))| c == v) {
                 // Never fuse a memory load into a 16B pair Select (would execute twice for lo+hi).
-                if self.func.types.size_align(self.func.ty(sel_v)).is_some_and(|sa| sa.size > 8) {
+                if self.func.types.is_wider_than_word(self.func.ty(sel_v)) {
                     continue;
                 }
                 inst_pos.get(&sel_v).copied().unwrap_or(pi)
@@ -876,7 +868,7 @@ impl<'a> IselCtx<'a> {
                     Some((b @ (8 | 16 | 32 | 64), s)) => (b, s),
                     None if allow_cmp_mem_zero
                         && eq
-                        && self.func.types.size_align(self.func.ty(load)).is_some_and(|sa| sa.size == 1) =>
+                        && self.func.types.size_of(self.func.ty(load)) == Some(1) =>
                     {
                         (8u8, false)
                     }
@@ -1223,7 +1215,7 @@ impl<'a> IselCtx<'a> {
                 .collect();
             for (sel_v, cmp_v, inv) in sel_keys {
                 if shared.contains_key(&cmp_v)
-                    || self.func.types.size_align(self.func.ty(sel_v)).is_some_and(|sa| sa.size > 8)
+                    || self.func.types.is_wider_than_word(self.func.ty(sel_v))
                 {
                     continue;
                 }

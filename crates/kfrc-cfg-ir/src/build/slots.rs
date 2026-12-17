@@ -4,16 +4,9 @@ use kfrc_body::{
     TyId, TypeOracle, TypeShape,
 };
 
-pub(super) fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
-    let sem = types.semantic();
-    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() || sem.is_enum(ty) {
-        return false;
-    }
-    if sem.is_vector(ty) {
-        return true;
-    }
-    matches!(
-        types.shape(ty),
+fn scalar_shape(shape: &TypeShape) -> bool {
+    shape.is_address() || matches!(
+        shape,
         TypeShape::Int { .. }
             | TypeShape::Float { .. }
             | TypeShape::Bool
@@ -21,12 +14,21 @@ pub(super) fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
             | TypeShape::Unit
             | TypeShape::Never
             | TypeShape::FunctionItem { .. }
-            | TypeShape::Reference { .. }
-            | TypeShape::RawPointer { .. }
-            | TypeShape::PlaceAddress { .. }
-    ) || (matches!(types.shape(ty), TypeShape::Other { .. })
-        && !types.aggregate(ty).is_some()
-        && types.size_align(ty).is_some_and(|sa| sa.size <= 8))
+    )
+}
+
+fn opaque_scalar(types: &RecordedTypes, ty: TyId) -> bool {
+    types.aggregate(ty).is_none() && types.size_of(ty).is_some_and(|size| size <= 8)
+}
+
+fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
+    let sem = types.semantic();
+    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() || sem.is_enum(ty) {
+        return false;
+    }
+    sem.is_vector(ty)
+        || scalar_shape(types.shape(ty))
+        || (matches!(types.shape(ty), TypeShape::Other { .. }) && opaque_scalar(types, ty))
 }
 
 /// Returns `true` iff values of type `ty` can be represented bit-exactly in 1 or 2 SSA words
@@ -41,78 +43,41 @@ pub(super) fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
     if crate::ir::Function::vec_width_bits_in(types, ty).is_some() {
         return true;
     }
-    if let Some(sa) = types.size_align(ty) {
-        if sa.size == 0 {
-            return true;
-        }
-        if sa.size > 16 {
-            return false;
-        }
+    let size = types.size_of(ty);
+    if size == Some(0) {
+        return true;
     }
-    if sem.is_vector(ty) {
+    if size.is_some_and(|size| size > 16) {
+        return false;
+    }
+    if sem.is_vector(ty) || scalar_shape(types.shape(ty)) {
         return true;
     }
     match types.shape(ty) {
-        TypeShape::Int { .. }
-        | TypeShape::Float { .. }
-        | TypeShape::Bool
-        | TypeShape::Char
-        | TypeShape::Unit
-        | TypeShape::Never
-        | TypeShape::FunctionItem { .. }
-        | TypeShape::Reference { .. }
-        | TypeShape::RawPointer { .. }
-        | TypeShape::PlaceAddress { .. } => true,
-        TypeShape::Other { .. } => {
-            !types.aggregate(ty).is_some()
-                && !sem.is_enum(ty)
-                && types.size_align(ty).is_some_and(|sa| sa.size <= 8)
-        }
+        TypeShape::Other { .. } => !sem.is_enum(ty) && opaque_scalar(types, ty),
         TypeShape::Array { .. } => false,
         TypeShape::Tuple(elems) => {
-            if elems.len() == 2
-                && types.size_align(ty).is_some_and(|sa| sa.size == 16)
-                && is_primitive_scalar(types, elems[0])
-                && is_primitive_scalar(types, elems[1])
-                && types.size_align(elems[0]).is_none_or(|s| s.size <= 8)
-                && types.size_align(elems[1]).is_none_or(|s| s.size <= 8)
-            {
-                if let Some(agg) = types.aggregate(ty) {
-                    agg.fields.len() == 2 && agg.fields[0].offset == 0 && agg.fields[1].offset == 8
-                } else {
-                    true
-                }
-            } else {
-                false
-            }
+            elems.len() == 2 && size == Some(16)
+                && elems.iter().all(|&t| is_primitive_scalar(types, t)
+                    && types.size_of(t).is_none_or(|size| size <= 8))
+                && types.aggregate(ty).is_none_or(|agg| {
+                    matches!(agg.fields.as_slice(), [a, b] if a.offset == 0 && b.offset == 8)
+                })
         }
         _ => {
-            if sem.is_enum(ty) {
-                let sa_ok = types.size_align(ty).is_some_and(|sa| sa.size == 16);
-                if !sa_ok {
-                    return false;
-                }
-                if let Some(el) = types.enum_layout(ty) {
-                    let tag_ok = matches!(el.encoding, TagEncoding::Direct { .. })
-                        && el.tag.is_none_or(|t| {
-                            t.offset == 0 && types.size_align(t.ty).is_some_and(|s| s.size == 8)
-                        });
-                    if !tag_ok {
-                        return false;
-                    }
-                }
-                if let Some(agg) = types.aggregate(ty) {
-                    return agg.variants.iter().all(|vfields| {
-                        vfields.is_empty()
-                            || (vfields.len() == 1
-                                && vfields[0].offset == 8
-                                && is_primitive_scalar(types, vfields[0].ty)
-                                && types.size_align(vfields[0].ty).is_some_and(|s| s.size <= 8))
-                    });
-                }
-                return true;
-            }
-            false
+            size == Some(16) && sem.is_enum(ty)
+                && types.enum_layout(ty).is_none_or(|layout| {
+                    matches!(layout.encoding, TagEncoding::Direct { .. })
+                        && layout.tag.is_none_or(|t| t.offset == 0 && types.size_of(t.ty) == Some(8))
+                })
+                && types.aggregate(ty).is_none_or(|agg| {
+                    agg.variants.iter().all(|fields| match fields.as_slice() {
+                        [] => true,
+                        [f] => f.offset == 8 && is_primitive_scalar(types, f.ty)
+                            && types.size_of(f.ty).is_some_and(|size| size <= 8),
+                        _ => false,
+                    })
+                })
         }
     }
 }
@@ -123,15 +88,15 @@ pub(super) fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
 fn register_enum_local(types: &RecordedTypes, ty: TyId) -> bool {
     let Some(layout) = types.enum_layout(ty) else { return false };
     let Some(tag) = layout.tag else { return false };
-    let Some(size) = types.size_align(ty).map(|l| l.size) else { return false };
+    let Some(size) = types.size_of(ty) else { return false };
     let Some(agg) = types.aggregate(ty) else { return false };
     if size == 16 && matches!(layout.encoding, TagEncoding::Direct { .. }) && tag.offset == 0 {
-        return types.size_align(tag.ty).is_some_and(|l| matches!(l.size, 1 | 2 | 4 | 8))
+        return types.size_of(tag.ty).is_some_and(|size| matches!(size, 1 | 2 | 4 | 8))
             && types.abi_pair(ty).is_none_or(|[a, b]| a.offset == 0 && b.offset == 8)
             && !agg.variants.is_empty() && agg.variants.iter().all(|fields| match fields.as_slice() {
                 [] => true,
                 [f] => f.offset == 8 && is_primitive_scalar(types, f.ty)
-                    && types.size_align(f.ty).is_some_and(|l| matches!(l.size, 1 | 2 | 4 | 8))
+                    && types.size_of(f.ty).is_some_and(|size| matches!(size, 1 | 2 | 4 | 8))
                     && !matches!(types.shape(f.ty), TypeShape::Float { .. } | TypeShape::Simd { .. }),
                 _ => false,
             });
@@ -168,7 +133,7 @@ pub(super) fn enum_constructors(body: &Body) -> std::borrow::Cow<'_, [StatementK
             if !place.is_local() || place.local != dst.local { continue; }
             let [ProjectionElem::Downcast(variant), ProjectionElem::Field(index, field_ty)] = body.projection(dst.projection) else { continue };
             let ty = body.local(place.local).ty;
-            if variant != tag || index.0 != 0 || body.types.size_align(ty).is_none_or(|l| l.size > 16) { continue; }
+            if variant != tag || index.0 != 0 || body.types.size_of(ty).is_none_or(|size| size > 16) { continue; }
             let Some([field]) = body.types.aggregate(ty).and_then(|agg| agg.variants.get(tag.0 as usize)).map(Vec::as_slice) else { continue };
             if field.ty != *field_ty { continue; }
             let i = range.start + within;
@@ -344,14 +309,8 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
             BodyTerm::Drop { place, .. } => check_place_read(body, *place, &mut needs),
             BodyTerm::InlineAsm(asm) => {
                 let needs_asm_slot = |ty: TyId| -> bool {
-                    body.types.size_align(ty).is_some_and(|l| l.size > 8)
-                        && !matches!(
-                            body.types.shape(ty),
-                            TypeShape::Int {
-                                width: kfrc_body::IntegerWidth::W128,
-                                ..
-                            }
-                        )
+                    body.types.is_wider_than_word(ty)
+                        && !body.types.shape(ty).is_int128()
                         && crate::ir::Function::vec_width_bits_in(&body.types, ty).is_none()
                 };
                 for op in &asm.operands {

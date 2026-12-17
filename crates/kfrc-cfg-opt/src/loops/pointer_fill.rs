@@ -61,7 +61,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     let (start, limit) = lt(test)?;
     let (next, bound) = lt(cond)?;
     let word = |v| {
-        matches!(f.types.shape(f.ty(v)), TypeShape::Int { signed: false, .. })
+        f.types.shape(f.ty(v)).is_unsigned_int()
             && f.scalar_int_info(f.ty(v)) == Some((64, false))
     };
     if bound != limit

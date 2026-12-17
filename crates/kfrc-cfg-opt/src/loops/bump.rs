@@ -136,10 +136,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                             && !cands.iter().any(|x| x.0 == n)
                         {
                             // Require 64-bit scalar or pointer type so wrapping `Sub(n, c)` is exact.
-                            let n_sz = func
-                                .types
-                                .size_align(func.ty(n))
-                                .map_or(0, |sa| sa.size);
+                            let n_sz = func.types.size_of(func.ty(n)).unwrap_or(0);
                             if n_sz == 8 {
                                 cands.push((n, h, param, c));
                             }

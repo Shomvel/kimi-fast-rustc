@@ -112,11 +112,7 @@ impl<'a> BlockLowerCtx<'a> {
                                     }
                                 }
                                 AggregateKind::Array(elem_ty) => {
-                                    let stride = self
-                                        .func
-                                        .types
-                                        .size_align(*elem_ty)
-                                        .map_or(8, |sa| sa.size);
+                                    let stride = self.func.types.size_of(*elem_ty).unwrap_or(8);
                                     if !self.try_emit_uniform_splat_stores(
                                         ops, *elem_ty, stride, dst_addr, dst_alias,
                                     )? {
@@ -161,11 +157,7 @@ impl<'a> BlockLowerCtx<'a> {
                                     let mut handled_splat = false;
                                     if ops.len() >= 2 {
                                         let f0_ty = self.operand_ty(&ops[0]);
-                                        let stride = self
-                                            .func
-                                            .types
-                                            .size_align(f0_ty)
-                                            .map_or(0, |sa| sa.size);
+                                        let stride = self.func.types.size_of(f0_ty).unwrap_or(0);
                                         let contiguous = matches!(stride, 1 | 2 | 4)
                                             && ops.iter().enumerate().all(|(i, op)| {
                                                 self.operand_ty(op) == f0_ty
@@ -199,11 +191,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 TypeShape::Array { element, .. } => *element,
                                 _ => self.operand_ty(op),
                             };
-                            let elem_sz = self
-                                .func
-                                .types
-                                .size_align(elem_ty)
-                                .map_or(8, |sa| sa.size);
+                            let elem_sz = self.func.types.size_of(elem_ty).unwrap_or(8);
                             if *count == 0 || elem_sz == 0 {
                                 return Ok(());
                             }
@@ -575,18 +563,9 @@ impl<'a> BlockLowerCtx<'a> {
         let mut pending_outs: Vec<(Place, TyId, ValueId, AliasDomain, u8, bool)> = Vec::new();
 
         let ty_info = |func: &Function, ty: TyId| -> (u8, bool, bool) {
-            let bytes = func
-                .types
-                .size_align(ty)
-                .map_or(8, |l| l.size.clamp(1, 64) as u8);
-            let is_float = matches!(func.types.shape(ty), TypeShape::Float { .. });
-            let is_ssa_wide = matches!(
-                func.types.shape(ty),
-                TypeShape::Int {
-                    width: kfrc_body::IntegerWidth::W128,
-                    ..
-                }
-            ) || func.vec_width_bits(ty).is_some();
+            let bytes = func.types.size_of(ty).map_or(8, |size| size.clamp(1, 64) as u8);
+            let is_float = func.types.shape(ty).is_float();
+            let is_ssa_wide = func.types.shape(ty).is_int128() || func.vec_width_bits(ty).is_some();
             (bytes, is_float, is_ssa_wide)
         };
 

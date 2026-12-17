@@ -67,7 +67,7 @@ fn payload(
     if pair.op != Opcode::PackWords
         || pair.is_dead()
         || pair.aux != 0
-        || f.types.size_align(f.ty(src))?.size != 16
+        || f.types.size_of(f.ty(src))? != 16
     {
         return None;
     }

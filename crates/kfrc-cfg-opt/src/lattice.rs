@@ -41,7 +41,7 @@ fn val_from_type(func: &Function, ty: kfrc_body::TyId) -> SemanticVal {
 
 #[inline]
 fn val_from_fact(func: &Function, ty: kfrc_body::TyId, fact: ValueFact) -> SemanticVal {
-    if matches!(func.types.shape(ty), TypeShape::Float { .. })
+    if func.types.shape(ty).is_float()
         || func.scalar_int_info(ty).is_some_and(|(bits, _)| bits > 64)
     {
         return SemanticVal::Bottom;
@@ -553,11 +553,8 @@ fn eval_inst_lattice(
         Opcode::Const => match &func.consts[rec.aux as usize] {
             ConstData::Scalar(c) => {
                 // L13: Never attach integer Const/UnsignedRange/NonNull lattice facts to IEEE-754 floats.
-                if matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
-                    || func
-                        .types
-                        .size_align(func.ty(v))
-                        .is_some_and(|sa| sa.size > 8)
+                if func.types.shape(func.ty(v)).is_float()
+                    || func.types.is_wider_than_word(func.ty(v))
                 {
                     SemanticVal::Bottom
                 } else {
@@ -644,7 +641,7 @@ fn eval_inst_lattice(
                     SemanticVal::constant(c)
                 }
             } else if src.is_non_null() {
-                if func.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
+                if func.types.size_of(base_ty) == Some(8)
                     && let Some(el) = func.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
                     && let kfrc_body::TagEncoding::Niche {
@@ -934,9 +931,9 @@ fn eval_inst_lattice(
                 }
             }
             if matches!(ckind, CastKind::PtrToPtr | CastKind::Transmute)
-                && !matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
-                && func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size)
-                    == func.types.size_align(dst_ty).map(|s| s.size)
+                && !func.types.shape(dst_ty).is_float()
+                && func.types.size_of(func.ty(ValueId(rec.a)))
+                    == func.types.size_of(dst_ty)
             {
                 if semantic_v2
                     && ckind == CastKind::Transmute
@@ -1034,8 +1031,8 @@ fn eval_inst_lattice(
         }
         Opcode::MakeAggregate if rec.b == 1 => {
             let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-            if func.types.size_align(func.ty(v)).map(|s| s.size)
-                == func.types.size_align(func.ty(f0)).map(|s| s.size)
+            if func.types.size_of(func.ty(v))
+                == func.types.size_of(func.ty(f0))
             {
                 let ty_sv = val_from_type(func, func.ty(v));
                 if !matches!(ty_sv, SemanticVal::Bottom) {
@@ -1123,10 +1120,7 @@ fn eval_inst_lattice(
                 vals[rec.b as usize]
             } else if c.as_const().is_some() {
                 vals[rec.a as usize]
-            } else if matches!(
-                func.types.shape(func.ty(v)),
-                TypeShape::Int { signed: false, .. }
-            ) && let Some((x, bounded)) =
+            } else if func.types.shape(func.ty(v)).is_unsigned_int() && let Some((x, bounded)) =
                 assumed_integer_range(func, ValueId(rec.aux), vals, semantic_v2)
                 && x.0 == rec.a
             {

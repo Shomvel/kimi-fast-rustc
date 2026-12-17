@@ -250,7 +250,7 @@ impl<'a> IselCtx<'a> {
                     }
                     return;
                 }
-                let sa_size = self.func.types.size_align(ty).map_or(8, |sa| sa.size);
+                let sa_size = self.func.types.size_of(ty).unwrap_or(8);
                 let dst = self.vreg_of(v);
                 if sa_size == 0 {
                     self.remat_consts.insert(dst, 0);
@@ -337,7 +337,7 @@ impl<'a> IselCtx<'a> {
                     }
                     return;
                 }
-                let sa_size = self.func.types.size_align(val_ty).map_or(8, |sa| sa.size);
+                let sa_size = self.func.types.size_of(val_ty).unwrap_or(8);
                 if sa_size == 0 {
                     return;
                 }

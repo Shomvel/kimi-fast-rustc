@@ -41,10 +41,7 @@ fn test(f: &Function, bb: BlockId) -> Option<Test> {
         || r.is_dead()
         || r.is_pinned()
         || f.ty(load) != f.ty(k)
-        || !matches!(
-            f.types.shape(f.ty(load)),
-            TypeShape::Int { signed: false, .. }
-        )
+        || !f.types.shape(f.ty(load)).is_unsigned_int()
     {
         return None;
     }
@@ -84,8 +81,8 @@ fn replacement(f: &Function, probe: &Test, from: BlockId, init: BlockId) -> Opti
     }
     let val = ValueId(store.b);
     let ty = f.ty(val);
-    let bytes = f.types.size_align(f.ty(probe.load))?.size;
-    if !matches!(bytes, 1 | 2 | 4 | 8) || f.types.size_align(ty)?.size != bytes {
+    let bytes = f.types.size_of(f.ty(probe.load))?;
+    if !matches!(bytes, 1 | 2 | 4 | 8) || f.types.size_of(ty)? != bytes {
         return None;
     }
     // A narrow enum is useful here, but a product with padding or a

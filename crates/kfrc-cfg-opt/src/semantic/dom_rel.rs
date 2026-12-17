@@ -8,7 +8,7 @@
 
 use kfrc_cfg_ir::eval::low_mask;
 use super::facts::compare_ranges;
-use kfrc_body::{BinaryOp, CastKind, Mutability, TypeOracle, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::{
     BlockId, DomTree, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId, decode_binop,
     decode_cast,
@@ -1634,13 +1634,7 @@ impl<'a> SemanticQuery<'a> {
                             let f = self.val_facts(cur, Some(bb));
                             f.non_null && end <= u64::from(f.deref_bytes)
                         }
-                        || (matches!(
-                            self.func.types.shape(pty),
-                            TypeShape::Reference {
-                                mutability: Mutability::Not,
-                                ..
-                            }
-                        ) && end <= u64::from(self.func.types.ref_deref_bytes(pty)));
+                        || (self.func.types.shape(pty).is_shared_ref() && end <= u64::from(self.func.types.ref_deref_bytes(pty)));
                     if !deref_ok {
                         return false;
                     }
@@ -1696,13 +1690,7 @@ impl<'a> SemanticQuery<'a> {
                     }
                     let cty = self.func.ty(cur);
                     if rec.alias.is_frozen_or_const()
-                        && matches!(
-                            self.func.types.shape(cty),
-                            TypeShape::Reference {
-                                mutability: Mutability::Not,
-                                ..
-                            }
-                        )
+                        && self.func.types.shape(cty).is_shared_ref()
                         && end <= u64::from(self.func.types.ref_deref_bytes(cty))
                     {
                         return true;
@@ -1769,7 +1757,7 @@ fn same_word_representation(f: &Function, a: ValueId, b: ValueId) -> bool {
         if layout.variants.len() > 1
             || layout.variants.first().is_some_and(|fields| fields != &layout.fields)
             || f.types.is_union(t) || field.offset != 0
-            || f.types.size_align(t)?.size != f.types.size_align(field.ty)?.size
+            || f.types.size_of(t)? != f.types.size_of(field.ty)?
         {
             return None;
         }

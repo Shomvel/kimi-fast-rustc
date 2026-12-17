@@ -118,7 +118,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                             ss.ineligible = true;
                         } else if let (Some(off), Some(sz)) = (
                             base_off.checked_add(u64::from(rec.aux)),
-                            func.types.size_align(func.ty(ValueId(rec.b))).map(|sa| sa.size),
+                            func.types.size_of(func.ty(ValueId(rec.b))),
                         ) && off.checked_add(sz).is_some_and(|end| end <= u64::from(func.slots[sid.index()].size))
                             && (matches!(sz, 1 | 2 | 4 | 8)
                             || (allow_pair && sz == 16 && return_place::pair_snapshot(func, ValueId(rec.b)))

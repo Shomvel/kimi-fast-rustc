@@ -189,7 +189,7 @@ fn raw_bits(f: &Function, mut v: ValueId) -> Option<u64> {
         match r.op {
             Opcode::Copy => v = ValueId(r.a),
             Opcode::Const => return f.scalar_literal(v).map(|x| x as u64),
-            _ if !matches!(f.types.shape(f.ty(v)), TypeShape::Float { .. }) => {
+            _ if !f.types.shape(f.ty(v)).is_float() => {
                 return constant(f, v);
             }
             _ => return None,

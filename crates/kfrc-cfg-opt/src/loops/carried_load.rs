@@ -128,7 +128,7 @@ fn word(f: &Function, v: ValueId) -> bool {
     matches!(
         f.types.shape(f.ty(v)),
         TypeShape::Int { .. } | TypeShape::RawPointer { .. }
-    ) && f.types.size_align(f.ty(v)).is_some_and(|s| s.size == 8)
+    ) && f.types.size_of(f.ty(v)) == Some(8)
 }
 
 // Every store in this loop writes the same eight bytes. Reuse the last

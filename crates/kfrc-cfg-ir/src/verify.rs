@@ -554,7 +554,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                         ));
                     };
                     let is_float =
-                        matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. });
+                        func.types.shape(func.ty(v)).is_float();
                     if !is_float
                         && matches!(bop, BinaryOp::Div | BinaryOp::Rem | BinaryOp::DivExact)
                         && !rec.is_pinned()
@@ -907,7 +907,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
 
 /// Invariant 4: IEEE-754 `Float` values must never carry `UnsignedRange` or `NonNull` facts.
 fn check_float_fact(func: &Function, v: ValueId, bb: BlockId) -> Result<(), VerifyError> {
-    if matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
+    if func.types.shape(func.ty(v)).is_float()
         && matches!(
             func.fact(v),
             ValueFact::UnsignedRange { .. } | ValueFact::NonNull

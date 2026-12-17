@@ -50,7 +50,7 @@ impl Layout<'_> {
 
     /// ABI pair offsets can differ from natural eightbyte boundaries.
     fn words(&self, ty: TyId) -> Option<[FieldLayout; 2]> {
-        let size = self.types.size_align(ty)?.size;
+        let size = self.types.size_of(ty)?;
         if !(9..=16).contains(&size) || Function::vec_width_bits_in(self.types, ty).is_some() {
             return None;
         }
@@ -165,7 +165,7 @@ impl Builder<'_> {
                     self.layout.unit,
                 );
             }
-        } else if self.layout.types.size_align(ty).is_none_or(|s| s.size > 0) {
+        } else if self.layout.types.size_of(ty).is_none_or(|size| size > 0) {
             self.emit(
                 InstRec::store(slot.alias, slot.addr, offset, value),
                 self.layout.unit,
@@ -193,10 +193,7 @@ impl Builder<'_> {
             .enumerate()
             .filter_map(|(i, &raw)| {
                 let id = ValueId(raw);
-                self.layout
-                    .types
-                    .size_align(self.func.ty(id))
-                    .is_none_or(|s| s.size > 0)
+                self.layout.types.size_of(self.func.ty(id)).is_none_or(|size| size > 0)
                     .then_some((i as u32, id))
             })
     }
@@ -255,7 +252,7 @@ impl Builder<'_> {
             ty: word,
             offset: 0,
         });
-        let size = types.size_align(ty).map(|sa| sa.size);
+        let size = types.size_of(ty);
         let (tag, clear) = match &layout.encoding {
             TagEncoding::Empty => return self.constant(v, ConstData::ZeroSized),
             TagEncoding::Single { .. } => unreachable!(),
@@ -312,7 +309,7 @@ impl Builder<'_> {
     fn aggregate(&mut self, v: ValueId, rec: InstRec, variant: Option<u32>) {
         let ty = self.func.ty(v);
         let types = self.layout.types;
-        let size = types.size_align(ty).map(|s| s.size);
+        let size = types.size_of(ty);
         if size == Some(0) {
             return self.constant(v, ConstData::ZeroSized);
         }
@@ -326,7 +323,7 @@ impl Builder<'_> {
         };
         let offset = |i| field_byte_offset_in(types, ty, variant, i);
         if second.is_none() {
-            let field_size = types.size_align(self.func.ty(first)).map(|s| s.size);
+            let field_size = types.size_of(self.func.ty(first));
             if offset(i).is_none_or(|n| n == 0) && size.zip(field_size).is_none_or(|(a, b)| a == b)
             {
                 return self.copy_with_fact(v, first);
@@ -513,8 +510,8 @@ impl Builder<'_> {
         let types = self.layout.types;
         let src_ty = self.func.ty(src);
         let dst_ty = self.func.ty(v);
-        let src_size = types.size_align(src_ty).map(|s| s.size);
-        let size = types.size_align(dst_ty).map_or(8, |s| s.size);
+        let src_size = types.size_of(src_ty);
+        let size = types.size_of(dst_ty).unwrap_or(8);
         if size == 0 {
             return self.constant(v, ConstData::ZeroSized);
         }
@@ -524,7 +521,7 @@ impl Builder<'_> {
         let dst_vec = Function::vec_width_bits_in(types, dst_ty).is_some();
         if !dst_vec && let Some(fields) = types.abi_pair(src_ty) {
             for (i, field) in fields.into_iter().enumerate() {
-                if off == field.offset && size == types.size_align(field.ty).map_or(8, |s| s.size) {
+                if off == field.offset && size == types.size_of(field.ty).unwrap_or(8) {
                     *self.func.inst_mut(v) = InstRec::extract_word(src, i as u32);
                     return;
                 }
@@ -587,7 +584,7 @@ impl Builder<'_> {
             let bytes = u32::from(bits / 8);
             let lane_off = match types.shape(ty) {
                 TypeShape::Simd { element, .. } => {
-                    let size = types.size_align(*element).map_or(8, |s| s.size);
+                    let size = types.size_of(*element).unwrap_or(8);
                     u64::from(rec.aux).saturating_mul(size)
                 }
                 _ => off.unwrap_or(u64::from(rec.aux) * 8),
@@ -627,10 +624,7 @@ impl Layout<'_> {
         {
             Some(Packable::Recorded(pair))
         } else if self.types.aggregate(ty).is_none()
-            && self
-                .types
-                .size_align(ty)
-                .is_none_or(|sa| (9..=16).contains(&sa.size))
+            && self.types.size_of(ty).is_none_or(|size| (9..=16).contains(&size))
         {
             Some(Packable::Synthetic)
         } else {

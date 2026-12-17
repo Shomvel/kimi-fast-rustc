@@ -143,7 +143,7 @@ fn ordered(f: &Function, bb: BlockId, low: ValueId, high: ValueId, key: ValueId)
 fn field_width(f: &Function, key: ValueId) -> Option<usize> {
     let ty = f.ty(key);
     let bits = key_bits(f, key)?;
-    if !matches!(bits, 8 | 16 | 32 | 64) || f.types.size_align(ty)?.size != u64::from(bits / 8) {
+    if !matches!(bits, 8 | 16 | 32 | 64) || f.types.size_of(ty)? != u64::from(bits / 8) {
         return None;
     }
     Some(usize::from(bits / 8))

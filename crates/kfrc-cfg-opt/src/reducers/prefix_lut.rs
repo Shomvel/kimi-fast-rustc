@@ -54,7 +54,7 @@ fn tags(f: &Function, ty: TyId) -> Option<&[u128]> {
     let TagEncoding::Direct { discriminants } = &layout.encoding else {
         return None;
     };
-    (tag.offset == 0 && f.types.size_align(tag.ty)?.size == 1 && f.types.size_align(ty)?.size == 1)
+    (tag.offset == 0 && f.types.size_of(tag.ty)? == 1 && f.types.size_of(ty)? == 1)
         .then_some(discriminants)
 }
 
@@ -67,7 +67,7 @@ fn load(f: &Function, base: Val, offset: u32, ty: TyId) -> Option<u64> {
     let name = f.symbols.get(id as usize)?;
     let table = f.readonly_table(name)?;
     let size = match width(f, ty) {
-        Some(8 | 16 | 32 | 64) => f.types.size_align(ty)?.size as usize,
+        Some(8 | 16 | 32 | 64) => f.types.size_of(ty)? as usize,
         None if tags(f, ty).is_some() => 1,
         _ => return None,
     };
@@ -187,7 +187,7 @@ fn trace(
                     {
                         return None;
                     }
-                    if u64::from(r.aux).checked_add(f.types.size_align(field)?.size)? > size {
+                    if u64::from(r.aux).checked_add(f.types.size_of(field)?)? > size {
                         return None;
                     }
                     writes.push((

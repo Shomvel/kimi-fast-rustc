@@ -2,7 +2,7 @@
 //! non-capturing internal callees (`deref_args` + `AliasDomain::unique`).
 
 use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet, HashSet as FxHashSet};
-use kfrc_body::{BinaryOp, PassMode, TypeShape};
+use kfrc_body::{BinaryOp, PassMode};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{Function, Opcode, Terminator, ValueId, decode_binop};
 
@@ -241,10 +241,7 @@ pub fn run_module_argfacts(
         let mut st = Vec::with_capacity(f.param_values.len());
         let mut nc = Vec::with_capacity(f.param_values.len());
         for (k, &pv) in f.param_values.iter().enumerate() {
-            let is_ptr = matches!(
-                f.types.shape(f.ty(pv)),
-                TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-            );
+            let is_ptr = f.types.shape(f.ty(pv)).is_rust_pointer();
             let plain = f
                 .abi
                 .args

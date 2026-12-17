@@ -435,8 +435,8 @@ pub(super) fn reduce_single_inst(
             let src = resolve_val(val_map, ValueId(rec.a));
             // L6 + Stage 2b: Never silently strip cross-bank (`Float <-> Int`, `Vec* <-> Int`,
             // or mismatched vector width) Copy; emit explicit Transmute!
-            let dst_is_float = matches!(out.types.shape(ty), TypeShape::Float { .. });
-            let src_is_float = matches!(out.types.shape(out.ty(src)), TypeShape::Float { .. });
+            let dst_is_float = out.types.shape(ty).is_float();
+            let src_is_float = out.types.shape(out.ty(src)).is_float();
             let dst_vec = out.vec_width_bits(ty);
             let src_vec = out.vec_width_bits(out.ty(src));
             if dst_is_float != src_is_float || dst_vec != src_vec {
@@ -451,7 +451,7 @@ pub(super) fn reduce_single_inst(
             let data = input.consts[rec.aux as usize].clone();
             let constant = |id| InstRec::new(Opcode::Const, rec.alias, id, 0, 0);
             match data {
-                ConstData::Scalar(c) if !out.types.size_align(ty).is_some_and(|sa| sa.size > 8) => {
+                ConstData::Scalar(c) if !out.types.is_wider_than_word(ty) => {
                     emit_const_scalar(out, bb, c as u64, ty, rewrite.gvn)
                 }
                 ConstData::VecZero => {
@@ -485,7 +485,7 @@ pub(super) fn reduce_single_inst(
             }
             let field = match brec.op {
                 Opcode::MakeSlice | Opcode::PackWords
-                    if out.types.size_align(ty).is_some_and(|s| s.size == 8) =>
+                    if out.types.size_of(ty) == Some(8) =>
                 {
                     match crate::semantic::field_offset(out, base, rec.aux, ty) {
                         Some(0) => Some(brec.a),
@@ -637,7 +637,7 @@ pub(super) fn reduce_single_inst(
                     ));
             if base_is_nonnull {
                 let base_ty = out.ty(base);
-                if out.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
+                if out.types.size_of(base_ty) == Some(8)
                     && let Some(el) = out.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
                     && let kfrc_body::TagEncoding::Niche {
@@ -686,8 +686,8 @@ pub(super) fn reduce_single_inst(
                     .is_some_and(|el| matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. }));
                 if is_niche
                     && rec.b == 0
-                    && out.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
-                    && out.types.size_align(ty).is_some_and(|sa| sa.size == 8)
+                    && out.types.size_of(base_ty) == Some(8)
+                    && out.types.size_of(ty) == Some(8)
                 {
                     let cid = out.add_const(ConstData::SymbolAddress { symbol, addend });
                     let pfact = if addend == 0 && out.is_weak_extern_symbol(symbol) {
@@ -825,8 +825,8 @@ pub(super) fn reduce_single_inst(
                                 if matches!(
                                     decode_cast(r.aux),
                                     CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt
-                                ) && out.types.size_align(out.ty(v)).map(|s| s.size) == Some(8)
-                                    && out.types.size_align(out.ty(ValueId(r.a))).map(|s| s.size)
+                                ) && out.types.size_of(out.ty(v)) == Some(8)
+                                    && out.types.size_of(out.ty(ValueId(r.a)))
                                         == Some(8) =>
                             {
                                 v = ValueId(r.a);
@@ -849,12 +849,12 @@ pub(super) fn reduce_single_inst(
             let sel_niche_enabled = !PassEnv::get().is_disabled("reduce_select_niche");
             let sel_cmp_bits = int_info.map(|(b, _)| b).or_else(|| {
                 if !sel_niche_enabled
-                    || matches!(out.types.shape(out.ty(l)), TypeShape::Float { .. })
+                    || out.types.shape(out.ty(l)).is_float()
                     || out.vec_width_bits(out.ty(l)).is_some()
                 {
                     return None;
                 }
-                match out.types.size_align(out.ty(l))?.size {
+                match out.types.size_of(out.ty(l))? {
                     s @ (1 | 2 | 4 | 8) => Some((s * 8) as u8),
                     _ => None,
                 }
@@ -1352,10 +1352,7 @@ pub(super) fn reduce_single_inst(
                         let lrec = out.inst(l);
                         if lrec.op == Opcode::BinOp
                             && !lrec.is_pinned()
-                            && !matches!(
-                                out.types.shape(out.ty(ValueId(lrec.a))),
-                                TypeShape::Float { .. }
-                            )
+                            && !out.types.shape(out.ty(ValueId(lrec.a))).is_float()
                             && let Some(inv_op) = decode_binop(lrec.aux).inverted_predicate()
                         {
                             let nrec = InstRec::binop(inv_op, lrec.is_signed(), lrec.a, lrec.b);
@@ -1435,10 +1432,7 @@ pub(super) fn reduce_single_inst(
                                 decode_binop(lrec.aux),
                                 BinaryOp::Sub | BinaryOp::SubUnchecked
                             )
-                            && !matches!(
-                                out.types.shape(out.ty(ValueId(lrec.a))),
-                                TypeShape::Float { .. }
-                            )
+                            && !out.types.shape(out.ty(ValueId(lrec.a))).is_float()
                             && out.ty(ValueId(lrec.a)) == out.ty(ValueId(lrec.b))
                             && out.ty(ValueId(lrec.a)) == out.ty(l)
                         {
@@ -1650,12 +1644,9 @@ pub(super) fn reduce_single_inst(
                                 }
                                 let is_thin_ptr_cast = ir.op == Opcode::Copy
                                     || (ir.cast_kind() == Some(CastKind::PtrToPtr)
-                                        && out.types.size_align(out.ty(cur_l)).map(|s| s.size)
+                                        && out.types.size_of(out.ty(cur_l))
                                             == Some(8)
-                                        && out
-                                            .types
-                                            .size_align(out.ty(ValueId(ir.a)))
-                                            .map(|s| s.size)
+                                        && out.types.size_of(out.ty(ValueId(ir.a)))
                                             == Some(8));
                                 if is_thin_ptr_cast {
                                     cur_l = ValueId(ir.a);
@@ -1670,7 +1661,7 @@ pub(super) fn reduce_single_inst(
                                 TypeShape::RawPointer { pointee, .. }
                                 | TypeShape::Reference { pointee, .. }
                                 | TypeShape::PlaceAddress { pointee } => {
-                                    out.types.size_align(*pointee).map(|sa| sa.size)
+                                    out.types.size_of(*pointee)
                                 }
                                 _ => None,
                             }
@@ -1678,10 +1669,10 @@ pub(super) fn reduce_single_inst(
                         if !lrec.is_dead()
                             && lrec.binary_op() == Some(BinaryOp::Offset)
                             && (if relax_ptr {
-                                out.types.size_align(out.ty(cur_l)).map(|s| s.size) == Some(8)
-                                    && out.types.size_align(out.ty(ValueId(lrec.a))).map(|s| s.size)
+                                out.types.size_of(out.ty(cur_l)) == Some(8)
+                                    && out.types.size_of(out.ty(ValueId(lrec.a)))
                                         == Some(8)
-                                    && out.types.size_align(ty).map(|s| s.size) == Some(8)
+                                    && out.types.size_of(ty) == Some(8)
                                     && ptr_stride(out.ty(cur_l)).is_some()
                                     && ptr_stride(out.ty(cur_l)) == ptr_stride(ty)
                                     && out.scalar_int_info(out.ty(ValueId(lrec.b)))
@@ -1753,7 +1744,7 @@ pub(super) fn reduce_single_inst(
                         TypeShape::RawPointer { pointee, .. }
                         | TypeShape::Reference { pointee, .. }
                         | TypeShape::PlaceAddress { pointee } => {
-                            out.types.size_align(*pointee).map(|sa| sa.size)
+                            out.types.size_of(*pointee)
                         }
                         _ => None,
                     };
@@ -1894,7 +1885,7 @@ pub(super) fn reduce_single_inst(
             }
             let result_fact = if final_op == BinaryOp::Sub && !rec.is_signed()
                 && fact == ValueFact::Unknown
-                && matches!(out.types.shape(ty), TypeShape::Int { signed: false, .. })
+                && out.types.shape(ty).is_unsigned_int()
                 && is_int_64
             {
                 path_facts.sub_range(out, ca, cb).unwrap_or(fact)
@@ -1919,7 +1910,7 @@ pub(super) fn reduce_single_inst(
                 if xrec.op == Opcode::UnaryOp
                     && decode_unop(xrec.aux) == uop
                     && matches!(uop, UnaryOp::Not | UnaryOp::Neg)
-                    && !matches!(out.types.shape(ty), TypeShape::Float { .. })
+                    && !out.types.shape(ty).is_float()
                     && out.ty(ValueId(xrec.a)) == ty
                 {
                     return rewrite.folded(ValueId(xrec.a));
@@ -1930,10 +1921,7 @@ pub(super) fn reduce_single_inst(
                     && matches!(out.types.shape(ty), TypeShape::Bool)
                     && xrec.op == Opcode::BinOp
                     && !xrec.is_pinned()
-                    && !matches!(
-                        out.types.shape(out.ty(ValueId(xrec.a))),
-                        TypeShape::Float { .. }
-                    )
+                    && !out.types.shape(out.ty(ValueId(xrec.a))).is_float()
                     && let Some(inv_op) = decode_binop(xrec.aux).inverted_predicate()
                 {
                     let nrec = InstRec::binop(inv_op, xrec.is_signed(), xrec.a, xrec.b);
@@ -2044,7 +2032,7 @@ pub(super) fn reduce_single_inst(
                 if tc == 0 && ec == 1 {
                     let crec = out.inst(c);
                     let cmp_is_float = crec.op == Opcode::BinOp
-                        && matches!(out.types.shape(out.ty(ValueId(crec.a))), TypeShape::Float { .. });
+                        && out.types.shape(out.ty(ValueId(crec.a))).is_float();
                     if crec.op == Opcode::BinOp
                         && !cmp_is_float
                         && let Some(inv_op) = decode_binop(crec.aux).inverted_predicate()
@@ -2909,12 +2897,9 @@ pub(super) fn reduce_single_inst(
                                 let unwrap = crec.op == Opcode::Copy
                                     || (relax_ptr
                                         && crec.cast_kind() == Some(CastKind::PtrToPtr)
-                                        && out.types.size_align(out.ty(cur)).map(|s| s.size)
+                                        && out.types.size_of(out.ty(cur))
                                             == Some(8)
-                                        && out
-                                            .types
-                                            .size_align(out.ty(ValueId(crec.a)))
-                                            .map(|s| s.size)
+                                        && out.types.size_of(out.ty(ValueId(crec.a)))
                                             == Some(8));
                                 if unwrap {
                                     cur = ValueId(crec.a);
@@ -2962,15 +2947,9 @@ pub(super) fn reduce_single_inst(
                                                 }
                                                 let unwrap = cr.op == Opcode::Copy
                                                     || (cr.cast_kind() == Some(CastKind::PtrToPtr)
-                                                        && out
-                                                            .types
-                                                            .size_align(out.ty(cur))
-                                                            .map(|s| s.size)
+                                                        && out.types.size_of(out.ty(cur))
                                                             == Some(8)
-                                                        && out
-                                                            .types
-                                                            .size_align(out.ty(ValueId(cr.a)))
-                                                            .map(|s| s.size)
+                                                        && out.types.size_of(out.ty(ValueId(cr.a)))
                                                             == Some(8));
                                                 if unwrap {
                                                     cur = ValueId(cr.a);
@@ -3129,13 +3108,13 @@ pub(super) fn reduce_single_inst(
                                 && let Some((dst_bits, dst_signed)) = out.scalar_int_info(ty)
                                 && dst_bits > 0
                                 && dst_bits <= 64
-                                && !matches!(out.types.shape(src_ty), TypeShape::Float { .. })
+                                && !out.types.shape(src_ty).is_float()
                             {
                                 let can_fold = match ckind {
                                     CastKind::IntToInt => true,
                                     CastKind::Transmute => {
-                                        out.types.size_align(src_ty).map(|s| s.size)
-                                            == out.types.size_align(ty).map(|s| s.size)
+                                        out.types.size_of(src_ty)
+                                            == out.types.size_of(ty)
                                     }
                                     _ => false,
                                 };
@@ -3261,8 +3240,8 @@ pub(super) fn coerce_extracted_value(
     if dst_vec != src_vec {
         return None;
     }
-    let dst_is_float = matches!(out.types.shape(dst_ty), TypeShape::Float { .. });
-    let src_is_float = matches!(out.types.shape(src_ty), TypeShape::Float { .. });
+    let dst_is_float = out.types.shape(dst_ty).is_float();
+    let src_is_float = out.types.shape(src_ty).is_float();
     if dst_is_float != src_is_float {
         return None;
     }
@@ -3289,8 +3268,8 @@ pub(super) fn coerce_extracted_value(
         }
         return None;
     }
-    let dst_sz = out.types.size_align(dst_ty).map(|s| s.size);
-    let src_sz = out.types.size_align(src_ty).map(|s| s.size);
+    let dst_sz = out.types.size_of(dst_ty);
+    let src_sz = out.types.size_of(src_ty);
     (dst_sz.is_some() && dst_sz == src_sz).then_some(chosen)
 }
 

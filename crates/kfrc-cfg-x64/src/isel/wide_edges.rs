@@ -254,8 +254,8 @@ impl WideUses {
                 let projection = match r.op {
                     Opcode::Copy => Some(off),
                     Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
-                        && f.types.size_align(f.ty(u)).is_some_and(|s| s.size == 8)
-                        && f.types.size_align(f.ty(p)).is_some_and(|s| s.size == 8) => Some(off),
+                        && f.types.size_of(f.ty(u)) == Some(8)
+                        && f.types.size_of(f.ty(p)) == Some(8) => Some(off),
                     Opcode::FieldAddr => off.checked_add(r.aux),
                     _ => None,
                 };
@@ -382,7 +382,7 @@ impl IselCtx<'_> {
                                 valid = false;
                                 break;
                             }
-                            let sa_size = f.types.size_align(ty).map_or(0, |sa| sa.size);
+                            let sa_size = f.types.size_of(ty).unwrap_or(0);
                             if sa_size == 8 && total_off % 8 == 0 && total_off < bytes {
                                 actions.push(Action::Load8 {
                                     inst: u,
@@ -623,7 +623,7 @@ impl IselCtx<'_> {
                     };
                     let val = ValueId(r.b);
                     let ty = f.ty(val);
-                    let size = f.types.size_align(ty).map_or(8, |s| s.size);
+                    let size = f.types.size_of(ty).unwrap_or(8);
                     if size == 0 {
                         continue;
                     }

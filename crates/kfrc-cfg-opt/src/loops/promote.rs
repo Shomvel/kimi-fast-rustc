@@ -268,7 +268,7 @@ pub(super) fn run_loop_scalar_promote(
                             func.ty(v)
                         };
                         let is_float =
-                            matches!(func.types.shape(val_ty), TypeShape::Float { .. });
+                            func.types.shape(val_ty).is_float();
                         let vec_bits = func.vec_width_bits(val_ty);
                         let is_scalar = func.scalar_int_info(val_ty).is_some_and(|(b, _)| b <= 64)
                             || is_float
@@ -281,7 +281,7 @@ pub(super) fn run_loop_scalar_promote(
                                     | TypeShape::Adt { .. }
                                     | TypeShape::Tuple(_)
                             );
-                        let sz = func.types.size_align(val_ty).map_or(0, |sa| sa.size);
+                        let sz = func.types.size_of(val_ty).unwrap_or(0);
                         let Some((root, total_off)) = canonicalize_ptr_offset(func, ptr_v, rec.aux) else {
                             mark_bad!(dom_tag, lb_is_cold, lb, false);
                             continue;

@@ -1310,10 +1310,7 @@ fn fused_forward_reduce_impl(
                     }
                     let crec = out.inst(cur);
                     if crec.op == Opcode::SlotAddr && (crec.aux as usize) < out.slots.len() {
-                        let sz = out
-                            .types
-                            .size_align(out.ty(v))
-                            .map_or(8, |sa| sa.size.max(1) as u32);
+                        let sz = out.types.size_of(out.ty(v)).map_or(8, |size| size.max(1) as u32);
                         off.saturating_add(sz) <= out.slots[crec.aux as usize].size
                     } else {
                         false
@@ -1740,7 +1737,7 @@ fn eval_fast_exit_proven(
         return false;
     };
     // L5: Never evaluate integer FastExitRule on float arguments; sign-extend narrow signed ints.
-    if matches!(out.types.shape(out.ty(lhs_v)), TypeShape::Float { .. }) {
+    if out.types.shape(out.ty(lhs_v)).is_float() {
         return false;
     }
     let norm_signed = |val: u64, v: ValueId| -> Option<u64> {
@@ -1782,7 +1779,7 @@ fn eval_fast_exit_proven(
             let Some(rhs_v) = resolve_arg_word(idx, word) else {
                 return false;
             };
-            if matches!(out.types.shape(out.ty(rhs_v)), TypeShape::Float { .. }) {
+            if out.types.shape(out.ty(rhs_v)).is_float() {
                 return false;
             }
             if lhs_v == rhs_v {

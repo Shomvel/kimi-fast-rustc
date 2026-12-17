@@ -316,7 +316,7 @@ impl<'a> Walk<'a> {
                 Some((out, low))
             }
             Opcode::Load => {
-                let sz = self.func.types.size_align(self.func.ty(v)).map_or(0, |sa| sa.size);
+                let sz = self.func.types.size_of(self.func.ty(v)).unwrap_or(0);
                 if sz != 8 {
                     return None;
                 }
@@ -538,7 +538,7 @@ pub fn run_devirt_with_cha(
                     if rec.op != Opcode::Load {
                         continue;
                     }
-                    let sz = func.types.size_align(func.ty(v)).map_or(0, |sa| sa.size);
+                    let sz = func.types.size_of(func.ty(v)).unwrap_or(0);
                     if sz == 0 || sz > 8 {
                         continue;
                     }

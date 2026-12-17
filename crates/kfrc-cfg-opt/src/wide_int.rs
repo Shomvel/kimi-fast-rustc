@@ -59,13 +59,7 @@ fn word(f: &Function, v: ValueId) -> Option<Word> {
 
 fn low_input(f: &Function, v: ValueId) -> Option<Word> {
     let r = f.inst(v);
-    if !matches!(
-        f.types.shape(f.ty(v)),
-        TypeShape::Int {
-            width: IntegerWidth::W128,
-            ..
-        }
-    ) {
+    if !f.types.shape(f.ty(v)).is_int128() {
         return None;
     }
     if let Some(n) = f.scalar_literal(v) {
@@ -96,13 +90,7 @@ pub(crate) fn reuse_low_products(f: &mut Function) -> bool {
                 continue;
             }
             let (a, b) = (ValueId(r.a), ValueId(r.b));
-            if matches!(
-                f.types.shape(f.ty(v)),
-                TypeShape::Int {
-                    width: IntegerWidth::W128,
-                    ..
-                }
-            )
+            if f.types.shape(f.ty(v)).is_int128()
             {
                 // Edge threading can remove the last use of a product.
                 // Refresh lazily so ordinary functions pay no extra scan.

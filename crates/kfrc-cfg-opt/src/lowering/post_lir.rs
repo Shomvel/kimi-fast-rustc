@@ -66,7 +66,7 @@ fn scalar_storage_bits(func: &Function, ty: kfrc_body::TyId) -> Option<u8> {
     if let Some((bits, _)) = func.scalar_int_info(ty) {
         return (bits > 0 && bits <= 64).then_some(bits);
     }
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) || func.vec_width_bits(ty).is_some() {
+    if func.types.shape(ty).is_float() || func.vec_width_bits(ty).is_some() {
         return None;
     }
     let sa = func.types.size_align(ty)?;
@@ -169,9 +169,9 @@ fn is_non_null_symbol_value(func: &Function, mut v: ValueId) -> bool {
                     CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt
                 ) =>
             {
-                let dst_sz = func.types.size_align(func.ty(v)).map(|s| s.size);
+                let dst_sz = func.types.size_of(func.ty(v));
                 let src = ValueId(rec.a);
-                let src_sz = func.types.size_align(func.ty(src)).map(|s| s.size);
+                let src_sz = func.types.size_of(func.ty(src));
                 if dst_sz == Some(8) && src_sz == Some(8) {
                     v = src;
                 } else {
@@ -225,7 +225,7 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
                     && !cast.is_pinned()
                     && !cast.is_dead()
                     && decode_cast(cast.aux) == CastKind::Transmute
-                    && f.types.size_align(f.ty(pair))?.size == 16
+                    && f.types.size_of(f.ty(pair))? == 16
                 {
                     pair = ValueId(cast.a);
                 }
@@ -234,7 +234,7 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
                     || pack.aux != 0
                     || pack.is_dead()
                     || pack.is_pinned()
-                    || f.types.size_align(f.ty(pair))?.size != 16
+                    || f.types.size_of(f.ty(pair))? != 16
                     || pack.b != count.0
                 {
                     return None;
@@ -376,7 +376,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     }
                     Opcode::UnaryOp if !rec.is_pinned() => {
                         let dst_ty = func.ty(v);
-                        if matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
+                        if func.types.shape(dst_ty).is_float()
                             || func.vec_width_bits(dst_ty).is_some()
                         {
                             continue;
@@ -446,7 +446,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                             {
                                 let ca_v = alias_map[arec.a as usize];
                                 let cb_v = alias_map[arec.b as usize];
-                                if !matches!(func.types.shape(func.ty(ca_v)), TypeShape::Float { .. })
+                                if !func.types.shape(func.ty(ca_v)).is_float()
                                     && func.vec_width_bits(func.ty(ca_v)).is_none()
                                 {
                                     let mut nrec = InstRec::new(
@@ -514,7 +514,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         } else if let (Some(ct), Some(ce)) =
                             (scalar_const_u64(func, t), scalar_const_u64(func, e))
                             && ct == ce
-                            && !matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
+                            && !func.types.shape(func.ty(v)).is_float()
                             && func.vec_width_bits(func.ty(v)).is_none()
                         {
                             fold_to_scalar_const(func, v, ct);
@@ -524,7 +524,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     Opcode::BinOp if !rec.is_pinned() => {
                         // Lightweight constant & algebraic identity folding for post-`legalize_i128` half-words.
                         let dst_ty = func.ty(v);
-                        if matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
+                        if func.types.shape(dst_ty).is_float()
                             || func.vec_width_bits(dst_ty).is_some()
                         {
                             continue;
@@ -688,10 +688,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                     {
                                         let oa = alias_map[orec.a as usize];
                                         let ob = alias_map[orec.b as usize];
-                                        if !matches!(
-                                            func.types.shape(func.ty(oa)),
-                                            TypeShape::Float { .. }
-                                        ) && func.vec_width_bits(func.ty(oa)).is_none()
+                                        if !func.types.shape(func.ty(oa)).is_float() && func.vec_width_bits(func.ty(oa)).is_none()
                                         {
                                             let mut nrec = InstRec::new(
                                                 Opcode::BinOp,

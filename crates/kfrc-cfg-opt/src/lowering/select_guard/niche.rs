@@ -137,7 +137,7 @@ fn bounded_case(f: &Function, tag: ValueId, k: u64) -> Option<(ValueId, u64)> {
     let n = width(f, x)?;
     let mask = u64::MAX >> (64 - n);
     let limit = scalar_const_u64(f, hi)?;
-    if !matches!(f.types.shape(f.ty(x)), TypeShape::Int { signed: false, .. })
+    if !f.types.shape(f.ty(x)).is_unsigned_int()
         || f.ty(x) != f.ty(hi)
         || n > bits
         || limit > mask

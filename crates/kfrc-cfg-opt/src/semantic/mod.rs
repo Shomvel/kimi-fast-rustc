@@ -78,7 +78,7 @@ pub(crate) fn slice_len_facts(func: &Function, src: ValueId) -> Option<SemanticF
     let size = match func.types.shape(pointee) {
         TypeShape::Array { length, .. } => return Some(SemanticFacts::constant(*length)),
         _ if !matches!(shape, TypeShape::Reference { .. }) => return None,
-        TypeShape::Slice { element } => func.types.size_align(*element)?.size,
+        TypeShape::Slice { element } => func.types.size_of(*element)?,
         TypeShape::Str => 1,
         _ => return None,
     };
@@ -112,13 +112,13 @@ pub(crate) fn field_offset(
         .aggregate(func.ty(base))?
         .fields
         .get(field as usize)?;
-    (func.types.size_align(field.ty)?.size == func.types.size_align(ty)?.size)
+    (func.types.size_of(field.ty)? == func.types.size_of(ty)?)
         .then_some(field.offset)
 }
 
 pub(crate) fn projection_word(func: &Function, v: ValueId) -> Option<usize> {
     let offset = projection_offset(func, v)?;
-    if func.types.size_align(func.ty(v))?.size != 8 {
+    if func.types.size_of(func.ty(v))? != 8 {
         return None;
     }
     match offset {
@@ -137,13 +137,13 @@ pub(crate) fn pair_words(func: &Function, v: ValueId) -> Option<[ValueId; 2]> {
         Opcode::MakeAggregate if rec.b == 2 => {
             let fields = func.extra_slice(rec.a, rec.b);
             let mut words = [ValueId(fields[0]), ValueId(fields[1])];
-            if !words.iter().all(|&w| func.types.size_align(func.ty(w)).is_some_and(|s| s.size == 8)) {
+            if !words.iter().all(|&w| func.types.size_of(func.ty(w)) == Some(8)) {
                 return None;
             }
             let ty = func.ty(v);
             if let Some(agg) = func.types.aggregate(ty) {
                 let [a, b] = agg.fields.as_slice() else { return None };
-                if func.types.size_align(a.ty)?.size != 8 || func.types.size_align(b.ty)?.size != 8 {
+                if func.types.size_of(a.ty)? != 8 || func.types.size_of(b.ty)? != 8 {
                     return None;
                 }
                 match (a.offset, b.offset) {
@@ -151,10 +151,7 @@ pub(crate) fn pair_words(func: &Function, v: ValueId) -> Option<[ValueId; 2]> {
                     (8, 0) => words.swap(0, 1),
                     _ => return None,
                 }
-            } else if !matches!(
-                func.types.shape(ty),
-                TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
-            ) || func.types.size_align(ty)?.size != 16
+            } else if !func.types.shape(ty).is_rust_pointer() || func.types.size_of(ty)? != 16
             {
                 return None;
             }
@@ -173,7 +170,7 @@ fn projection_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
     let src_ty = func.ty(src);
     let ty = func.ty(v);
     let offset = projection_offset(func, v)?;
-    let size = func.types.size_align(ty)?.size;
+    let size = func.types.size_of(ty)?;
     let validity = !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts");
     if offset == 0 && size == 8 && matches!(func.types.shape(src_ty), TypeShape::Reference { .. }) {
         let align = if validity {
@@ -224,7 +221,7 @@ pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
         return None;
     }
     let ty = func.ty(v);
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) {
+    if func.types.shape(ty).is_float() {
         return None;
     }
 
@@ -295,13 +292,11 @@ pub fn is_unsigned_valid_range_ty(func: &Function, ty: kfrc_body::TyId, depth: u
                 && let Some(sa) = func.types.size_align(ty)
             {
                 let mut non_zst = layout.fields.iter().filter(|f| {
-                    func.types
-                        .size_align(f.ty)
-                        .is_some_and(|fsa| fsa.size > 0)
+                    func.types.size_of(f.ty).is_some_and(|size| size > 0)
                 });
                 if let (Some(f0), None) = (non_zst.next(), non_zst.next())
                     && f0.offset == 0
-                    && func.types.size_align(f0.ty).map(|s| s.size) == Some(sa.size)
+                    && func.types.size_of(f0.ty) == Some(sa.size)
                 {
                     return is_unsigned_valid_range_ty(func, f0.ty, depth - 1);
                 }
@@ -383,7 +378,7 @@ pub fn seed_from_ty(func: &Function, ty: kfrc_body::TyId) -> Option<SemanticFact
         return None;
     }
     if matches!(shape, TypeShape::Reference { .. })
-        && func.types.size_align(ty).is_some_and(|sa| sa.size == 8)
+        && func.types.size_of(ty) == Some(8)
     {
         let align = func.types.guaranteed_ref_align(ty);
         let deref = func.types.ref_deref_bytes(ty);

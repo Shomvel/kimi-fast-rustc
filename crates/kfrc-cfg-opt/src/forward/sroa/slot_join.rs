@@ -25,10 +25,7 @@ fn local_address(f: &Function, v: ValueId, ty: TyId) -> bool {
     addr.op == Opcode::SlotAddr
         && addr.alias.is_local()
         && !f.slots[addr.aux as usize].is_indirect_ret
-        && matches!(
-            f.types.shape(ty),
-            TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
-        )
+        && f.types.shape(ty).is_rust_pointer()
         && f.types.size_align(ty).is_some_and(|s| {
             f.types
                 .size_align(f.ty(v))

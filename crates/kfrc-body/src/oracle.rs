@@ -408,6 +408,17 @@ pub trait TypeOracle {
 
     fn size_align(&self, ty: TyId) -> Option<SizeAlign>;
 
+    /// Keep a missing layout distinct from a zero-sized type.
+    #[inline]
+    fn size_of(&self, ty: TyId) -> Option<u64> {
+        self.size_align(ty).map(|layout| layout.size)
+    }
+
+    #[inline]
+    fn is_wider_than_word(&self, ty: TyId) -> bool {
+        self.size_of(ty).is_some_and(|size| size > 8)
+    }
+
     /// Human-readable type, for dumps and diagnostics.
     fn describe(&self, ty: TyId) -> String;
 }
@@ -935,7 +946,7 @@ impl RecordedTypes {
     #[inline]
     pub fn ref_deref_bytes(&self, ty: TyId) -> u32 {
         if let TypeShape::Reference { pointee, .. } = self.shape(ty)
-            && self.size_align(ty).is_some_and(|sa| sa.size == 8)
+            && self.size_of(ty) == Some(8)
             && let Some(sa) = self.size_align(*pointee)
         {
             u32::try_from(sa.size).unwrap_or(u32::MAX)
@@ -967,7 +978,7 @@ impl RecordedTypes {
     /// (`&T`, `&mut T`, `NonNull<T>`, `Box<T>`, `NonZero*`).
     #[inline]
     pub fn is_thin_non_null(&self, ty: TyId) -> bool {
-        if !self.size_align(ty).is_some_and(|sa| sa.size <= 8) {
+        if !self.size_of(ty).is_some_and(|size| size <= 8) {
             return false;
         }
         match self.shape(ty) {

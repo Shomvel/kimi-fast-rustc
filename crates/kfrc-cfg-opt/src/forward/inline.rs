@@ -627,8 +627,8 @@ fn coerce_inlined_return(
         return coerced;
     }
     let src_ty = out.ty(raw);
-    let dst_sz = out.types.size_align(ret_ty).map(|s| s.size);
-    let src_sz = out.types.size_align(src_ty).map(|s| s.size);
+    let dst_sz = out.types.size_of(ret_ty);
+    let src_sz = out.types.size_of(src_ty);
     if dst_sz.is_some() && dst_sz == src_sz {
         let nrec = InstRec::cast(CastKind::Transmute, raw);
         return emit_gvn_inst(out, bb, nrec, ret_ty, ValueFact::Unknown, gvn, stats);
@@ -683,10 +683,7 @@ pub(super) fn reduce_inlined_inst(
             let mut is_wide_scalar = false;
             let data = match &callee.consts[rec.aux as usize] {
                 ConstData::Scalar(c) => {
-                    if out
-                        .types
-                        .size_align(mapped_ty)
-                        .is_some_and(|sa| sa.size > 8)
+                    if out.types.is_wider_than_word(mapped_ty)
                     {
                         is_wide_scalar = true;
                         ConstData::Scalar(*c)

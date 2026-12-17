@@ -422,10 +422,7 @@ fn eval_with_memory(
                                 let bytes = src_val.to_vec_bytes(usize::from(bits / 8))?;
                                 EvalValue::from_vec_bytes(&bytes)?
                             } else if matches!(dst_info, Some((128, _)))
-                                || func
-                                    .types
-                                    .size_align(func.ty(v))
-                                    .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
+                                || func.types.size_of(func.ty(v)).is_some_and(|size| size > 8 && size <= 16)
                             {
                                 EvalValue::Scalar128(src_val.as_u128()?)
                             } else {

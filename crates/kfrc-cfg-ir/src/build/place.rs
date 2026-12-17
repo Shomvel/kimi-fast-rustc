@@ -19,10 +19,7 @@ impl PlaceMeta {
 
 impl<'a> BlockLowerCtx<'a> {
     fn checked_elem_stride(&self, elem_ty: TyId, ctx: &str) -> Result<u64, BuildError> {
-        self.func
-            .types
-            .size_align(elem_ty)
-            .map(|sa| sa.size)
+        self.func.types.size_of(elem_ty)
             .ok_or_else(|| {
                 BuildError::new(format!(
                     "L48: unknown element layout for {elem_ty:?} in {ctx}"
@@ -104,7 +101,7 @@ impl<'a> BlockLowerCtx<'a> {
         dst_ty: TyId,
         dst_alias: AliasDomain,
     ) -> Result<(), BuildError> {
-        let sz = self.func.types.size_align(dst_ty).map_or(8, |sa| sa.size);
+        let sz = self.func.types.size_of(dst_ty).unwrap_or(8);
         if sz == 0 {
             return Ok(());
         }
@@ -207,7 +204,7 @@ impl<'a> BlockLowerCtx<'a> {
                         .unwrap_or(u128::from(*untagged_variant));
                     return self.func.emit_scalar(self.bb, disc, dst_ty);
                 };
-                let tag_sz = self.func.types.size_align(tag.ty).map_or(8, |sa| sa.size);
+                let tag_sz = self.func.types.size_of(tag.ty).unwrap_or(8);
                 let tag_unsigned_ty = match tag_sz {
                     1 => self.func.types.intern_shape(TypeShape::Int {
                         width: kfrc_body::IntegerWidth::W8,
@@ -381,18 +378,8 @@ impl<'a> BlockLowerCtx<'a> {
                 let dom = self.func.ptr_access_alias(ptr);
                 entry_shared_ref = !crate::PassEnv::get().is_disabled("field_level_freeze")
                     && self.func.inst(ptr).op == Opcode::Param
-                    && matches!(
-                        self.func.types.shape(self.func.ty(ptr)),
-                        TypeShape::Reference {
-                            mutability: kfrc_body::Mutability::Not,
-                            ..
-                        }
-                    );
-                let is_wide = self
-                    .func
-                    .types
-                    .size_align(cur_ty)
-                    .is_some_and(|sa| sa.size > 8);
+                    && self.func.types.shape(self.func.ty(ptr)).is_shared_ref();
+                let is_wide = self.func.types.is_wider_than_word(cur_ty);
                 let pointee = match self.func.types.shape(cur_ty) {
                     TypeShape::Reference { pointee, .. }
                     | TypeShape::RawPointer { pointee, .. }
@@ -460,21 +447,11 @@ impl<'a> BlockLowerCtx<'a> {
                     };
                     let keep_entry_shared_ref = entry_shared_ref
                         && alias.is_frozen_or_const()
-                        && matches!(
-                            self.func.types.shape(cur_ty),
-                            TypeShape::Reference {
-                                mutability: kfrc_body::Mutability::Not,
-                                ..
-                            }
-                        );
+                        && self.func.types.shape(cur_ty).is_shared_ref();
                     pending_field_perm = kfrc_body::FieldPerm::None;
                     pending_field_key = None;
                     entry_shared_ref = keep_entry_shared_ref;
-                    let is_wide = self
-                        .func
-                        .types
-                        .size_align(cur_ty)
-                        .is_some_and(|sa| sa.size > 8);
+                    let is_wide = self.func.types.is_wider_than_word(cur_ty);
                     cur_ty = match self.func.types.shape(cur_ty) {
                         TypeShape::Reference { pointee, .. }
                         | TypeShape::RawPointer { pointee, .. }

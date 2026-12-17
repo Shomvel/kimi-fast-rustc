@@ -6,7 +6,7 @@ fn key(f: &Function, v: ValueId) -> Option<(ValueId, u32, u64)> {
     let r = f.inst(v);
     let (p, delta) = kfrc_cfg_ir::pointer::trace_field_offset(f, ValueId(r.a))?;
     let off = r.aux.checked_add(u32::try_from(delta).ok()?)?;
-    Some((p, off, f.types.size_align(f.ty(v))?.size))
+    Some((p, off, f.types.size_of(f.ty(v))?))
 }
 
 #[derive(Default)]

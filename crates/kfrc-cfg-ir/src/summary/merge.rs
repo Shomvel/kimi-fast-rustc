@@ -131,7 +131,7 @@ impl<'a> CanonView<'a> {
         let rec = self.func.inst(v);
         let ty = self.func.ty(v);
         // L7 + Stage 2b: Float and SIMD vector constants live in Bank 1 (XMM/YMM/ZMM), not GPR holes.
-        if matches!(self.func.types.shape(ty), TypeShape::Float { .. })
+        if self.func.types.shape(ty).is_float()
             || self.func.vec_width_bits(ty).is_some()
         {
             return None;
@@ -168,7 +168,7 @@ impl<'a> CanonView<'a> {
             TypeShape::Float { bits: 64 } => return 7,
             _ => {}
         }
-        match self.func.types.size_align(ty).map(|sa| sa.size) {
+        match self.func.types.size_of(ty) {
             Some(0) => 0,
             Some(1..=8) => 1,
             Some(9..=16) => 2,
@@ -296,10 +296,7 @@ impl<'a> CanonView<'a> {
                 (wc, src_w, rec.aux)
             }
             Opcode::Call | Opcode::CallIndirect => {
-                let is_pair = f
-                    .types
-                    .size_align(ty)
-                    .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
+                let is_pair = f.types.size_of(ty).is_some_and(|size| size > 8 && size <= 16)
                     && f.vec_width_bits(ty).is_none();
                 (wc, u32::from(is_pair), f.vec_width_bits(ty).map_or(0, u32::from))
             }
@@ -627,10 +624,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                             return None;
                         }
                         // Ensure hole value fits in 1 register (`<= 8` bytes, non-ZST).
-                        if !fa
-                            .types
-                            .size_align(fa.ty(va))
-                            .is_some_and(|sa| sa.size >= 1 && sa.size <= 8)
+                        if !fa.types.size_of(fa.ty(va)).is_some_and(|size| size >= 1 && size <= 8)
                         {
                             return None;
                         }

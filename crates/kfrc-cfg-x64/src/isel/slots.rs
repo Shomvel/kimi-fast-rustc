@@ -100,7 +100,7 @@ pub(super) fn assign_colored_slot_offsets(
                         // Reuse the same slot provenance walk for the 16B
                         // store-to-load forwarding guard.
                         if let Some(slots) = narrow.as_deref_mut()
-                            && (1..16).contains(&func.types.size_align(func.ty(ValueId(rec.b))).map_or(8, |sa| sa.size))
+                            && (1..16).contains(&func.types.size_of(func.ty(ValueId(rec.b))).unwrap_or(8))
                         {
                             slots.insert(si);
                         }
@@ -284,10 +284,7 @@ pub(super) fn assign_colored_slot_offsets(
                     if let Some((s, off)) = val_slot[rec.a as usize]
                         && s == si
                     {
-                        let lbytes = func
-                            .types
-                            .size_align(func.ty(v))
-                            .and_then(|sa| u32::try_from(sa.size).ok());
+                        let lbytes = func.types.size_of(func.ty(v)).and_then(|size| u32::try_from(size).ok());
                         let eff_off = off.checked_add(rec.aux);
                         if !ok
                             || eff_off

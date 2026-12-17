@@ -52,10 +52,7 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                 }
                 Opcode::Load => {
                     if let Some((slot, off)) = roots[r.a as usize] {
-                        let bytes = f
-                            .types
-                            .size_align(f.ty(v))
-                            .and_then(|s| u32::try_from(s.size).ok());
+                        let bytes = f.types.size_of(f.ty(v)).and_then(|size| u32::try_from(size).ok());
                         demand[slot] |= if r.is_pinned() || f.memory_access_alias(r) != f.slots[slot].alias {
                             u64::MAX
                         } else {

@@ -131,10 +131,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
                 isel.val_to_vreg[bp.index()] = Some(vr);
                 // Allocate a second VReg for 2-word SSA block parameters (`&str`, `&[T]`,
                 // `Option<usize>`, `Result<T, E>`, 16-byte tuples) so high words never drop across merges!
-                if func
-                    .types
-                    .size_align(func.ty(bp))
-                    .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
+                if func.types.size_of(func.ty(bp)).is_some_and(|size| size > 8 && size <= 16)
                 {
                     let hi = isel.alloc_vreg();
                     isel.val_to_vreg_hi[bp.index()] = Some(hi);

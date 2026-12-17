@@ -64,18 +64,10 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
             }
             let args = f.extra_slice(r.a, r.b);
             let len = ValueId(args[2]);
-            if !matches!(
-                f.types.shape(f.ty(len)),
-                TypeShape::Int { signed: false, .. }
-            ) || f.scalar_int_info(f.ty(len)) != Some((64, false))
+            if !f.types.shape(f.ty(len)).is_unsigned_int() || f.scalar_int_info(f.ty(len)) != Some((64, false))
                 || !args[..2].iter().all(|&p| {
                     let ty = f.ty(ValueId(p));
-                    matches!(
-                        f.types.shape(ty),
-                        TypeShape::RawPointer { .. }
-                            | TypeShape::Reference { .. }
-                            | TypeShape::PlaceAddress { .. }
-                    ) && f.types.size_align(ty).is_some_and(|a| a.size == 8)
+                    f.types.shape(ty).is_address() && f.types.size_of(ty) == Some(8)
                 })
             {
                 continue;
@@ -153,7 +145,7 @@ fn literal_word(f: &Function, ptr: ValueId, offset: u8, bytes: u8) -> Option<u64
             Opcode::Cast
                 if decode_cast(r.aux) == CastKind::PtrToPtr
                     && !slice
-                    && f.types.size_align(f.ty(ValueId(r.a)))?.size == 8 =>
+                    && f.types.size_of(f.ty(ValueId(r.a)))? == 8 =>
             {
                 v = ValueId(r.a)
             }

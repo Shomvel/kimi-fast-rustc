@@ -65,10 +65,7 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
             let bop = decode_binop(rec.aux);
             // Integer Div/Rem can trap on zero; FP Div never traps.
             if matches!(bop, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
-                matches!(
-                    func.types.shape(func.ty(ValueId(rec.a))),
-                    kfrc_body::TypeShape::Float { .. }
-                )
+                func.types.shape(func.ty(ValueId(rec.a))).is_float()
             } else {
                 true
             }

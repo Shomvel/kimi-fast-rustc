@@ -1,7 +1,7 @@
 //! `fastpath`: Frameless Leaf Fastpath + Sibling Tail-Call `.slow` Split.
 
 use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet};
-use kfrc_body::{FunctionAbi, PassMode, TypeOracle, TypeShape};
+use kfrc_body::{FunctionAbi, PassMode, TypeOracle};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode,
@@ -51,7 +51,7 @@ fn is_remat_op(op: Opcode) -> bool {
 /// Classify a live-in / block-param type into SysV GPR PassMode + GPR register count.
 fn classify_sysv_gpr_arg(func: &Function, ty: kfrc_body::TyId) -> Option<(PassMode, usize)> {
     let sa = func.types.size_align(ty)?;
-    if matches!(func.types.shape(ty), TypeShape::Float { .. })
+    if func.types.shape(ty).is_float()
         || func.vec_width_bits(ty).is_some()
         || func.types.semantic().is_vector(ty)
     {

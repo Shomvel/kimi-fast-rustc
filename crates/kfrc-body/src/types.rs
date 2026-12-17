@@ -105,6 +105,33 @@ pub enum TypeShape {
     },
 }
 
+impl TypeShape {
+    pub const fn is_float(&self) -> bool {
+        matches!(self, Self::Float { .. })
+    }
+
+    pub const fn is_int128(&self) -> bool {
+        matches!(self, Self::Int { width: IntegerWidth::W128, .. })
+    }
+
+    pub const fn is_unsigned_int(&self) -> bool {
+        matches!(self, Self::Int { signed: false, .. })
+    }
+
+    pub const fn is_shared_ref(&self) -> bool {
+        matches!(self, Self::Reference { mutability: Mutability::Not, .. })
+    }
+
+    pub const fn is_rust_pointer(&self) -> bool {
+        matches!(self, Self::Reference { .. } | Self::RawPointer { .. })
+    }
+
+    /// Include internal addresses even when the pointee is unsized.
+    pub const fn is_address(&self) -> bool {
+        self.is_rust_pointer() || matches!(self, Self::PlaceAddress { .. })
+    }
+}
+
 /// An append-only interner from shapes to `TyId`s.
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
