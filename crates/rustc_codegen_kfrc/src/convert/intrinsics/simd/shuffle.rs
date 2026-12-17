@@ -4,6 +4,115 @@ use super::*;
 use rustc_abi::Size;
 use rustc_middle::mir::interpret::alloc_range;
 
+use kfrc_body::Simd128Op::{self, *};
+
+/// Source indices refer to whole inputs. A cross-input, mixed-half
+/// unpack on SSE needs one extra shuffle of the right operand.
+enum Shuffle {
+    Unary(Simd128Op, usize),
+    Binary(Simd128Op, usize, usize),
+    Mixed(Simd128Op, usize, usize, u8),
+}
+
+fn halves(indices: &[u32]) -> Option<(usize, usize)> {
+    let len = indices.len() / 2;
+    if len == 0 || indices.len() != 2 * len {
+        return None;
+    }
+    let select = |part: &[u32]| {
+        let base = part[0] as usize;
+        (base.is_multiple_of(len)
+            && base / len < 4
+            && part
+                .iter()
+                .enumerate()
+                .all(|(i, &x)| x as usize == base + i))
+        .then_some(base / len)
+    };
+    Some((select(&indices[..len])?, select(&indices[len..])?))
+}
+
+/// Match one 128-bit lane. A YMM operation must repeat the *same*
+/// permutation in its upper lane. Whole-lane permutations have priority.
+fn native_shuffle(bits: u64, indices: &[u32], wide: bool, align: bool) -> Option<Shuffle> {
+    use Shuffle::*;
+    let lanes = indices.len() as u32;
+    let lane = if wide {
+        if let Some((lo, hi)) = halves(indices) {
+            return Some(Binary(Perm2x128((lo | hi << 4) as u8), 0, 1));
+        }
+        let (lo, hi) = indices.split_at(indices.len() / 2);
+        if !lo
+            .iter()
+            .zip(hi)
+            .all(|(&a, &b)| a.checked_add(lo.len() as u32) == Some(b))
+        {
+            return None;
+        }
+        lo
+    } else {
+        indices
+    };
+
+    // PALIGNR concatenates high:low before shifting by bytes.
+    if bits == 8 && align {
+        for src in 0..2 {
+            let low = src * lanes;
+            let high = lanes - low;
+            if let Some(shift @ 0..=15) = lane[0].checked_sub(low)
+                && lane.iter().enumerate().all(|(i, &x)| {
+                    let k = i as u32 + shift;
+                    x == if k < 16 { low + k } else { high + k - 16 }
+                })
+            {
+                return Some(Binary(Palignr(shift as u8), 1 - src as usize, src as usize));
+            }
+        }
+    }
+
+    if bits == 32 {
+        for src in 0..2 {
+            let base = src * lanes;
+            if lane.iter().all(|&x| (base..base + 4).contains(&x)) {
+                let imm = lane
+                    .iter()
+                    .rev()
+                    .fold(0, |acc, &x| (acc << 2) | (x - base) as u8);
+                return Some(Unary(Pshufd(imm), src as usize));
+            }
+        }
+    }
+
+    // Recognize aligned 64-bit halves even for narrower SSE elements.
+    // YMM admits just the per-lane u64 cases supported by the backend.
+    let (lo, hi) = if wide {
+        if bits != 64 {
+            return None;
+        }
+        let q = |i: u32| match i {
+            0 | 1 => Some(i as usize),
+            4 | 5 => Some(i as usize - 2),
+            _ => None,
+        };
+        (q(lane[0])?, q(lane[1])?)
+    } else {
+        halves(lane)?
+    };
+    let (a, b) = (lo / 2, hi / 2);
+    let pair = |q: usize| if q % 2 == 0 { 0x4u8 } else { 0xe };
+    if a == b {
+        return Some(Unary(Pshufd(pair(lo) | pair(hi) << 4), a));
+    }
+    let op = if lo % 2 == 0 { PunpcklQdq } else { PunpckhQdq };
+    if lo % 2 == hi % 2 {
+        Some(Binary(op, a, b))
+    } else if !wide {
+        Some(Mixed(op, a, b, pair(hi) * 0x11))
+    } else {
+        None
+    }
+}
+
 impl<'tcx> Converter<'tcx> {
     pub(super) fn simd_shuffle(
         &mut self,
@@ -42,336 +151,39 @@ impl<'tcx> Converter<'tcx> {
         if indices.len() as u64 != result.lanes {
             return Err("SIMD shuffle index count disagrees with result lanes".to_owned());
         }
-        // Native AVX2 `vperm2i128` / `vpalignr` and SSSE3 `palignr` fast paths for `simd_shuffle`!
         if input.lanes == result.lanes {
-            let total_bits = input.lanes.saturating_mul(u64::from(input.bits));
-            if total_bits == 256 && self.cfg_supports_simd_wide(256) {
-                let half = (input.lanes / 2) as usize;
-                // 1. 256-bit 128-bit-lane permutation (`vperm2i128` / `_mm256_permute2x128_si256`):
-                let lane_sel = |slice: &[u32]| -> Option<u8> {
-                    if slice.len() != half || half == 0 {
-                        return None;
-                    }
-                    let base = slice[0] as usize;
-                    if base % half != 0 || base / half >= 4 {
-                        return None;
-                    }
-                    if slice
-                        .iter()
-                        .enumerate()
-                        .all(|(i, &idx)| idx as usize == base + i)
-                    {
-                        Some((base / half) as u8)
-                    } else {
-                        None
-                    }
-                };
-                if let (Some(lo_sel), Some(hi_sel)) =
-                    (lane_sel(&indices[..half]), lane_sel(&indices[half..]))
-                {
-                    let imm8 = lo_sel | (hi_sel << 4);
-                    self.builder.assign(
-                        destination,
-                        Rvalue::SimdWide {
-                            bits: 256,
-                            op: kfrc_body::Simd128Op::Perm2x128(imm8),
-                            args: vec![args[0], args[1]],
-                        },
-                    );
-                    return Ok(());
-                }
-                // 2. 256-bit per-128-bit-lane byte alignment (`vpalignr` / `_mm256_alignr_epi8`):
-                if input.bits == 8 && indices.len() == 32 {
-                    for (lo_base, hi_base, hi_arg, lo_arg) in [
-                        (0u32, 32u32, args[1], args[0]),
-                        (32u32, 0u32, args[0], args[1]),
-                    ] {
-                        if indices[0] >= lo_base && indices[0] < lo_base + 16 {
-                            let s = indices[0] - lo_base;
-                            let matches_half = |off: usize| {
-                                (0..16u32).all(|i| {
-                                    let expected = if i + s < 16 {
-                                        lo_base + off as u32 + i + s
-                                    } else {
-                                        hi_base + off as u32 + i + s - 16
-                                    };
-                                    indices[off + i as usize] == expected
-                                })
-                            };
-                            if matches_half(0) && matches_half(16) {
-                                self.builder.assign(
-                                    destination,
-                                    Rvalue::SimdWide {
-                                        bits: 256,
-                                        op: kfrc_body::Simd128Op::Palignr(s as u8),
-                                        args: vec![hi_arg, lo_arg],
-                                    },
-                                );
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-                // 3. 256-bit per-128b-lane 32-bit shuffle (`vpshufd`):
-                if input.bits == 32 && indices.len() == 8 {
-                    for (base, src_arg) in [(0u32, args[0]), (8u32, args[1])] {
-                        if (0..4).all(|i| {
-                            indices[i] >= base
-                                && indices[i] < base + 4
-                                && indices[i + 4] == indices[i] + 4
-                        }) {
-                            let imm8 = ((indices[0] - base) as u8)
-                                | (((indices[1] - base) as u8) << 2)
-                                | (((indices[2] - base) as u8) << 4)
-                                | (((indices[3] - base) as u8) << 6);
-                            self.builder.assign(
-                                destination,
-                                Rvalue::SimdWide {
-                                    bits: 256,
-                                    op: kfrc_body::Simd128Op::Pshufd(imm8),
-                                    args: vec![src_arg],
-                                },
-                            );
-                            return Ok(());
-                        }
-                    }
-                }
-                // 4. 256-bit per-128b-lane 64-bit interleave (`vpunpcklqdq`/`vpunpckhqdq`) and `vpshufd`:
-                if input.bits == 64 && indices.len() == 4 {
-                    let unpack = match [indices[0], indices[1], indices[2], indices[3]] {
-                        [0, 4, 2, 6] => Some((kfrc_body::Simd128Op::PunpcklQdq, args[0], args[1])),
-                        [4, 0, 6, 2] => Some((kfrc_body::Simd128Op::PunpcklQdq, args[1], args[0])),
-                        [1, 5, 3, 7] => Some((kfrc_body::Simd128Op::PunpckhQdq, args[0], args[1])),
-                        [5, 1, 7, 3] => Some((kfrc_body::Simd128Op::PunpckhQdq, args[1], args[0])),
-                        _ => None,
+            let bits = input.lanes.saturating_mul(input.bits);
+            let wide = bits == 256 && self.cfg_supports_simd_wide(256);
+            if wide || bits == 128 {
+                let align =
+                    wide || (input.bits == 8 && self.effective_target_features().has_ssse3());
+                if let Some(plan) = native_shuffle(input.bits, &indices, wide, align) {
+                    let (op, mut operands, rhs_shuffle) = match plan {
+                        Shuffle::Unary(op, a) => (op, vec![args[a]], None),
+                        Shuffle::Binary(op, a, b) => (op, vec![args[a], args[b]], None),
+                        Shuffle::Mixed(op, a, b, imm) => (op, vec![args[a], args[b]], Some(imm)),
                     };
-                    if let Some((op, a, b)) = unpack {
+                    if wide {
                         self.builder.assign(
                             destination,
                             Rvalue::SimdWide {
                                 bits: 256,
                                 op,
-                                args: vec![a, b],
+                                args: operands,
                             },
                         );
                         return Ok(());
                     }
-                    for (base, src_arg) in [(0u32, args[0]), (4u32, args[1])] {
-                        if indices[0] >= base
-                            && indices[0] < base + 2
-                            && indices[1] >= base
-                            && indices[1] < base + 2
-                            && indices[2] == indices[0] + 2
-                            && indices[3] == indices[1] + 2
-                        {
-                            let q0 = (indices[0] - base) as u8;
-                            let q1 = (indices[1] - base) as u8;
-                            let imm8 = (q0 * 2)
-                                | ((q0 * 2 + 1) << 2)
-                                | ((q1 * 2) << 4)
-                                | ((q1 * 2 + 1) << 6);
-                            self.builder.assign(
-                                destination,
-                                Rvalue::SimdWide {
-                                    bits: 256,
-                                    op: kfrc_body::Simd128Op::Pshufd(imm8),
-                                    args: vec![src_arg],
-                                },
-                            );
-                            return Ok(());
-                        }
+                    let ty = self.simd_vec128_ty_id();
+                    for arg in &mut operands {
+                        *arg = self.simd_read_chunks_128(*arg, 1)[0];
                     }
-                }
-            } else if total_bits == 128 {
-                if input.bits == 32 && indices.len() == 4 {
-                    for (base, src_arg) in [(0u32, args[0]), (4u32, args[1])] {
-                        if indices.iter().all(|&idx| idx >= base && idx < base + 4) {
-                            let imm8 = ((indices[0] - base) as u8)
-                                | (((indices[1] - base) as u8) << 2)
-                                | (((indices[2] - base) as u8) << 4)
-                                | (((indices[3] - base) as u8) << 6);
-                            let vec128_id = self.simd_vec128_ty_id();
-                            let src_c = self.simd_read_chunks_128(src_arg, 1);
-                            let res = self.intrinsic_temp_id(
-                                vec128_id,
-                                Rvalue::Simd128(
-                                    kfrc_body::Simd128Op::Pshufd(imm8),
-                                    vec![src_c[0]],
-                                ),
-                            );
-                            return self.simd_write_chunks_128(destination, result, &[res]);
-                        }
+                    if let Some(imm) = rhs_shuffle {
+                        operands[1] = self
+                            .intrinsic_temp_id(ty, Rvalue::Simd128(Pshufd(imm), vec![operands[1]]));
                     }
-                } else if input.bits == 64 && indices.len() == 2 {
-                    let unpack = match [indices[0], indices[1]] {
-                        [0, 2] => Some((kfrc_body::Simd128Op::PunpcklQdq, args[0], args[1])),
-                        [2, 0] => Some((kfrc_body::Simd128Op::PunpcklQdq, args[1], args[0])),
-                        [1, 3] => Some((kfrc_body::Simd128Op::PunpckhQdq, args[0], args[1])),
-                        [3, 1] => Some((kfrc_body::Simd128Op::PunpckhQdq, args[1], args[0])),
-                        _ => None,
-                    };
-                    if let Some((op, a, b)) = unpack {
-                        let vec128_id = self.simd_vec128_ty_id();
-                        let a_c = self.simd_read_chunks_128(a, 1);
-                        let b_c = self.simd_read_chunks_128(b, 1);
-                        let res = self.intrinsic_temp_id(
-                            vec128_id,
-                            Rvalue::Simd128(op, vec![a_c[0], b_c[0]]),
-                        );
-                        return self.simd_write_chunks_128(destination, result, &[res]);
-                    }
-                    for (base, src_arg) in [(0u32, args[0]), (2u32, args[1])] {
-                        if indices[0] >= base
-                            && indices[0] < base + 2
-                            && indices[1] >= base
-                            && indices[1] < base + 2
-                        {
-                            let q0 = (indices[0] - base) as u8;
-                            let q1 = (indices[1] - base) as u8;
-                            let imm8 = (q0 * 2)
-                                | ((q0 * 2 + 1) << 2)
-                                | ((q1 * 2) << 4)
-                                | ((q1 * 2 + 1) << 6);
-                            let vec128_id = self.simd_vec128_ty_id();
-                            let src_c = self.simd_read_chunks_128(src_arg, 1);
-                            let res = self.intrinsic_temp_id(
-                                vec128_id,
-                                Rvalue::Simd128(
-                                    kfrc_body::Simd128Op::Pshufd(imm8),
-                                    vec![src_c[0]],
-                                ),
-                            );
-                            return self.simd_write_chunks_128(destination, result, &[res]);
-                        }
-                    }
-                } else if input.bits == 8 && indices.len() == 16 {
-                    let has_ssse3 = self.effective_target_features().has_ssse3();
-                    if has_ssse3 {
-                        for (lo_base, hi_base, hi_arg, lo_arg) in [
-                            (0u32, 16u32, args[1], args[0]),
-                            (16u32, 0u32, args[0], args[1]),
-                        ] {
-                            if indices[0] >= lo_base && indices[0] < lo_base + 16 {
-                                let s = indices[0] - lo_base;
-                                if (0..16u32).all(|i| {
-                                    let expected = if i + s < 16 {
-                                        lo_base + i + s
-                                    } else {
-                                        hi_base + i + s - 16
-                                    };
-                                    indices[i as usize] == expected
-                                }) {
-                                    let vec128_id = self.simd_vec128_ty_id();
-                                    let hi_c = self.simd_read_chunks_128(hi_arg, 1);
-                                    let lo_c = self.simd_read_chunks_128(lo_arg, 1);
-                                    let res = self.intrinsic_temp_id(
-                                        vec128_id,
-                                        Rvalue::Simd128(
-                                            kfrc_body::Simd128Op::Palignr(s as u8),
-                                            vec![hi_c[0], lo_c[0]],
-                                        ),
-                                    );
-                                    return self.simd_write_chunks_128(destination, result, &[res]);
-                                }
-                            }
-                        }
-                    }
-                }
-                // General 128-bit 64-bit-half shuffle fast path across ANY lane width (`8/16/32/64`,
-                // e.g. `sha256::x86_sha::compress` `_mm_blend_epi16` on `i16x8` `[0,1,2,3, 12,13,14,15]`):
-                let half_lanes = (input.lanes / 2) as usize;
-                if half_lanes > 0 && indices.len() == half_lanes * 2 {
-                    let match_half = |slice: &[u32]| -> Option<(usize, u8)> {
-                        let base = slice[0] as usize;
-                        if base % half_lanes != 0 {
-                            return None;
-                        }
-                        let q = base / half_lanes;
-                        if q >= 4 {
-                            return None;
-                        }
-                        if slice
-                            .iter()
-                            .enumerate()
-                            .all(|(i, &idx)| idx as usize == base + i)
-                        {
-                            Some((q / 2, (q % 2) as u8))
-                        } else {
-                            None
-                        }
-                    };
-                    if let (Some((lo_arg, lo_h)), Some((hi_arg, hi_h))) = (
-                        match_half(&indices[..half_lanes]),
-                        match_half(&indices[half_lanes..]),
-                    ) {
-                        let vec128_id = self.simd_vec128_ty_id();
-                        let res = if lo_arg == hi_arg {
-                            let src_c = self.simd_read_chunks_128(args[lo_arg], 1);
-                            let imm8 = (lo_h * 2)
-                                | ((lo_h * 2 + 1) << 2)
-                                | ((hi_h * 2) << 4)
-                                | ((hi_h * 2 + 1) << 6);
-                            self.intrinsic_temp_id(
-                                vec128_id,
-                                Rvalue::Simd128(
-                                    kfrc_body::Simd128Op::Pshufd(imm8),
-                                    vec![src_c[0]],
-                                ),
-                            )
-                        } else {
-                            let a_c = self.simd_read_chunks_128(args[lo_arg], 1);
-                            let b_c = self.simd_read_chunks_128(args[hi_arg], 1);
-                            match (lo_h, hi_h) {
-                                (0, 0) => self.intrinsic_temp_id(
-                                    vec128_id,
-                                    Rvalue::Simd128(
-                                        kfrc_body::Simd128Op::PunpcklQdq,
-                                        vec![a_c[0], b_c[0]],
-                                    ),
-                                ),
-                                (1, 1) => self.intrinsic_temp_id(
-                                    vec128_id,
-                                    Rvalue::Simd128(
-                                        kfrc_body::Simd128Op::PunpckhQdq,
-                                        vec![a_c[0], b_c[0]],
-                                    ),
-                                ),
-                                (0, 1) => {
-                                    let b_hi = self.intrinsic_temp_id(
-                                        vec128_id,
-                                        Rvalue::Simd128(
-                                            kfrc_body::Simd128Op::Pshufd(0xEE),
-                                            vec![b_c[0]],
-                                        ),
-                                    );
-                                    self.intrinsic_temp_id(
-                                        vec128_id,
-                                        Rvalue::Simd128(
-                                            kfrc_body::Simd128Op::PunpcklQdq,
-                                            vec![a_c[0], b_hi],
-                                        ),
-                                    )
-                                }
-                                _ => {
-                                    let b_lo = self.intrinsic_temp_id(
-                                        vec128_id,
-                                        Rvalue::Simd128(
-                                            kfrc_body::Simd128Op::Pshufd(0x44),
-                                            vec![b_c[0]],
-                                        ),
-                                    );
-                                    self.intrinsic_temp_id(
-                                        vec128_id,
-                                        Rvalue::Simd128(
-                                            kfrc_body::Simd128Op::PunpckhQdq,
-                                            vec![a_c[0], b_lo],
-                                        ),
-                                    )
-                                }
-                            }
-                        };
-                        return self.simd_write_chunks_128(destination, result, &[res]);
-                    }
+                    let result_chunk = self.intrinsic_temp_id(ty, Rvalue::Simd128(op, operands));
+                    return self.simd_write_chunks_128(destination, result, &[result_chunk]);
                 }
             }
         }
@@ -393,7 +205,11 @@ impl<'tcx> Converter<'tcx> {
                 && start + result.lanes <= input.lanes.saturating_mul(2);
             if from_arg0 || from_arg1 {
                 let src_arg = if from_arg0 { args[0] } else { args[1] };
-                let lane_off = if from_arg0 { start } else { start - input.lanes };
+                let lane_off = if from_arg0 {
+                    start
+                } else {
+                    start - input.lanes
+                };
                 let byte_off = lane_off.saturating_mul(elem_bytes);
                 if result_bytes == 16
                     && byte_off % 16 == 0
@@ -419,7 +235,11 @@ impl<'tcx> Converter<'tcx> {
                             return Ok(());
                         }
                         let chunks = self.simd_read_chunks_128(src_arg, chunks_in);
-                        return self.simd_write_chunks_128(destination, result, &[chunks[chunk_idx]]);
+                        return self.simd_write_chunks_128(
+                            destination,
+                            result,
+                            &[chunks[chunk_idx]],
+                        );
                     }
                 } else if result_bytes == 8
                     && input_bytes >= 8
@@ -458,24 +278,13 @@ impl<'tcx> Converter<'tcx> {
                             },
                         ]),
                     };
-                    let word_val = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(src_word_place)));
+                    let word_val =
+                        self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(src_word_place)));
                     let dst_raw = self.intrinsic_temp(
                         Ty::new_mut_ptr(self.tcx, result.ty),
                         Rvalue::RawPointer(Mutability::Mut, destination),
                     );
-                    let dst_u64_ptr_ty = Ty::new_mut_ptr(self.tcx, u64_ty);
-                    let dst_u64_ptr_id = self.ty(dst_u64_ptr_ty);
-                    let dst_u64_ptr = self.intrinsic_temp(
-                        dst_u64_ptr_ty,
-                        Rvalue::Cast(CastKind::PtrToPtr, dst_raw, dst_u64_ptr_id),
-                    );
-                    let Operand::Copy(dst_u64_ptr_place) = dst_u64_ptr else {
-                        unreachable!()
-                    };
-                    let dst_word_place = Place {
-                        local: dst_u64_ptr_place.local,
-                        projection: self.builder.add_projection(vec![ProjectionElem::Deref]),
-                    };
+                    let dst_word_place = self.intrinsic_deref(dst_raw, u64_ty);
                     self.builder.assign(dst_word_place, Rvalue::Use(word_val));
                     return Ok(());
                 }
@@ -483,16 +292,16 @@ impl<'tcx> Converter<'tcx> {
         }
         // Pure bit-copy lane shuffle: reinterpret `f16` elements as `u16` so hardware F16C
         // helpers (`_mm_cvtph_ps`) never materialize unsupported scalar `f16` IR values (L20).
-        let (read_input, write_result) = if matches!(input.element.kind(), ty::Float(ty::FloatTy::F16))
-        {
-            let mut ri = input;
-            let mut wr = result;
-            ri.element = self.tcx.types.u16;
-            wr.element = self.tcx.types.u16;
-            (ri, wr)
-        } else {
-            (input, result)
-        };
+        let (read_input, write_result) =
+            if matches!(input.element.kind(), ty::Float(ty::FloatTy::F16)) {
+                let mut ri = input;
+                let mut wr = result;
+                ri.element = self.tcx.types.u16;
+                wr.element = self.tcx.types.u16;
+                (ri, wr)
+            } else {
+                (input, result)
+            };
         let mut joined = self.simd_read_lanes(args[0], read_input);
         joined.extend(self.simd_read_lanes(args[1], read_input));
         let mut values = Vec::with_capacity(indices.len());
@@ -586,9 +395,11 @@ impl<'tcx> Converter<'tcx> {
         if insert {
             let value = self.intrinsic_temp(vector.element, Rvalue::Use(args[2]));
             self.builder.assign(lane, Rvalue::Use(value));
-            self.builder.assign(destination, Rvalue::Use(Operand::Copy(snapshot)));
+            self.builder
+                .assign(destination, Rvalue::Use(Operand::Copy(snapshot)));
         } else {
-            self.builder.assign(destination, Rvalue::Use(Operand::Copy(lane)));
+            self.builder
+                .assign(destination, Rvalue::Use(Operand::Copy(lane)));
         }
         Ok(())
     }
