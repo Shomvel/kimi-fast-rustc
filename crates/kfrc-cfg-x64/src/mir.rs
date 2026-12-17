@@ -772,6 +772,30 @@ impl MInst {
 
 mod registers;
 
+/// Destructive SSE may swap arguments only for single-step, commutative
+/// operations. Wide load folding can additionally swap native signed min/max.
+pub(crate) fn simd_commutes(op: Simd128Op, wide: bool) -> bool {
+    use Simd128Op::*;
+    match op {
+        BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | MulLo16 | MulHiU16
+        | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | MinU8 | MaxU8 => true,
+        MinS8 | MaxS8 => wide,
+        PsadBw | PmaddWd => !wide,
+        _ => false,
+    }
+}
+
+/// Scratch registers for SSE2 expansions, also reserved on VEX-128 paths
+/// so the allocator can keep intermediates disjoint from both sources.
+pub(crate) fn simd128_scratch(op: Simd128Op) -> u8 {
+    use Simd128Op::*;
+    match op {
+        CmpEq64 | CmpLtS8 | CmpLtS16 | CmpLtS32 | Bitmask16 => 1,
+        CmpGtU8 | CmpGtU16 | CmpGtU32 | CmpLtU8 | CmpLtU16 | CmpLtU32 | MinS8 | MaxS8 => 2,
+        _ => 0,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MBlock {
     pub label: u32,

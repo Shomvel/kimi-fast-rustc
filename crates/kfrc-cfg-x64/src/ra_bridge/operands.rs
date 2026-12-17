@@ -1,59 +1,7 @@
 use super::*;
 
-fn simd128_is_sha_ni(op: kfrc_body::Simd128Op) -> bool {
-    matches!(
-        op,
-        kfrc_body::Simd128Op::Sha1NextE
-            | kfrc_body::Simd128Op::Sha1Msg1
-            | kfrc_body::Simd128Op::Sha1Msg2
-            | kfrc_body::Simd128Op::Sha1Rnds4(_)
-            | kfrc_body::Simd128Op::Sha256Rnds2
-            | kfrc_body::Simd128Op::Sha256Msg1
-            | kfrc_body::Simd128Op::Sha256Msg2
-    )
-}
-
-fn simd128_is_commutative(op: kfrc_body::Simd128Op) -> bool {
-    matches!(
-        op,
-        kfrc_body::Simd128Op::BitAnd
-            | kfrc_body::Simd128Op::BitOr
-            | kfrc_body::Simd128Op::BitXor
-            | kfrc_body::Simd128Op::Add8
-            | kfrc_body::Simd128Op::Add16
-            | kfrc_body::Simd128Op::Add32
-            | kfrc_body::Simd128Op::Add64
-            | kfrc_body::Simd128Op::MulLo16
-            | kfrc_body::Simd128Op::MulHiU16
-            | kfrc_body::Simd128Op::CmpEq8
-            | kfrc_body::Simd128Op::CmpEq16
-            | kfrc_body::Simd128Op::CmpEq32
-            | kfrc_body::Simd128Op::CmpEq64
-            | kfrc_body::Simd128Op::MinU8
-            | kfrc_body::Simd128Op::MaxU8
-            | kfrc_body::Simd128Op::PsadBw
-            | kfrc_body::Simd128Op::PmaddWd
-    )
-}
-
-/// Returns true when a 128-bit SIMD op has multi-step scratch expansion requiring
-/// strict `EarlyDef` on `dst` (preventing aliasing with `tmp1`/`tmp2` and all inputs).
-fn simd128_needs_strict_early_def(op: kfrc_body::Simd128Op) -> bool {
-    matches!(
-        op,
-        kfrc_body::Simd128Op::CmpGtU8
-            | kfrc_body::Simd128Op::CmpGtU16
-            | kfrc_body::Simd128Op::CmpGtU32
-            | kfrc_body::Simd128Op::CmpLtU8
-            | kfrc_body::Simd128Op::CmpLtU16
-            | kfrc_body::Simd128Op::CmpLtU32
-            | kfrc_body::Simd128Op::CmpLtS8
-            | kfrc_body::Simd128Op::CmpLtS16
-            | kfrc_body::Simd128Op::CmpLtS32
-            | kfrc_body::Simd128Op::MinS8
-            | kfrc_body::Simd128Op::MaxS8
-    )
-}
+use kfrc_cfg_ir::target_features::is_sha_ni_op;
+use crate::mir::{simd128_scratch, simd_commutes};
 
 /// A destructive two-address operation may reuse either input only if it
 /// commutes. Otherwise tie the destination to the left input, excluding the
@@ -594,13 +542,14 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
                 INST_REUSE_HINT
             } else {
                 let (kind, flags) =
-                    if tmp1.is_some() || tmp2.is_some() || simd128_needs_strict_early_def(*op) {
+                    if tmp1.is_some() || tmp2.is_some()
+                        || (simd128_scratch(*op) > 0 && *op != kfrc_body::Simd128Op::CmpEq64) {
                         (EarlyDef, 0)
-                    } else if simd128_is_sha_ni(*op) {
+                    } else if is_sha_ni_op(*op) {
                         // SHA-NI stays destructive even in functions with AVX.
                         (TiedDef(1), 0)
                     } else {
-                        binary_def(use_vex_128, simd128_is_commutative(*op))
+                        binary_def(use_vex_128, simd_commutes(*op, false))
                     };
                 slots.xmm(dst, kind);
                 slots.xmm(lhs, Use);

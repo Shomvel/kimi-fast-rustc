@@ -1008,36 +1008,13 @@ impl<'a> IselCtx<'a> {
                 }
                 None
             };
-            let is_comm = matches!(
-                sop,
-                Simd128Op::BitAnd
-                    | Simd128Op::BitOr
-                    | Simd128Op::BitXor
-                    | Simd128Op::Add8
-                    | Simd128Op::Add16
-                    | Simd128Op::Add32
-                    | Simd128Op::Add64
-                    | Simd128Op::MulLo16
-                    | Simd128Op::MulHiU16
-                    | Simd128Op::CmpEq8
-                    | Simd128Op::CmpEq16
-                    | Simd128Op::CmpEq32
-                    | Simd128Op::CmpEq64
-                    | Simd128Op::MinU8
-                    | Simd128Op::MaxU8
-                    | Simd128Op::MinS8
-                    | Simd128Op::MaxS8
-            );
-            if let Some((load_v, inter, n_inter)) = can_fuse_vec(rhs_id, &skipped_loads) {
-                fused_vec_loads.insert(v, (load_v, false));
-                skipped_loads.insert(load_v, ());
-                for &iv in &inter[..n_inter] {
-                    skipped_loads.insert(iv, ());
-                }
-            } else if is_comm
-                && let Some((load_v, inter, n_inter)) = can_fuse_vec(lhs_id, &skipped_loads)
-            {
-                fused_vec_loads.insert(v, (load_v, true));
+            let mut fused = can_fuse_vec(rhs_id, &skipped_loads);
+            let swap = fused.is_none() && crate::mir::simd_commutes(sop, true);
+            if swap {
+                fused = can_fuse_vec(lhs_id, &skipped_loads);
+            }
+            if let Some((load_v, inter, n_inter)) = fused {
+                fused_vec_loads.insert(v, (load_v, swap));
                 skipped_loads.insert(load_v, ());
                 for &iv in &inter[..n_inter] {
                     skipped_loads.insert(iv, ());

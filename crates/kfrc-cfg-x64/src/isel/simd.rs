@@ -1,5 +1,13 @@
 use super::*;
 
+/// SIMD has at most one operand outside the three vector registers.
+enum Extra {
+    None,
+    Memory(MemOp),
+    Mask(Reg),
+    Xmm0(XmmOperand),
+}
+
 impl<'a> IselCtx<'a> {
     /// Emit a comparison (`CmpMI`, `CmpRM`, `CmpRI`, or `CmpRR`), folding a single-use
     /// same-block 4B/8B `Load` directly into the memory operand whenever eligible!
@@ -19,7 +27,13 @@ impl<'a> IselCtx<'a> {
             let bytes = match self.func.scalar_int_info(self.func.ty(load_v)) {
                 Some((1, _)) => 1,
                 Some((bits, _)) => bits / 8,
-                None => self.func.types.size_align(self.func.ty(load_v)).unwrap().size as u8,
+                None => {
+                    self.func
+                        .types
+                        .size_align(self.func.ty(load_v))
+                        .unwrap()
+                        .size as u8
+                }
             };
             if mem_is_lhs {
                 if let Some(imm) = self.const_i32(rhs_id) {
@@ -87,9 +101,7 @@ impl<'a> IselCtx<'a> {
             || self.val_to_vreg_hi[srec.b as usize].is_some()
             || self.vec_class_of_ty(self.func.ty(t_id)) == Some(RegClass::Vec128)
             || self.vec_class_of_ty(self.func.ty(e_id)) == Some(RegClass::Vec128);
-        if !is_pair
-            && let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id))
-        {
+        if !is_pair && let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id)) {
             if tc == 1 && ec == 0 {
                 self.emit_cmp(cmp_v, fused_load, out);
                 out.push(MInst::setcc(dst, cc));
@@ -191,97 +203,81 @@ impl<'a> IselCtx<'a> {
             src: Reg::Virt(cond_bit),
             is_32: false,
         });
-        if cls == RegClass::Vec128 {
-            let mask_lo = self.alloc_xmm_vreg(RegClass::Vec128);
-            let vmask = self.alloc_xmm_vreg(RegClass::Vec128);
-            let diff = self.alloc_xmm_vreg(RegClass::Vec128);
-            let masked = self.alloc_xmm_vreg(RegClass::Vec128);
+        let mask_lo = (cls == RegClass::Vec128).then(|| self.alloc_xmm_vreg(cls));
+        let vmask = self.alloc_xmm_vreg(cls);
+        let diff = self.alloc_xmm_vreg(cls);
+        let masked = self.alloc_xmm_vreg(cls);
+        if let Some(lo) = mask_lo {
             out.push(MInst::MovToXmm {
-                xmm: XmmOperand::Virt(mask_lo),
+                xmm: XmmOperand::Virt(lo),
                 src: Reg::Virt(mask_g),
                 is_f32: false,
             });
-            out.push(MInst::Simd128Xmm {
-                op: Simd128Op::Splat64,
-                dst: XmmOperand::Virt(vmask),
-                lhs: XmmOperand::Virt(mask_lo),
-                rhs: XmmOperand::Virt(mask_lo),
-                bitmask_dst: None,
-                tmp1: None,
-                tmp2: None,
-                aux_xmm0: None,
-            });
-            out.push(MInst::Simd128Xmm {
-                op: Simd128Op::BitXor,
-                dst: XmmOperand::Virt(diff),
-                lhs: XmmOperand::Virt(t_x),
-                rhs: XmmOperand::Virt(e_x),
-                bitmask_dst: None,
-                tmp1: None,
-                tmp2: None,
-                aux_xmm0: None,
-            });
-            out.push(MInst::Simd128Xmm {
-                op: Simd128Op::BitAnd,
-                dst: XmmOperand::Virt(masked),
-                lhs: XmmOperand::Virt(diff),
-                rhs: XmmOperand::Virt(vmask),
-                bitmask_dst: None,
-                tmp1: None,
-                tmp2: None,
-                aux_xmm0: None,
-            });
-            out.push(MInst::Simd128Xmm {
-                op: Simd128Op::BitXor,
-                dst: XmmOperand::Virt(dst_x),
-                lhs: XmmOperand::Virt(masked),
-                rhs: XmmOperand::Virt(e_x),
-                bitmask_dst: None,
-                tmp1: None,
-                tmp2: None,
-                aux_xmm0: None,
-            });
+            out.push(self.vector_op(cls, Simd128Op::Splat64, vmask, lo, lo, Extra::None));
         } else {
-            let is_512 = cls == RegClass::Vec512;
-            let vmask = self.alloc_xmm_vreg(cls);
-            let diff = self.alloc_xmm_vreg(cls);
-            let masked = self.alloc_xmm_vreg(cls);
             out.push(MInst::BroadcastVecWide {
                 dst: XmmOperand::Virt(vmask),
                 src: Reg::Virt(mask_g),
                 elem_bytes: 8,
-                is_512,
+                is_512: cls == RegClass::Vec512,
             });
-            out.push(MInst::SimdWideXmm {
-                op: Simd128Op::BitXor,
-                dst: XmmOperand::Virt(diff),
-                lhs: XmmOperand::Virt(t_x),
-                rhs: XmmOperand::Virt(e_x),
-                rhs_mem: None,
-                is_512,
-                bitmask_dst: None,
-                tmp: None,
-            });
-            out.push(MInst::SimdWideXmm {
-                op: Simd128Op::BitAnd,
-                dst: XmmOperand::Virt(masked),
-                lhs: XmmOperand::Virt(diff),
-                rhs: XmmOperand::Virt(vmask),
-                rhs_mem: None,
-                is_512,
-                bitmask_dst: None,
-                tmp: None,
-            });
-            out.push(MInst::SimdWideXmm {
-                op: Simd128Op::BitXor,
-                dst: XmmOperand::Virt(dst_x),
-                lhs: XmmOperand::Virt(masked),
-                rhs: XmmOperand::Virt(e_x),
-                rhs_mem: None,
-                is_512,
-                bitmask_dst: None,
-                tmp: None,
-            });
+        }
+        let mut binary = |op, dst, lhs, rhs| {
+            out.push(self.vector_op(cls, op, dst, lhs, rhs, Extra::None));
+        };
+        binary(Simd128Op::BitXor, diff, t_x, e_x);
+        binary(Simd128Op::BitAnd, masked, diff, vmask);
+        binary(Simd128Op::BitXor, dst_x, masked, e_x);
+    }
+
+    /// Allocate scratch only after all inputs have been materialized. Unary
+    /// operations use lhs for the otherwise unused right-hand register.
+    fn vector_op(
+        &mut self,
+        cls: RegClass,
+        op: Simd128Op,
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+        extra: Extra,
+    ) -> MInst {
+        let (rhs_mem, bitmask_dst, aux_xmm0) = match extra {
+            Extra::None => (None, None, None),
+            Extra::Mask(mask) => (None, Some(mask), None),
+            Extra::Memory(mem) => (Some(mem), None, None),
+            Extra::Xmm0(src) => (None, None, Some(src)),
+        };
+        let (dst, lhs, rhs) = (
+            XmmOperand::Virt(dst),
+            XmmOperand::Virt(lhs),
+            XmmOperand::Virt(rhs),
+        );
+        let mut temp = || XmmOperand::Virt(self.alloc_xmm_vreg(cls));
+        if cls == RegClass::Vec128 {
+            debug_assert!(rhs_mem.is_none());
+            let count = crate::mir::simd128_scratch(op);
+            MInst::Simd128Xmm {
+                op,
+                dst,
+                lhs,
+                rhs,
+                bitmask_dst,
+                tmp1: (count > 0).then(&mut temp),
+                tmp2: (count > 1).then(temp),
+                aux_xmm0,
+            }
+        } else {
+            debug_assert!(aux_xmm0.is_none());
+            MInst::SimdWideXmm {
+                op,
+                dst,
+                lhs,
+                rhs,
+                rhs_mem,
+                bitmask_dst,
+                is_512: cls == RegClass::Vec512,
+                tmp: matches!(op, Simd128Op::CmpGtU8 | Simd128Op::CmpLtU8).then(temp),
+            }
         }
     }
 
@@ -322,26 +318,11 @@ impl<'a> IselCtx<'a> {
                 let src_x = self.ensure_float_vreg(a_id, is_f32, out);
                 let sh = if is_f32 { 12u8 } else { 8u8 };
                 let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
-                out.push(MInst::Simd128Xmm {
-                    op: Simd128Op::Pslldq(sh),
-                    dst: XmmOperand::Virt(tmp_x),
-                    lhs: XmmOperand::Virt(src_x),
-                    rhs: XmmOperand::Virt(src_x),
-                    bitmask_dst: None,
-                    tmp1: None,
-                    tmp2: None,
-                    aux_xmm0: None,
-                });
-                out.push(MInst::Simd128Xmm {
-                    op: Simd128Op::Psrldq(sh),
-                    dst: XmmOperand::Virt(dst_x),
-                    lhs: XmmOperand::Virt(tmp_x),
-                    rhs: XmmOperand::Virt(tmp_x),
-                    bitmask_dst: None,
-                    tmp1: None,
-                    tmp2: None,
-                    aux_xmm0: None,
-                });
+                let mut shift = |op, dst, src| {
+                    out.push(self.vector_op(RegClass::Vec128, op, dst, src, src, Extra::None));
+                };
+                shift(Simd128Op::Pslldq(sh), tmp_x, src_x);
+                shift(Simd128Op::Psrldq(sh), dst_x, tmp_x);
             } else {
                 let src_bytes = kfrc_cfg_ir::summary::mem_access_bytes(self.func, src_ty);
                 let raw_g = self.ensure_gpr_vreg(a_id, out);
@@ -393,32 +374,41 @@ impl<'a> IselCtx<'a> {
             return;
         }
 
-        if width_bits <= 128 {
-            if sop.splat_bits().is_some() && self.const_i32(a_id) == Some(0) {
-                let dst_x = self.vreg_of(v);
-                out.push(MInst::ZeroXmm {
-                    dst: XmmOperand::Virt(dst_x),
+        let cls = match width_bits {
+            0..=128 => RegClass::Vec128,
+            512 => RegClass::Vec512,
+            _ => RegClass::Vec256,
+        };
+        if sop.is_bitmask() {
+            let lhs = self.ensure_vec_vreg(a_id, width_bits.max(128), out);
+            let dst = Reg::Virt(self.vreg_of(v));
+            out.push(self.vector_op(cls, sop, lhs, lhs, lhs, Extra::Mask(dst)));
+            return;
+        }
+        let dst = self.vreg_of(v);
+        if let Some(bits) = sop.splat_bits() {
+            let dst = XmmOperand::Virt(dst);
+            let is_512 = cls == RegClass::Vec512;
+            if self.const_i32(a_id) == Some(0) {
+                out.push(if cls == RegClass::Vec128 {
+                    MInst::ZeroXmm { dst }
+                } else {
+                    MInst::ZeroVecWide { dst, is_512 }
                 });
                 return;
             }
-            if sop.is_bitmask() {
-                let lhs_x = self.ensure_vec_vreg(a_id, 128, out);
-                let dst_g = self.vreg_of(v);
-                let tmp1 = (sop == Simd128Op::Bitmask16)
-                    .then(|| XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128)));
-                out.push(MInst::Simd128Xmm {
-                    op: sop,
-                    dst: XmmOperand::Virt(lhs_x),
-                    lhs: XmmOperand::Virt(lhs_x),
-                    rhs: XmmOperand::Virt(lhs_x),
-                    bitmask_dst: Some(Reg::Virt(dst_g)),
-                    tmp1,
-                    tmp2: None,
-                    aux_xmm0: None,
+            if cls != RegClass::Vec128 {
+                let src = Reg::Virt(self.ensure_gpr_vreg(a_id, out));
+                out.push(MInst::BroadcastVecWide {
+                    dst,
+                    src,
+                    elem_bytes: bits / 8,
+                    is_512,
                 });
                 return;
             }
-            let dst_x = self.vreg_of(v);
+        }
+        if cls == RegClass::Vec128 {
             let lhs_x = if sop.splat_bits().is_some() {
                 let a_g = self.ensure_gpr_vreg(a_id, out);
                 let lx = self.alloc_xmm_vreg(RegClass::Vec128);
@@ -447,160 +437,46 @@ impl<'a> IselCtx<'a> {
             } else {
                 lhs_x
             };
-            let aux_xmm0 = if sop == Simd128Op::Sha256Rnds2
+            let extra = if sop == Simd128Op::Sha256Rnds2
                 && let Some(c_id) = c_id_opt
             {
-                Some(XmmOperand::Virt(self.ensure_vec_vreg(c_id, 128, out)))
+                Extra::Xmm0(XmmOperand::Virt(self.ensure_vec_vreg(c_id, 128, out)))
             } else {
-                None
+                Extra::None
             };
-            let (tmp1, tmp2) = match sop {
-                Simd128Op::CmpEq64
-                | Simd128Op::CmpLtS8
-                | Simd128Op::CmpLtS16
-                | Simd128Op::CmpLtS32 => (
-                    Some(XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128))),
-                    None,
-                ),
-                Simd128Op::CmpGtU8
-                | Simd128Op::CmpGtU16
-                | Simd128Op::CmpGtU32
-                | Simd128Op::CmpLtU8
-                | Simd128Op::CmpLtU16
-                | Simd128Op::CmpLtU32
-                | Simd128Op::MinS8
-                | Simd128Op::MaxS8 => (
-                    Some(XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128))),
-                    Some(XmmOperand::Virt(self.alloc_xmm_vreg(RegClass::Vec128))),
-                ),
-                _ => (None, None),
-            };
-            out.push(MInst::Simd128Xmm {
-                op: sop,
-                dst: XmmOperand::Virt(dst_x),
-                lhs: XmmOperand::Virt(lhs_x),
-                rhs: XmmOperand::Virt(rhs_x),
-                bitmask_dst: None,
-                tmp1,
-                tmp2,
-                aux_xmm0,
-            });
+            out.push(self.vector_op(cls, sop, dst, lhs_x, rhs_x, extra));
             return;
         }
 
-        // 256-bit (AVX2 `ymm`) / 512-bit (AVX-512 `zmm`) pure-SSA lowering!
-        let is_512 = width_bits == 512;
-        let cls = if is_512 {
-            RegClass::Vec512
-        } else {
-            RegClass::Vec256
-        };
-        if let Some(sbits) = sop.splat_bits() {
-            let dst_x = self.vreg_of(v);
-            if self.const_i32(a_id) == Some(0) {
-                out.push(MInst::ZeroVecWide {
-                    dst: XmmOperand::Virt(dst_x),
-                    is_512,
-                });
-            } else {
-                let src_g = self.ensure_gpr_vreg(a_id, out);
-                out.push(MInst::BroadcastVecWide {
-                    dst: XmmOperand::Virt(dst_x),
-                    src: Reg::Virt(src_g),
-                    elem_bytes: sbits / 8,
-                    is_512,
-                });
-            }
-            return;
-        }
-        if sop.is_bitmask() {
-            let lhs_x = self.ensure_vec_vreg(a_id, width_bits, out);
-            let dst_g = self.vreg_of(v);
-            out.push(MInst::SimdWideXmm {
-                op: sop,
-                dst: XmmOperand::Virt(lhs_x),
-                lhs: XmmOperand::Virt(lhs_x),
-                rhs: XmmOperand::Virt(lhs_x),
-                rhs_mem: None,
-                is_512,
-                bitmask_dst: Some(Reg::Virt(dst_g)),
-                tmp: None,
-            });
-            return;
-        }
-        if matches!(sop, Simd128Op::ZeroExt128To256 | Simd128Op::Broadcast128) {
-            let dst_x = self.vreg_of(v);
-            let lhs_x = self.ensure_vec_vreg(a_id, 128, out);
-            out.push(MInst::SimdWideXmm {
-                op: sop,
-                dst: XmmOperand::Virt(dst_x),
-                lhs: XmmOperand::Virt(lhs_x),
-                rhs: XmmOperand::Virt(lhs_x),
-                rhs_mem: None,
-                is_512,
-                bitmask_dst: None,
-                tmp: None,
-            });
-            return;
-        }
-        if matches!(sop, Simd128Op::Insert128(_)) {
-            let dst_x = self.vreg_of(v);
-            let lhs_x = self.ensure_vec_vreg(a_id, 256, out);
-            let rhs_x = b_id_opt.map_or(lhs_x, |r| self.ensure_vec_vreg(r, 128, out));
-            out.push(MInst::SimdWideXmm {
-                op: sop,
-                dst: XmmOperand::Virt(dst_x),
-                lhs: XmmOperand::Virt(lhs_x),
-                rhs: XmmOperand::Virt(rhs_x),
-                rhs_mem: None,
-                is_512: false,
-                bitmask_dst: None,
-                tmp: None,
-            });
-            return;
-        }
-        if sop.is_unary() {
-            let dst_x = self.vreg_of(v);
-            let lhs_x = self.ensure_vec_vreg(a_id, width_bits, out);
-            out.push(MInst::SimdWideXmm {
-                op: sop,
-                dst: XmmOperand::Virt(dst_x),
-                lhs: XmmOperand::Virt(lhs_x),
-                rhs: XmmOperand::Virt(lhs_x),
-                rhs_mem: None,
-                is_512,
-                bitmask_dst: None,
-                tmp: None,
-            });
-            return;
-        }
-        let dst_x = self.vreg_of(v);
-        let (eff_lhs, eff_rhs_opt, rhs_mem) = if let Some((load_v, swapped)) = fused_vec_load {
-            let lrec = self.func.inst(load_v);
-            let mem = self.select_mem_op(ValueId(lrec.a), lrec.aux as i32);
-            let reg_v = if swapped {
+        // Lane insert and widening read a narrower source. Only ordinary
+        // binary ops may use the load selected for the memory operand.
+        let (cls, lhs, rhs, extra) = if matches!(sop, Simd128Op::Insert128(_)) {
+            let lhs = self.ensure_vec_vreg(a_id, 256, out);
+            let rhs = b_id_opt.map_or(lhs, |r| self.ensure_vec_vreg(r, 128, out));
+            (RegClass::Vec256, lhs, rhs, Extra::None)
+        } else if sop.is_unary() {
+            let bits = match sop {
+                Simd128Op::ZeroExt128To256 | Simd128Op::Broadcast128 => 128,
+                _ => width_bits,
+            };
+            let lhs = self.ensure_vec_vreg(a_id, bits, out);
+            (cls, lhs, lhs, Extra::None)
+        } else if let Some((load_v, swapped)) = fused_vec_load {
+            let rec = self.func.inst(load_v);
+            let mem = self.select_mem_op(ValueId(rec.a), rec.aux as i32);
+            let reg = if swapped {
                 b_id_opt.unwrap_or(a_id)
             } else {
                 a_id
             };
-            (reg_v, None, Some(mem))
+            let lhs = self.ensure_vec_vreg(reg, width_bits, out);
+            (cls, lhs, lhs, Extra::Memory(mem))
         } else {
-            (a_id, b_id_opt, None)
+            let lhs = self.ensure_vec_vreg(a_id, width_bits, out);
+            let rhs = b_id_opt.map_or(lhs, |r| self.ensure_vec_vreg(r, width_bits, out));
+            (cls, lhs, rhs, Extra::None)
         };
-        let lhs_x = self.ensure_vec_vreg(eff_lhs, width_bits, out);
-        let rhs_x = eff_rhs_opt.map_or(lhs_x, |r| self.ensure_vec_vreg(r, width_bits, out));
-        let tmp = matches!(sop, Simd128Op::CmpGtU8 | Simd128Op::CmpLtU8)
-            .then(|| XmmOperand::Virt(self.alloc_xmm_vreg(cls)));
-        out.push(MInst::SimdWideXmm {
-            op: sop,
-            dst: XmmOperand::Virt(dst_x),
-            lhs: XmmOperand::Virt(lhs_x),
-            rhs: XmmOperand::Virt(rhs_x),
-            rhs_mem,
-            is_512,
-            bitmask_dst: None,
-            tmp,
-        });
+        out.push(self.vector_op(cls, sop, dst, lhs, rhs, extra));
     }
 
     pub(super) fn const_i32(&self, mut v: ValueId) -> Option<i32> {
