@@ -71,12 +71,7 @@ pub(super) fn sink_result_lanes(f: &mut Function) {
     let mut counted = false;
     for bi in 0..f.blocks.len() {
         let bb = BlockId(bi as u32);
-        let Terminator::Branch {
-            cond,
-            mut then_target,
-            mut else_target,
-        } = f.blocks[bi].term
-        else {
+        let Some((cond, mut then_target, mut else_target)) = f.blocks[bi].term.as_branch() else {
             continue;
         };
         if then_target.block != else_target.block || then_target.args.len < 2 {

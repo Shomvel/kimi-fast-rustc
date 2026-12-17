@@ -578,12 +578,7 @@ impl LoopScev {
     fn compute_trip_count(&mut self, func: &Function, def_in_loop: &HashSet<ValueId>) {
         // Inspect the exit branch at either `latch` (rotated do-while) or `header` (while).
         for &ctrl_bb in &[self.latch, self.header] {
-            let Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } = func.blocks[ctrl_bb.index()].term
-            else {
+            let Some((cond, then_target, else_target)) = func.blocks[ctrl_bb.index()].term.as_branch() else {
                 continue;
             };
             let then_in = self.loop_blocks.contains(&then_target.block);
@@ -874,12 +869,7 @@ pub(super) fn run_scev_bce(
             // (never `Opcode::BoundsCheck`). Fold proven-in-bounds branches inside the loop body
             // while never touching the loop's own header/latch backedge branch.
             if allow_branch_bce && branch_guard_verified && iv_is_unsigned {
-                let Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } = func.blocks[bb.index()].term
-                else {
+                let Some((cond, then_target, else_target)) = func.blocks[bb.index()].term.as_branch() else {
                     continue;
                 };
                 if then_target.block == header || else_target.block == header {
@@ -1015,12 +1005,7 @@ fn preheader_checks_iv_bound(
         }
         _ => return false,
     };
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = func.blocks[guard_bb.index()].term
-    else {
+    let Some((cond, then_target, else_target)) = func.blocks[guard_bb.index()].term.as_branch() else {
         return false;
     };
     let enter_on_true = if then_target.block == enter_bb && else_target.block != enter_bb {

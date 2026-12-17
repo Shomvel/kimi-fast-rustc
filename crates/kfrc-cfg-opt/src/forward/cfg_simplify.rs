@@ -134,11 +134,7 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
         if bi == 0 || blk.params.is_empty() {
             continue;
         }
-        if let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = blk.term
+        if let Some((cond, then_target, else_target)) = blk.term.as_branch()
             && let Some(cond_pi) = blk.params.iter().position(|&p| p == cond)
             && blk.insts.iter().all(|&v| func.inst(v).is_dead())
             && then_target.block.index() != bi
@@ -253,14 +249,7 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
 
     // Match `Branch(Eq/Ne(x, Const(k)))` returning `(x, key, match_target, fallthrough_target, cond_inst)`.
     let match_eq_branch = |f: &Function, bb: BlockId| -> Option<(ValueId, u64, JumpTarget, JumpTarget, ValueId)> {
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = f.blocks[bb.index()].term
-        else {
-            return None;
-        };
+        let (cond, then_target, else_target) = f.blocks[bb.index()].term.as_branch()?;
         let crec = f.inst(cond);
         if crec.is_dead() || crec.op != Opcode::BinOp {
             return None;
@@ -554,7 +543,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             if join == BlockId(0) {
                 continue;
             }
-            if let Terminator::Branch { then_target, else_target, .. } = func.blocks[join.index()].term
+            if let Some((_, then_target, else_target)) = func.blocks[join.index()].term.as_branch()
                 && then_target.block == else_target.block
                 && !then_target.args.is_empty()
                 && let Some(count) = tag_path::bypass(func, join, &dom, &preds, &use_blocks)
@@ -1199,13 +1188,8 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
     }
 
     for &bb in &rpo {
-        let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => (cond, then_target, else_target),
-            _ => continue,
+        let Some((cond, then_t, else_t)) = func.blocks[bb.index()].term.as_branch() else {
+            continue;
         };
         if func.blocks[bb.index()].loop_depth != 0 {
             let direct = if equivalent_comparison_arm(func, cond, true, then_t, else_t) {
@@ -1678,12 +1662,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
         let mut folded_any = false;
 
         for &bb_a in &rpo {
-            let Terminator::Branch {
-                cond: c1,
-                then_target: t1,
-                else_target: e1,
-            } = func.blocks[bb_a.index()].term
-            else {
+            let Some((c1, t1, e1)) = func.blocks[bb_a.index()].term.as_branch() else {
                 continue;
             };
             let Some((x1, bits1, b1, next_t, fail_t)) =
@@ -1702,12 +1681,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
             if incoming[next_bb.index()] != 1 {
                 continue;
             }
-            let Terminator::Branch {
-                cond: c2,
-                then_target: t2,
-                else_target: e2,
-            } = func.blocks[next_bb.index()].term
-            else {
+            let Some((c2, t2, e2)) = func.blocks[next_bb.index()].term.as_branch() else {
                 continue;
             };
             // Ensure `next_bb` has no side effects and none of its values are used outside `next_bb`

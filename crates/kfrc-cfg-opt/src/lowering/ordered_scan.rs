@@ -14,19 +14,9 @@ use kfrc_cfg_ir::{
 };
 
 fn branch(f: &Function, b: BlockId) -> Option<(ValueId, JumpTarget, JumpTarget)> {
-    if let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = f.blocks[b.index()].term
-        && then_target.block != else_target.block
-        && then_target.args.is_empty()
-        && else_target.args.is_empty()
-    {
-        Some((cond, then_target, else_target))
-    } else {
-        None
-    }
+    let (cond, yes, no) = f.blocks[b.index()].term.as_branch()?;
+    (yes.block != no.block && yes.args.is_empty() && no.args.is_empty())
+        .then_some((cond, yes, no))
 }
 
 // On the continuing edge a <= b (or the reverse); both < and ==

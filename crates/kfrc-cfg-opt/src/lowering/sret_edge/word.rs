@@ -65,12 +65,7 @@ pub(super) fn fold(f: &mut Function) {
     let mut preds = None;
     for bi in 0..f.blocks.len() {
         let head = BlockId(bi as u32);
-        let Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } = f.blocks[bi].term
-        else {
+        let Some((_, then_target, else_target)) = f.blocks[bi].term.as_branch() else {
             continue;
         };
         if then_target.block == else_target.block || f.blocks[bi].is_feature_guard {

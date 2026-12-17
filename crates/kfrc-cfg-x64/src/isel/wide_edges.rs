@@ -62,14 +62,7 @@ fn projection(
     preds: &[Vec<BlockId>],
     addresses: &[u8],
 ) -> Option<Projection> {
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = block.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = block.term.as_branch()?;
     let mut it = block
         .insts
         .iter()

@@ -12,14 +12,7 @@ fn edge_length(f: &Function, preds: &[Vec<BlockId>], bb: BlockId, len: ValueId) 
     let [pred] = preds[bb.index()][..] else {
         return None;
     };
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = f.blocks[pred.index()].term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = f.blocks[pred.index()].term.as_branch()?;
     let r = f.inst(cond);
     if then_target.block == else_target.block || r.op != Opcode::BinOp {
         return None;

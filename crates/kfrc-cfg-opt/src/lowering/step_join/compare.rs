@@ -40,14 +40,7 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     {
         return None;
     }
-    let Terminator::Branch {
-        cond,
-        then_target: yes,
-        else_target: no,
-    } = b.term
-    else {
-        return None;
-    };
+    let (cond, yes, no) = b.term.as_branch()?;
 
     let (needle, key) = op(f, cond, BinaryOp::Eq)?;
     let cast = f.inst(key);

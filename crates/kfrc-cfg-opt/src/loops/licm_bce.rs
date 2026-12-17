@@ -463,13 +463,8 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             _ => continue,
         };
         // Header must be a Branch with one arm entering `body` and the other exiting the loop.
-        let (_cond, then_t, else_t) = match func.blocks[header.index()].term {
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => (cond, then_target, else_target),
-            _ => continue,
+        let Some((_cond, then_t, else_t)) = func.blocks[header.index()].term.as_branch() else {
+            continue;
         };
         if then_t.block == else_t.block {
             continue;
@@ -550,13 +545,8 @@ pub(super) fn run_loop_rotate(func: &mut Function, dom: &DomTree, stats: &mut Lo
             }
         }
         // Re-read header terminator in case `exit_edge.args` or `cond` was updated by `copy_subst`.
-        let (cond, then_t, else_t) = match func.blocks[header.index()].term {
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => (cond, then_target, else_target),
-            _ => continue,
+        let Some((cond, then_t, else_t)) = func.blocks[header.index()].term.as_branch() else {
+            continue;
         };
         let (body_edge, exit_edge, body_is_then) = if then_in {
             (then_t, else_t, true)

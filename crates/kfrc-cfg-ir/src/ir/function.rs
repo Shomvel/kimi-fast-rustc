@@ -201,6 +201,18 @@ impl Terminator {
         Self::Branch { cond, then_target, else_target }
     }
 
+    /// Inspect a conditional branch without cloning the terminator or
+    /// losing argument ranges on parallel edges.
+    #[inline]
+    pub fn as_branch(&self) -> Option<(ValueId, JumpTarget, JumpTarget)> {
+        match *self {
+            Self::Branch { cond, then_target, else_target } => {
+                Some((cond, then_target, else_target))
+            }
+            _ => None,
+        }
+    }
+
     /// Take `hit` when the condition has the expected polarity.
     #[inline]
     pub fn branch_on(cond: ValueId, expected: bool, hit: JumpTarget, miss: JumpTarget) -> Self {
@@ -2502,4 +2514,17 @@ fn live_positions_keep_slice_indices_and_allow_snapshot_rewrites() {
         }
     }
     assert_eq!(f.live_insts(&ids).count(), 0);
+}
+
+#[test]
+fn branch_keeps_arguments_on_parallel_edges() {
+    let yes = JumpTarget::new(BlockId(3), RangeU32::new(1, 2));
+    let no = JumpTarget::new(BlockId(3), RangeU32::new(7, 2));
+    let cond = ValueId(8);
+    for (expected, a, b) in [(true, yes, no), (false, no, yes)] {
+        let term = Terminator::branch_on(cond, expected, yes, no);
+        assert_eq!(term.as_branch(), Some((cond, a, b)));
+    }
+    assert_eq!(Terminator::Goto(yes).as_branch(), None);
+    assert_eq!(Terminator::Return(Some(cond)).as_branch(), None);
 }

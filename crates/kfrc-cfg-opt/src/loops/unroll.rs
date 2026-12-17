@@ -336,7 +336,7 @@ impl SpineLoop {
             return finish(body, t.back, test, None, None);
         }
 
-        let Terminator::Branch { cond, then_target, else_target } = block.term else { return None };
+        let (cond, then_target, else_target) = block.term.as_branch()?;
         if then_target.block == else_target.block {
             return None;
         }

@@ -6,7 +6,7 @@ use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    BlockId, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,
 };
 
 // The unchecked expression is defined only for the non-overflowing
@@ -44,10 +44,7 @@ pub(super) fn reuse_checked_word(f: &mut Function) -> bool {
     let mut preds = None;
     let mut changed = false;
     for i in 0..f.blocks.len() {
-        let Terminator::Branch {
-            cond, else_target, ..
-        } = f.blocks[i].term
-        else {
+        let Some((cond, _, else_target)) = f.blocks[i].term.as_branch() else {
             continue;
         };
         let flag = f.inst(cond);
@@ -256,7 +253,7 @@ fn forward_private_fields(f: &mut Function, defs: &HashMap<ValueId, [ValueId; 3]
 #[test]
 fn checked_sub_reuses_only_the_matching_success_word() {
     use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
-    use kfrc_cfg_ir::ir::{JumpTarget, encode_binop};
+    use kfrc_cfg_ir::ir::{JumpTarget, Terminator, encode_binop};
 
     let mut types = RecordedTypes::new();
     let word = types.intern_shape(TypeShape::Int {

@@ -29,14 +29,7 @@ impl Snapshot {
             return None;
         }
         let b = &f.blocks[join.index()];
-        let Terminator::Branch {
-            then_target,
-            else_target,
-            cond,
-        } = b.term
-        else {
-            return None;
-        };
+        let (cond, then_target, else_target) = b.term.as_branch()?;
         if !then_target.args.is_empty()
             || !else_target.args.is_empty()
             || then_target.block == else_target.block

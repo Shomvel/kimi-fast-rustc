@@ -3,7 +3,7 @@
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, Simd128Op, TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::{
-    BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    BlockId, DomTree, Function, JumpTarget, Opcode, ValueFact, ValueId, decode_binop,
 };
 
 pub(crate) fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
@@ -45,9 +45,7 @@ pub(crate) struct EqualityBranch {
 
 impl EqualityBranch {
     pub fn read(f: &Function, bb: BlockId) -> Option<Self> {
-        let Terminator::Branch { cond, then_target, else_target } = f.blocks[bb.index()].term else {
-            return None;
-        };
+        let (cond, then_target, else_target) = f.blocks[bb.index()].term.as_branch()?;
         let cmp = f.inst(cond);
         if cmp.op != Opcode::BinOp {
             return None;

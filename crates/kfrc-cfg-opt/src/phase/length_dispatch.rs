@@ -23,14 +23,7 @@ fn arm(f: &Function, guard: BlockId) -> Option<Arm> {
         return None;
     }
     let body = &f.blocks[compare.block.index()];
-    let Terminator::Branch {
-        then_target,
-        else_target,
-        ..
-    } = body.term
-    else {
-        return None;
-    };
+    let (_, then_target, else_target) = body.term.as_branch()?;
     if body.is_feature_guard || (then_target != miss && else_target != miss) {
         return None;
     }

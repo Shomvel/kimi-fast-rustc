@@ -40,11 +40,7 @@ fn checked_slice(f: &Function, mut block: BlockId, start: ValueId, end: ValueId)
         let &[prev] = preds[block.index()].as_slice() else {
             return None;
         };
-        if let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = f.blocks[prev.index()].term
+        if let Some((cond, then_target, else_target)) = f.blocks[prev.index()].term.as_branch()
         {
             if then_target.block == block
                 && let Some((x, limit)) = op(f, cond, BinaryOp::Le)
@@ -193,12 +189,7 @@ pub(super) fn fold(f: &mut Function) {
                 f.bump_def_epoch();
             }
         }
-        let Terminator::Branch {
-            cond,
-            else_target: miss,
-            ..
-        } = f.blocks[bi].term
-        else {
+        let Some((cond, _, miss)) = f.blocks[bi].term.as_branch() else {
             continue;
         };
         let Some((lo, key)) = op(f, cond, BinaryOp::Le) else {

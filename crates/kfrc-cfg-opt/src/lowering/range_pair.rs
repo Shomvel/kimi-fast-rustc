@@ -18,14 +18,7 @@ struct Interval {
 }
 
 fn interval(f: &Function, bb: BlockId) -> Option<Interval> {
-    let Terminator::Branch {
-        cond,
-        then_target: hit,
-        else_target: miss,
-    } = f.blocks[bb.index()].term
-    else {
-        return None;
-    };
+    let (cond, hit, miss) = f.blocks[bb.index()].term.as_branch()?;
     let cmp = f.inst(cond);
     if cmp.op != Opcode::BinOp
         || decode_binop(cmp.aux) != BinaryOp::Le
@@ -139,12 +132,7 @@ pub(super) fn fold(f: &mut Function) {
 pub(super) fn fold_nested_bounds(f: &mut Function) -> bool {
     let mut changed = false;
     for i in 0..f.blocks.len() {
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = f.blocks[i].term
-        else {
+        let Some((cond, then_target, else_target)) = f.blocks[i].term.as_branch() else {
             continue;
         };
         let outer = f.inst(cond);
@@ -156,12 +144,7 @@ pub(super) fn fold_nested_bounds(f: &mut Function) -> bool {
             continue;
         }
         let mid = &f.blocks[then_target.block.index()];
-        let Terminator::Branch {
-            cond: test,
-            else_target: miss,
-            ..
-        } = mid.term
-        else {
+        let Some((test, _, miss)) = mid.term.as_branch() else {
             continue;
         };
         let inner = f.inst(test);

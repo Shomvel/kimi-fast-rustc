@@ -27,12 +27,7 @@ fn ptr_base(f: &Function, mut v: ValueId) -> Option<ValueId> {
 }
 
 fn nonzero_arm(f: &Function, guard: BlockId, pre: BlockId, value: ValueId) -> bool {
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = f.blocks[guard.index()].term
-    else {
+    let Some((cond, then_target, else_target)) = f.blocks[guard.index()].term.as_branch() else {
         return false;
     };
     if then_target.block == else_target.block {
@@ -84,14 +79,7 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
     let &[cursor, index] = h.params.as_slice() else {
         return None;
     };
-    let Terminator::Branch {
-        cond,
-        then_target: fail,
-        else_target: step,
-    } = h.term
-    else {
-        return None;
-    };
+    let (cond, fail, step) = h.term.as_branch()?;
     // Layout cleanup leaves deleted storage markers and retired
     // aggregate operations in the instruction vectors until scheduling.
     if !h
@@ -115,14 +103,7 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
     }
     let body = step.block;
     let b = &f.blocks[body.index()];
-    let Terminator::Branch {
-        cond: test,
-        then_target: hit,
-        else_target: back,
-    } = b.term
-    else {
-        return None;
-    };
+    let (test, hit, back) = b.term.as_branch()?;
     if !b.params.is_empty()
         || !hit.args.is_empty()
         || back.block != head
@@ -178,12 +159,7 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
 // advancing their cursor, even though the guarded word was not zero.
 // Preserve all work in the hit block and the selected edge arguments.
 fn fold_sentinel(f: &mut Function, hit: BlockId, byte: ValueId) {
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = f.blocks[hit.index()].term
-    else {
+    let Some((cond, then_target, else_target)) = f.blocks[hit.index()].term.as_branch() else {
         return;
     };
     let cmp = f.inst(cond);

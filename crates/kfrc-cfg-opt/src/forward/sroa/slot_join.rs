@@ -159,11 +159,7 @@ fn region(
         Choice::Select { start, .. } => (None, start),
     };
     let mut blocks = vec![join];
-    if let Terminator::Branch {
-        then_target,
-        else_target,
-        ..
-    } = f.blocks[join.index()].term
+    if let Some((_, then_target, else_target)) = f.blocks[join.index()].term.as_branch()
     {
         for bb in [then_target.block, else_target.block] {
             let b = &f.blocks[bb.index()];

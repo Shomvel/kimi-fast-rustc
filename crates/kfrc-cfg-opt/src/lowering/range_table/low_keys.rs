@@ -18,14 +18,7 @@ fn search(f: &Function, bb: BlockId) -> Option<Search> {
     let &[size, base] = block.params.as_slice() else {
         return None;
     };
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = block.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = block.term.as_branch()?;
     if then_target.block != bb || else_target.block == bb || !word(f, size) || !word(f, base) {
         return None;
     }
@@ -149,12 +142,7 @@ fn bypass(
         return false;
     }
     let body = &f.blocks[head.index()];
-    let Terminator::Branch {
-        then_target,
-        else_target,
-        cond,
-    } = body.term
-    else {
+    let Some((cond, then_target, else_target)) = body.term.as_branch() else {
         return false;
     };
     let exit = else_target.block;

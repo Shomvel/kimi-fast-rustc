@@ -110,11 +110,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             ValueFact::UnsignedRange { min, .. } => min >= 1,
             ValueFact::NonNull => true,
             _ => {
-                if let Terminator::Branch {
-                    cond: pcond,
-                    then_target: pthen,
-                    else_target: pelse,
-                } = func.blocks[pre_bb.index()].term
+                if let Some((pcond, pthen, pelse)) = func.blocks[pre_bb.index()].term.as_branch()
                 {
                     let prec = func.inst(pcond);
                     if !prec.is_dead() && prec.op == Opcode::BinOp && !prec.is_signed() {

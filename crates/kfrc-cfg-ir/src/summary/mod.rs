@@ -991,14 +991,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
             return None;
         }
     }
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = b0.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = b0.term.as_branch()?;
 
     let const_val = |v: crate::ir::ValueId| -> Option<u64> {
         if !v.is_valid() || v.index() >= func.num_insts() {

@@ -18,14 +18,7 @@ enum Plan {
 
 fn candidate(f: &Function, bb: BlockId) -> Option<Plan> {
     let block = &f.blocks[bb.index()];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = block.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = block.term.as_branch()?;
     let mut tail = block
         .insts
         .iter()
@@ -118,14 +111,7 @@ fn forward_snapshot(
     addresses: &[u8],
 ) -> Option<()> {
     let b = &f.blocks[bb.index()];
-    let Terminator::Branch {
-        then_target,
-        else_target,
-        ..
-    } = b.term
-    else {
-        return None;
-    };
+    let (_, then_target, else_target) = b.term.as_branch()?;
     let r = f.inst(copy);
     if r.is_dead() || r.uses != 0 || r.aux != 1 {
         return None;

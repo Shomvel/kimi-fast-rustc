@@ -37,26 +37,12 @@ fn test(f: &Function, v: ValueId) -> Option<(ValueId, u64, bool)> {
 }
 
 fn choice(f: &Function, input: BlockId) -> Option<Choice> {
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = f.blocks[input.index()].term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = f.blocks[input.index()].term.as_branch()?;
     if then_target.block != else_target.block || then_target.args == else_target.args {
         return None;
     }
     let join = &f.blocks[then_target.block.index()];
-    let Terminator::Branch {
-        cond: retest,
-        then_target: yes,
-        else_target: no,
-    } = join.term
-    else {
-        return None;
-    };
+    let (retest, yes, no) = join.term.as_branch()?;
     if yes.block == no.block {
         return None;
     }

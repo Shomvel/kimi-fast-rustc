@@ -33,14 +33,7 @@ struct Test {
 
 fn test(f: &Function, block: BlockId) -> Option<Test> {
     let b = &f.blocks[block.index()];
-    let Terminator::Branch {
-        cond: cmp,
-        then_target: hit,
-        else_target: miss,
-    } = b.term
-    else {
-        return None;
-    };
+    let (cmp, hit, miss) = b.term.as_branch()?;
     if hit.block == miss.block || !hit.args.is_empty() || !miss.args.is_empty() {
         return None;
     }

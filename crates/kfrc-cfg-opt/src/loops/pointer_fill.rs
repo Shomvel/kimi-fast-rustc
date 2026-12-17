@@ -31,14 +31,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     {
         return None;
     }
-    let Terminator::Branch {
-        cond,
-        then_target: back,
-        else_target: exit,
-    } = body.term
-    else {
-        return None;
-    };
+    let (cond, back, exit) = body.term.as_branch()?;
     if back.block != bb || exit.block == bb {
         return None;
     }
@@ -50,14 +43,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     let &[guard] = preds[pre.index()].as_slice() else {
         return None;
     };
-    let Terminator::Branch {
-        cond: test,
-        then_target,
-        else_target,
-    } = f.blocks[guard.index()].term
-    else {
-        return None;
-    };
+    let (test, then_target, else_target) = f.blocks[guard.index()].term.as_branch()?;
     if then_target.block != pre
         || else_target.block == pre
         || guard == bb

@@ -88,14 +88,7 @@ fn match_pack(f: &Function, head: BlockId, preds: &[Vec<BlockId>]) -> Option<Pac
     {
         return None;
     }
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = h.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = h.term.as_branch()?;
     let self_on_true = then_target.block == head;
     let (back, exit) = if self_on_true {
         (then_target, else_target)

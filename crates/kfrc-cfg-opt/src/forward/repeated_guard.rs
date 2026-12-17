@@ -5,14 +5,7 @@ use super::*;
 
 fn guard(f: &Function, bb: BlockId) -> Option<(ValueId, JumpTarget, JumpTarget)> {
     let b = &f.blocks[bb.index()];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = b.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = b.term.as_branch()?;
     (bb != BlockId(0)
         && !b.is_feature_guard
         && b.params.is_empty()
@@ -34,11 +27,7 @@ fn on_edge(
         if b.is_feature_guard {
             return None;
         }
-        if let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = b.term
+        if let Some((cond, then_target, else_target)) = b.term.as_branch()
             && cond == test
             && then_target.block != else_target.block
         {

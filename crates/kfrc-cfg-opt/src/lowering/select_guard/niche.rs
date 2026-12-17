@@ -180,12 +180,7 @@ pub(crate) fn fold(f: &mut Function) -> bool {
     let mut stack = Vec::new();
     for i in 0..f.blocks.len() {
         let block = &f.blocks[i];
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = block.term
-        else {
+        let Some((cond, then_target, else_target)) = block.term.as_branch() else {
             continue;
         };
         if block.is_feature_guard || then_target.block == else_target.block {

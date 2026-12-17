@@ -280,14 +280,7 @@ pub(super) fn split_retest(f: &mut Function, join: BlockId, preds: &[Vec<BlockId
         return None;
     }
     let end = &f.blocks[exit.index()];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = end.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = end.term.as_branch()?;
     let idx = b.params.iter().position(|&v| v == cond)?;
     let is_bool_direct =
         is_branch && discriminant == cond && matches!(f.types.shape(f.ty(cond)), TypeShape::Bool);
@@ -380,14 +373,7 @@ pub(super) fn sink_pack(
     uses: &UseBlocks,
 ) -> Option<()> {
     let b = &f.blocks[bb.index()];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = b.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = b.term.as_branch()?;
     if b.is_feature_guard
         || b.insts.len() > 40
         || then_target.block == else_target.block

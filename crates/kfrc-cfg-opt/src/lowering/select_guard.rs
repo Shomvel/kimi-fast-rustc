@@ -44,12 +44,7 @@ fn tag(f: &Function, v: ValueId) -> Option<(ValueId, bool)> {
 pub(super) fn fold(f: &mut Function) {
     let mut guards = Vec::new();
     for i in 0..f.blocks.len() {
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = f.blocks[i].term
-        else {
+        let Some((cond, then_target, else_target)) = f.blocks[i].term.as_branch() else {
             continue;
         };
         let Some((guard, direct)) = tag(f, cond) else {

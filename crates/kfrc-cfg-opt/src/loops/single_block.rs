@@ -16,14 +16,7 @@ impl Latch {
     }
 
     pub fn to_header(func: &Function, bb: BlockId, header: BlockId) -> Option<Self> {
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = func.blocks[bb.index()].term
-        else {
-            return None;
-        };
+        let (cond, then_target, else_target) = func.blocks[bb.index()].term.as_branch()?;
         let back_on_true = then_target.block == header;
         if back_on_true == (else_target.block == header) {
             return None;

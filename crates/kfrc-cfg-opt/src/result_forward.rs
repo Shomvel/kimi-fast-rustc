@@ -82,14 +82,7 @@ fn split<'a>(
     tag: ValueId,
     cmp: ValueId,
 ) -> Option<(u64, &'a BlockData, &'a BlockData)> {
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = b.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = b.term.as_branch()?;
     let r = f.inst(cmp);
     if cond != cmp
         || r.op != Opcode::BinOp
@@ -205,14 +198,7 @@ fn site(
     addresses: &[u8],
     incoming: &[u8],
 ) -> Option<Site> {
-    let Terminator::Branch {
-        then_target,
-        else_target,
-        ..
-    } = b.term
-    else {
-        return None;
-    };
+    let (_, then_target, else_target) = b.term.as_branch()?;
     if incoming[then_target.block.index()] != 1 {
         return None;
     }

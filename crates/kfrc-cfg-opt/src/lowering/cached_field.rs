@@ -16,14 +16,7 @@ struct Test {
 
 fn test(f: &Function, bb: BlockId) -> Option<Test> {
     let block = &f.blocks[bb.index()];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = block.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = block.term.as_branch()?;
     if block.is_feature_guard || then_target.block == else_target.block {
         return None;
     }

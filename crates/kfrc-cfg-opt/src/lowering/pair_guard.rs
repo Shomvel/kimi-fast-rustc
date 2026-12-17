@@ -160,12 +160,7 @@ pub(super) fn fold(f: &mut Function) -> bool {
     let mut cfg = None;
     for i in 1..f.blocks.len() {
         let b = &f.blocks[i];
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = b.term
-        else {
+        let Some((cond, then_target, else_target)) = b.term.as_branch() else {
             continue;
         };
         if b.insts.as_slice() != [cond] {

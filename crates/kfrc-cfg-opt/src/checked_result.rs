@@ -52,14 +52,7 @@ fn prove(caller: &mut Function, f: &Function) -> Option<Checked> {
         return None;
     }
     let entry = &f.blocks[0];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = entry.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = entry.term.as_branch()?;
     let flag = f.inst(cond);
     if flag.op != Opcode::Field
         || flag.aux != 1
@@ -299,10 +292,7 @@ pub(super) fn specialize(
         {
             continue;
         }
-        let Terminator::Branch {
-            cond, then_target, ..
-        } = f.blocks[site.bb.index()].term
-        else {
+        let Some((cond, then_target, _)) = f.blocks[site.bb.index()].term.as_branch() else {
             continue;
         };
         if f.inst(cond).uses != 1 || f.inst(site.tag).uses != 1 {

@@ -11,14 +11,7 @@ use kfrc_cfg_ir::ir::{
 
 fn branch(f: &Function, bb: BlockId) -> Option<(ValueId, BlockId, BlockId)> {
     let b = &f.blocks[bb.index()];
-    let Terminator::Branch {
-        cond,
-        then_target: t,
-        else_target: e,
-    } = b.term
-    else {
-        return None;
-    };
+    let (cond, t, e) = b.term.as_branch()?;
     (t.block != e.block
         && t.args.is_empty()
         && e.args.is_empty()

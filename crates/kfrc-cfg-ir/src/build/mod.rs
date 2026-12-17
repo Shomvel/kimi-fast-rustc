@@ -929,8 +929,9 @@ fn apply_branch_expectations(func: &mut Function, expectations: &HashMap<ValueId
     if expectations.is_empty() { return; }
     let preds = func.predecessors();
     for bi in 0..func.blocks.len() {
-        let Terminator::Branch { cond: mut value, then_target, else_target } = func.blocks[bi].term
-            else { continue };
+        let Some((mut value, then_target, else_target)) = func.blocks[bi].term.as_branch() else {
+            continue;
+        };
         let mut inverted = false;
         for _ in 0..16 {
             if let Some(&expected) = expectations.get(&value) {

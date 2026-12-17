@@ -981,11 +981,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                             }
                         });
                     }
-                    if let Terminator::Branch {
-                        cond,
-                        then_target,
-                        else_target,
-                    } = blk.term
+                    if let Some((cond, then_target, else_target)) = blk.term.as_branch()
                         && cond == nc_v
                     {
                         // `res_bool == true` (`ptr != 0`): else_target is OOM.
