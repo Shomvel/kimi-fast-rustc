@@ -2,7 +2,7 @@
 //! address. This is an agreement between *all* call sites and the body,
 //! not a guess at the layout of a closure or the validity of a reference.
 //! The physical ABI stays one Direct GPR; no speculative read is added.
-use super::{FxHashMap, HashSet, for_each_term_operand};
+use super::{FxHashMap, HashSet};
 use crate::util::integer;
 use kfrc_body::{PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::{
@@ -54,7 +54,7 @@ fn only_uses(f: &Function, target: ValueId, expected: usize) -> bool {
                 f.for_each_operand(v, &mut note);
             }
         }
-        for_each_term_operand(f, &b.term, &mut note);
+        f.for_each_term_operand(&b.term, &mut note);
     }
     count == expected
 }
@@ -82,7 +82,7 @@ fn formal(f: &Function, arg: usize) -> Option<Formal> {
         || f.owned_move_params & (1 << arg) != 0
         || f.inst(p).uses != 1
         || f.inst(p).is_pinned()
-        || f.types.size_align(f.ty(p))?.size != 8
+        || f.types.size_of(f.ty(p))? != 8
         || matches!(f.types.shape(f.ty(p)), TypeShape::PlaceAddress { .. })
     {
         return None;
@@ -91,10 +91,7 @@ fn formal(f: &Function, arg: usize) -> Option<Formal> {
         let r = f.inst(v);
         r.op == Opcode::Load && r.a == p.0 && r.aux == 0 && !r.is_pinned() && !r.is_dead()
     })?;
-    if integer(f, load)?.0 != 64 || f.types.size_align(f.ty(load))?.size != 8 || !only_uses(f, p, 1)
-    {
-        return None;
-    }
+    if integer(f, load)?.0 != 64 || f.types.size_of(f.ty(load))? != 8 || !only_uses(f, p, 1) { return None; }
     Some(Formal { arg, load })
 }
 
@@ -114,35 +111,23 @@ fn actual(f: &Function, call: ValueId, callee: &Function, formal: &Formal) -> Op
     let arg = formal.arg;
     let address = ValueId(f.extra_slice(r.a, r.b)[arg]);
     let p = f.inst(address);
-    if p.op != Opcode::SlotAddr || p.is_pinned() || p.uses != 2 || p.is_dead() {
-        return None;
-    }
+    if p.op != Opcode::SlotAddr || p.is_pinned() || p.uses != 2 || p.is_dead() { return None; }
     let slot = &f.slots[p.aux as usize];
-    if slot.size != 8 || slot.is_indirect_ret || f.is_slot_retired(SlotId(p.aux)) {
-        return None;
-    }
+    if slot.size != 8 || slot.is_indirect_ret || f.is_slot_retired(SlotId(p.aux)) { return None; }
 
     let mut store = None;
     let mut site = None;
     for (bi, b) in f.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
-        for (i, &v) in b.insts.iter().enumerate() {
-            let x = f.inst(v);
-            if x.is_dead() {
-                continue;
-            }
+        for (i, v, x) in f.live_positions(&b.insts) {
             if v == call {
                 site = Some((bb, i));
             }
-            if x.op == Opcode::SlotAddr && x.aux == p.aux && v != address {
-                return None;
-            }
+            if x.op == Opcode::SlotAddr && x.aux == p.aux && v != address { return None; }
             if x.op == Opcode::Store && x.a == address.0 {
                 // Plain Store is pinned by construction. Volatile and
                 // atomic writes are calls, never a plain Store.
-                if store.is_some() || x.aux != 0 || x.flags != kfrc_cfg_ir::ir::inst_flags::PINNED {
-                    return None;
-                }
+                if store.is_some() || x.aux != 0 || x.flags != kfrc_cfg_ir::ir::inst_flags::PINNED { return None; }
                 let value = ValueId(x.b);
                 // A loop may update the value without rewriting the slot.
                 // Require it to be defined with this store, or invariant.
@@ -159,23 +144,13 @@ fn actual(f: &Function, call: ValueId, callee: &Function, formal: &Formal) -> Op
     let (bb, pos, store, value) = store?;
     let (dest, at) = site?;
     if integer(f, value)? != integer(callee, formal.load)?
-        || f.types.size_align(f.ty(value))?.size != 8
+        || f.types.size_of(f.ty(value))? != 8
         || !only_uses(f, address, 2)
-        || !(if bb == dest {
-            pos < at
-        } else {
-            DomTree::build(f).dominates(bb, dest)
-        })
+        || !(if bb == dest { pos < at } else { DomTree::build(f).dominates(bb, dest) })
     {
         return None;
     }
-    Some(Actual {
-        call,
-        arg,
-        address,
-        store,
-        value,
-    })
+    Some(Actual { call, arg, address, store, value })
 }
 
 impl Edits {
@@ -251,14 +226,10 @@ pub fn run(
         for r in f.data_objects.iter().flat_map(|obj| &obj.relocations) {
             incoming.remove(r.target.as_str());
         }
-        if f.callees.is_empty() {
-            continue;
-        }
+        if f.callees.is_empty() { continue; }
         for &call in f.blocks.iter().flat_map(|b| &b.insts) {
             let r = f.inst(call);
-            if r.op != Opcode::Call || r.is_dead() {
-                continue;
-            }
+            if r.op != Opcode::Call || r.is_dead() { continue; }
             let target = f.callees[r.aux as usize].symbol.as_str();
             if let Some(sites) = incoming.get_mut(target) {
                 if sites.len() == MAX_SITES {
@@ -272,14 +243,10 @@ pub fn run(
     let mut edits = FxHashMap::<String, Edits>::default();
     let mut count = 0;
     for (name, sites) in incoming {
-        if sites.is_empty() {
-            continue;
-        }
+        if sites.is_empty() { continue; }
         let callee = &functions[name];
         for arg in 0..callee.param_values.len() {
-            let Some(param) = formal(callee, arg) else {
-                continue;
-            };
+            let Some(param) = formal(callee, arg) else { continue; };
             let Some(args) = sites
                 .iter()
                 .map(|site| actual(&functions[site.caller], site.call, callee, &param))
@@ -287,17 +254,9 @@ pub fn run(
             else {
                 continue;
             };
-            edits
-                .entry(name.to_owned())
-                .or_default()
-                .formals
-                .push(param);
+            edits.entry(name.to_owned()).or_default().formals.push(param);
             for (site, a) in sites.iter().zip(args) {
-                edits
-                    .entry(site.caller.to_owned())
-                    .or_default()
-                    .actuals
-                    .push(a);
+                edits.entry(site.caller.to_owned()).or_default().actuals.push(a);
             }
             count += 1;
         }

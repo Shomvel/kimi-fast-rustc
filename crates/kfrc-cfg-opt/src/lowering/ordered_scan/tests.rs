@@ -1,33 +1,17 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
-    ir::{ConstData, RangeU32, encode_cast},
+    ir::ConstData,
     verify::verify_function,
 };
 
 fn fixture(reverse: bool, truncate: bool) -> (Function, ValueId) {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let byte = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 4],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let word = types.intern_int(IntegerWidth::W64, false);
+    let byte = types.intern_int(IntegerWidth::W8, false);
+    let bit = types.intern_bool();
+    let abi = FunctionAbi::direct(4);
     let mut f = Function::new("ordered", abi, word, types);
     let [a, b, n] = [(); 3].map(|_| f.add_param(word, ValueFact::Unknown, 0));
     let tie_ok = f.add_param(bit, ValueFact::Unknown, 0);
@@ -44,45 +28,18 @@ fn fixture(reverse: bool, truncate: bool) -> (Function, ValueId) {
     let left = f.add_block_param(h, word);
     let sum = f.add_block_param(h, word);
     let into = f.push_edge_args(&[n, zero]);
-    f.set_term(
-        entry,
-        Terminator::Goto(JumpTarget {
-            block: h,
-            args: into,
-        }),
-    );
-    let branch = |cond, yes, no| Terminator::Branch {
+    f.set_term(entry, Terminator::Goto(JumpTarget::new(h, into)));
+    let branch = |cond, yes, no| Terminator::branch(
         cond,
-        then_target: JumpTarget {
-            block: yes,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: no,
-            args: RangeU32::EMPTY,
-        },
-    };
-    let more = f.append_inst(
-        h,
-        InstRec::binop(BinaryOp::Ne, false, left.0, zero.0),
-        bit,
-        ValueFact::Unknown,
+        JumpTarget::empty(yes),
+        JumpTarget::empty(no),
     );
+    let more = f.emit_binop(h, BinaryOp::Ne, left, zero, bit);
     f.set_term(h, branch(more, cmp, done));
-    let test = f.append_inst(
-        cmp,
-        InstRec::binop(BinaryOp::Ne, false, a.0, b.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let test = f.emit_binop(cmp, BinaryOp::Ne, a, b, bit);
     f.set_term(cmp, branch(test, order, tie));
     f.set_term(tie, branch(tie_ok, next, fail));
-    let against = f.append_inst(
-        order,
-        InstRec::binop(BinaryOp::Ge, false, a.0, b.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let against = f.emit_binop(order, BinaryOp::Ge, a, b, bit);
     f.set_term(
         order,
         if reverse {
@@ -92,61 +49,28 @@ fn fixture(reverse: bool, truncate: bool) -> (Function, ValueId) {
         },
     );
     let narrow = |f: &mut Function, v: ValueId, ty| {
-        f.append_inst(
-            next,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                v.0,
-                0,
-            ),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit_cast(next, CastKind::IntToInt, v, ty)
     };
     let [x, y] = if truncate {
         [a, b].map(|v| narrow(&mut f, v, byte))
     } else {
         [a, b]
     };
-    let cond = f.append_inst(
+    let cond = f.emit_binop(next, BinaryOp::Lt, y, x, bit);
+    let max = f.emit(
         next,
-        InstRec::binop(BinaryOp::Lt, false, y.0, x.0),
-        bit,
-        ValueFact::Unknown,
-    );
-    let max = f.append_inst(
-        next,
-        InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, x.0, y.0),
+        InstRec::select(cond, x, y),
         if truncate { byte } else { word },
-        ValueFact::Unknown,
     );
     let value = if truncate {
         narrow(&mut f, max, word)
     } else {
         max
     };
-    let increment = f.append_inst(
-        next,
-        InstRec::binop(BinaryOp::Add, false, value.0, sum.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let dec = f.append_inst(
-        next,
-        InstRec::binop(BinaryOp::Sub, false, left.0, one.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let increment = f.emit_binop(next, BinaryOp::Add, value, sum, word);
+    let dec = f.emit_binop(next, BinaryOp::Sub, left, one, word);
     let back = f.push_edge_args(&[dec, increment]);
-    f.set_term(
-        next,
-        Terminator::Goto(JumpTarget {
-            block: h,
-            args: back,
-        }),
-    );
+    f.set_term(next, Terminator::Goto(JumpTarget::new(h, back)));
     f.set_term(fail, Terminator::Return(Some(left)));
     f.set_term(done, Terminator::Return(Some(sum)));
     f.analyze_cfg_and_uses();

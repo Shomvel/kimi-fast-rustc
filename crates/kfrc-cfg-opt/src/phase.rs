@@ -9,14 +9,13 @@
 //!   Phase 1 hook ready for Milestone 4's `PartialEscapeReducer`.
 
 use kfrc_body::fx_hash::HashSet;
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    Terminator, ValueFact, ValueId, encode_binop, encode_cast,
+    BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
 };
 
-use crate::reducers::switch_lut;
+use crate::reducers::{intern_bool, intern_u8, intern_u32, intern_u64, plain_target, switch_lut};
 
 mod short_equality;
 mod length_dispatch;
@@ -58,12 +57,12 @@ pub struct CopyCtx<'a> {
 impl<'a> CopyCtx<'a> {
     #[inline]
     pub fn map_val(&self, old_v: ValueId) -> ValueId {
-        let idx = old_v.index();
-        if idx < self.val_map.len() && self.val_map[idx] != ValueId::NONE {
-            self.val_map[idx]
-        } else {
-            old_v
-        }
+        Self::mapped(&self.val_map, old_v)
+    }
+
+    #[inline]
+    fn mapped(values: &[ValueId], v: ValueId) -> ValueId {
+        values.get(v.index()).copied().filter(|id| id.is_valid()).unwrap_or(v)
     }
 
     #[inline]
@@ -81,23 +80,10 @@ impl<'a> CopyCtx<'a> {
 
     /// Remap a `JumpTarget` (block + edge arguments) from `input` into `output`.
     pub fn map_target(&mut self, jt: JumpTarget) -> JumpTarget {
-        let out_blk = self
-            .map_block(jt.block)
-            .expect("reachable terminator targets a reachable block");
+        let out_blk = self.map_block(jt.block).expect("reachable terminator targets a reachable block");
         let args = self.input.edge_arg_slice(jt.args);
-        if args.is_empty() {
-            JumpTarget {
-                block: out_blk,
-                args: RangeU32::EMPTY,
-            }
-        } else {
-            let mapped: Vec<ValueId> = args.iter().map(|&v| self.map_val(v)).collect();
-            let range = self.output.push_edge_args(&mapped);
-            JumpTarget {
-                block: out_blk,
-                args: range,
-            }
-        }
+        let values = &self.val_map;
+        JumpTarget::new(out_blk, self.output.import_edge_args(args, |v| Self::mapped(values, v)))
     }
 
     /// Allocate a fresh output block inheriting `loop_depth` and `is_cold` from `cur_out_blk`.
@@ -113,68 +99,13 @@ impl<'a> CopyCtx<'a> {
 
     /// Remap all value operands of `rec` (including `extra_slice` and `Select` `aux`) into `output`.
     pub fn remap_inst(&mut self, mut rec: InstRec) -> InstRec {
-        match rec.op {
-            Opcode::Param
-            | Opcode::BlockParam
-            | Opcode::Const
-            | Opcode::SymbolAddr
-            | Opcode::TlsAddr
-            | Opcode::SlotAddr
-            | Opcode::StorageLive
-            | Opcode::StorageDead => {}
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::UnaryOp
-            | Opcode::Cast
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::Escape
-            | Opcode::Assume
-            | Opcode::ExtractWord
-            | Opcode::VecUnary => {
-                rec.a = self.map_val(ValueId(rec.a)).0;
-            }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::PackWords
-            | Opcode::VecBinOp => {
-                rec.a = self.map_val(ValueId(rec.a)).0;
-                rec.b = self.map_val(ValueId(rec.b)).0;
-            }
-            Opcode::Select => {
-                rec.aux = self.map_val(ValueId(rec.aux)).0;
-                rec.a = self.map_val(ValueId(rec.a)).0;
-                rec.b = self.map_val(ValueId(rec.b)).0;
-            }
-            op if op.uses_extra_slice() => {
-                let raw = self.input.extra_slice(rec.a, rec.b);
-                if raw.is_empty() {
-                    rec.a = 0;
-                    rec.b = 0;
-                } else {
-                    let mapped: Vec<u32> = raw
-                        .iter()
-                        .map(|&r| self.map_val(ValueId(r)).0)
-                        .collect();
-                    let (es, el) = self.output.push_extra(&mapped);
-                    rec.a = es;
-                    rec.b = el;
-                }
-            }
-            _ => {}
+        // The copying phase canonicalizes empty argument lists to (0, 0).
+        if rec.op.uses_extra_slice() && rec.b == 0 {
+            rec.a = 0;
+            return rec;
         }
-        rec
+        let values = &self.val_map;
+        self.output.import_record(self.input, rec, |v| Self::mapped(values, v))
     }
 
     /// Remap and append `in_v`/`rec` onto `cur_out_blk`, updating `val_map[in_v]`.
@@ -195,13 +126,7 @@ impl<'a> CopyCtx<'a> {
 
     #[inline]
     pub fn emit_scalar_const(&mut self, blk: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
-        let cid = self.output.add_const(ConstData::Scalar(u128::from(val)));
-        self.output.append_inst(
-            blk,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            ty,
-            ValueFact::Const(val),
-        )
+        self.output.emit_scalar(blk, u128::from(val), ty)
     }
 }
 
@@ -209,12 +134,7 @@ impl<'a> CopyCtx<'a> {
 pub trait Reducer {
     fn begin_block(&mut self, _ctx: &mut CopyCtx<'_>, _in_blk: BlockId) {}
     fn reduce_inst(&mut self, ctx: &mut CopyCtx<'_>, rec: InstRec, in_v: ValueId) -> ReduceAction;
-    fn reduce_term(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _term: &Terminator,
-        _in_blk: BlockId,
-    ) -> TermAction {
+    fn reduce_term(&mut self, _ctx: &mut CopyCtx<'_>, _term: &Terminator, _in_blk: BlockId) -> TermAction {
         TermAction::Keep
     }
     fn finish(&mut self, _ctx: &mut CopyCtx<'_>) {}
@@ -249,12 +169,7 @@ impl<Head: Reducer, Tail: Reducer> Reducer for Stack<Head, Tail> {
     }
 
     #[inline]
-    fn reduce_term(
-        &mut self,
-        ctx: &mut CopyCtx<'_>,
-        term: &Terminator,
-        in_blk: BlockId,
-    ) -> TermAction {
+    fn reduce_term(&mut self, ctx: &mut CopyCtx<'_>, term: &Terminator, in_blk: BlockId) -> TermAction {
         match self.head.reduce_term(ctx, term, in_blk) {
             TermAction::Keep => self.tail.reduce_term(ctx, term, in_blk),
             TermAction::Replaced => TermAction::Replaced,
@@ -273,14 +188,71 @@ pub struct IdentityReducer;
 
 impl Reducer for IdentityReducer {
     #[inline]
-    fn reduce_inst(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _rec: InstRec,
-        _in_v: ValueId,
-    ) -> ReduceAction {
+    fn reduce_inst(&mut self, _ctx: &mut CopyCtx<'_>, _rec: InstRec, _in_v: ValueId) -> ReduceAction {
         ReduceAction::Keep
     }
+}
+
+/// Transfer the tables whose indices survive both graph-copying passes
+/// unchanged. Constants, callees and slot liveness are pass-specific:
+/// the forward reducer re-interns or recomputes them as it rewrites the graph.
+pub(crate) fn seed_copy(
+    input: &mut Function,
+    output: &mut Function,
+    rpo: &[BlockId],
+    reachable: Option<&[bool]>,
+) -> (Vec<ValueId>, Vec<Option<BlockId>>) {
+    output.calling_conv = input.calling_conv;
+    output.compile_tier = input.compile_tier;
+    output.is_nounwind = input.is_nounwind;
+    output.slots = std::mem::take(&mut input.slots);
+    output.retired_slots = std::mem::take(&mut input.retired_slots);
+    output.symbols = std::mem::take(&mut input.symbols);
+    output.indirect_abis = std::mem::take(&mut input.indirect_abis);
+    output.inline_asms = std::mem::take(&mut input.inline_asms);
+    output.heap_allocs = std::mem::take(&mut input.heap_allocs);
+    output.owned_move_params = input.owned_move_params;
+    output.frozen_ref_params = input.frozen_ref_params;
+    output.container_elem_info = input.container_elem_info;
+    output.intrinsics = std::mem::take(&mut input.intrinsics);
+    output.data_objects = std::mem::take(&mut input.data_objects);
+    output.deref_args = std::mem::take(&mut input.deref_args);
+    output.protected_unique_mask = input.protected_unique_mask;
+    output.protected_frozen_mask = input.protected_frozen_mask;
+    output.target_features = std::mem::take(&mut input.target_features);
+    output.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
+
+    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input.num_insts()];
+    for (i, &old_p) in input.param_values.iter().enumerate() {
+        let rec = input.inst(old_p);
+        let ty = input.ty(old_p);
+        let fact = input.fact(old_p);
+        let new_p = output.alloc_inst(rec, ty, fact);
+        output.param_values.push(new_p);
+        output.param_tys.push(input.param_tys[i]);
+        val_map[old_p.index()] = new_p;
+    }
+
+    let mut blk_map: Vec<Option<BlockId>> = vec![None; input.blocks.len()];
+    for &old_bb in rpo {
+        if reachable.is_some_and(|live| !live[old_bb.index()]) { continue; }
+        let new_bb = output.new_block();
+        let src = &input.blocks[old_bb.index()];
+        let dest = &mut output.blocks[new_bb.index()];
+        dest.loop_depth = src.loop_depth;
+        dest.is_cold = src.is_cold;
+        dest.returns_err = src.returns_err;
+        dest.cold_path_hint = src.cold_path_hint;
+        dest.required_features = src.required_features;
+        dest.is_feature_guard = src.is_feature_guard;
+        blk_map[old_bb.index()] = Some(new_bb);
+        for &old_bp in &src.params {
+            let new_bp = output.add_block_param(new_bb, input.ty(old_bp));
+            output.facts_mut()[new_bp.index()] = input.fact(old_bp);
+            val_map[old_bp.index()] = new_bp;
+        }
+    }
+    (val_map, blk_map)
 }
 
 /// Execute a single-pass RPO double-buffered [`CopyingPhase`] with a static [`Reducer`] stack.
@@ -299,63 +271,13 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         input.return_ty,
         std::mem::replace(&mut input.types, kfrc_body::RecordedTypes::new()),
     );
-    output.calling_conv = input.calling_conv;
-    output.compile_tier = input.compile_tier;
-    output.is_nounwind = input.is_nounwind;
-    output.slots = std::mem::take(&mut input.slots);
-    output.retired_slots = std::mem::take(&mut input.retired_slots);
     output.slot_single_block_lifetime = std::mem::take(&mut input.slot_single_block_lifetime);
     output.slot_liveness_verified = std::mem::take(&mut input.slot_liveness_verified);
     output.slot_conflict_bits = std::mem::take(&mut input.slot_conflict_bits);
-    output.symbols = std::mem::take(&mut input.symbols);
     output.consts = std::mem::take(&mut input.consts);
     output.callees = std::mem::take(&mut input.callees);
-    output.indirect_abis = std::mem::take(&mut input.indirect_abis);
-    output.inline_asms = std::mem::take(&mut input.inline_asms);
-    output.heap_allocs = std::mem::take(&mut input.heap_allocs);
-    output.owned_move_params = input.owned_move_params;
-    output.frozen_ref_params = input.frozen_ref_params;
-    output.container_elem_info = input.container_elem_info;
-    output.intrinsics = std::mem::take(&mut input.intrinsics);
-    output.data_objects = std::mem::take(&mut input.data_objects);
-    output.deref_args = std::mem::take(&mut input.deref_args);
-    output.protected_unique_mask = input.protected_unique_mask;
-    output.protected_frozen_mask = input.protected_frozen_mask;
-    output.target_features = std::mem::take(&mut input.target_features);
-    output.weak_extern_symbols = std::mem::take(&mut input.weak_extern_symbols);
-
+    let (val_map, blk_map) = seed_copy(&mut input, &mut output, &rpo, None);
     let input_ref = &input;
-    let mut val_map: Vec<ValueId> = vec![ValueId::NONE; input_ref.num_insts()];
-    for (i, &old_p) in input_ref.param_values.iter().enumerate() {
-        let rec = input_ref.inst(old_p);
-        let ty = input_ref.ty(old_p);
-        let fact = input_ref.fact(old_p);
-        let new_p = output.alloc_inst(rec, ty, fact);
-        output.param_values.push(new_p);
-        output.param_tys.push(input_ref.param_tys[i]);
-        val_map[old_p.index()] = new_p;
-    }
-
-    let mut blk_map: Vec<Option<BlockId>> = vec![None; input_ref.blocks.len()];
-    for &old_bb in &rpo {
-        let new_bb = output.new_block();
-        output.blocks[new_bb.index()].loop_depth = input_ref.blocks[old_bb.index()].loop_depth;
-        output.blocks[new_bb.index()].is_cold = input_ref.blocks[old_bb.index()].is_cold;
-        output.blocks[new_bb.index()].returns_err = input_ref.blocks[old_bb.index()].returns_err;
-        output.blocks[new_bb.index()].cold_path_hint =
-            input_ref.blocks[old_bb.index()].cold_path_hint;
-        output.blocks[new_bb.index()].required_features =
-            input_ref.blocks[old_bb.index()].required_features;
-        output.blocks[new_bb.index()].is_feature_guard =
-            input_ref.blocks[old_bb.index()].is_feature_guard;
-        blk_map[old_bb.index()] = Some(new_bb);
-        for &old_bp in &input_ref.blocks[old_bb.index()].params {
-            let new_bp = output.add_block_param(new_bb, input_ref.ty(old_bp));
-            output.facts_mut()[new_bp.index()] = input_ref.fact(old_bp);
-            val_map[old_bp.index()] = new_bp;
-        }
-    }
-
     let compile_tier = output.compile_tier;
     let mut ctx = CopyCtx {
         input: input_ref,
@@ -374,11 +296,7 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
         ctx.cur_out_blk = out_bb;
         reducer.begin_block(&mut ctx, in_bb);
 
-        for &in_v in &ctx.input.blocks[in_bb.index()].insts {
-            let rec = ctx.input.inst(in_v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (in_v, rec) in ctx.input.live_insts(&ctx.input.blocks[in_bb.index()].insts) {
             match reducer.reduce_inst(&mut ctx, rec, in_v) {
                 ReduceAction::Keep => {
                     ctx.emit_default(in_v, rec);
@@ -398,36 +316,9 @@ pub fn run_copying_phase<R: Reducer>(mut input: Function, reducer: &mut R) -> (F
 
         let term = &ctx.input.blocks[in_bb.index()].term;
         if matches!(reducer.reduce_term(&mut ctx, term, in_bb), TermAction::Keep) {
-            let mapped_term = match term {
-                Terminator::Goto(t) => Terminator::Goto(ctx.map_target(*t)),
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => Terminator::Branch {
-                    cond: ctx.map_val(*cond),
-                    then_target: ctx.map_target(*then_target),
-                    else_target: ctx.map_target(*else_target),
-                },
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
-                    let mapped_cases = cases
-                        .iter()
-                        .map(|&(k, t)| (k, ctx.map_target(t)))
-                        .collect();
-                    Terminator::Switch {
-                        discriminant: ctx.map_val(*discriminant),
-                        cases: mapped_cases,
-                        otherwise: ctx.map_target(*otherwise),
-                    }
-                }
-                Terminator::Return(rv) => Terminator::Return(rv.map(|v| ctx.map_val(v))),
-                Terminator::Trap { reason } => Terminator::Trap { reason: *reason },
-                Terminator::Unreachable => Terminator::Unreachable,
-            };
+            let mut mapped_term = term.clone();
+            mapped_term.remap_operand(|v| ctx.map_val(v));
+            mapped_term.for_each_target_mut(|t| *t = ctx.map_target(*t));
             ctx.output.blocks[ctx.cur_out_blk.index()].term = mapped_term;
         } else {
             ctx.changed = true;
@@ -455,12 +346,7 @@ pub struct Phase1HookReducer;
 
 impl Reducer for Phase1HookReducer {
     #[inline]
-    fn reduce_inst(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _rec: InstRec,
-        _in_v: ValueId,
-    ) -> ReduceAction {
+    fn reduce_inst(&mut self, _ctx: &mut CopyCtx<'_>, _rec: InstRec, _in_v: ValueId) -> ReduceAction {
         ReduceAction::Keep
     }
 }
@@ -489,64 +375,6 @@ impl Reducer for CopyChainReducer {
         }
         ReduceAction::Keep
     }
-}
-
-#[inline]
-fn plain_target(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    }
-}
-
-#[inline]
-fn intern_u8(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    )
-}
-
-#[inline]
-fn intern_u32(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    )
-}
-
-#[inline]
-fn intern_i32(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: true,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    )
-}
-
-#[inline]
-fn intern_u64(func: &mut Function) -> kfrc_body::TyId {
-    func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    )
-}
-
-#[inline]
-fn intern_bool(func: &mut Function) -> kfrc_body::TyId {
-    func.types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }))
 }
 
 /// Phase 3 `SliceCmpReducer`: inline first-byte fast path before `memcmp`/`bcmp` calls on
@@ -600,7 +428,7 @@ impl Reducer for SliceCmpReducer {
         }
 
         let u8_ty = intern_u8(&mut ctx.output);
-        let i32_ty = intern_i32(&mut ctx.output);
+        let i32_ty = ctx.output.types.intern_int(IntegerWidth::W32, true);
         let u64_ty = intern_u64(&mut ctx.output);
         let bool_ty = intern_bool(&mut ctx.output);
 
@@ -611,146 +439,32 @@ impl Reducer for SliceCmpReducer {
         let res_param = ctx.output.add_block_param(bb_cont, i32_ty);
 
         let len_ty = ctx.output.ty(len);
-        let len64 = if ctx
-            .output
-            .scalar_int_info(len_ty)
-            .is_some_and(|(bits, _)| bits == 64)
-        {
+        let len64 = if ctx.output.scalar_int_info(len_ty).is_some_and(|(bits, _)| bits == 64) {
             len
         } else {
-            ctx.output.append_inst(
-                cur,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    len.0,
-                    0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            )
+            ctx.output.emit_cast(cur, CastKind::IntToInt, len, u64_ty)
         };
         let zero64 = ctx.emit_scalar_const(cur, 0, u64_ty);
         let zero32 = ctx.emit_scalar_const(cur, 0, i32_ty);
-        let nonempty = ctx.output.append_inst(
-            cur,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                len64.0,
-                zero64.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let nonempty = ctx.output.emit_binop(cur, BinaryOp::Ne, len64, zero64, bool_ty);
         let e_empty = ctx.output.push_edge_args(&[zero32]);
-        ctx.output.blocks[cur.index()].term = Terminator::Branch {
-            cond: nonempty,
-            then_target: plain_target(bb_first),
-            else_target: JumpTarget {
-                block: bb_cont,
-                args: e_empty,
-            },
-        };
+        ctx.output.blocks[cur.index()].term =
+            Terminator::branch(nonempty, plain_target(bb_first), JumpTarget::new(bb_cont, e_empty));
 
         // `bb_first`: compare first unsigned byte; return `diff` if `diff != 0 || len == 1`.
-        let xa = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, a.0, 0),
-            u8_ty,
-            ValueFact::Unknown,
-        );
-        let xb = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, b.0, 0),
-            u8_ty,
-            ValueFact::Unknown,
-        );
-        let xa32 = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                xa.0,
-                0,
-            ),
-            i32_ty,
-            ValueFact::Unknown,
-        );
-        let xb32 = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                xb.0,
-                0,
-            ),
-            i32_ty,
-            ValueFact::Unknown,
-        );
-        let diff = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Sub),
-                xa32.0,
-                xb32.0,
-            ),
-            i32_ty,
-            ValueFact::Unknown,
-        );
+        let xa = ctx.output.emit_load(bb_first, AliasDomain::SHARED_UNKNOWN, a, 0, u8_ty);
+        let xb = ctx.output.emit_load(bb_first, AliasDomain::SHARED_UNKNOWN, b, 0, u8_ty);
+        let xa32 = ctx.output.emit_cast(bb_first, CastKind::IntToInt, xa, i32_ty);
+        let xb32 = ctx.output.emit_cast(bb_first, CastKind::IntToInt, xb, i32_ty);
+        let diff = ctx.output.emit_binop(bb_first, BinaryOp::Sub, xa32, xb32, i32_ty);
         let zero32_f = ctx.emit_scalar_const(bb_first, 0, i32_ty);
-        let is_ne = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                diff.0,
-                zero32_f.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let is_ne = ctx.output.emit_binop(bb_first, BinaryOp::Ne, diff, zero32_f, bool_ty);
         let one64 = ctx.emit_scalar_const(bb_first, 1, u64_ty);
-        let is_len1 = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Eq),
-                len64.0,
-                one64.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        let done = ctx.output.append_inst(
-            bb_first,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::BitOr),
-                is_ne.0,
-                is_len1.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
+        let is_len1 = ctx.output.emit_binop(bb_first, BinaryOp::Eq, len64, one64, bool_ty);
+        let done = ctx.output.emit_binop(bb_first, BinaryOp::BitOr, is_ne, is_len1, bool_ty);
         let e_diff = ctx.output.push_edge_args(&[diff]);
-        ctx.output.blocks[bb_first.index()].term = Terminator::Branch {
-            cond: done,
-            then_target: JumpTarget {
-                block: bb_cont,
-                args: e_diff,
-            },
-            else_target: plain_target(bb_fallback),
-        };
+        ctx.output.blocks[bb_first.index()].term =
+            Terminator::branch(done, JumpTarget::new(bb_cont, e_diff), plain_target(bb_fallback));
 
         // `bb_fallback`: invoke original `memcmp`/`bcmp` and forward result to `bb_cont`.
         let (es, el) = ctx.output.push_extra(&[a.0, b.0, len.0]);
@@ -761,10 +475,7 @@ impl Reducer for SliceCmpReducer {
             ctx.input.fact(in_v),
         );
         let e_call = ctx.output.push_edge_args(&[call_out]);
-        ctx.output.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget {
-            block: bb_cont,
-            args: e_call,
-        });
+        ctx.output.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, e_call));
 
         ctx.cur_out_blk = bb_cont;
         self.slice_cmps_inlined += 1;
@@ -786,19 +497,11 @@ impl SmallCopyReducer {
         let mut allowed_sites = HashSet::default();
         let live_insts = input.live_inst_count();
         if !enabled || live_insts > 800 {
-            return Self {
-                enabled: false,
-                smallcopies_inlined: 0,
-                allowed_sites,
-            };
+            return Self { enabled: false, smallcopies_inlined: 0, allowed_sites };
         }
         let cap_enabled = !kfrc_cfg_ir::PassEnv::get().is_disabled("smallcopy_site_cap");
         let max_sites: usize = if cap_enabled && live_insts > 250 { 2 } else { 4 };
-        let max_non_loop: usize = if cap_enabled && live_insts > 200 {
-            1
-        } else {
-            max_sites
-        };
+        let max_non_loop: usize = if cap_enabled && live_insts > 200 { 1 } else { max_sites };
         let leads_to_cold = |bi: usize| -> bool {
             match &input.blocks[bi].term {
                 Terminator::Trap { .. } | Terminator::Unreachable => true,
@@ -808,51 +511,33 @@ impl SmallCopyReducer {
         };
         let mut candidates: Vec<(u16, u32, usize, ValueId)> = Vec::new();
         for (bi, blk) in input.blocks.iter().enumerate() {
-            if blk.is_cold || leads_to_cold(bi) {
-                continue;
-            }
-            for (ii, &v) in blk.insts.iter().enumerate() {
-                let rec = input.inst(v);
-                if rec.is_dead() || rec.op != Opcode::CopyBytes || rec.aux != 1 || rec.b < 3 {
-                    continue;
-                }
+            if blk.is_cold || leads_to_cold(bi) { continue; }
+            for (ii, v, rec) in input.live_positions(&blk.insts) {
+                if rec.op != Opcode::CopyBytes || rec.aux != 1 || rec.b < 3 { continue; }
                 let args = input.extra_slice(rec.a, rec.b);
                 let len = ValueId(args[2]);
                 if matches!(input.fact(len), ValueFact::Const(_) | ValueFact::UnsignedRange { max: 0, .. }) {
                     continue;
                 }
                 let lrec = input.inst(len);
-                if lrec.op == Opcode::Const
-                    && matches!(input.consts.get(lrec.aux as usize), Some(ConstData::Scalar(_)))
+                if lrec.op == Opcode::Const && matches!(input.consts.get(lrec.aux as usize), Some(ConstData::Scalar(_)))
                 {
                     continue;
                 }
                 candidates.push((blk.loop_depth, bi as u32, ii, v));
             }
         }
-        candidates.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
         let mut non_loop_used = 0usize;
         for (depth, _, _, v) in candidates {
-            if allowed_sites.len() >= max_sites {
-                break;
-            }
+            if allowed_sites.len() >= max_sites { break; }
             if depth == 0 {
-                if non_loop_used >= max_non_loop {
-                    continue;
-                }
+                if non_loop_used >= max_non_loop { continue; }
                 non_loop_used += 1;
             }
             allowed_sites.insert(v);
         }
-        Self {
-            enabled: !allowed_sites.is_empty(),
-            smallcopies_inlined: 0,
-            allowed_sites,
-        }
+        Self { enabled: !allowed_sites.is_empty(), smallcopies_inlined: 0, allowed_sites }
     }
 }
 
@@ -886,368 +571,57 @@ impl Reducer for SmallCopyReducer {
         let bb_call = ctx.new_block_like_cur();
         let bb_cont = ctx.new_block_like_cur();
 
-        let len64 = if ctx
-            .output
-            .scalar_int_info(len_ty)
-            .is_some_and(|(b, _)| b == 64)
-        {
+        let len64 = if ctx.output.scalar_int_info(len_ty).is_some_and(|(b, _)| b == 64) {
             len
         } else {
-            ctx.output.append_inst(
-                cur,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    encode_cast(CastKind::IntToInt),
-                    len.0,
-                    0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            )
+            ctx.output.emit_cast(cur, CastKind::IntToInt, len, u64_ty)
         };
 
         // `cur`: if len > 16 -> bb_call else bb_le16
         let c16 = ctx.emit_scalar_const(cur, 16, u64_ty);
-        let gt16 = ctx.output.append_inst(
-            cur,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Gt),
-                len64.0,
-                c16.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        ctx.output.blocks[cur.index()].term = Terminator::Branch {
-            cond: gt16,
-            then_target: plain_target(bb_call),
-            else_target: plain_target(bb_le16),
-        };
+        let gt16 = ctx.output.emit_binop(cur, BinaryOp::Gt, len64, c16, bool_ty);
+        ctx.output.blocks[cur.index()].term = Terminator::branch(gt16, plain_target(bb_call), plain_target(bb_le16));
 
         // `bb_call`: original CopyBytes -> bb_cont
         let mapped_copy = ctx.remap_inst(rec);
-        let copy_out = ctx.output.append_inst(
-            bb_call,
-            mapped_copy,
-            ctx.input.ty(in_v),
-            ctx.input.fact(in_v),
-        );
+        let copy_out = ctx.output.append_inst(bb_call, mapped_copy, ctx.input.ty(in_v), ctx.input.fact(in_v));
         ctx.set_val(in_v, copy_out);
         ctx.output.blocks[bb_call.index()].term = Terminator::Goto(plain_target(bb_cont));
 
-        // `bb_le16`: if len >= 8 -> bb_8_16 else bb_lt8
-        let c8 = ctx.emit_scalar_const(bb_le16, 8, u64_ty);
-        let ge8 = ctx.output.append_inst(
-            bb_le16,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                len64.0,
-                c8.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        ctx.output.blocks[bb_le16.index()].term = Terminator::Branch {
-            cond: ge8,
-            then_target: plain_target(bb_8_16),
-            else_target: plain_target(bb_lt8),
-        };
+        // A short copy reads the first and last word (or byte). For three
+        // bytes also sample the middle. Fetch *everything* before the first
+        // store: source and destination may overlap in either direction.
+        let alias = AliasDomain::SHARED_UNKNOWN;
+        for (test, body, next, width, ty) in [
+            (bb_le16, bb_8_16, bb_lt8, 8, u64_ty),
+            (bb_lt8, bb_4_7, bb_lt4, 4, u32_ty),
+            (bb_lt4, bb_1_3, bb_cont, 1, u8_ty),
+        ] {
+            let bytes = width == 1;
+            let (op, limit) = if bytes { (BinaryOp::Ne, 0) } else { (BinaryOp::Ge, width) };
+            let bound = ctx.emit_scalar_const(test, limit, u64_ty);
+            let cond = ctx.output.emit_binop(test, op, len64, bound, bool_ty);
+            ctx.output.blocks[test.index()].term = Terminator::branch(cond, plain_target(body), plain_target(next));
 
-        // `bb_8_16`: overlapping 2×8B (load both before storing -> memmove safe!)
-        {
-            let c8_b = ctx.emit_scalar_const(bb_8_16, 8, u64_ty);
-            let off_hi = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Sub),
-                    len64.0,
-                    c8_b.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let s_hi_ptr = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    src.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_hi_ptr = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    dst.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let v_lo = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, src.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let v_hi = ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_hi_ptr.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, v_lo.0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_8_16,
-                InstRec::new(
-                    Opcode::Store,
-                    AliasDomain::SHARED_UNKNOWN,
-                    0,
-                    d_hi_ptr.0,
-                    v_hi.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.blocks[bb_8_16.index()].term = Terminator::Goto(plain_target(bb_cont));
-        }
-
-        // `bb_lt8`: if len >= 4 -> bb_4_7 else bb_lt4
-        let c4 = ctx.emit_scalar_const(bb_lt8, 4, u64_ty);
-        let ge4 = ctx.output.append_inst(
-            bb_lt8,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ge),
-                len64.0,
-                c4.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        ctx.output.blocks[bb_lt8.index()].term = Terminator::Branch {
-            cond: ge4,
-            then_target: plain_target(bb_4_7),
-            else_target: plain_target(bb_lt4),
-        };
-
-        // `bb_4_7`: overlapping 2×4B (load both first)
-        {
-            let c4_b = ctx.emit_scalar_const(bb_4_7, 4, u64_ty);
-            let off_hi = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Sub),
-                    len64.0,
-                    c4_b.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let s_hi_ptr = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    src.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_hi_ptr = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    dst.0,
-                    off_hi.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let v_lo = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, src.0, 0),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            let v_hi = ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_hi_ptr.0, 0),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, v_lo.0),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_4_7,
-                InstRec::new(
-                    Opcode::Store,
-                    AliasDomain::SHARED_UNKNOWN,
-                    0,
-                    d_hi_ptr.0,
-                    v_hi.0,
-                ),
-                u32_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.blocks[bb_4_7.index()].term = Terminator::Goto(plain_target(bb_cont));
-        }
-
-        // `bb_lt4`: if len != 0 -> bb_1_3 else bb_cont
-        let c0 = ctx.emit_scalar_const(bb_lt4, 0, u64_ty);
-        let ne0 = ctx.output.append_inst(
-            bb_lt4,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Ne),
-                len64.0,
-                c0.0,
-            ),
-            bool_ty,
-            ValueFact::Unknown,
-        );
-        ctx.output.blocks[bb_lt4.index()].term = Terminator::Branch {
-            cond: ne0,
-            then_target: plain_target(bb_1_3),
-            else_target: plain_target(bb_cont),
-        };
-
-        // `bb_1_3`: bytes 0, len >> 1, and len - 1 (load all three before storing!)
-        {
-            let c1 = ctx.emit_scalar_const(bb_1_3, 1, u64_ty);
-            let mid = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Shr),
-                    len64.0,
-                    c1.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let last = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Sub),
-                    len64.0,
-                    c1.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let s_mid = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::IndexAddr, AliasDomain::SHARED_UNKNOWN, 1, src.0, mid.0),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let s_last = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    src.0,
-                    last.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_mid = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::IndexAddr, AliasDomain::SHARED_UNKNOWN, 1, dst.0, mid.0),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let d_last = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::IndexAddr,
-                    AliasDomain::SHARED_UNKNOWN,
-                    1,
-                    dst.0,
-                    last.0,
-                ),
-                ptr_ty,
-                ValueFact::Unknown,
-            );
-            let b0 = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, src.0, 0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            let bm = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_mid.0, 0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            let bl = ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, s_last.0, 0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, dst.0, b0.0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, d_mid.0, bm.0),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.append_inst(
-                bb_1_3,
-                InstRec::new(
-                    Opcode::Store,
-                    AliasDomain::SHARED_UNKNOWN,
-                    0,
-                    d_last.0,
-                    bl.0,
-                ),
-                u8_ty,
-                ValueFact::Unknown,
-            );
-            ctx.output.blocks[bb_1_3.index()].term = Terminator::Goto(plain_target(bb_cont));
+            let size = ctx.emit_scalar_const(body, width, u64_ty);
+            let f = &mut ctx.output;
+            let middle = bytes.then(|| f.emit_binop(body, BinaryOp::Shr, len64, size, u64_ty));
+            let last = f.emit_binop(body, BinaryOp::Sub, len64, size, u64_ty);
+            let mut addresses = |base: ValueId| {
+                let mut at = |i: ValueId| f.emit(body, InstRec::index_addr(alias, base, i, 1), ptr_ty);
+                (middle.map(&mut at), at(last))
+            };
+            let (src_mid, src_end) = addresses(src);
+            let (dst_mid, dst_end) = addresses(dst);
+            let lo = f.emit_load(body, alias, src, 0, ty);
+            let mid = src_mid.map(|addr| f.emit_load(body, alias, addr, 0, ty));
+            let hi = f.emit_load(body, alias, src_end, 0, ty);
+            f.emit_store(body, alias, dst, 0, lo, ty);
+            if let Some((addr, value)) = dst_mid.zip(mid) {
+                f.emit_store(body, alias, addr, 0, value, ty);
+            }
+            f.emit_store(body, alias, dst_end, 0, hi, ty);
+            f.blocks[body.index()].term = Terminator::Goto(plain_target(bb_cont));
         }
 
         ctx.cur_out_blk = bb_cont;
@@ -1267,32 +641,18 @@ pub struct SwitchLutReducer {
 impl SwitchLutReducer {
     #[inline]
     pub const fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            saw_switch: false,
-            switches_lut_lowered: 0,
-        }
+        Self { enabled, saw_switch: false, switches_lut_lowered: 0 }
     }
 }
 
 impl Reducer for SwitchLutReducer {
     #[inline]
-    fn reduce_inst(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _rec: InstRec,
-        _in_v: ValueId,
-    ) -> ReduceAction {
+    fn reduce_inst(&mut self, _ctx: &mut CopyCtx<'_>, _rec: InstRec, _in_v: ValueId) -> ReduceAction {
         ReduceAction::Keep
     }
 
     #[inline]
-    fn reduce_term(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        term: &Terminator,
-        _in_blk: BlockId,
-    ) -> TermAction {
+    fn reduce_term(&mut self, _ctx: &mut CopyCtx<'_>, term: &Terminator, _in_blk: BlockId) -> TermAction {
         if self.enabled && matches!(term, Terminator::Switch { .. }) {
             self.saw_switch = true;
         }
@@ -1333,14 +693,8 @@ pub fn run_phase3_late_lower(
     let want_lut = enable_switch_lut && flags.has(FuncFlags::HAS_SWITCH);
     let want_scmp = enable_slice_cmp
         && flags.has(FuncFlags::HAS_CALLS)
-        && func
-            .callees
-            .iter()
-            .any(|c| c.symbol == "memcmp" || c.symbol == "bcmp");
-    let smallcopy = SmallCopyReducer::from_input(
-        &func,
-        enable_smallcopy && flags.has(FuncFlags::HAS_COPY_BYTES),
-    );
+        && func.callees.iter().any(|c| c.symbol == "memcmp" || c.symbol == "bcmp");
+    let smallcopy = SmallCopyReducer::from_input(&func, enable_smallcopy && flags.has(FuncFlags::HAS_COPY_BYTES));
     let want_sc = smallcopy.enabled;
 
     if !want_lut && !want_scmp && !want_sc {
@@ -1358,13 +712,7 @@ pub fn run_phase3_late_lower(
     }
     let mut stack = Stack::new(
         CopyChainReducer::new(),
-        Stack::new(
-            smallcopy,
-            Stack::new(
-                slice_cmp,
-                Stack::new(SwitchLutReducer::new(want_lut), IdentityReducer),
-            ),
-        ),
+        Stack::new(smallcopy, Stack::new(slice_cmp, Stack::new(SwitchLutReducer::new(want_lut), IdentityReducer))),
     );
 
     let (out, _changed) = run_copying_phase(func, &mut stack);

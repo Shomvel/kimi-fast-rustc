@@ -164,7 +164,6 @@ pub struct RegAllocator {
     pub(crate) has_vectors: bool,
 }
 
-
 impl RegAllocator {
     pub fn new() -> Self {
         Self::default()
@@ -197,7 +196,6 @@ impl RegAllocator {
         Ok(())
     }
 
-
     pub(crate) fn loc_of(&self, id: u32) -> Loc {
         let it = &self.intervals[id as usize];
         if it.reg != NO_REG {
@@ -224,7 +222,6 @@ impl RegAllocator {
         debug_assert!(k > 0, "no piece of %{vreg} at {pos}");
         kids[k.saturating_sub(1)]
     }
-
 
     /// Groups the pieces per vreg, sorted by start.
     pub(crate) fn group_pieces(&mut self, nv: usize) {
@@ -276,20 +273,14 @@ impl RegAllocator {
         for v in 0..nv {
             let slot = self.spill_slot[v];
             let (s, e) = (self.child_start[v] as usize, self.child_start[v + 1] as usize);
-            if slot == NONE || e - s < 2 {
-                continue;
-            }
+            if slot == NONE || e - s < 2 { continue; }
             let dp = self.def_pos[v];
             let db = self.def_block[v] as usize;
-            if dp != 2 * f.blocks[db].inst_start {
-                continue;
-            }
+            if dp != 2 * f.blocks[db].inst_start { continue; }
             let Some(k) = f.block_params(db).iter().position(|p| p.index() == v) else { continue };
             let first = self.child_at(v as u32, dp);
             let it = &self.intervals[first as usize];
-            if it.reg == NO_REG || it.start() != dp {
-                continue;
-            }
+            if it.reg == NO_REG || it.start() != dp { continue; }
             let here = Loc::Stack(slot);
             // (count, weight) of the reloads that go and of those that come.
             let (mut gone, mut new) = ((0u32, 0u32), (0u32, 0u32));
@@ -308,9 +299,7 @@ impl RegAllocator {
                     gone = (gone.0 + 1, gone.1.saturating_add(self.block_weight[p as usize]));
                 }
             }
-            if !ok || gone.0 == 0 {
-                continue;
-            }
+            if !ok || gone.0 == 0 { continue; }
             // The instructions that read it are in one block: it is in its
             // register from the start of that block to the last of them
             // (`r..r2`), and waits in the slot before and after.
@@ -325,16 +314,12 @@ impl RegAllocator {
                         one &= self.inst_block[(u / 2) as usize] == ub;
                         last = u;
                     }
-                    if !one {
-                        continue;
-                    }
+                    if !one { continue; }
                     (self.block_start[ub as usize], ((last | 1) + 1).min(end))
                 }
                 None => (end, end),
             };
-            if r <= dp {
-                continue;
-            }
+            if r <= dp { continue; }
             let waits = |pos: u32| it.covers(pos) && !(r <= pos && pos < r2);
             // A reload in a block the parameter's block cannot be reached
             // from runs once, on the way out (whatever the linear order
@@ -361,23 +346,28 @@ impl RegAllocator {
             };
             // The next piece, when it goes on in a register inside a block.
             if (r2 < end || r == end)
-                && let Some(&nx) = self.child_order[s..e].iter().find(|&&c| self.intervals[c as usize].start() >= end) {
-                    let n = &self.intervals[nx as usize];
-                    let nb = self.inst_block[(n.start() / 2) as usize];
-                    if n.start() == end && n.reg != NO_REG && self.block_start[nb as usize] != n.start() {
-                        new = (new.0 + 1, new.1.saturating_add(weight_at(nb as usize, self.block_weight[nb as usize])));
-                    }
+                && let Some(&nx) = self.child_order[s..e].iter().find(|&&c| self.intervals[c as usize].start() >= end)
+            {
+                let n = &self.intervals[nx as usize];
+                let nb = self.inst_block[(n.start() / 2) as usize];
+                if n.start() == end && n.reg != NO_REG && self.block_start[nb as usize] != n.start() {
+                    new = (new.0 + 1, new.1.saturating_add(weight_at(nb as usize, self.block_weight[nb as usize])));
                 }
+            }
             // Blocks entered from where it waits with the value in a register.
             for &sb in &self.livein[self.livein_start[v] as usize..self.livein_start[v + 1] as usize] {
                 let ss = self.block_start[sb as usize];
-                let in_reg = if it.covers(ss) { r <= ss && ss < r2 } else { self.intervals[self.child_at(v as u32, ss) as usize].reg != NO_REG };
-                if !in_reg {
-                    continue;
-                }
-                for &p in &self.preds[self.pred_start[sb as usize] as usize..self.pred_start[sb as usize + 1] as usize] {
+                let in_reg = if it.covers(ss) {
+                    r <= ss && ss < r2
+                } else {
+                    self.intervals[self.child_at(v as u32, ss) as usize].reg != NO_REG
+                };
+                if !in_reg { continue; }
+                for &p in &self.preds[self.pred_start[sb as usize] as usize..self.pred_start[sb as usize + 1] as usize]
+                {
                     if waits(2 * (f.blocks[p as usize].inst_end - 1)) {
-                        let w = self.block_weight[if f.blocks[p as usize].succ_len == 1 { p as usize } else { sb as usize }];
+                        let w = self.block_weight
+                            [if f.blocks[p as usize].succ_len == 1 { p as usize } else { sb as usize }];
                         new = (new.0 + 1, new.1.saturating_add(weight_at(sb as usize, w)));
                     }
                 }
@@ -386,9 +376,7 @@ impl RegAllocator {
             for &u in it.uses(&self.uses).iter().filter(|&&u| u & 1 == 0 && waits(u >> 1)) {
                 let b = self.inst_block[(u >> 2) as usize] as usize;
                 let bl = &f.blocks[b];
-                if bl.arg_len == 0 {
-                    continue;
-                }
+                if bl.arg_len == 0 { continue; }
                 let sb = f.succs[bl.succ_start as usize] as usize;
                 let ss = 2 * f.blocks[sb].inst_start;
                 for (&a, &par) in f.block_args(b).iter().zip(f.block_params(sb)) {
@@ -401,9 +389,7 @@ impl RegAllocator {
                 }
             }
             let fewer = (new.0 < gone.0 && new.1 <= gone.1) || (new.0 == gone.0 && new.1 < gone.1);
-            if !fewer && (gone.1 == 0 || new.1.saturating_mul(2) > gone.1) {
-                continue;
-            }
+            if !fewer && (gone.1 == 0 || new.1.saturating_mul(2) > gone.1) { continue; }
             let reg = it.reg;
             let mut regroup = false;
             if r2 < end && r2 > dp {
@@ -454,7 +440,10 @@ impl RegAllocator {
         for v in 0..nv {
             let (s, e) = (self.child_start[v] as usize, self.child_start[v + 1] as usize);
             let (ls, le) = (self.livein_start[v] as usize, self.livein_start[v + 1] as usize);
-            if e - s < 2 || ls == le || !self.child_order[s..e].iter().any(|&c| self.intervals[c as usize].reg == NO_REG) {
+            if e - s < 2
+                || ls == le
+                || !self.child_order[s..e].iter().any(|&c| self.intervals[c as usize].reg == NO_REG)
+            {
                 continue;
             }
             let first = cuts.len();
@@ -491,13 +480,9 @@ impl RegAllocator {
                 run_end = self.intervals[c as usize].end();
                 for &u in self.intervals[c as usize].uses(&self.uses) {
                     let (p, pos) = (std::mem::replace(&mut prev, u >> 1), u >> 1);
-                    if p == NONE || u & 1 == 0 {
-                        continue;
-                    }
+                    if p == NONE || u & 1 == 0 { continue; }
                     let (cut, ru) = ((p | 1) + 1, pos & !1);
-                    if cut >= ru {
-                        continue;
-                    }
+                    if cut >= ru { continue; }
                     // It resumes at the start of the block of the use; for
                     // a use in a loop that begins after the cut, at the
                     // header (the edges entering the loop then reload it,
@@ -516,9 +501,7 @@ impl RegAllocator {
                     let li = &self.livein[ls..le];
                     let k = li.partition_point(|&b| self.block_start[b as usize] < cut);
                     let k2 = k + li[k..].partition_point(|&b| self.block_start[b as usize] < r);
-                    if k == k2 {
-                        continue;
-                    }
+                    if k == k2 { continue; }
                     tries += 1;
                     if tries > MAX_TRIES {
                         break 'pieces;
@@ -536,7 +519,8 @@ impl RegAllocator {
             if v != cur {
                 cur = v;
                 list.clear();
-                let kids = &self.child_order[self.child_start[v as usize] as usize..self.child_start[v as usize + 1] as usize];
+                let kids =
+                    &self.child_order[self.child_start[v as usize] as usize..self.child_start[v as usize + 1] as usize];
                 list.extend(kids.iter().copied().filter(|&c| self.intervals[c as usize].reg != NO_REG));
             }
             let mut i = 0;
@@ -547,9 +531,7 @@ impl RegAllocator {
                     let it = &self.intervals[x as usize];
                     (it.start(), it.end(), it.reg)
                 };
-                if en <= cut || st >= r || reg == NO_REG {
-                    continue;
-                }
+                if en <= cut || st >= r || reg == NO_REG { continue; }
                 if st < cut {
                     x = self.split(x, cut);
                 }
@@ -573,9 +555,7 @@ impl RegAllocator {
     /// entering the loop then load what they had in a register, once.
     pub(crate) fn reloads_at_start(&self, s: u32, in_slot: impl Fn(u32) -> bool) -> bool {
         let preds = &self.preds[self.pred_start[s as usize] as usize..self.pred_start[s as usize + 1] as usize];
-        if preds.len() < 2 {
-            return false;
-        }
+        if preds.len() < 2 { return false; }
         let header = self.loop_end[s as usize] != NONE;
         let (mut all, mut back) = (true, 0);
         for &p in preds {
@@ -604,15 +584,24 @@ impl RegAllocator {
     /// them for a block where `v` is in a register now do.
     /// (`tail`: nothing follows in a register, and nothing is reloaded at
     /// `r`.)
-    pub(crate) fn cut_saves_reloads(&self, f: &RaFunc, v: u32, cut_range: std::ops::Range<u32>, tail: bool, gap: &[u32], holes: &[(u32, u32, u32)]) -> bool {
+    pub(crate) fn cut_saves_reloads(
+        &self,
+        f: &RaFunc,
+        v: u32,
+        cut_range: std::ops::Range<u32>,
+        tail: bool,
+        gap: &[u32],
+        holes: &[(u32, u32, u32)],
+    ) -> bool {
         let (cut, r) = (cut_range.start, cut_range.end);
         let in_slot = |pos: u32| -> bool {
-            if cut <= pos && pos < r {
-                return false;
-            }
-            self.intervals[self.child_at(v, pos) as usize].reg == NO_REG || holes.iter().any(|h| h.1 <= pos && pos < h.2)
+            if cut <= pos && pos < r { return false; }
+            self.intervals[self.child_at(v, pos) as usize].reg == NO_REG
+                || holes.iter().any(|h| h.1 <= pos && pos < h.2)
         };
-        let edge_weight = |p: u32, sb: u32| self.block_weight[if f.blocks[p as usize].succ_len == 1 { p as usize } else { sb as usize }];
+        let edge_weight = |p: u32, sb: u32| {
+            self.block_weight[if f.blocks[p as usize].succ_len == 1 { p as usize } else { sb as usize }]
+        };
         // The reloads on the edges into `sb`, where `v` is in a register,
         // with the piece cut or not: (count, weight).
         let reloads_into = |sb: u32, is_cut: bool| -> (u32, u32) {
@@ -638,9 +627,7 @@ impl RegAllocator {
         let live = &self.livein[self.livein_start[v as usize] as usize..self.livein_start[v as usize + 1] as usize];
         // A resume at a block start needs the value on every incoming edge.
         // A layout-based loop header can precede the value's definition.
-        if at_block_start && live.binary_search(&rb).is_err() {
-            return false;
-        }
+        if at_block_start && live.binary_search(&rb).is_err() { return false; }
         if tail {
             // Nothing to reload at the end.
         } else if at_block_start {
@@ -653,18 +640,18 @@ impl RegAllocator {
             let n = reloads_into(sb, false);
             gone = (gone.0 + n.0, gone.1 + n.1);
         }
-        if gone.0 == 0 {
-            return false;
-        }
+        if gone.0 == 0 { return false; }
         let cb = self.inst_block[(cut / 2) as usize];
         for &p in std::iter::once(&cb).chain(gap.iter().filter(|&&b| b != cb)) {
             let pend = 2 * (f.blocks[p as usize].inst_end - 1);
-            if pend >= r || !self.intervals[self.child_at(v, pend) as usize].covers(pend) {
-                continue;
-            }
+            if pend >= r || !self.intervals[self.child_at(v, pend) as usize].covers(pend) { continue; }
             for &sb in f.block_succs(p as usize) {
                 let ss = self.block_start[sb as usize];
-                if (cut <= ss && ss < r) || (at_block_start && sb == rb) || live.binary_search(&sb).is_err() || in_slot(ss) {
+                if (cut <= ss && ss < r)
+                    || (at_block_start && sb == rb)
+                    || live.binary_search(&sb).is_err()
+                    || in_slot(ss)
+                {
                     continue;
                 }
                 new = (new.0 + 1, new.1 + edge_weight(p, sb));
@@ -690,7 +677,10 @@ impl RegAllocator {
                     let (from, to) = (self.child_order[k - 1], self.child_order[k]);
                     let (a, b) = (&self.intervals[from as usize], &self.intervals[to as usize]);
                     let gap = b.start() / 2;
-                    if a.end() == b.start() && self.block_start[self.inst_block[gap as usize] as usize] != b.start() && b.reg != NO_REG {
+                    if a.end() == b.start()
+                        && self.block_start[self.inst_block[gap as usize] as usize] != b.start()
+                        && b.reg != NO_REG
+                    {
                         debug_assert_eq!(b.start() % 2, 0);
                         transfers.push(Transfer { gap, phase: 2, from, to });
                     }
@@ -698,21 +688,19 @@ impl RegAllocator {
             }
 
             for v in 0..nv {
-                if self.child_start[v + 1] - self.child_start[v] < 2 {
-                    continue;
-                }
+                if self.child_start[v + 1] - self.child_start[v] < 2 { continue; }
                 for &s in &self.livein[self.livein_start[v] as usize..self.livein_start[v + 1] as usize] {
                     let sstart = self.block_start[s as usize];
                     let to = self.child_at(v as u32, sstart);
-                    if self.intervals[to as usize].reg == NO_REG {
-                        continue;
-                    }
+                    if self.intervals[to as usize].reg == NO_REG { continue; }
                     let at_end = |p: u32| self.child_at(v as u32, 2 * (f.blocks[p as usize].inst_end - 1));
                     if self.reloads_at_start(s, |p| self.intervals[at_end(p) as usize].reg == NO_REG) {
                         transfers.push(Transfer { gap: sstart / 2, phase: 0, from: NONE, to });
                         continue;
                     }
-                    for &p in &self.preds[self.pred_start[s as usize] as usize..self.pred_start[s as usize + 1] as usize] {
+                    for &p in
+                        &self.preds[self.pred_start[s as usize] as usize..self.pred_start[s as usize + 1] as usize]
+                    {
                         let from = at_end(p);
                         if from != to {
                             let (gap, phase) = edge_gap(p, s);
@@ -724,9 +712,7 @@ impl RegAllocator {
         }
         if !f.args.is_empty() {
             for (p, pb) in f.blocks.iter().enumerate() {
-                if pb.arg_len == 0 {
-                    continue;
-                }
+                if pb.arg_len == 0 { continue; }
                 let s = f.succs[pb.succ_start as usize];
                 let (gap, phase) = edge_gap(p as u32, s);
                 let pend = 2 * (pb.inst_end - 1);
@@ -756,20 +742,14 @@ impl RegAllocator {
     pub(crate) fn vreg_reg_at(&self, vreg: u32, pos: u32) -> Option<PReg> {
         let id = if !self.has_splits {
             let id = self.vreg_interval[vreg as usize];
-            if id == NONE {
-                return None;
-            }
+            if id == NONE { return None; }
             id
         } else {
             let s = self.child_start[vreg as usize] as usize;
             let e = self.child_start[vreg as usize + 1] as usize;
-            if s == e {
-                return None;
-            }
+            if s == e { return None; }
             let k = self.child_starts[s..e].partition_point(|&st| st <= pos);
-            if k == 0 {
-                return None;
-            }
+            if k == 0 { return None; }
             self.child_order[s + k - 1]
         };
         let it = &self.intervals[id as usize];
@@ -780,21 +760,15 @@ impl RegAllocator {
     /// `base` is guaranteed to sit in a single physical register right before
     /// the parallel move at `(gap, phase)`, returns that register.
     pub(crate) fn remat_base_reg_at(&self, f: &RaFunc, vreg: u32, gap: u32, phase: u8) -> Option<PReg> {
-        if !self.has_remat_base {
-            return None;
-        }
+        if !self.has_remat_base { return None; }
         let base = *self.remat_base.get(vreg as usize)?;
-        if base == NONE {
-            return None;
-        }
+        if base == NONE { return None; }
         match phase {
             // Mid-block split reload before `gap`: runs right after inst `gap - 1`.
             // Position `2 * gap - 1` is `gap - 1`'s Def/clobber slot, so a piece
             // covering it was neither clobbered nor dead at `gap - 1`.
             2 => {
-                if gap == 0 {
-                    return None;
-                }
+                if gap == 0 { return None; }
                 self.vreg_reg_at(base, 2 * gap - 1)
             }
             // Edge move before terminator `gap`: runs after phases 0/1/2 at `gap`.
@@ -804,13 +778,9 @@ impl RegAllocator {
             0 => {
                 let s = self.inst_block[gap as usize] as usize;
                 let sstart = self.block_start[s];
-                if sstart != 2 * gap || f.block_params(s).contains(&VReg(base)) {
-                    return None;
-                }
+                if sstart != 2 * gap || f.block_params(s).contains(&VReg(base)) { return None; }
                 let (ps, pe) = (self.pred_start[s] as usize, self.pred_start[s + 1] as usize);
-                if ps == pe {
-                    return None;
-                }
+                if ps == pe { return None; }
                 // If `base` itself is reloaded at the start of `s` in Phase 0,
                 // its register does not yet hold `base` before Phase 0 runs.
                 if self.reloads_at_start(s as u32, |p| {
@@ -830,9 +800,7 @@ impl RegAllocator {
                         self.vreg_reg_at(base, 2 * (pb.inst_end - 1) + 1)?
                     };
                     if let Some(prev) = common {
-                        if prev != r {
-                            return None;
-                        }
+                        if prev != r { return None; }
                     } else {
                         common = Some(r);
                     }
@@ -849,11 +817,8 @@ impl RegAllocator {
         if self.has_spills {
             self.piece_read.resize(self.intervals.len(), false);
         }
-        let mut slot_read = if self.has_remat_base && self.num_slots > 0 {
-            vec![false; self.num_slots as usize]
-        } else {
-            Vec::new()
-        };
+        let mut slot_read =
+            if self.has_remat_base && self.num_slots > 0 { vec![false; self.num_slots as usize] } else { Vec::new() };
         // Transfers between split pieces and across CFG edges.
         self.raw_edits.clear();
         for &Transfer { gap, phase, from, to } in &self.transfers {
@@ -880,16 +845,12 @@ impl RegAllocator {
                 self.piece_read[from as usize] = true;
             }
             let dest = self.loc_of(to);
-            if source == dest {
-                continue;
-            }
+            if source == dest { continue; }
             if from != NONE {
                 let src = &self.intervals[from as usize];
                 // The argument's own slot (shared with the parameter, see
                 // `share_slots`) already holds it.
-                if matches!(source, Loc::Reg(_)) && dest == Loc::Stack(self.spill_slot[src.vreg as usize]) {
-                    continue;
-                }
+                if matches!(source, Loc::Reg(_)) && dest == Loc::Stack(self.spill_slot[src.vreg as usize]) { continue; }
                 if src.class != dst.class {
                     return Err(format!("block argument %{} and parameter %{} differ in class", src.vreg, dst.vreg));
                 }
@@ -915,16 +876,10 @@ impl RegAllocator {
                 let mut newly_read = false;
                 for v in 0..nv {
                     let slot = self.spill_slot[v];
-                    if slot == NONE {
-                        continue;
-                    }
-                    if !slot_read.is_empty() && (!slot_read[slot as usize] || param_edges_done[v]) {
-                        continue;
-                    }
+                    if slot == NONE { continue; }
+                    if !slot_read.is_empty() && (!slot_read[slot as usize] || param_edges_done[v]) { continue; }
                     let s = self.child_start[v] as usize;
-                    if s == self.child_start[v + 1] as usize {
-                        continue;
-                    }
+                    if s == self.child_start[v + 1] as usize { continue; }
                     let dp = self.def_pos[v];
                     let first = self.child_at(v as u32, dp);
                     let Loc::Reg(r) = self.loc_of(first) else { continue };
@@ -936,17 +891,18 @@ impl RegAllocator {
                     if dp == 2 * f.blocks[db as usize].inst_start
                         && let Some(k) = f.block_params(db as usize).iter().position(|p| p.index() == v)
                     {
-                        let (ps, pe) = (self.pred_start[db as usize] as usize, self.pred_start[db as usize + 1] as usize);
+                        let (ps, pe) =
+                            (self.pred_start[db as usize] as usize, self.pred_start[db as usize + 1] as usize);
                         let arg_of = |p: u32| f.block_args(p as usize).get(k).copied();
-                        let all_args = self.preds[ps..pe].iter().all(|&p| f.blocks[p as usize].succ_len == 1 && arg_of(p).is_some());
+                        let all_args = self.preds[ps..pe]
+                            .iter()
+                            .all(|&p| f.blocks[p as usize].succ_len == 1 && arg_of(p).is_some());
                         let shared = |a: VReg| self.spill_slot[a.index()] == slot;
                         if all_args && self.preds[ps..pe].iter().any(|&p| shared(arg_of(p).unwrap())) {
                             for pi in ps..pe {
                                 let p = self.preds[pi];
                                 let a = arg_of(p).unwrap();
-                                if shared(a) {
-                                    continue;
-                                }
+                                if shared(a) { continue; }
                                 let pb = &f.blocks[p as usize];
                                 let aid = self.child_at(a.0, 2 * (pb.inst_end - 1));
                                 let ait = &self.intervals[aid as usize];
@@ -977,7 +933,13 @@ impl RegAllocator {
                             if !self.piece_read.is_empty() {
                                 self.piece_read[first as usize] = true;
                             }
-                            deferred_stores.push((f.blocks[db as usize].inst_start, 1, Loc::Reg(r), Loc::Stack(slot), class));
+                            deferred_stores.push((
+                                f.blocks[db as usize].inst_start,
+                                1,
+                                Loc::Reg(r),
+                                Loc::Stack(slot),
+                                class,
+                            ));
                         }
                     } else {
                         let i = dp / 2;
@@ -987,9 +949,7 @@ impl RegAllocator {
                         deferred_stores.push((i + 1, 2, Loc::Reg(r), Loc::Stack(slot), class));
                     }
                 }
-                if !newly_read {
-                    break;
-                }
+                if !newly_read { break; }
             }
             self.raw_edits.extend(deferred_stores);
         }
@@ -1011,7 +971,9 @@ impl RegAllocator {
     /// scratch operations.
     pub(crate) fn resolve_edits(&mut self, f: &RaFunc, edits: &mut Vec<Edit>) -> Result<(), String> {
         let mut wide_scratch = self.sequence_edits(f, edits)?;
-        if wide_scratch != 0 && self.before_float_recolor.iter().any(|&(id, reg)| self.intervals[id as usize].reg != reg) {
+        if wide_scratch != 0
+            && self.before_float_recolor.iter().any(|&(id, reg)| self.intervals[id as usize].reg != reg)
+        {
             self.swap_float_colors();
             std::mem::swap(&mut self.raw_edits, &mut self.alternate_edits);
             std::mem::swap(&mut self.piece_read, &mut self.alternate_piece_read);
@@ -1157,18 +1119,12 @@ impl RegAllocator {
             }
             for v in 0..nv {
                 let rematable = self.is_remat(v as u32) || (self.has_remat_base && self.remat_base[v] != NONE);
-                if !rematable || (!is_base.is_empty() && is_base[v]) {
-                    continue;
-                }
+                if !rematable || (!is_base.is_empty() && is_base[v]) { continue; }
                 let dp = self.def_pos[v];
-                if dp == NONE || (dp & 1) == 0 {
-                    continue;
-                }
+                if dp == NONE || (dp & 1) == 0 { continue; }
                 let def_inst = dp / 2;
                 let ri = &f.insts[def_inst as usize];
-                if ri.clobber != NO_CLOBBER {
-                    continue;
-                }
+                if ri.clobber != NO_CLOBBER { continue; }
                 let ops = &f.operands[ri.op_start as usize..ri.op_start as usize + ri.op_len as usize];
                 let mut single_def = true;
                 let mut saw_v = false;
@@ -1185,9 +1141,7 @@ impl RegAllocator {
                         }
                     }
                 }
-                if !single_def || !saw_v || self.child_start[v] == self.child_start[v + 1] {
-                    continue;
-                }
+                if !single_def || !saw_v || self.child_start[v] == self.child_start[v + 1] { continue; }
                 let first = self.child_at(v as u32, dp);
                 if self.intervals[first as usize].reg != NO_REG && !self.piece_read[first as usize] {
                     out.dead_remat_defs.push((v as u32, def_inst));

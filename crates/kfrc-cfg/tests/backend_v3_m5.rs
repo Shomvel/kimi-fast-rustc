@@ -12,7 +12,7 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    BinaryOp, DataBinding, DataObject, FunctionAbi, IntegerWidth, Mutability, PassMode,
+    BinaryOp, DataBinding, DataObject, FunctionAbi, IntegerWidth, Mutability,
     RecordedTypes, Simd128Op, SizeAlign, TypeShape,
 };
 use kfrc_cfg::alias::AliasDomain;
@@ -25,8 +25,8 @@ use kfrc_cfg_ir::target_features::TargetFeatureSet;
 use kfrc_cfg_x64::codegen::encode::encode_x86_64;
 use kfrc_cfg::eval::{EvalValue, eval_function};
 use kfrc_cfg::ir::{
-    CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    Terminator, ValueFact, encode_binop, encode_simd_op as encode_simd,
+    CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode,
+    Terminator, ValueFact, encode_simd_op as encode_simd,
 };
 use kfrc_cfg::opt::forward::NoCallees;
 use kfrc_cfg::opt::loops::scev::{LoopScev, TripCount};
@@ -50,43 +50,13 @@ fn make_m5_types() -> (
     kfrc_body::TyId, // unit
 ) {
     let mut types = RecordedTypes::new();
-    let u32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_c_u32 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u32_ty,
-            mutability: Mutability::Not,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_m_u32 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u32_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_c_u64 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u64_ty,
-            mutability: Mutability::Not,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u32_ty = types.intern_int(IntegerWidth::W32, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_c_u32 = types.intern_thin_ptr(u32_ty, Mutability::Not);
+    let ptr_m_u32 = types.intern_thin_ptr(u32_ty, Mutability::Mut);
+    let ptr_c_u64 = types.intern_thin_ptr(u64_ty, Mutability::Not);
+    let bool_ty = types.intern_bool();
+    let unit_ty = types.intern_unit();
     (
         types, u32_ty, u64_ty, ptr_c_u32, ptr_m_u32, ptr_c_u64, bool_ty, unit_ty,
     )
@@ -96,11 +66,7 @@ fn make_m5_types() -> (
 fn test_v3_m5_scev_addrec_trip_count_and_scev_bce() {
     // Countdown loop: `i = n; while i > 0 { BoundsCheck(i - 1, n); acc += p[i - 1]; i -= 1; }`
     let (types, _, u64_ty, _, _, ptr_c_u64, bool_ty, unit_ty) = make_m5_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("scev_countdown_bce", abi, u64_ty, types);
     f.compile_tier = CompileTier::Tier2Hot;
     let p = f.add_param(ptr_c_u64, ValueFact::NonNull, 0);
@@ -112,100 +78,30 @@ fn test_v3_m5_scev_addrec_trip_count_and_scev_bce() {
     let bb_body = f.new_block();
     let bb_exit = f.new_block();
 
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let zero = f.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let c1 = f.add_const(ConstData::Scalar(1));
-    let one = f.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
+    let zero = f.emit_scalar(bb_pre, 0, u64_ty);
+    let one = f.emit_scalar(bb_pre, 1, u64_ty);
     let pre_args = f.push_edge_args(&[n, zero]);
-    f.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_hdr,
-        args: pre_args,
-    });
+    f.blocks[bb_pre.index()].term = Terminator::Goto(JumpTarget::new(bb_hdr, pre_args));
 
     let i_bp = f.add_block_param(bb_hdr, u64_ty);
     let acc_bp = f.add_block_param(bb_hdr, u64_ty);
-    let gt0 = f.append_inst(
-        bb_hdr,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Gt),
-            i_bp.0,
-            zero.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let gt0 = f.emit_binop(bb_hdr, BinaryOp::Gt, i_bp, zero, bool_ty);
     let exit_args = f.push_edge_args(&[acc_bp]);
-    f.blocks[bb_hdr.index()].term = Terminator::Branch {
-        cond: gt0,
-        then_target: JumpTarget {
-            block: bb_body,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: bb_exit,
-            args: exit_args,
-        },
-    };
+    f.blocks[bb_hdr.index()].term =
+        Terminator::branch(gt0, JumpTarget::empty(bb_body), JumpTarget::new(bb_exit, exit_args));
 
-    let idx = f.append_inst(
-        bb_body,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Sub),
-            i_bp.0,
-            one.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb_body,
-        InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, idx.0, n.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let idx = f.emit_binop(bb_body, BinaryOp::Sub, i_bp, one, u64_ty);
+    f.emit(bb_body, InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, idx.0, n.0), unit_ty);
     let ep = f.append_inst(
         bb_body,
-        InstRec::new(Opcode::IndexAddr, AliasDomain::frozen(0), 8, p.0, idx.0),
+        InstRec::index_addr(AliasDomain::frozen(0), p, idx, 8),
         ptr_c_u64,
         ValueFact::NonNull,
     );
-    let ld = f.append_inst(
-        bb_body,
-        InstRec::new(Opcode::Load, AliasDomain::frozen(0), 0, ep.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let next_acc = f.append_inst(
-        bb_body,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            acc_bp.0,
-            ld.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let ld = f.emit_load(bb_body, AliasDomain::frozen(0), ep, 0, u64_ty);
+    let next_acc = f.emit_binop(bb_body, BinaryOp::Add, acc_bp, ld, u64_ty);
     let back_args = f.push_edge_args(&[idx, next_acc]);
-    f.blocks[bb_body.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_hdr,
-        args: back_args,
-    });
+    f.blocks[bb_body.index()].term = Terminator::Goto(JumpTarget::new(bb_hdr, back_args));
 
     let res = f.add_block_param(bb_exit, u64_ty);
     f.blocks[bb_exit.index()].term = Terminator::Return(Some(res));
@@ -238,11 +134,7 @@ fn test_v3_m5_scev_addrec_trip_count_and_scev_bce() {
 
 fn build_u32_sum_reduction_loop(tier: CompileTier, data_bytes: Vec<u8>) -> Function {
     let (types, u32_ty, u64_ty, ptr_c_u32, _, _, bool_ty, _) = make_m5_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new("vplan_u32_sum", abi, u32_ty, types);
     f.compile_tier = tier;
     f.is_nounwind = true;
@@ -269,131 +161,87 @@ fn build_u32_sum_reduction_loop(tier: CompileTier, data_bytes: Vec<u8>) -> Funct
         ptr_c_u32,
         ValueFact::NonNull,
     );
-    let c0_64 = f.add_const(ConstData::Scalar(0));
-    let zero64 = f.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_64.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let c1_64 = f.add_const(ConstData::Scalar(1));
-    let one64 = f.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1_64.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
-    let c0_32 = f.add_const(ConstData::Scalar(0));
-    let zero32 = f.append_inst(
-        bb_pre,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_32.0, 0, 0),
-        u32_ty,
-        ValueFact::Const(0),
-    );
-    let has_any = f.append_inst(
-        bb_pre,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            zero64.0,
-            n.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let zero64 = f.emit_scalar(bb_pre, 0, u64_ty);
+    let one64 = f.emit_scalar(bb_pre, 1, u64_ty);
+    let zero32 = f.emit_scalar(bb_pre, 0, u32_ty);
+    let has_any = f.emit_binop(bb_pre, BinaryOp::Lt, zero64, n, bool_ty);
     let enter_args = f.push_edge_args(&[zero64, zero32]);
     let skip_args = f.push_edge_args(&[zero32]);
     let bb_done = f.new_block();
-    f.blocks[bb_pre.index()].term = Terminator::Branch {
-        cond: has_any,
-        then_target: JumpTarget {
-            block: bb_loop,
-            args: enter_args,
-        },
-        else_target: JumpTarget {
-            block: bb_done,
-            args: skip_args,
-        },
-    };
+    f.blocks[bb_pre.index()].term = Terminator::branch(
+        has_any,
+        JumpTarget::new(bb_loop, enter_args),
+        JumpTarget::new(bb_done, skip_args),
+    );
 
     // Rotated single-block `do-while` loop: `for i in 0..n { acc = acc.wrapping_add(arr[i]); }`
     let iv = f.add_block_param(bb_loop, u64_ty);
     let acc = f.add_block_param(bb_loop, u32_ty);
     let ep = f.append_inst(
         bb_loop,
-        InstRec::new(Opcode::IndexAddr, AliasDomain::READONLY_CONST, 4, base.0, iv.0),
+        InstRec::index_addr(AliasDomain::READONLY_CONST, base, iv, 4),
         ptr_c_u32,
         ValueFact::NonNull,
     );
-    let val = f.append_inst(
-        bb_loop,
-        InstRec::new(Opcode::Load, AliasDomain::READONLY_CONST, 0, ep.0, 0),
-        u32_ty,
-        ValueFact::Unknown,
-    );
-    let acc_next = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            acc.0,
-            val.0,
-        ),
-        u32_ty,
-        ValueFact::Unknown,
-    );
-    let iv_next = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            iv.0,
-            one64.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let cont = f.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            iv_next.0,
-            n.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let val = f.emit_load(bb_loop, AliasDomain::READONLY_CONST, ep, 0, u32_ty);
+    let acc_next = f.emit_binop(bb_loop, BinaryOp::Add, acc, val, u32_ty);
+    let iv_next = f.emit_binop(bb_loop, BinaryOp::Add, iv, one64, u64_ty);
+    let cont = f.emit_binop(bb_loop, BinaryOp::Lt, iv_next, n, bool_ty);
     let back_args = f.push_edge_args(&[iv_next, acc_next]);
     let exit_args = f.push_edge_args(&[acc_next]);
-    f.blocks[bb_loop.index()].term = Terminator::Branch {
-        cond: cont,
-        then_target: JumpTarget {
-            block: bb_loop,
-            args: back_args,
-        },
-        else_target: JumpTarget {
-            block: bb_exit,
-            args: exit_args,
-        },
-    };
+    f.blocks[bb_loop.index()].term = Terminator::branch(
+        cont,
+        JumpTarget::new(bb_loop, back_args),
+        JumpTarget::new(bb_exit, exit_args),
+    );
 
     let exit_acc = f.add_block_param(bb_exit, u32_ty);
     let to_done = f.push_edge_args(&[exit_acc]);
-    f.blocks[bb_exit.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_done,
-        args: to_done,
-    });
+    f.blocks[bb_exit.index()].term = Terminator::Goto(JumpTarget::new(bb_done, to_done));
 
     let ret_acc = f.add_block_param(bb_done, u32_ty);
     f.blocks[bb_done.index()].term = Terminator::Return(Some(ret_acc));
     f.analyze_cfg_and_escapes();
     f.recompute_uses();
     f
+}
+
+#[test]
+fn vplan_static_and_guarded_paths_cover_every_scalar_tail() {
+    let values: Vec<_> = (1..=33u32).map(|i| i.wrapping_mul(2654435761)).collect();
+    for (avx2, guarded) in [(false, false), (true, false), (false, true)] {
+        let bytes = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut f = build_u32_sum_reduction_loop(CompileTier::Tier2Hot, bytes);
+        if avx2 {
+            f.target_features.enable("avx");
+            f.target_features.enable("avx2");
+        }
+        let mut seen = HashSet::default();
+        let mut stats = LoopOptStats::default();
+        assert_eq!(run_vplan_vectorize(&mut f, &mut seen, guarded, &mut stats), 1);
+        f.analyze_cfg_and_escapes();
+        verify_function(&f).unwrap();
+        assert_eq!(f.blocks.iter().any(|b| b.is_feature_guard), guarded);
+        let caps: &[u8] = if guarded {
+            &[CPU_CAP_INITIALIZED, CPU_CAP_INITIALIZED | CPU_CAP_AVX2_BMI2]
+        } else {
+            &[0]
+        };
+        for &cap in caps {
+            let mut version = f.clone();
+            if guarded {
+                let (_, mut data) = emit_cpu_caps_runtime_shim();
+                data.bytes = vec![cap].into();
+                version.data_objects.push(data);
+            }
+            for n in 0..=values.len() {
+                let expected = values[..n].iter().copied().fold(0, u32::wrapping_add);
+                let args = [EvalValue::Scalar(n as u64)];
+                let ev = eval_function(&version, &args, &HashMap::default()).unwrap();
+                assert_eq!(ev.value, EvalValue::Scalar(u64::from(expected)), "avx2={avx2} cap={cap} n={n}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -438,11 +286,7 @@ fn test_v3_m5_block_feature_gate_s6_verifier() {
             align: 32,
         }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new("s6_feature_gate_check", abi, u32_ty, types);
     // Baseline x86-64 function (NO AVX2 in `func.target_features`!).
     let cond = f.add_param(bool_ty, ValueFact::Unknown, 0);
@@ -452,62 +296,25 @@ fn test_v3_m5_block_feature_gate_s6_verifier() {
 
     // `bb_avx` requires AVX2 and runs a 256-bit `Add32`.
     f.blocks[bb_avx.index()].required_features = TargetFeatureSet::AVX2;
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let zero32 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u32_ty,
-        ValueFact::Const(0),
-    );
+    let zero32 = f.emit_scalar(bb0, 0, u32_ty);
     let ret_args_0 = f.push_edge_args(&[zero32]);
-    f.blocks[bb0.index()].term = Terminator::Branch {
-        cond,
-        then_target: JumpTarget {
-            block: bb_avx,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: bb_ret,
-            args: ret_args_0,
-        },
-    };
+    f.blocks[bb0.index()].term =
+        Terminator::branch(cond, JumpTarget::empty(bb_avx), JumpTarget::new(bb_ret, ret_args_0));
 
     let cz = f.add_const(ConstData::VecZero);
-    let vz = f.append_inst(
+    let vz = f.emit(bb_avx, InstRec::new(Opcode::Const, AliasDomain::NONE, cz.0, 0, 0), v256_ty);
+    let vadd = f.emit(
         bb_avx,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cz.0, 0, 0),
+        InstRec::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd(Simd128Op::Add32), vz.0, vz.0),
         v256_ty,
-        ValueFact::Unknown,
     );
-    let vadd = f.append_inst(
+    let lane0 = f.emit(
         bb_avx,
-        InstRec::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd(Simd128Op::Add32),
-            vz.0,
-            vz.0,
-        ),
-        v256_ty,
-        ValueFact::Unknown,
-    );
-    let lane0 = f.append_inst(
-        bb_avx,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd(Simd128Op::ExtractLane0),
-            vadd.0,
-            0,
-        ),
+        InstRec::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd(Simd128Op::ExtractLane0), vadd.0, 0),
         u32_ty,
-        ValueFact::Unknown,
     );
     let ret_args_avx = f.push_edge_args(&[lane0]);
-    f.blocks[bb_avx.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_ret,
-        args: ret_args_avx,
-    });
+    f.blocks[bb_avx.index()].term = Terminator::Goto(JumpTarget::new(bb_ret, ret_args_avx));
     let rbp = f.add_block_param(bb_ret, u32_ty);
     f.blocks[bb_ret.index()].term = Terminator::Return(Some(rbp));
 

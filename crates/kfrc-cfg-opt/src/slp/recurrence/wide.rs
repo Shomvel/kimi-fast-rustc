@@ -22,9 +22,7 @@ impl Countdown {
     pub(super) fn recognize(f: &Function, m: &Pack) -> Option<Self> {
         let h = &f.blocks[m.head.index()];
         let first = m.lanes[0];
-        if h.params.len() != 2 * LANES + 2 || first.offset != 0 {
-            return None;
-        }
+        if h.params.len() != 2 * LANES + 2 || first.offset != 0 { return None; }
         // Do not elide memory accesses in iterations replaced by the wide loop.
         if h.insts.iter().any(|&v| {
             let r = f.inst(v);
@@ -33,121 +31,53 @@ impl Countdown {
             return None;
         }
         let cmp = f.inst(m.cond);
-        if cmp.op != Opcode::BinOp || cmp.is_signed() {
-            return None;
-        }
+        if cmp.op != Opcode::BinOp || cmp.is_signed() { return None; }
         let op = decode_binop(cmp.aux);
         let rem = match (m.self_on_true, op) {
-            (true, BinaryOp::Ge) | (false, BinaryOp::Lt)
-                if scalar_const_u64(f, ValueId(cmp.b)) == Some(4) =>
-            {
+            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if scalar_const_u64(f, ValueId(cmp.b)) == Some(4) => {
                 ValueId(cmp.a)
             }
-            (true, BinaryOp::Le) | (false, BinaryOp::Gt)
-                if scalar_const_u64(f, ValueId(cmp.a)) == Some(4) =>
-            {
+            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if scalar_const_u64(f, ValueId(cmp.a)) == Some(4) => {
                 ValueId(cmp.b)
             }
             _ => return None,
         };
         let sub = f.inst(rem);
-        if sub.op != Opcode::BinOp
-            || !matches!(
-                decode_binop(sub.aux),
-                BinaryOp::Sub | BinaryOp::SubUnchecked
-            )
+        if !matches!(sub.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
             || scalar_const_u64(f, ValueId(sub.b)) != Some(4)
             || !matches!(f.scalar_int_info(f.ty(rem)), Some((32 | 64, false)))
         {
             return None;
         }
-        let scalar: Vec<_> = (0..h.params.len())
-            .filter(|&i| !m.lanes.iter().any(|l| i == l.accum || i == l.sum))
-            .collect();
-        let len = scalar
-            .iter()
-            .position(|&i| h.params[i].0 == sub.a && m.next[i] == rem)?;
+        let scalar: Vec<_> =
+            (0..h.params.len()).filter(|&i| !m.lanes.iter().any(|l| i == l.accum || i == l.sum)).collect();
+        let len = scalar.iter().position(|&i| h.params[i].0 == sub.a && m.next[i] == rem)?;
         let ptr = 1 - len;
         let base = first.base;
         let br = f.inst(base);
         let param = h.params[scalar[ptr]];
         // ABI lowering may type the loop phi as a machine word and restore the pointer via PtrToPtr.
-        if base != param
-            && !(br.op == Opcode::Cast
-                && decode_cast(br.aux) == CastKind::PtrToPtr
-                && br.a == param.0)
-        {
-            return None;
-        }
+        if base != param && !(br.cast_kind() == Some(CastKind::PtrToPtr) && br.a == param.0) { return None; }
         let bump = f.inst(m.next[scalar[ptr]]);
-        if bump.op != Opcode::FieldAddr || bump.a != base.0 || bump.aux != 4 {
-            return None;
-        }
-        Some(Self {
-            ptr,
-            len,
-            ptr_ty: f.ty(base),
-            flag: f.ty(m.cond),
-            alias: first.alias,
-        })
+        if bump.op != Opcode::FieldAddr || bump.a != base.0 || bump.aux != 4 { return None; }
+        Some(Self { ptr, len, ptr_ty: f.ty(base), flag: f.ty(m.cond), alias: first.alias })
     }
 
     fn cursor(&self, f: &mut Function, block: BlockId, ptr: ValueId) -> ValueId {
-        if f.ty(ptr) == self.ptr_ty {
-            ptr
-        } else {
-            f.append_inst(
-                block,
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
-                    ptr.0,
-                    0,
-                ),
-                self.ptr_ty,
-                ValueFact::Unknown,
-            )
-        }
+        if f.ty(ptr) == self.ptr_ty { ptr } else { f.emit_cast(block, CastKind::PtrToPtr, ptr, self.ptr_ty) }
     }
 
-    fn advance(
-        &self,
-        f: &mut Function,
-        block: BlockId,
-        ptr: ValueId,
-        n: ValueId,
-        step: ValueId,
-    ) -> [ValueId; 2] {
-        let p = f.append_inst(
-            block,
-            InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, STEP, ptr.0, 0),
-            self.ptr_ty,
-            ValueFact::Unknown,
-        );
-        let rem = f.append_inst(
-            block,
-            InstRec::binop(BinaryOp::Sub, false, n.0, step.0),
-            f.ty(n),
-            ValueFact::Unknown,
-        );
+    fn advance(&self, f: &mut Function, block: BlockId, ptr: ValueId, n: ValueId, step: ValueId) -> [ValueId; 2] {
+        let p = f.emit(block, InstRec::field_addr(AliasDomain::NONE, ptr, STEP), self.ptr_ty);
+        let rem = f.emit_binop(block, BinaryOp::Sub, n, step, f.ty(n));
         if self.ptr == 0 { [p, rem] } else { [rem, p] }
     }
 
-    pub(super) fn add_prefix(
-        &self,
-        f: &mut Function,
-        tail: BlockId,
-        pre: BlockId,
-        seeds: &[ValueId],
-        zero: ValueId,
-    ) {
+    pub(super) fn add_prefix(&self, f: &mut Function, tail: BlockId, pre: BlockId, seeds: &[ValueId], zero: ValueId) {
         let pre = self.phased_prefix(f, tail, pre, seeds, zero);
         let wide = f.new_block();
         let vec_ty = f.ty(zero);
-        let params: Vec<_> = (0..4)
-            .map(|i| f.add_block_param(wide, f.ty(f.blocks[tail.index()].params[i])))
-            .collect();
+        let params: Vec<_> = (0..4).map(|i| f.add_block_param(wide, f.ty(f.blocks[tail.index()].params[i]))).collect();
         let n = params[self.len];
         let step = emit_scalar_const(f, pre, STEP.into(), f.ty(n));
         let limit = emit_scalar_const(f, pre, (STEP + 4).into(), f.ty(n));
@@ -170,27 +100,12 @@ impl Countdown {
         let advance = self.advance(f, wide, ptr, n, step);
         next[..2].copy_from_slice(&advance);
         for (src, args) in [(pre, seeds), (wide, next.as_slice())] {
-            let cond = f.append_inst(
-                src,
-                InstRec::binop(BinaryOp::Ge, false, args[self.len].0, limit.0),
-                self.flag,
-                ValueFact::Unknown,
-            );
+            let cond = f.emit_binop(src, BinaryOp::Ge, args[self.len], limit, self.flag);
             let wide_args = f.push_edge_args(args);
             let tail_args = f.push_edge_args(args);
             f.set_term(
                 src,
-                Terminator::Branch {
-                    cond,
-                    then_target: JumpTarget {
-                        block: wide,
-                        args: wide_args,
-                    },
-                    else_target: JumpTarget {
-                        block: tail,
-                        args: tail_args,
-                    },
-                },
+                Terminator::branch(cond, JumpTarget::new(wide, wide_args), JumpTarget::new(tail, tail_args)),
             );
         }
     }
@@ -208,12 +123,7 @@ fn deltas16(
     alias: AliasDomain,
     zero: ValueId,
 ) -> (ValueId, ValueId) {
-    let bytes = f.append_inst(
-        b,
-        InstRec::new(Opcode::Load, alias, off, ptr.0, 0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let bytes = f.emit_load(b, alias, ptr, off, ty);
     let lo = simd(f, b, ty, S::UnpackLo8, bytes, Some(zero));
     let hi = simd(f, b, ty, S::UnpackHi8, bytes, Some(zero));
     let pair = simd(f, b, ty, S::Add16, lo, Some(hi));

@@ -17,13 +17,11 @@
 //!    field writebacks at the start of the escaping branch.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{
-    BinaryOp, CastKind, IntegerWidth, Mutability, SizeAlign, TyId, TypeOracle, TypeShape,
-};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Mutability, TyId, TypeOracle};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, HeapAllocDecl, InstRec, JumpTarget, Opcode, RangeU32,
-    StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop, decode_cast,
+    BlockId, ConstData, DomTree, Function, HeapAllocDecl, InstRec, JumpTarget, Opcode, StackSlotDecl, Terminator,
+    ValueFact, ValueId,
 };
 
 use crate::forward::CalleeProvider;
@@ -73,48 +71,68 @@ struct FieldEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ObjState {
     /// Virtual object: live scalar field values by `(byte_off, byte_len)`.
-    /// `dirty_lost` is set if any predecessor write was dropped during a join merge (so sinking
-    /// will never omit a field writeback!).
-    Virtual {
-        fields: Vec<FieldEntry>,
-        dirty_lost: bool,
-    },
+    /// A join that dropped writes cannot supply implicit zeros or a
+    /// complete object snapshot. Overlapping writes require program order.
+    Virtual { fields: Vec<FieldEntry>, dirty_lost: bool, ordered: bool },
     /// Escaped or un-analyzable merge state.
     Escaped,
 }
 
+#[derive(Clone, Copy)]
+enum Forwarded {
+    Value(ValueId),
+    Cast(ValueId),
+    Constant(u64),
+}
+
+impl FieldEntry {
+    fn overlaps(&self, off: u32, len: u32) -> bool {
+        self.off < off + len && off < self.off + self.len
+    }
+}
+
 impl ObjState {
     fn write_field(&mut self, off: u32, len: u32, val: ValueId, ty: TyId) {
-        if let Self::Virtual { fields, .. } = self {
-            let end = off.saturating_add(len);
-            fields.retain(|f| f.off.saturating_add(f.len) <= off || f.off >= end);
+        if let Self::Virtual { fields, ordered, .. } = self {
+            // An older store may still supply bytes on either side of the write.
+            fields.retain(|field| {
+                if off <= field.off && field.off + field.len <= off + len { return false; }
+                *ordered |= field.overlaps(off, len);
+                true
+            });
             fields.push(FieldEntry { off, len, val, ty });
         }
     }
 
-    fn read_field(&self, off: u32, len: u32) -> Option<(ValueId, TyId)> {
-        if let Self::Virtual { fields, .. } = self {
-            fields
-                .iter()
-                .find(|f| f.off == off && f.len == len)
-                .map(|f| (f.val, f.ty))
-        } else {
-            None
-        }
-    }
-
-    fn overlaps_any(&self, off: u32, len: u32) -> bool {
-        if let Self::Virtual { fields, dirty_lost } = self {
-            if *dirty_lost {
-                return true;
+    fn load(&self, f: &Function, ty: TyId, off: u32, n: u32, zeroed: bool) -> Option<Forwarded> {
+        let Self::Virtual { fields, dirty_lost, ordered } = self else { return None };
+        let last = |pos, len| fields.iter().rev().find(|field| field.overlaps(pos, len));
+        let Some(field) = last(off, n) else {
+            return (zeroed && !dirty_lost).then_some(Forwarded::Constant(0));
+        };
+        if field.off == off && field.len == n {
+            if f.same_bank_and_scalar_width(ty, field.ty) {
+                return Some(Forwarded::Value(field.val));
             }
-            let end = off.saturating_add(len);
-            fields
-                .iter()
-                .any(|f| !(f.off.saturating_add(f.len) <= off || f.off >= end))
-        } else {
-            true
+            if f.needs_integer_extension_cast(ty, field.ty) {
+                return Some(Forwarded::Cast(field.val));
+            }
         }
+        // A partial overwrite can leave the result spread across multiple
+        // literals. Reassemble only initialized integer bytes, little-endian.
+        if !ordered || *dirty_lost { return None; }
+        let kfrc_body::TypeShape::Int { signed, .. } = f.types.shape(ty) else { return None };
+        let mut bytes = [0; 8];
+        for i in 0..n {
+            if let Some(src) = last(off + i, 1) {
+                if !matches!(f.types.shape(src.ty), kfrc_body::TypeShape::Int { .. }) { return None; }
+                bytes[i as usize] = f.scalar_literal(src.val)?.to_le_bytes()[(off + i - src.off) as usize];
+            } else if !zeroed {
+                return None;
+            }
+        }
+        let bits = kfrc_cfg_ir::eval::mask_or_sext(u64::from_le_bytes(bytes), (n * 8) as u8, *signed);
+        Some(Forwarded::Constant(bits))
     }
 }
 
@@ -142,214 +160,208 @@ fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
     if let ValueFact::Const(c) = func.fact(v) {
         return Some(c);
     }
-    let rec = func.inst(v);
-    if !rec.is_dead() && rec.op == Opcode::Const {
-        if let ConstData::Scalar(c) = func.consts[rec.aux as usize] {
-            return Some(c as u64);
-        }
-    }
-    None
+    func.scalar_literal(v).map(|n| n as u64)
 }
 
-fn scalar_byte_size(func: &Function, ty: TyId) -> Option<u32> {
-    let sa = func.types.size_align(ty)?;
-    if matches!(sa.size, 1 | 2 | 4 | 8) {
-        Some(sa.size as u32)
-    } else {
-        None
+impl DerivedPtr {
+    // The addressing mode can split the displacement between a pointer
+    // projection and the memory instruction. Compare absolute byte ranges.
+    fn access(self, f: &Function, r: InstRec, ty: TyId) -> Option<(u32, u32)> {
+        let off = self.offset?.checked_add(r.aux)?;
+        let n = u32::try_from(f.types.size_of(ty)?).ok()?;
+        off.checked_add(n)?;
+        matches!(n, 1 | 2 | 4 | 8).then_some((off, n))
     }
 }
 
-/// Collect `alloc_v` and all transitive derived pointers (`Copy`, `Cast(PtrToPtr)`,
-/// `FieldAddr`, `IndexAddr`) together with their constant byte offsets (if statically known).
+// An owned argument can wrap its pointer in a larger type. A fresh
+// allocation has a known bound and only admits transparent word wrappers.
 fn collect_derived_ptrs(
-    func: &Function,
-    alloc_bb: BlockId,
-    alloc_v: ValueId,
-    alloc_size: u32,
+    f: &Function,
+    block: BlockId,
+    root: ValueId,
+    size: Option<u32>,
 ) -> HashMap<ValueId, DerivedPtr> {
-    let mut map: HashMap<ValueId, DerivedPtr> = HashMap::default();
-    map.insert(
-        alloc_v,
-        DerivedPtr {
-            offset: Some(0),
-            ty: func.ty(alloc_v),
-            def_bb: alloc_bb,
-        },
-    );
-
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            let bb = BlockId(bi as u32);
-            for &v in &blk.insts {
-                if map.contains_key(&v) {
-                    continue;
-                }
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                let base_info = match rec.op {
-                    Opcode::Copy => map.get(&ValueId(rec.a)).copied().map(|d| d.offset),
-                    Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
-                        map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
-                    }
+    let mut map = HashMap::default();
+    map.insert(root, DerivedPtr { offset: Some(0), ty: f.ty(root), def_bb: block });
+    let word = |v| f.types.size_of(f.ty(v)) == Some(8);
+    // A single pass over block IDs is insufficient after inlining.
+    loop {
+        let before = map.len();
+        for (i, b) in f.blocks.iter().enumerate() {
+            for (v, r) in f.live_insts(&b.insts) {
+                if map.contains_key(&v) { continue; }
+                let base = ValueId(r.a);
+                let arg = match r.op {
+                    Opcode::Copy => base,
+                    Opcode::Cast if r.cast_kind() == Some(CastKind::PtrToPtr) => base,
                     Opcode::Cast
-                        if decode_cast(rec.aux) == CastKind::Transmute
-                            && func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8)
-                            && func
-                                .types
-                                .size_align(func.ty(ValueId(rec.a)))
-                                .is_some_and(|sa| sa.size == 8) =>
-                    {
-                        map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
+                        if r.cast_kind() == Some(CastKind::Transmute) && word(v) && (size.is_none() || word(base)) =>
+                    base,
+                    Opcode::MakeAggregate if size.is_some() && word(v) => {
+                        // A pointer field plus zero-sized fields, in any order.
+                        let mut fields = f
+                            .extra_slice(r.a, r.b)
+                            .iter()
+                            .copied()
+                            .map(ValueId)
+                            .filter(|&arg| f.types.size_of(f.ty(arg)) != Some(0));
+                        let Some(arg) = fields.next() else { continue };
+                        if fields.next().is_some() || f.types.size_of(f.ty(arg)).unwrap_or(8) != 8 { continue; }
+                        arg
                     }
-                    // Wave 3-A: Transparent single-pointer newtype wrappers such as `NonNull<T>`,
-                    // `Unique<T>(NonNull<T>, PhantomData<T>)`, and `Box<T, Global>(Unique<T>, Global)`:
-                    // 8-byte aggregate with exactly one non-ZST 8-byte pointer field + ZSTs.
-                    Opcode::MakeAggregate
-                        if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8) =>
-                    {
-                        let fields = func.extra_slice(rec.a, rec.b);
-                        let mut ptr_off: Option<Option<u32>> = None;
-                        let mut valid_wrapper = true;
-                        for &raw in fields {
-                            let fv = ValueId(raw);
-                            let sz = func.types.size_align(func.ty(fv)).map_or(8, |sa| sa.size);
-                            if sz == 0 {
-                                continue;
-                            }
-                            if sz == 8 && ptr_off.is_none() && let Some(d) = map.get(&fv) {
-                                ptr_off = Some(d.offset);
-                            } else {
-                                valid_wrapper = false;
-                                break;
-                            }
-                        }
-                        if valid_wrapper { ptr_off } else { None }
+                    Opcode::Field if word(v) => {
+                        let transparent = if size.is_some() {
+                            word(base)
+                        } else {
+                            f.types
+                                .aggregate(f.ty(base))
+                                .and_then(|a| a.fields.get(r.aux as usize))
+                                .is_some_and(|field| field.offset == 0)
+                        };
+                        if !transparent { continue; }
+                        base
                     }
-                    Opcode::Field
-                        if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size == 8)
-                            && func
-                                .types
-                                .size_align(func.ty(ValueId(rec.a)))
-                                .is_some_and(|sa| sa.size == 8) =>
-                    {
-                        map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
-                    }
-                    Opcode::FieldAddr => map.get(&ValueId(rec.a)).copied().map(|d| {
-                        d.offset
-                            .and_then(|o| o.checked_add(rec.aux))
-                            .filter(|&o| o <= alloc_size)
-                    }),
-                    Opcode::IndexAddr => map.get(&ValueId(rec.a)).copied().map(|d| {
-                        let idx_off = const_u64(func, ValueId(rec.b))
-                            .and_then(|idx| idx.checked_mul(u64::from(rec.aux)))
-                            .and_then(|o| u32::try_from(o).ok());
-                        d.offset
-                            .zip(idx_off)
-                            .and_then(|(b, i)| b.checked_add(i))
-                            .filter(|&o| o <= alloc_size)
-                    }),
-                    _ => None,
+                    Opcode::FieldAddr | Opcode::IndexAddr => base,
+                    _ => continue,
                 };
-                if let Some(off) = base_info {
-                    map.insert(
-                        v,
-                        DerivedPtr {
-                            offset: off,
-                            ty: func.ty(v),
-                            def_bb: bb,
-                        },
-                    );
-                    grew = true;
+                let Some(ptr) = map.get(&arg) else { continue };
+                let mut offset = ptr.offset;
+                if matches!(r.op, Opcode::FieldAddr | Opcode::IndexAddr) {
+                    let delta = if r.op == Opcode::FieldAddr {
+                        Some(r.aux)
+                    } else {
+                        const_u64(f, ValueId(r.b))
+                            .and_then(|n| n.checked_mul(u64::from(r.aux)))
+                            .and_then(|n| u32::try_from(n).ok())
+                    };
+                    offset = offset
+                        .zip(delta)
+                        .and_then(|(o, d)| o.checked_add(d))
+                        .filter(|&o| size.is_none_or(|limit| o <= limit));
                 }
+                map.insert(v, DerivedPtr { offset, ty: f.ty(v), def_bb: BlockId(i as u32) });
             }
         }
-    }
-    map
-}
-
-/// Merge predecessor `ObjState`s at a join block.
-fn merge_states(preds_states: &[&ObjState]) -> ObjState {
-    if preds_states.is_empty() {
-        return ObjState::Virtual {
-            fields: Vec::new(),
-            dirty_lost: false,
-        };
-    }
-    if preds_states
-        .iter()
-        .any(|s| matches!(s, ObjState::Escaped))
-    {
-        return ObjState::Escaped;
-    }
-    let ObjState::Virtual {
-        fields: first,
-        dirty_lost: first_lost,
-    } = preds_states[0]
-    else {
-        return ObjState::Escaped;
-    };
-    let mut dirty_lost = *first_lost
-        || preds_states[1..]
-            .iter()
-            .any(|s| matches!(s, ObjState::Virtual { dirty_lost: true, .. }));
-    // Keep fields that agree identically across every predecessor; mark `dirty_lost` if any
-    // predecessor had a differing or extra field write.
-    let mut common = Vec::new();
-    for f in first {
-        let all_match = preds_states[1..].iter().all(|s| {
-            matches!(s, ObjState::Virtual { fields, .. } if fields.contains(f))
-        });
-        if all_match {
-            common.push(*f);
-        } else {
-            dirty_lost = true;
+        if map.len() == before {
+            return map;
         }
     }
-    if !dirty_lost
-        && preds_states[1..]
-            .iter()
-            .any(|s| matches!(s, ObjState::Virtual { fields, .. } if fields.len() != common.len()))
-    {
-        dirty_lost = true;
+}
+
+fn merge_states<'a>(mut states: impl Iterator<Item = &'a ObjState>) -> ObjState {
+    let Some(first) = states.next() else {
+        return ObjState::Virtual { fields: Vec::new(), dirty_lost: false, ordered: false };
+    };
+    let ObjState::Virtual { mut fields, mut dirty_lost, mut ordered } = first.clone() else {
+        return ObjState::Escaped;
+    };
+    // Keep the first predecessor's order. A missing write on either
+    // path blocks sinking, including when that path has extra fields.
+    for state in states {
+        let ObjState::Virtual { fields: next, dirty_lost: lost, ordered: order } = state else {
+            return ObjState::Escaped;
+        };
+        ordered |= *order;
+        if ordered && fields != *next {
+            // Equal sets can yield different bytes when writes overlap.
+            fields.clear();
+            dirty_lost = true;
+            continue;
+        }
+        let n = fields.len();
+        fields.retain(|entry| next.contains(entry));
+        dirty_lost |= *lost || fields.len() != n || fields.len() != next.len();
     }
-    ObjState::Virtual {
-        fields: common,
-        dirty_lost,
+    ObjState::Virtual { fields, dirty_lost, ordered }
+}
+
+fn classify_null_check(f: &Function, v: ValueId, derived: &HashMap<ValueId, DerivedPtr>) -> Option<bool> {
+    let r = f.inst(v);
+    let op @ (BinaryOp::Eq | BinaryOp::Ne) = r.binary_op()? else { return None };
+    let (a, b) = (ValueId(r.a), ValueId(r.b));
+    let other = match (derived.contains_key(&a), derived.contains_key(&b)) {
+        (true, false) => b,
+        (false, true) => a,
+        _ => return None,
+    };
+    (const_u64(f, other) == Some(0)).then_some(op == BinaryOp::Ne)
+}
+
+fn field_ptr(alias: AliasDomain, addr: ValueId, off: u32) -> InstRec {
+    if off == 0 {
+        InstRec { alias, ..InstRec::cast(CastKind::PtrToPtr, addr) }
+    } else {
+        InstRec::field_addr(alias, addr, off)
     }
 }
 
-/// Check if an instruction is an OOM null check `ptr == 0` / `ptr != 0` (S1: allowed without
-/// exposing pointer identity, unlike `ptr::eq` with a non-null pointer).
-fn classify_null_check(
-    func: &Function,
-    v: ValueId,
+fn replace_constant(f: &mut Function, v: ValueId, n: u64) {
+    let c = f.add_const(ConstData::Scalar(n.into()));
+    *f.inst_mut(v) = InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0);
+    f.set_fact(v, ValueFact::Const(n));
+}
+
+fn replace_load(f: &mut Function, v: ValueId, stored: Forwarded) {
+    match stored {
+        Forwarded::Value(src) => {
+            *f.inst_mut(v) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, src.0, 0);
+            f.set_fact(v, f.fact(src));
+        }
+        Forwarded::Cast(src) => {
+            *f.inst_mut(v) = InstRec::cast(CastKind::IntToInt, src);
+            f.set_fact(v, ValueFact::Unknown);
+        }
+        Forwarded::Constant(n) => replace_constant(f, v, n),
+    }
+}
+
+fn call_captures<C: CalleeProvider + ?Sized>(
+    f: &Function,
+    r: InstRec,
+    callees: &C,
     derived: &HashMap<ValueId, DerivedPtr>,
-) -> Option<bool> {
-    let rec = func.inst(v);
-    if rec.op != Opcode::BinOp {
-        return None;
+) -> bool {
+    let symbol = &f.callees[r.aux as usize].symbol;
+    let nocapture = callees.get_summary(symbol).map_or(0, |s| s.nocapture_mask);
+    f.extra_slice(r.a, r.b)
+        .iter()
+        .enumerate()
+        .any(|(i, &raw)| derived.contains_key(&ValueId(raw)) && (i >= 64 || nocapture & (1 << i) == 0))
+}
+
+// This value may be reconstructed later only if every use lies strictly
+// below its original definition. Include each outgoing argument and return.
+fn used_below(f: &Function, dom: &DomTree, bb: BlockId, v: ValueId) -> bool {
+    let mut used = false;
+    for (i, b) in f.blocks.iter().enumerate() {
+        let block = BlockId(i as u32);
+        if f.live_insts(&b.insts).any(|(_, r)| f.any_operand(r, |op| op == v))
+            || f.exit_values(&b.term).any(|op| op == v)
+        {
+            if block == bb || !dom.dominates(bb, block) { return false; }
+            used = true;
+        }
     }
-    let op = decode_binop(rec.aux);
-    if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-        return None;
+    used
+}
+
+fn oom_target(f: &Function, check: ValueId, nonnull: bool) -> Option<BlockId> {
+    let mut oom = None;
+    for b in &f.blocks {
+        if f.live_insts(&b.insts).any(|(_, r)| f.any_operand(r, |op| op == check)) { return None; }
+        if let Some((cond, yes, no)) = b.term.as_branch()
+            && cond == check
+        {
+            let target = if nonnull { no.block } else { yes.block };
+            let exit = &f.blocks[target.index()];
+            if !exit.params.is_empty() || !matches!(exit.term, Terminator::Unreachable | Terminator::Trap { .. }) {
+                return None;
+            }
+            oom = Some(target);
+        }
     }
-    let a = ValueId(rec.a);
-    let b = ValueId(rec.b);
-    let a_is_ptr = derived.contains_key(&a);
-    let b_is_ptr = derived.contains_key(&b);
-    if a_is_ptr && !b_is_ptr && const_u64(func, b) == Some(0) {
-        // NonNull pointer: `ptr == 0` is false (0), `ptr != 0` is true (1).
-        return Some(op == BinaryOp::Ne);
-    }
-    if b_is_ptr && !a_is_ptr && const_u64(func, a) == Some(0) {
-        return Some(op == BinaryOp::Ne);
-    }
-    None
+    oom
 }
 
 /// Emit inline zero-initialization stores for a promoted stack slot when `decl.zeroed == true`.
@@ -361,123 +373,38 @@ fn emit_slot_zero_init(
     slot_alias: AliasDomain,
     size: u32,
 ) {
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let u32_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let u16_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W16,
-            signed: false,
-        },
-        Some(SizeAlign { size: 2, align: 2 }),
-    );
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-
+    use IntegerWidth::*;
+    let words = [W64, W32, W16, W8].map(|w| func.types.intern_int(w, false));
     let mut added = Vec::new();
-    let mut off = 0u32;
+    let mut off = 0;
     while off < size {
-        let rem = size - off;
-        let (chunk, chunk_ty) = if rem >= 8 {
-            (8u32, u64_ty)
-        } else if rem >= 4 {
-            (4u32, u32_ty)
-        } else if rem >= 2 {
-            (2u32, u16_ty)
-        } else {
-            (1u32, u8_ty)
-        };
-        let ptr_ty = func.types.intern(
-            TypeShape::RawPointer {
-                pointee: chunk_ty,
-                mutability: Mutability::Mut,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let addr_v = if off == 0 {
-            let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::Cast,
-                    slot_alias,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
-                    slot_addr.0,
-                    0,
-                ),
-                ptr_ty,
-                ValueFact::NonNull,
-            );
-            added.push(v);
-            v
-        } else {
-            let v = func.alloc_inst(
-                InstRec::new(Opcode::FieldAddr, slot_alias, off, slot_addr.0, 0),
-                ptr_ty,
-                ValueFact::NonNull,
-            );
-            added.push(v);
-            v
-        };
-        let cid = func.add_const(ConstData::Scalar(0));
-        let zero_v = func.alloc_inst(
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            chunk_ty,
-            ValueFact::Const(0),
-        );
-        added.push(zero_v);
-        let st_v = func.alloc_inst(
-            InstRec::new(Opcode::Store, slot_alias, 0, addr_v.0, zero_v.0),
-            chunk_ty,
-            ValueFact::Unknown,
-        );
-        added.push(st_v);
-        off += chunk;
+        let shift = (size - off).ilog2().min(3);
+        let ty = words[3 - shift as usize];
+        let ptr = func.types.intern_thin_ptr(ty, Mutability::Mut);
+        let addr = func.alloc_inst(field_ptr(slot_alias, slot_addr, off), ptr, ValueFact::NonNull);
+        let zero = func.alloc_scalar(0, ty);
+        let store = func.alloc_value(InstRec::store(slot_alias, addr, 0, zero), ty);
+        added.extend([addr, zero, store]);
+        off += 1 << shift;
     }
-
     let insts = &mut func.blocks[bb.index()].insts;
     let pos = (insert_after_pos + 1).min(insts.len());
     insts.splice(pos..pos, added);
 }
 
 /// Run Two-Phase Partial Escape Analysis (PEA) + Allocation Sinking on `func`.
-pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
-    func: &mut Function,
-    callees: &C,
-) -> PeaStats {
+pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(func: &mut Function, callees: &C) -> PeaStats {
     let mut stats = PeaStats::default();
     let mut any_changed = run_owned_move_param_opt(func, callees, &mut stats);
 
     // 1. Collect S1-eligible `HeapAlloc` candidates.
     let mut candidates = Vec::new();
     for (bi, blk) in func.blocks.iter().enumerate() {
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() || rec.op != Opcode::HeapAlloc {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&blk.insts) {
+            if rec.op != Opcode::HeapAlloc { continue; }
             let decl = func.heap_alloc_decl(rec.aux);
-            if !decl.elidable_std_alloc {
-                continue;
-            }
-            let (Some(sz), Some(al)) = (
-                const_u64(func, ValueId(rec.a)),
-                const_u64(func, ValueId(rec.b)),
-            ) else {
+            if !decl.elidable_std_alloc { continue; }
+            let (Some(sz), Some(al)) = (const_u64(func, ValueId(rec.a)), const_u64(func, ValueId(rec.b))) else {
                 continue;
             };
             if sz == 0
@@ -497,140 +424,48 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             });
         }
     }
-    if candidates.is_empty() {
-        if any_changed {
-            func.recompute_uses();
-            func.analyze_cfg_and_escapes();
-            func.bump_def_epoch();
-            func.bump_mem_epoch();
-        }
-        return stats;
+    let has_heap = !candidates.is_empty();
+    if has_heap {
+        func.recompute_uses();
     }
-    func.recompute_uses();
 
     let mut promoted_stack_bytes = 0u32;
 
     for cand in candidates {
         // Re-check candidate liveness (earlier transformation could have touched the block).
-        if func.inst(cand.alloc_v).is_dead() || func.inst(cand.alloc_v).op != Opcode::HeapAlloc {
-            continue;
-        }
-        let dom = DomTree::build(func);
-        let rpo = func.compute_rpo();
-        let preds = func.predecessors();
+        if func.inst(cand.alloc_v).is_dead() || func.inst(cand.alloc_v).op != Opcode::HeapAlloc { continue; }
+        let (dom, preds) = DomTree::build_with_predecessors(func);
         let n_blks = func.blocks.len();
         let alloc_depth = func.blocks[cand.alloc_bb.index()].loop_depth;
 
-        let derived = collect_derived_ptrs(func, cand.alloc_bb, cand.alloc_v, cand.size);
-        // Wave 3-A: Identify pure escape wrappers (`MakeVariant` / `MakeAggregate` / `PackWords`)
-        // defined eagerly (e.g. in `alloc_bb` before the branch) whose operands include a derived
-        // pointer or another deferred wrapper, so sinking penetrates through `Err(Box::new(...))`
-        // into strictly dominated cold escape blocks instead of escaping at `alloc_bb`!
-        let mut deferred_wrappers: HashMap<ValueId, BlockId> = HashMap::default();
-        let mut deferred_order: Vec<ValueId> = Vec::new();
-        {
-            let mut grew = true;
-            while grew {
-                grew = false;
-                for &bb in &rpo {
-                    if !dom.dominates(cand.alloc_bb, bb) {
-                        continue;
-                    }
-                    for &v in &func.blocks[bb.index()].insts {
-                        if derived.contains_key(&v) || deferred_wrappers.contains_key(&v) {
-                            continue;
-                        }
-                        let rec = func.inst(v);
-                        if rec.is_dead()
-                            || rec.uses == 0
-                            || !matches!(
-                                rec.op,
-                                Opcode::MakeVariant | Opcode::MakeAggregate | Opcode::PackWords
-                            )
-                        {
-                            continue;
-                        }
-                        let mut touches = false;
-                        func.for_each_operand(v, |op| {
-                            if derived.contains_key(&op) || deferred_wrappers.contains_key(&op) {
-                                touches = true;
-                            }
-                        });
-                        if !touches {
-                            continue;
-                        }
-                        // Only defer `v` if EVERY use of `v` is in a strictly dominated block
-                        // `u_bb != bb` (so deferring `v` moves the escape down into cold children).
-                        let mut all_uses_strictly_below = true;
-                        let mut saw_use = false;
-                        for (ubi, ublk) in func.blocks.iter().enumerate() {
-                            let ubb = BlockId(ubi as u32);
-                            for &uv in &ublk.insts {
-                                let urec = func.inst(uv);
-                                if urec.is_dead() {
-                                    continue;
-                                }
-                                let mut uses_v = false;
-                                func.for_each_operand(uv, |op| {
-                                    if op == v {
-                                        uses_v = true;
-                                    }
-                                });
-                                if uses_v {
-                                    saw_use = true;
-                                    if ubb == bb || !dom.dominates(bb, ubb) {
-                                        all_uses_strictly_below = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !all_uses_strictly_below {
-                                break;
-                            }
-                            if let Terminator::Return(Some(rv)) = ublk.term
-                                && rv == v
-                            {
-                                saw_use = true;
-                                if ubb == bb || !dom.dominates(bb, ubb) {
-                                    all_uses_strictly_below = false;
-                                    break;
-                                }
-                            }
-                            ublk.term.for_each_target(|t| {
-                                if func.edge_arg_slice(t.args).contains(&v) {
-                                    saw_use = true;
-                                    if ubb == bb || !dom.dominates(bb, ubb) {
-                                        all_uses_strictly_below = false;
-                                    }
-                                }
-                            });
-                            if !all_uses_strictly_below {
-                                break;
-                            }
-                        }
-                        if saw_use && all_uses_strictly_below {
-                            deferred_wrappers.insert(v, bb);
-                            deferred_order.push(v);
-                            grew = true;
-                        }
-                    }
+        let derived = collect_derived_ptrs(func, cand.alloc_bb, cand.alloc_v, Some(cand.size));
+        // SSA definitions precede uses in RPO. This also gives a replay
+        // order for nested aggregate wrappers on the paths that escape.
+        let mut deferred_wrappers = HashMap::default();
+        let mut deferred_order = Vec::new();
+        for &bb in &dom.rpo {
+            if !dom.dominates(cand.alloc_bb, bb) { continue; }
+            for (v, r) in func.live_insts(&func.blocks[bb.index()].insts) {
+                if r.uses != 0
+                    && matches!(r.op, Opcode::MakeVariant | Opcode::MakeAggregate | Opcode::PackWords)
+                    && !derived.contains_key(&v)
+                    && func.any_operand(r, |op| derived.contains_key(&op) || deferred_wrappers.contains_key(&op))
+                    && used_below(func, &dom, bb, v)
+                {
+                    deferred_wrappers.insert(v, bb);
+                    deferred_order.push(v);
                 }
             }
         }
-
-        // Identify loop headers (`bb` with a back-edge predecessor dominated by `bb`).
-        let mut is_loop_header = vec![false; n_blks];
-        for bi in 0..n_blks {
-            let bb = BlockId(bi as u32);
-            if preds[bi].iter().any(|&p| dom.dominates(bb, p)) {
-                is_loop_header[bi] = true;
-            }
-        }
+        let is_loop_header: Vec<_> =
+            preds.iter().enumerate().map(|(i, ps)| ps.iter().any(|&p| dom.dominates(BlockId(i as u32), p))).collect();
+        let alias_of = |op: ValueId| derived.contains_key(&op);
+        let carries_ptr = |op: ValueId| alias_of(op) || deferred_wrappers.contains_key(&op);
 
         // Phase A: Bounded-rewalk flow-sensitive PEA over RPO (`<= MAX_LOOP_REWALK_ROUNDS` rounds).
         let mut in_state: Vec<Option<ObjState>> = vec![None; n_blks];
         let mut out_state: Vec<Option<ObjState>> = vec![None; n_blks];
-        let mut load_forwards: HashMap<ValueId, Option<(ValueId, TyId)>> = HashMap::default();
+        let mut load_forwards: HashMap<ValueId, Forwarded> = HashMap::default();
         let mut null_checks: HashMap<ValueId, bool> = HashMap::default();
         let mut frees: Vec<(BlockId, ValueId)> = Vec::new();
         let mut stores_to_obj: Vec<(BlockId, ValueId)> = Vec::new();
@@ -651,61 +486,33 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             any_ptr_in_edge_args = false;
             let mut backedge_changed = false;
 
-            for &bb in &rpo {
+            for &bb in &dom.rpo {
                 let bi = bb.index();
-                if !dom.dominates(cand.alloc_bb, bb) {
-                    continue;
-                }
-                let mut state = if bb == cand.alloc_bb {
-                    ObjState::Virtual {
-                        fields: Vec::new(),
-                        dirty_lost: false,
+                if !dom.dominates(cand.alloc_bb, bb) { continue; }
+                let mut state = merge_states(preds[bi].iter().filter_map(|&p| {
+                    if bb == cand.alloc_bb || (round == 0 && is_loop_header[bi] && dom.dominates(bb, p)) {
+                        None
+                    } else {
+                        out_state[p.index()].as_ref()
                     }
-                } else {
-                    let mut p_states = Vec::new();
-                    for &p in &preds[bi] {
-                        let is_back = is_loop_header[bi] && dom.dominates(bb, p);
-                        if is_back && round == 0 {
-                            continue;
-                        }
-                        if let Some(ref ps) = out_state[p.index()] {
-                            p_states.push(ps);
-                        }
-                    }
-                    merge_states(&p_states)
-                };
+                }));
                 in_state[bi] = Some(state.clone());
 
                 let mut seen_alloc = bb != cand.alloc_bb;
-                for &v in &func.blocks[bi].insts {
-                    if v == cand.alloc_v {
-                        seen_alloc = true;
-                        continue;
-                    }
+                for (v, rec) in func.live_insts(&func.blocks[bi].insts) {
                     if !seen_alloc {
-                        continue;
-                    }
-                    let rec = func.inst(v);
-                    if rec.is_dead() {
+                        seen_alloc = v == cand.alloc_v;
                         continue;
                     }
                     if !rec.is_pinned() && rec.uses == 0 {
-                        let mut touches_d = false;
-                        func.for_each_operand(v, |op| {
-                            if derived.contains_key(&op) {
-                                touches_d = true;
-                            }
-                        });
-                        if touches_d {
+                        if func.any_operand(rec, alias_of) {
                             dead_pure_users.push(v);
                         }
                         continue;
                     }
                     // Derived pointer projection instructions and deferred pure escape wrappers
                     // do not escape on their own.
-                    if derived.contains_key(&v) || deferred_wrappers.contains_key(&v) {
-                        continue;
-                    }
+                    if carries_ptr(v) { continue; }
 
                     // Check OOM null check (`ptr == 0` / `ptr != 0`).
                     if let Some(res_bool) = classify_null_check(func, v, &derived) {
@@ -713,143 +520,80 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                         continue;
                     }
 
-                    match rec.op {
-                        Opcode::Load if derived.contains_key(&ValueId(rec.a)) => {
+                    let args = || func.extra_slice(rec.a, rec.b);
+                    let escapes = match rec.op {
+                        Opcode::Load if alias_of(ValueId(rec.a)) => {
                             let dp = derived[&ValueId(rec.a)];
-                            let load_ty = func.ty(v);
-                            let full_off = dp.offset.and_then(|o| o.checked_add(rec.aux));
-                            if let (Some(off), Some(len)) = (full_off, scalar_byte_size(func, load_ty)) {
-                                if let Some((fv, fty)) = state.read_field(off, len) {
-                                    if func.same_bank_and_scalar_width(load_ty, fty) {
-                                        load_forwards.insert(v, Some((fv, fty)));
-                                    } else {
-                                        has_mem_access = true;
-                                    }
-                                } else if cand.decl.zeroed && !state.overlaps_any(off, len) {
-                                    load_forwards.insert(v, None); // zero-initialized
-                                } else {
-                                    has_mem_access = true;
-                                }
+                            let ty = func.ty(v);
+                            if let Some((off, n)) = dp.access(func, rec, ty)
+                                && let Some(value) = state.load(func, ty, off, n, cand.decl.zeroed)
+                            {
+                                load_forwards.insert(v, value);
                             } else {
                                 has_mem_access = true;
                             }
+                            false
                         }
-                        Opcode::Store if derived.contains_key(&ValueId(rec.a)) => {
-                            if derived.contains_key(&ValueId(rec.b)) {
-                                // Self-referential store leaks pointer address.
-                                state = ObjState::Escaped;
-                                escape_blocks.insert(bb);
+                        Opcode::Store if alias_of(ValueId(rec.a)) && !alias_of(ValueId(rec.b)) => {
+                            stores_to_obj.push((bb, v));
+                            let dp = derived[&ValueId(rec.a)];
+                            let val = ValueId(rec.b);
+                            let ty = func.ty(val);
+                            if let Some((off, n)) = dp.access(func, rec, ty)
+                                && off + n <= cand.size
+                            {
+                                state.write_field(off, n, val, ty);
                             } else {
-                                stores_to_obj.push((bb, v));
-                                let dp = derived[&ValueId(rec.a)];
-                                let val = ValueId(rec.b);
-                                let val_ty = func.ty(val);
-                                let full_off = dp.offset.and_then(|o| o.checked_add(rec.aux));
-                                if let (Some(off), Some(len)) =
-                                    (full_off, scalar_byte_size(func, val_ty))
-                                    && off.saturating_add(len) <= cand.size
-                                {
-                                    state.write_field(off, len, val, val_ty);
-                                } else {
-                                    has_mem_access = true;
-                                }
+                                has_mem_access = true;
                             }
+                            false
                         }
                         Opcode::HeapFree => {
-                            let ops = func.extra_slice(rec.a, rec.b);
-                            if !ops.is_empty()
-                                && derived
-                                    .get(&ValueId(ops[0]))
-                                    .is_some_and(|d| d.offset == Some(0))
-                                && !ops[1..].iter().any(|&raw| derived.contains_key(&ValueId(raw)))
+                            let ops = args();
+                            if let Some((&p, rest)) = ops.split_first()
+                                && derived.get(&ValueId(p)).is_some_and(|d| d.offset == Some(0))
+                                && !rest.iter().any(|&raw| alias_of(ValueId(raw)))
                             {
                                 frees.push((bb, v));
-                            } else if ops.iter().any(|&raw| derived.contains_key(&ValueId(raw))) {
-                                state = ObjState::Escaped;
-                                escape_blocks.insert(bb);
+                                false
+                            } else {
+                                ops.iter().any(|&raw| alias_of(ValueId(raw)))
                             }
                         }
                         Opcode::CopyBytes => {
-                            let ops = func.extra_slice(rec.a, rec.b);
-                            let touches_dst =
-                                ops.first().is_some_and(|&r| derived.contains_key(&ValueId(r)));
-                            let touches_src =
-                                ops.get(1).is_some_and(|&r| derived.contains_key(&ValueId(r)));
-                            let touches_len =
-                                ops.get(2).is_some_and(|&r| derived.contains_key(&ValueId(r)));
-                            if touches_len {
-                                state = ObjState::Escaped;
-                                escape_blocks.insert(bb);
-                            } else if touches_dst || touches_src {
-                                has_mem_access = true;
+                            let ops = args();
+                            let escapes = ops.get(2).is_some_and(|&raw| alias_of(ValueId(raw)));
+                            if !escapes {
+                                has_mem_access |= ops.iter().take(2).any(|&raw| alias_of(ValueId(raw)));
                             }
+                            escapes
                         }
                         Opcode::Call => {
-                            let callee_sym = &func.callees[rec.aux as usize].symbol;
-                            let nocapture_mask =
-                                callees.get_summary(callee_sym).map_or(0, |s| s.nocapture_mask);
-                            let mut touches = false;
-                            let mut captures = false;
-                            for (ai, &raw) in func.extra_slice(rec.a, rec.b).iter().enumerate() {
-                                if derived.contains_key(&ValueId(raw)) {
-                                    touches = true;
-                                    if ai >= 64 || (nocapture_mask & (1u64 << ai)) == 0 {
-                                        captures = true;
-                                    }
-                                }
-                            }
-                            if captures {
-                                state = ObjState::Escaped;
-                                escape_blocks.insert(bb);
-                            } else if touches {
-                                // Proven `nocapture` argument: safe for stack promotion, cannot scalarize.
-                                has_mem_access = true;
-                            }
+                            let escapes = call_captures(func, rec, callees, &derived);
+                            has_mem_access |= !escapes && func.any_operand(rec, alias_of);
+                            escapes
                         }
-                        _ => {
-                            let mut uses_ptr = false;
-                            func.for_each_operand(v, |op| {
-                                if derived.contains_key(&op) || deferred_wrappers.contains_key(&op) {
-                                    uses_ptr = true;
-                                }
-                            });
-                            if uses_ptr {
-                                state = ObjState::Escaped;
-                                escape_blocks.insert(bb);
-                            }
-                        }
-                    }
-                }
-
-                // Check terminator uses of derived pointers or deferred escape wrappers.
-                match &func.blocks[bi].term {
-                    Terminator::Return(Some(rv))
-                        if derived.contains_key(rv) || deferred_wrappers.contains_key(rv) =>
-                    {
+                        _ => func.any_operand(rec, carries_ptr),
+                    };
+                    if escapes {
                         state = ObjState::Escaped;
                         escape_blocks.insert(bb);
                     }
-                    _ => {}
                 }
-                func.blocks[bi].term.for_each_target(|t| {
-                    if func
-                        .edge_arg_slice(t.args)
-                        .iter()
-                        .any(|a| derived.contains_key(a) || deferred_wrappers.contains_key(a))
-                    {
-                        // Passing a derived pointer via edge-arg into a loop header or a block
-                        // dominated by `bb` (so the target block could still access it as a virtual
-                        // pointer) blocks sinking; passing into an external join/return block
-                        // (e.g. `Err(box_ptr)` merging into `bb_ret(val, tag)`) is a clean
-                        // escape point in `bb`!
-                        if is_loop_header[t.block.index()] || dom.dominates(bb, t.block) {
-                            any_ptr_in_edge_args = true;
-                        }
+                let term = &func.blocks[bi].term;
+                if let Terminator::Return(Some(rv)) = *term
+                    && carries_ptr(rv)
+                {
+                    state = ObjState::Escaped;
+                    escape_blocks.insert(bb);
+                }
+                for t in term.targets() {
+                    if func.edge_arg_slice(t.args).iter().copied().any(carries_ptr) {
+                        any_ptr_in_edge_args |= is_loop_header[t.block.index()] || dom.dominates(bb, t.block);
                         state = ObjState::Escaped;
                         escape_blocks.insert(bb);
                     }
-                });
-
+                }
                 // S2: Check back-edge convergence into any strictly dominated loop header.
                 // Wave 3-A: When `t.block == cand.alloc_bb` (or dominates `alloc_bb`), the
                 // allocation is created fresh on every iteration (same-loop-depth sinking),
@@ -876,9 +620,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 stats.loop_rewalk_aborts += 1;
                 break;
             }
-            if !backedge_changed {
-                break;
-            }
+            if !backedge_changed { break; }
             if round == MAX_LOOP_REWALK_ROUNDS {
                 // Did not converge within 2 loop re-walks -> fall back to stack/preheader (S2).
                 has_mem_access = true;
@@ -888,34 +630,13 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
 
         // Case 1: Full Scalar Replacement (zero escapes, zero memory-address uses, all loads forwarded).
         if escape_blocks.is_empty() && !any_ptr_in_edge_args && !has_mem_access {
-            // Rewrite forwarded loads to `Copy(fv)` or `Const(0)`.
-            for (&load_v, &fwd) in &load_forwards {
-                let load_ty = func.ty(load_v);
-                match fwd {
-                    Some((fv, _)) => {
-                        *func.inst_mut(load_v) =
-                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, fv.0, 0);
-                        func.set_fact(load_v, func.fact(fv));
-                    }
-                    None => {
-                        let cid = func.add_const(ConstData::Scalar(0));
-                        *func.inst_mut(load_v) =
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
-                        func.set_fact(load_v, ValueFact::Const(0));
-                        let _ = load_ty;
-                    }
-                }
+            for (&load, &value) in &load_forwards {
+                replace_load(func, load, value);
                 stats.loads_forwarded += 1;
             }
-            // Fold OOM null checks.
-            for (&nc_v, &res_bool) in &null_checks {
-                let cval = u64::from(res_bool);
-                let cid = func.add_const(ConstData::Scalar(u128::from(cval)));
-                *func.inst_mut(nc_v) =
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
-                func.set_fact(nc_v, ValueFact::Const(cval));
+            for (&check, &result) in &null_checks {
+                replace_constant(func, check, result.into());
             }
-            // Kill stores, frees, derived ptr projections, and `HeapAlloc` itself.
             for &(_, st_v) in &stores_to_obj {
                 func.mark_dead(st_v);
             }
@@ -942,22 +663,12 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             let ty = func.ty(cand.alloc_v);
             let slot_idx = func.slots.len() as u32;
             let alias = AliasDomain::local(slot_idx);
-            let slot = func.add_slot(StackSlotDecl {
-                ty,
-                size: cand.size,
-                align: cand.align,
-                alias,
-                is_indirect_ret: false,
-            });
+            let slot = func.add_slot(StackSlotDecl::new(ty, cand.size, cand.align, alias));
             *func.inst_mut(cand.alloc_v) = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
             func.set_fact(cand.alloc_v, ValueFact::NonNull);
 
             if cand.decl.zeroed {
-                if let Some(pos) = func.blocks[cand.alloc_bb.index()]
-                    .insts
-                    .iter()
-                    .position(|&x| x == cand.alloc_v)
-                {
+                if let Some(pos) = func.blocks[cand.alloc_bb.index()].insts.iter().position(|&x| x == cand.alloc_v) {
                     emit_slot_zero_init(func, cand.alloc_bb, pos, cand.alloc_v, alias, cand.size);
                 }
             }
@@ -981,12 +692,8 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     }
                 }
             }
-            for (&nc_v, &res_bool) in &null_checks {
-                let cval = u64::from(res_bool);
-                let cid = func.add_const(ConstData::Scalar(u128::from(cval)));
-                *func.inst_mut(nc_v) =
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
-                func.set_fact(nc_v, ValueFact::Const(cval));
+            for (&check, &result) in &null_checks {
+                replace_constant(func, check, result.into());
             }
             for &(_, fr_v) in &frees {
                 func.mark_dead(fr_v);
@@ -1010,74 +717,17 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         // - There is at least one non-escaping path (a hot `HeapFree` or return outside escape subtrees),
         // - No non-scalarized memory access (`!has_mem_access`) and no load in an escape block relies
         //   on un-materialized state.
-        if loop_escape_abort
-            || any_ptr_in_edge_args
-            || has_mem_access
-            || escape_blocks.is_empty()
-        {
-            continue;
-        }
+        if loop_escape_abort || any_ptr_in_edge_args || has_mem_access || escape_blocks.is_empty() { continue; }
         // If the allocation has OOM null-checks (as emitted by `Box::new`), verify every null-check
         // is strictly an OOM guard leading to a cold diverging OOM block (`oom_bb`) that never
         // returns; when we sink `HeapAlloc` to `eb`, we fold the pre-branch OOM check on the hot
         // path AND re-emit `if new_alloc == 0 { goto oom_bb }` inside `eb` before field writebacks!
-        let mut oom_guard_target: Option<BlockId> = None;
-        if !null_checks.is_empty() {
-            let mut oom_ok = true;
-            for (&nc_v, &res_bool) in &null_checks {
-                // Verify `nc_v` is ONLY used as the condition of a `Branch` whose OOM arm ends
-                // in a diverging block (no `Return`, empty block params).
-                let mut found_oom: Option<BlockId> = None;
-                for blk in &func.blocks {
-                    for &iv in &blk.insts {
-                        if func.inst(iv).is_dead() {
-                            continue;
-                        }
-                        func.for_each_operand(iv, |op| {
-                            if op == nc_v {
-                                oom_ok = false;
-                            }
-                        });
-                    }
-                    if let Terminator::Branch {
-                        cond,
-                        then_target,
-                        else_target,
-                    } = blk.term
-                        && cond == nc_v
-                    {
-                        // `res_bool == true` (`ptr != 0`): else_target is OOM.
-                        // `res_bool == false` (`ptr == 0`): then_target is OOM.
-                        let oom_jt = if res_bool { else_target } else { then_target };
-                        let obb = oom_jt.block;
-                        let is_diverging_oom = func.blocks[obb.index()].params.is_empty()
-                            && matches!(
-                                func.blocks[obb.index()].term,
-                                Terminator::Unreachable | Terminator::Trap { .. }
-                            );
-                        if is_diverging_oom {
-                            found_oom = Some(obb);
-                        } else {
-                            oom_ok = false;
-                        }
-                    }
-                }
-                if let Some(obb) = found_oom {
-                    if oom_guard_target.is_none() {
-                        oom_guard_target = Some(obb);
-                    } else if oom_guard_target != Some(obb) {
-                        oom_ok = false;
-                    }
-                } else {
-                    oom_ok = false;
-                }
-                if !oom_ok {
-                    break;
-                }
-            }
-            if !oom_ok {
-                continue;
-            }
+        let mut oom_guard_target = None;
+        if !null_checks.iter().all(|(&v, &nonnull)| {
+            let Some(target) = oom_target(func, v, nonnull) else { return false };
+            *oom_guard_target.get_or_insert(target) == target
+        }) {
+            continue;
         }
         let mut sink_bbs: Vec<BlockId> = escape_blocks.iter().copied().collect();
         sink_bbs.sort_by_key(|b| b.0);
@@ -1086,125 +736,68 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             eb != cand.alloc_bb
                 && dom.dominates(cand.alloc_bb, eb)
                 && func.blocks[eb.index()].loop_depth <= alloc_depth
-                && matches!(
-                    in_state[eb.index()],
-                    Some(ObjState::Virtual {
-                        dirty_lost: false,
-                        ..
-                    })
-                )
-                && !sink_bbs
-                    .iter()
-                    .any(|&other| other != eb && dom.dominates(other, eb))
+                && matches!(in_state[eb.index()], Some(ObjState::Virtual { dirty_lost: false, .. }))
+                && !sink_bbs.iter().any(|&other| other != eb && dom.dominates(other, eb))
         });
-        if !all_sinks_valid {
-            continue;
-        }
+        if !all_sinks_valid { continue; }
 
-        // Verify no store to `alloc_v` occurs in a non-dominating intermediate block that is neither
-        // dominating all sinks nor inside a sink subtree, and verify every hot path is clean.
         let in_any_sink_subtree = |bb: BlockId| sink_bbs.iter().any(|&eb| dom.dominates(eb, bb));
 
         // Require at least one block reachable from `alloc_bb` that is NOT in any sink subtree
         // (either a hot return or a hot `HeapFree`) so sinking actually saves allocations on a path!
         let has_hot_non_escape_path = frees.iter().any(|&(fbb, _)| !in_any_sink_subtree(fbb))
-            || rpo.iter().any(|&bb| {
+            || dom.rpo.iter().any(|&bb| {
                 dom.dominates(cand.alloc_bb, bb)
                     && !in_any_sink_subtree(bb)
                     && matches!(func.blocks[bb.index()].term, Terminator::Return(_))
             });
-        if !has_hot_non_escape_path {
-            continue;
-        }
+        if !has_hot_non_escape_path { continue; }
 
         // Verify all field values needed at each sink block are defined in blocks dominating `eb`,
         // and no load inside a sink subtree was missed.
-        let mut fields_valid = true;
-        let mut def_block: Vec<Option<BlockId>> = vec![None; func.num_insts()];
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            for &v in &blk.insts {
-                def_block[v.index()] = Some(BlockId(bi as u32));
+        // A dynamic address cannot be reconstructed from a displacement.
+        // Defer its original projection chain alongside the aggregate wrappers,
+        // in definition order, so only the paths that escape pay for it.
+        let mut replay = false;
+        for (&v, dp) in &derived {
+            if dp.offset.is_none() && !in_any_sink_subtree(dp.def_bb) {
+                deferred_wrappers.insert(v, dp.def_bb);
+                replay = true;
             }
         }
-        for &pv in &func.param_values {
-            def_block[pv.index()] = Some(BlockId(0));
-        }
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            for &bp in &blk.params {
-                def_block[bp.index()] = Some(BlockId(bi as u32));
+        if replay {
+            deferred_order.clear();
+            for &bb in &dom.rpo {
+                deferred_order.extend(
+                    func.blocks[bb.index()].insts.iter().copied().filter(|v| deferred_wrappers.contains_key(v)),
+                );
             }
         }
-        let orig_sz_val = ValueId(func.inst(cand.alloc_v).a);
-        let orig_al_val = ValueId(func.inst(cand.alloc_v).b);
-        let orig_aux = func.inst(cand.alloc_v).aux;
-        let orig_alias = func.inst(cand.alloc_v).alias;
+        let def_block = func.definition_blocks(func.block_ids());
+        let orig = func.inst(cand.alloc_v);
+        let orig_alias = orig.alias;
         let orig_ty = func.ty(cand.alloc_v);
-
-        for &eb in &sink_bbs {
-            let Some(ObjState::Virtual { ref fields, .. }) = in_state[eb.index()] else {
-                fields_valid = false;
-                break;
-            };
-            if def_block[orig_sz_val.index()].is_none_or(|db| !dom.dominates(db, eb))
-                || def_block[orig_al_val.index()].is_none_or(|db| !dom.dominates(db, eb))
-            {
-                fields_valid = false;
-                break;
-            }
-            for f in fields {
-                if def_block[f.val.index()].is_none_or(|db| !dom.dominates(db, eb)) {
-                    fields_valid = false;
-                    break;
-                }
-            }
-            for &wv in &deferred_order {
-                let mut ok = true;
-                func.for_each_operand(wv, |op| {
-                    if !derived.contains_key(&op)
-                        && !deferred_wrappers.contains_key(&op)
-                        && def_block[op.index()].is_none_or(|db| !dom.dominates(db, eb))
-                    {
-                        ok = false;
-                    }
-                });
-                if !ok {
-                    fields_valid = false;
-                    break;
-                }
-            }
-            if !fields_valid {
-                break;
-            }
-        }
-        if !fields_valid {
+        if !sink_bbs.iter().all(|&eb| {
+            let available = |v: ValueId| def_block[v.index()].is_some_and(|db| dom.dominates(db, eb));
+            let Some(ObjState::Virtual { fields, .. }) = &in_state[eb.index()] else { return false };
+            available(ValueId(orig.a))
+                && available(ValueId(orig.b))
+                && fields.iter().all(|f| available(f.val))
+                && deferred_order.iter().all(|&wv| {
+                    !func.any_operand(func.inst(wv), |op| {
+                        !derived.contains_key(&op) && !deferred_wrappers.contains_key(&op) && !available(op)
+                    })
+                })
+        }) {
             continue;
         }
-
-        // Perform Cold-Branch Allocation Sinking!
-        // 1. Forward hot-path loads outside sink subtrees and fold pre-branch OOM null checks.
-        for (&nc_v, &res_bool) in &null_checks {
-            let cval = u64::from(res_bool);
-            let cid = func.add_const(ConstData::Scalar(u128::from(cval)));
-            *func.inst_mut(nc_v) = InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
-            func.set_fact(nc_v, ValueFact::Const(cval));
+        // Fold OOM checks before forwarding loads so constant order is stable.
+        for (&check, &result) in &null_checks {
+            replace_constant(func, check, result.into());
         }
-        for (&load_v, &fwd) in &load_forwards {
-            if let Some(lbb) = def_block[load_v.index()]
-                && !in_any_sink_subtree(lbb)
-            {
-                match fwd {
-                    Some((fv, _)) => {
-                        *func.inst_mut(load_v) =
-                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, fv.0, 0);
-                        func.set_fact(load_v, func.fact(fv));
-                    }
-                    None => {
-                        let cid = func.add_const(ConstData::Scalar(0));
-                        *func.inst_mut(load_v) =
-                            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
-                        func.set_fact(load_v, ValueFact::Const(0));
-                    }
-                }
+        for (&load, &value) in &load_forwards {
+            if def_block[load.index()].is_some_and(|bb| !in_any_sink_subtree(bb)) {
+                replace_load(func, load, value);
                 stats.loads_forwarded += 1;
             }
         }
@@ -1212,62 +805,21 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         // 2. Materialize `HeapAlloc` + live field `Store`s at the top of each sink block `eb`,
         //    and rewrite all uses of `alloc_v` and pre-sink derived pointers inside `eb`'s subtree.
         for &eb in &sink_bbs {
-            let Some(ObjState::Virtual { fields, .. }) = in_state[eb.index()].clone() else {
-                continue;
-            };
+            let Some(ObjState::Virtual { mut fields, ordered, .. }) = in_state[eb.index()].take() else { continue; };
             let mut prefix_insts = Vec::new();
-            let new_alloc = func.alloc_inst(
-                InstRec::new(
-                    Opcode::HeapAlloc,
-                    orig_alias,
-                    orig_aux,
-                    orig_sz_val.0,
-                    orig_al_val.0,
-                ),
-                orig_ty,
-                ValueFact::Unknown,
-            );
+            let new_alloc =
+                func.alloc_value(InstRec::new(Opcode::HeapAlloc, orig_alias, orig.aux, orig.a, orig.b), orig_ty);
             prefix_insts.push(new_alloc);
 
-            // Write back live fields in deterministic offset order.
-            let mut sorted_fields = fields;
-            sorted_fields.sort_by_key(|f| f.off);
-            for f in sorted_fields {
-                let ptr_ty = func.types.intern(
-                    TypeShape::RawPointer {
-                        pointee: f.ty,
-                        mutability: Mutability::Mut,
-                    },
-                    Some(SizeAlign { size: 8, align: 8 }),
-                );
-                let dst_ptr = if f.off == 0 {
-                    let v = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            orig_alias,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::PtrToPtr),
-                            new_alloc.0,
-                            0,
-                        ),
-                        ptr_ty,
-                        ValueFact::Unknown,
-                    );
-                    prefix_insts.push(v);
-                    v
-                } else {
-                    let v = func.alloc_inst(
-                        InstRec::new(Opcode::FieldAddr, orig_alias, f.off, new_alloc.0, 0),
-                        ptr_ty,
-                        ValueFact::Unknown,
-                    );
-                    prefix_insts.push(v);
-                    v
-                };
-                let st = func.alloc_inst(
-                    InstRec::new(Opcode::Store, orig_alias, 0, dst_ptr.0, f.val.0),
-                    f.ty,
-                    ValueFact::Unknown,
-                );
+            // Keep the established layout order only for disjoint fields.
+            if !ordered {
+                fields.sort_by_key(|field| field.off);
+            }
+            for f in fields {
+                let ptr_ty = func.types.intern_thin_ptr(f.ty, Mutability::Mut);
+                let dst_ptr = func.alloc_value(field_ptr(orig_alias, new_alloc, f.off), ptr_ty);
+                prefix_insts.push(dst_ptr);
+                let st = func.alloc_value(InstRec::store(orig_alias, dst_ptr, 0, f.val), f.ty);
                 prefix_insts.push(st);
             }
 
@@ -1277,220 +829,79 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
 
             let mut used_pre_derived: Vec<(ValueId, DerivedPtr)> = Vec::new();
             let mut used_pre_wrappers: HashSet<ValueId> = HashSet::default();
-            for (bi, blk) in func.blocks.iter().enumerate() {
-                if !dom.dominates(eb, BlockId(bi as u32)) {
-                    continue;
+            let mut note = |op, wrappers: &mut HashSet<ValueId>| {
+                if op != cand.alloc_v
+                    && let Some(&dp) = derived.get(&op)
+                    && dp.offset.is_some()
+                    && !dom.dominates(eb, dp.def_bb)
+                    && !used_pre_derived.iter().any(|&(id, _)| id == op)
+                {
+                    used_pre_derived.push((op, dp));
+                } else if deferred_wrappers.get(&op).is_some_and(|&bb| !dom.dominates(eb, bb)) {
+                    wrappers.insert(op);
                 }
+            };
+            // `dom` describes the original CFG. Earlier sibling sinks may
+            // append continuation blocks while preserving those block IDs.
+            for (bi, blk) in func.blocks.iter().take(n_blks).enumerate() {
+                if !dom.dominates(eb, BlockId(bi as u32)) { continue; }
+                let mut record = |op| note(op, &mut used_pre_wrappers);
                 for &v in &blk.insts {
-                    func.for_each_operand(v, |op| {
-                        if op != cand.alloc_v
-                            && let Some(&dp) = derived.get(&op)
-                            && !dom.dominates(eb, dp.def_bb)
-                            && !used_pre_derived.iter().any(|&(id, _)| id == op)
-                        {
-                            used_pre_derived.push((op, dp));
-                        } else if deferred_wrappers.get(&op).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                            used_pre_wrappers.insert(op);
-                        }
-                    });
+                    func.for_each_operand(v, &mut record);
                 }
-                if let Terminator::Return(Some(rv)) = blk.term {
-                    if rv != cand.alloc_v
-                        && let Some(&dp) = derived.get(&rv)
-                        && !dom.dominates(eb, dp.def_bb)
-                        && !used_pre_derived.iter().any(|&(id, _)| id == rv)
-                    {
-                        used_pre_derived.push((rv, dp));
-                    } else if deferred_wrappers.get(&rv).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                        used_pre_wrappers.insert(rv);
-                    }
-                }
-                blk.term.for_each_target(|t| {
-                    for &arg in func.edge_arg_slice(t.args) {
-                        if arg != cand.alloc_v
-                            && let Some(&dp) = derived.get(&arg)
-                            && !dom.dominates(eb, dp.def_bb)
-                            && !used_pre_derived.iter().any(|&(id, _)| id == arg)
-                        {
-                            used_pre_derived.push((arg, dp));
-                        } else if deferred_wrappers.get(&arg).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                            used_pre_wrappers.insert(arg);
-                        }
-                    }
-                });
+                func.exit_values(&blk.term).for_each(record);
             }
             // Pull transitive derived/wrapper operands of any used deferred wrapper.
             for &wv in deferred_order.iter().rev() {
-                if !used_pre_wrappers.contains(&wv) {
-                    continue;
+                if used_pre_wrappers.contains(&wv) {
+                    func.for_each_operand(wv, |op| note(op, &mut used_pre_wrappers));
                 }
-                func.for_each_operand(wv, |op| {
-                    if op != cand.alloc_v
-                        && let Some(&dp) = derived.get(&op)
-                        && !dom.dominates(eb, dp.def_bb)
-                        && !used_pre_derived.iter().any(|&(id, _)| id == op)
-                    {
-                        used_pre_derived.push((op, dp));
-                    } else if deferred_wrappers.get(&op).is_some_and(|&wbb| !dom.dominates(eb, wbb)) {
-                        used_pre_wrappers.insert(op);
-                    }
-                });
             }
             for (old_dv, dp) in used_pre_derived {
-                let is_ptr_ty = matches!(
-                    func.types.shape(dp.ty),
-                    TypeShape::RawPointer { .. }
-                        | TypeShape::Reference { .. }
-                        | TypeShape::PlaceAddress { .. }
-                );
-                let cast_kind = if is_ptr_ty {
-                    CastKind::PtrToPtr
+                let offset = dp.offset.expect("dynamic projections replay separately");
+                let rec = if func.types.shape(dp.ty).is_address() {
+                    field_ptr(orig_alias, new_alloc, offset)
                 } else {
-                    CastKind::Transmute
+                    let mut addr = new_alloc;
+                    if offset != 0 {
+                        addr = func.alloc_value(InstRec::field_addr(orig_alias, addr, offset), orig_ty);
+                        prefix_insts.push(addr);
+                    }
+                    InstRec { alias: orig_alias, ..InstRec::cast(CastKind::Transmute, addr) }
                 };
-                let new_dv = if dp.offset == Some(0) || dp.offset.is_none() {
-                    func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            orig_alias,
-                            kfrc_cfg_ir::ir::encode_cast(cast_kind),
-                            new_alloc.0,
-                            0,
-                        ),
-                        dp.ty,
-                        ValueFact::Unknown,
-                    )
-                } else if is_ptr_ty {
-                    func.alloc_inst(
-                        InstRec::new(
-                            Opcode::FieldAddr,
-                            orig_alias,
-                            dp.offset.unwrap_or(0),
-                            new_alloc.0,
-                            0,
-                        ),
-                        dp.ty,
-                        ValueFact::Unknown,
-                    )
-                } else {
-                    let fa = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::FieldAddr,
-                            orig_alias,
-                            dp.offset.unwrap_or(0),
-                            new_alloc.0,
-                            0,
-                        ),
-                        orig_ty,
-                        ValueFact::Unknown,
-                    );
-                    prefix_insts.push(fa);
-                    func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            orig_alias,
-                            kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                            fa.0,
-                            0,
-                        ),
-                        dp.ty,
-                        ValueFact::Unknown,
-                    )
-                };
+                let new_dv = func.alloc_value(rec, dp.ty);
                 prefix_insts.push(new_dv);
                 remap.insert(old_dv, new_dv);
             }
-            // Re-materialize any deferred pure escape wrappers (`MakeVariant`/`MakeAggregate`/`PackWords`)
-            // in topological def order inside `eb`.
             for &wv in &deferred_order {
-                if !used_pre_wrappers.contains(&wv) {
-                    continue;
-                }
-                let wrec = func.inst(wv);
-                let wty = func.ty(wv);
-                let wfact = func.fact(wv);
-                let new_wv = match wrec.op {
-                    Opcode::MakeVariant | Opcode::MakeAggregate => {
-                        let ops: Vec<u32> = func
-                            .extra_slice(wrec.a, wrec.b)
-                            .iter()
-                            .map(|&raw| remap.get(&ValueId(raw)).map_or(raw, |nv| nv.0))
-                            .collect();
-                        let (s, l) = func.push_extra(&ops);
-                        func.alloc_inst(
-                            InstRec::new(wrec.op, wrec.alias, wrec.aux, s, l),
-                            wty,
-                            wfact,
-                        )
-                    }
-                    Opcode::PackWords => {
-                        let a = remap.get(&ValueId(wrec.a)).map_or(wrec.a, |nv| nv.0);
-                        let b = remap.get(&ValueId(wrec.b)).map_or(wrec.b, |nv| nv.0);
-                        func.alloc_inst(
-                            InstRec::new(Opcode::PackWords, wrec.alias, wrec.aux, a, b),
-                            wty,
-                            wfact,
-                        )
-                    }
-                    _ => continue,
-                };
+                if !used_pre_wrappers.contains(&wv) { continue; }
+                let r = func.clone_record(wv, |op| remap.get(&op).copied().unwrap_or(op));
+                let rec = InstRec::new(r.op, r.alias, r.aux, r.a, r.b);
+                let new_wv = func.alloc_inst(rec, func.ty(wv), func.fact(wv));
                 prefix_insts.push(new_wv);
                 remap.insert(wv, new_wv);
             }
 
             // Rewrite uses inside `eb`'s dominated subtree.
             for bi in 0..n_blks {
-                if !dom.dominates(eb, BlockId(bi as u32)) {
-                    continue;
-                }
-                let blk_insts = func.blocks[bi].insts.clone();
-                for v in blk_insts {
-                    remap_inst_operands(func, v, &remap);
-                }
-                remap_term_operands(func, BlockId(bi as u32), &remap);
+                if !dom.dominates(eb, BlockId(bi as u32)) { continue; }
+                func.remap_block_operands(BlockId(bi as u32), |v| remap.get(&v).copied().unwrap_or(v));
             }
 
             // Prepend materialization sequence at the start of `eb`.
             // If an OOM trap block existed on the original allocation, split `eb` right after
             // `new_alloc` so `if new_alloc == 0 { goto oom_bb }` preserves exact OOM semantics!
             if let Some(oom_bb) = oom_guard_target {
-                let bool_ty = func
-                    .types
-                    .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-                let c0_id = func.add_const(ConstData::Scalar(0));
-                let zero_ptr = func.alloc_inst(
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0),
-                    orig_ty,
-                    ValueFact::Const(0),
-                );
-                let is_null = func.alloc_inst(
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        kfrc_cfg_ir::ir::encode_binop(BinaryOp::Eq),
-                        new_alloc.0,
-                        zero_ptr.0,
-                    ),
-                    bool_ty,
-                    ValueFact::Unknown,
-                );
+                let bool_ty = func.types.intern_bool();
+                let zero_ptr = func.alloc_scalar(0, orig_ty);
+                let is_null = func.alloc_value(InstRec::binop(BinaryOp::Eq, false, new_alloc.0, zero_ptr.0), bool_ty);
                 let bb_after_oom = func.new_block();
                 func.blocks[bb_after_oom.index()].loop_depth = func.blocks[eb.index()].loop_depth;
                 func.blocks[bb_after_oom.index()].is_cold = func.blocks[eb.index()].is_cold;
                 let orig_eb_insts = std::mem::take(&mut func.blocks[eb.index()].insts);
                 let orig_eb_term = std::mem::replace(
                     &mut func.blocks[eb.index()].term,
-                    Terminator::Branch {
-                        cond: is_null,
-                        then_target: JumpTarget {
-                            block: oom_bb,
-                            args: RangeU32::EMPTY,
-                        },
-                        else_target: JumpTarget {
-                            block: bb_after_oom,
-                            args: RangeU32::EMPTY,
-                        },
-                    },
+                    Terminator::branch(is_null, JumpTarget::empty(oom_bb), JumpTarget::empty(bb_after_oom)),
                 );
                 // `prefix_insts[0]` is `new_alloc`; emit `[new_alloc, zero_ptr, is_null]` in `eb`,
                 // and the field writebacks + original `eb` body in `bb_after_oom`.
@@ -1539,197 +950,15 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         func.analyze_cfg_and_escapes();
         func.bump_def_epoch();
         func.bump_mem_epoch();
-        func.bump_heap_epoch();
+        if has_heap {
+            func.bump_heap_epoch();
+        }
         if stats.stack_promoted > 0 {
             func.bump_slot_epoch();
         }
     }
 
     stats
-}
-
-fn remap_inst_operands(func: &mut Function, v: ValueId, remap: &HashMap<ValueId, ValueId>) {
-    let rec = func.inst(v);
-    if rec.is_dead() {
-        return;
-    }
-    let map = |raw: u32| remap.get(&ValueId(raw)).map_or(raw, |nv| nv.0);
-    match rec.op {
-        Opcode::Call
-        | Opcode::CallIndirect
-        | Opcode::MakeAggregate
-        | Opcode::MakeVariant
-        | Opcode::IntIntrinsic
-        | Opcode::FloatIntrinsic
-        | Opcode::VecOp3
-        | Opcode::CopyBytes
-        | Opcode::InlineAsm
-        | Opcode::HeapFree => {
-            let start = rec.a as usize;
-            let end = start + rec.b as usize;
-            for slot in &mut func.extra[start..end] {
-                *slot = map(*slot);
-            }
-        }
-        Opcode::BinOp
-        | Opcode::CheckedBinOp
-        | Opcode::MakeSlice
-        | Opcode::PackWords
-        | Opcode::IndexAddr
-        | Opcode::Store
-        | Opcode::BoundsCheck
-        | Opcode::HeapAlloc
-        | Opcode::VecBinOp
-        | Opcode::UpdateField => {
-            let mut r = rec;
-            r.a = map(r.a);
-            r.b = map(r.b);
-            *func.inst_mut(v) = r;
-        }
-        Opcode::Select => {
-            let mut r = rec;
-            r.aux = map(r.aux);
-            r.a = map(r.a);
-            r.b = map(r.b);
-            *func.inst_mut(v) = r;
-        }
-        Opcode::Copy
-        | Opcode::Opaque
-        | Opcode::Cast
-        | Opcode::UnaryOp
-        | Opcode::FieldAddr
-        | Opcode::Load
-        | Opcode::ExtractWord
-        | Opcode::Field
-        | Opcode::Discriminant
-        | Opcode::VariantPayload
-        | Opcode::SlicePtr
-        | Opcode::SliceLen
-        | Opcode::Assume
-        | Opcode::Escape
-        | Opcode::VecUnary => {
-            let mut r = rec;
-            r.a = map(r.a);
-            *func.inst_mut(v) = r;
-        }
-        Opcode::Param
-        | Opcode::BlockParam
-        | Opcode::Const
-        | Opcode::SlotAddr
-        | Opcode::SymbolAddr
-        | Opcode::TlsAddr
-        | Opcode::StorageLive
-        | Opcode::StorageDead => {}
-    }
-}
-
-fn remap_term_operands(func: &mut Function, bb: BlockId, remap: &HashMap<ValueId, ValueId>) {
-    let map_val = |v: ValueId| remap.get(&v).copied().unwrap_or(v);
-    let mut term = std::mem::replace(&mut func.blocks[bb.index()].term, Terminator::Unreachable);
-    match &mut term {
-        Terminator::Return(Some(rv)) => *rv = map_val(*rv),
-        Terminator::Branch { cond, .. } => *cond = map_val(*cond),
-        Terminator::Switch { discriminant, .. } => *discriminant = map_val(*discriminant),
-        _ => {}
-    }
-    let mut ranges = Vec::new();
-    term.for_each_target(|t| ranges.push(t.args));
-    for r in ranges {
-        let start = r.start as usize;
-        let end = start + r.len as usize;
-        for arg in &mut func.edge_args[start..end] {
-            *arg = map_val(*arg);
-        }
-    }
-    func.blocks[bb.index()].term = term;
-}
-
-/// Collect pointers transitively derived from an exclusively-owned `owned_move_params`
-/// entry parameter (`Box<T>` / `PassMode::Indirect` unique pointer), unwrapping zero-offset
-/// 8-byte wrapper aggregates (`Box` -> `Unique` -> `NonNull` -> `*const T`).
-fn collect_owned_param_derived(
-    func: &Function,
-    param_v: ValueId,
-) -> HashMap<ValueId, DerivedPtr> {
-    let mut map: HashMap<ValueId, DerivedPtr> = HashMap::default();
-    map.insert(
-        param_v,
-        DerivedPtr {
-            offset: Some(0),
-            ty: func.ty(param_v),
-            def_bb: BlockId(0),
-        },
-    );
-
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            let bb = BlockId(bi as u32);
-            for &v in &blk.insts {
-                if map.contains_key(&v) {
-                    continue;
-                }
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                let base_info = match rec.op {
-                    Opcode::Copy => map.get(&ValueId(rec.a)).copied().map(|d| d.offset),
-                    Opcode::Cast => {
-                        let ck = decode_cast(rec.aux);
-                        if ck == CastKind::PtrToPtr
-                            || (ck == CastKind::Transmute
-                                && func
-                                    .types
-                                    .size_align(func.ty(v))
-                                    .is_some_and(|sa| sa.size == 8))
-                        {
-                            map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
-                        } else {
-                            None
-                        }
-                    }
-                    Opcode::Field
-                        if func
-                            .types
-                            .size_align(func.ty(v))
-                            .is_some_and(|sa| sa.size == 8)
-                            && func
-                                .types
-                                .aggregate(func.ty(ValueId(rec.a)))
-                                .and_then(|agg| agg.fields.get(rec.aux as usize))
-                                .is_some_and(|f| f.offset == 0) =>
-                    {
-                        map.get(&ValueId(rec.a)).copied().map(|d| d.offset)
-                    }
-                    Opcode::FieldAddr => map
-                        .get(&ValueId(rec.a))
-                        .copied()
-                        .map(|d| d.offset.and_then(|o| o.checked_add(rec.aux))),
-                    Opcode::IndexAddr => map.get(&ValueId(rec.a)).copied().map(|d| {
-                        let idx_off = const_u64(func, ValueId(rec.b))
-                            .and_then(|idx| idx.checked_mul(u64::from(rec.aux)))
-                            .and_then(|o| u32::try_from(o).ok());
-                        d.offset.zip(idx_off).and_then(|(b, i)| b.checked_add(i))
-                    }),
-                    _ => None,
-                };
-                if let Some(off) = base_info {
-                    map.insert(
-                        v,
-                        DerivedPtr {
-                            offset: off,
-                            ty: func.ty(v),
-                            def_bb: bb,
-                        },
-                    );
-                    grew = true;
-                }
-            }
-        }
-    }
-    map
 }
 
 /// Active Pillar 3 consumer for `Function::owned_move_params`:
@@ -1744,9 +973,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
     callees: &C,
     stats: &mut PeaStats,
 ) -> bool {
-    if func.owned_move_params == 0 || func.blocks.is_empty() {
-        return false;
-    }
+    if func.owned_move_params == 0 || func.blocks.is_empty() { return false; }
 
     let rpo = func.compute_rpo();
     let preds = func.predecessors();
@@ -1759,33 +986,15 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
     let param_count = func.param_values.len().min(64);
 
     for pi in 0..param_count {
-        if (func.owned_move_params & (1u64 << pi)) == 0 {
-            continue;
-        }
+        if (func.owned_move_params & (1u64 << pi)) == 0 { continue; }
         let param_v = func.param_values[pi];
-        if !func
-            .types
-            .size_align(func.ty(param_v))
-            .is_some_and(|sa| sa.size == 8)
-        {
-            continue;
-        }
-        let derived = collect_owned_param_derived(func, param_v);
+        if func.types.size_of(func.ty(param_v)) != Some(8) { continue; }
+        let derived = collect_derived_ptrs(func, BlockId(0), param_v, None);
 
         let inst_escapes = |func: &Function, v: ValueId| -> bool {
             let rec = func.inst(v);
-            if rec.is_dead() || derived.contains_key(&v) {
-                return false;
-            }
-            let mut uses_d = false;
-            func.for_each_operand(v, |op| {
-                if derived.contains_key(&op) {
-                    uses_d = true;
-                }
-            });
-            if !uses_d {
-                return false;
-            }
+            if rec.is_dead() || derived.contains_key(&v) { return false; }
+            if !func.any_operand(rec, |op| derived.contains_key(&op)) { return false; }
             match rec.op {
                 Opcode::Load => false,
                 Opcode::Store => derived.contains_key(&ValueId(rec.b)),
@@ -1795,70 +1004,31 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                 }
                 Opcode::CopyBytes => {
                     let args = func.extra_slice(rec.a, rec.b);
-                    args.get(2)
-                        .is_some_and(|&raw| derived.contains_key(&ValueId(raw)))
+                    args.get(2).is_some_and(|&raw| derived.contains_key(&ValueId(raw)))
                 }
-                Opcode::Call => {
-                    let sym = &func.callees[rec.aux as usize].symbol;
-                    let nocap = callees
-                        .get_summary(sym)
-                        .map_or(0, |s| s.nocapture_mask);
-                    let args = func.extra_slice(rec.a, rec.b);
-                    args.iter().enumerate().any(|(i, &raw)| {
-                        derived.contains_key(&ValueId(raw))
-                            && (i >= 64 || (nocap & (1u64 << i)) == 0)
-                    })
-                }
+                Opcode::Call => call_captures(func, rec, callees, &derived),
                 Opcode::BinOp if classify_null_check(func, v, &derived).is_some() => false,
                 _ => true,
             }
         };
 
-        // Pass 1: Flow-sensitive monotone escape fixpoint (`bool`) over RPO.
+        // An escape reaches every successor. Seed direct escapes once,
+        // then walk edges to a fixed point, including backedges.
         let n_blks = func.blocks.len();
         let mut esc_in = vec![false; n_blks];
-        let mut esc_out = vec![false; n_blks];
-        let mut fp_changed = true;
-        while fp_changed {
-            fp_changed = false;
-            for &bb in &rpo {
-                let mut ein = false;
-                for &p in &preds[bb.index()] {
-                    if rpo_pos[p.index()] != u32::MAX && esc_out[p.index()] {
-                        ein = true;
-                        break;
-                    }
-                }
-                let mut eout = ein;
-                if !eout {
-                    for &v in &func.blocks[bb.index()].insts {
-                        if inst_escapes(func, v) {
-                            eout = true;
-                            break;
-                        }
-                    }
-                }
-                if !eout {
-                    let term = &func.blocks[bb.index()].term;
-                    if let Terminator::Return(Some(rv)) = term
-                        && derived.contains_key(rv)
-                    {
-                        eout = true;
-                    }
-                    term.for_each_target(|t| {
-                        if func
-                            .edge_arg_slice(t.args)
-                            .iter()
-                            .any(|a| derived.contains_key(a))
-                        {
-                            eout = true;
-                        }
-                    });
-                }
-                if esc_in[bb.index()] != ein || esc_out[bb.index()] != eout {
-                    esc_in[bb.index()] = ein;
-                    esc_out[bb.index()] = eout;
-                    fp_changed = true;
+        let mut work = Vec::new();
+        for &bb in &rpo {
+            let b = &func.blocks[bb.index()];
+            if b.insts.iter().any(|&v| inst_escapes(func, v))
+                || func.exit_values(&b.term).any(|v| derived.contains_key(&v))
+            {
+                work.push(bb);
+            }
+        }
+        while let Some(bb) = work.pop() {
+            for t in func.blocks[bb.index()].term.targets() {
+                if !std::mem::replace(&mut esc_in[t.block.index()], true) {
+                    work.push(t.block);
                 }
             }
         }
@@ -1867,31 +1037,19 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
         // and eliminate dead stores strictly overwritten or followed by `HeapFree(param_v)`.
         let mut out_fields: Vec<Option<Vec<FieldEntry>>> = vec![None; n_blks];
         for &bb in &rpo {
-            if esc_in[bb.index()] {
-                continue;
-            }
-            let valid_preds: Vec<BlockId> = preds[bb.index()]
-                .iter()
-                .copied()
-                .filter(|p| rpo_pos[p.index()] != u32::MAX)
-                .collect();
-            let mut fields = if valid_preds.len() == 1
-                && let Some(prev) = &out_fields[valid_preds[0].index()]
-            {
-                prev.clone()
-            } else {
-                Vec::new()
-            };
-
+            if esc_in[bb.index()] { continue; }
+            let mut incoming = preds[bb.index()].iter().copied().filter(|p| rpo_pos[p.index()] != u32::MAX);
+            let mut fields = incoming
+                .next()
+                .filter(|_| incoming.next().is_none())
+                .and_then(|p| out_fields[p.index()].clone())
+                .unwrap_or_default();
             let mut pending_stores: Vec<(ValueId, u32, u32)> = Vec::new();
             let mut escaped = false;
-            let insts_snapshot = func.blocks[bb.index()].insts.clone();
-
-            for v in insts_snapshot {
+            for i in 0..func.blocks[bb.index()].insts.len() {
+                let v = func.blocks[bb.index()].insts[i];
                 let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+                if rec.is_dead() { continue; }
                 if inst_escapes(func, v) {
                     escaped = true;
                     fields.clear();
@@ -1903,32 +1061,19 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                         if let Some(dp) = derived.get(&ValueId(rec.a)).copied() {
                             let val = ValueId(rec.b);
                             let val_ty = func.ty(val);
-                            if let (Some(off), Some(len)) =
-                                (dp.offset, scalar_byte_size(func, val_ty))
-                            {
+                            if let Some((off, len)) = dp.access(func, rec, val_ty) {
                                 let end = off.saturating_add(len);
-                                let mut kept = Vec::with_capacity(pending_stores.len() + 1);
-                                for (st_v, p_off, p_len) in pending_stores.drain(..) {
-                                    let p_end = p_off.saturating_add(p_len);
-                                    if p_off >= off && p_end <= end {
-                                        func.mark_dead(st_v);
+                                pending_stores.retain(|&(store, start, n)| {
+                                    if start >= off && start + n <= end {
+                                        func.mark_dead(store);
                                         stats.owned_param_dead_stores += 1;
                                         any_changed = true;
-                                    } else if p_end <= off || p_off >= end {
-                                        kept.push((st_v, p_off, p_len));
                                     }
-                                }
-                                kept.push((v, off, len));
-                                pending_stores = kept;
-                                fields.retain(|f| {
-                                    f.off.saturating_add(f.len) <= off || f.off >= end
+                                    start + n <= off || start >= end
                                 });
-                                fields.push(FieldEntry {
-                                    off,
-                                    len,
-                                    val,
-                                    ty: val_ty,
-                                });
+                                pending_stores.push((v, off, len));
+                                fields.retain(|f| !f.overlaps(off, len));
+                                fields.push(FieldEntry { off, len, val, ty: val_ty });
                             } else {
                                 fields.clear();
                                 pending_stores.clear();
@@ -1940,22 +1085,11 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                     Opcode::Load => {
                         if let Some(dp) = derived.get(&ValueId(rec.a)).copied() {
                             let load_ty = func.ty(v);
-                            if let (Some(off), Some(len)) =
-                                (dp.offset, scalar_byte_size(func, load_ty))
-                            {
-                                if let Some(fe) = fields
-                                    .iter()
-                                    .find(|f| f.off == off && f.len == len && f.ty == load_ty)
-                                    .copied()
+                            if let Some((off, len)) = dp.access(func, rec, load_ty) {
+                                if let Some(fe) =
+                                    fields.iter().find(|f| f.off == off && f.len == len && f.ty == load_ty).copied()
                                 {
-                                    *func.inst_mut(v) = InstRec::new(
-                                        Opcode::Copy,
-                                        AliasDomain::NONE,
-                                        0,
-                                        fe.val.0,
-                                        0,
-                                    );
-                                    func.set_fact(v, func.fact(fe.val));
+                                    replace_load(func, v, Forwarded::Value(fe.val));
                                     stats.owned_param_loads_forwarded += 1;
                                     any_changed = true;
                                 } else {
@@ -1995,9 +1129,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                     }
                     Opcode::Call => {
                         let args = func.extra_slice(rec.a, rec.b);
-                        let touches_d = args
-                            .iter()
-                            .any(|&raw| derived.contains_key(&ValueId(raw)));
+                        let touches_d = args.iter().any(|&raw| derived.contains_key(&ValueId(raw)));
                         if touches_d {
                             // `nocapture` callee may read or mutate `derived`.
                             fields.clear();
@@ -2023,4 +1155,26 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
     }
 
     any_changed
+}
+
+#[test]
+fn overlapping_paths_must_agree_on_store_order() {
+    let mut types = kfrc_body::RecordedTypes::new();
+    let ty = types.intern_int(IntegerWidth::W32, false);
+    let signed = types.intern_int(IntegerWidth::W16, true);
+    let mut f = Function::new("overlap", kfrc_body::FunctionAbi::direct(0), ty, types);
+    let [a, b] = [0x0102_0304, 0x8081_8283].map(|n| f.alloc_scalar(n, ty));
+    let state = |order: [(u32, ValueId); 2]| {
+        let mut state = merge_states(std::iter::empty());
+        for (off, v) in order {
+            state.write_field(off, 4, v, ty);
+        }
+        state
+    };
+    let left = state([(0, a), (2, b)]);
+    let right = state([(2, b), (0, a)]);
+    let load = |s: &ObjState| s.load(&f, signed, 2, 2, true);
+    assert!(matches!(load(&left), Some(Forwarded::Constant(v)) if v == 0x8283u16 as i16 as u64));
+    assert!(matches!(load(&right), Some(Forwarded::Constant(0x0102))));
+    assert!(load(&merge_states([&left, &right].into_iter())).is_none());
 }

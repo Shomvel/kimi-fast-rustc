@@ -2,7 +2,7 @@
 //! Only returning paths need be effect-free: a repeated call with exactly
 //! the same arguments and memory follows the same path, so panic-only
 //! formatting and other diverging exits need not disqualify a getter.
-use super::{FxHashMap, HashSet, for_each_term_operand};
+use super::{FxHashMap, HashSet};
 use kfrc_body::{PassMode, TypeShape};
 use kfrc_cfg_ir::{
     LirFunction,
@@ -11,8 +11,7 @@ use kfrc_cfg_ir::{
 };
 
 fn scalar(mode: PassMode) -> bool {
-    matches!(mode, PassMode::Direct)
-        || matches!(mode,PassMode::DirectScalar(s) if !s.is_float && s.bits<=64)
+    matches!(mode, PassMode::Direct) || matches!(mode,PassMode::DirectScalar(s) if !s.is_float && s.bits<=64)
 }
 
 // No address of a frame local may affect a result or a decision on any
@@ -24,13 +23,8 @@ fn repeatable(f: &Function) -> bool {
         || f.abi.c_variadic
         || !scalar(f.abi.ret)
         || !f.abi.args.iter().all(|&m| scalar(m))
-        || !matches!(
-            f.types.shape(f.return_ty),
-            TypeShape::Int { .. } | TypeShape::Bool | TypeShape::Char
-        )
-        || !f
-            .scalar_int_info(f.return_ty)
-            .is_some_and(|(bits, _)| bits <= 64)
+        || !matches!(f.types.shape(f.return_ty), TypeShape::Int { .. } | TypeShape::Bool | TypeShape::Char)
+        || !f.scalar_int_info(f.return_ty).is_some_and(|(bits, _)| bits <= 64)
     {
         return false;
     }
@@ -38,30 +32,19 @@ fn repeatable(f: &Function) -> bool {
     let local = |v| f.inst(v).op == Opcode::SlotAddr;
     for bb in f.compute_rpo().into_iter().rev() {
         let b = &f.blocks[bb.index()];
-        if b.is_feature_guard {
-            return false;
-        }
+        if b.is_feature_guard { return false; }
         let mut can_return = matches!(b.term, Terminator::Return(_));
         let mut cycle = false;
-        b.term
-            .for_each_target(|edge| match returns[edge.block.index()] {
-                None => cycle = true,
-                Some(reaches) => can_return |= reaches,
-            });
-        if cycle {
-            return false;
-        }
+        b.term.for_each_target(|edge| match returns[edge.block.index()] {
+            None => cycle = true,
+            Some(reaches) => can_return |= reaches,
+        });
+        if cycle { return false; }
         returns[bb.index()] = Some(can_return);
-        if !can_return {
-            continue;
-        }
+        if !can_return { continue; }
         let mut exposed = false;
-        for_each_term_operand(f, &b.term, |v| exposed |= local(v));
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        f.for_each_term_operand(&b.term, |v| exposed |= local(v));
+        for (v, r) in f.live_insts(&b.insts) {
             if r.op == Opcode::Store {
                 let addr = f.inst(ValueId(r.a));
                 if addr.op != Opcode::SlotAddr
@@ -76,15 +59,13 @@ fn repeatable(f: &Function) -> bool {
             if r.is_pinned()
                 || r.op.has_side_effects()
                 || matches!(r.op, Opcode::TlsAddr | Opcode::FloatIntrinsic)
-                || matches!(f.types.shape(f.ty(v)), TypeShape::Float { .. })
+                || f.types.shape(f.ty(v)).is_float()
             {
                 return false;
             }
             f.for_each_rec_operand(r, |v| exposed |= local(v));
         }
-        if exposed {
-            return false;
-        }
+        if exposed { return false; }
     }
     returns[0] == Some(true)
 }
@@ -92,16 +73,12 @@ fn repeatable(f: &Function) -> bool {
 fn duplicate(f: &Function) -> bool {
     // Most functions have no repeated callee. Do not build predecessor
     // or availability tables until at least two call sites can match.
-    if f.callees.is_empty() || f.num_insts() > 512 {
-        return false;
-    }
+    if f.callees.is_empty() || f.num_insts() > 512 { return false; }
     let mut seen = 0u64;
     for r in f.insts() {
         if r.op == Opcode::Call && !r.is_dead() && r.b != 0 {
             let bit = 1u64 << (r.aux & 63);
-            if seen & bit != 0 {
-                return true;
-            }
+            if seen & bit != 0 { return true; }
             seen |= bit;
         }
     }
@@ -109,25 +86,17 @@ fn duplicate(f: &Function) -> bool {
 }
 
 fn candidate(f: &Function, mut safe: impl FnMut(u32) -> bool) -> Option<(ValueId, ValueId)> {
-    if !duplicate(f) {
-        return None;
-    }
+    if !duplicate(f) { return None; }
     let preds = f.predecessors();
     let mut outgoing = vec![None::<ValueId>; f.blocks.len()];
     for bb in f.compute_rpo() {
         let b = &f.blocks[bb.index()];
         let incoming = &preds[bb.index()];
         let mut prior = incoming.first().and_then(|p| outgoing[p.index()]);
-        if prior.is_some()
-            && (bb == BlockId(0) || incoming.iter().any(|p| outgoing[p.index()] != prior))
-        {
+        if prior.is_some() && (bb == BlockId(0) || incoming.iter().any(|p| outgoing[p.index()] != prior)) {
             prior = None;
         }
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in f.live_insts(&b.insts) {
             if r.op == Opcode::Call && r.b != 0 {
                 if let Some(other) = prior {
                     let p = f.inst(other);
@@ -165,9 +134,7 @@ pub fn fold(
                     && internal.contains(sym)
                     && !address_taken.contains(sym)
                     && funcs.get(sym).is_some_and(|body| {
-                        body.abi == decl.abi
-                            && body.calling_conv == decl.calling_conv
-                            && repeatable(body)
+                        body.abi == decl.abi && body.calling_conv == decl.calling_conv && repeatable(body)
                     })
             })?;
             Some((name.clone(), v, prior))

@@ -23,7 +23,7 @@ fn program(op: Operation, width: IntegerWidth, signed: bool) -> Function {
     let (arg, result, mode) = match op {
         Operation::Saturate => (integer, integer, PassMode::Direct),
         Operation::Checked => {
-            let flag = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+            let flag = types.intern_bool();
             let pair = types.intern(
                 TypeShape::Tuple(vec![integer, flag]),
                 Some(SizeAlign {
@@ -34,18 +34,11 @@ fn program(op: Operation, width: IntegerWidth, signed: bool) -> Function {
             (integer, pair, PassMode::Pair)
         }
         Operation::Convert => {
-            let fp = types.intern(
-                TypeShape::Float { bits: 64 },
-                Some(SizeAlign { size: 8, align: 8 }),
-            );
+            let fp = types.intern_float(64);
             (fp, integer, PassMode::Direct)
         }
     };
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: mode,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::fixed(vec![PassMode::Direct; 2], mode);
     let mut f = Function::new("typed", abi, result, types);
     let mut a = f.add_param(arg, ValueFact::Unknown, 0);
     let b = f.add_param(arg, ValueFact::Unknown, 0);
@@ -53,12 +46,7 @@ fn program(op: Operation, width: IntegerWidth, signed: bool) -> Function {
     // Meet the merging threshold without introducing any arithmetic that
     // could itself distinguish the two input types.
     for _ in 0..9 {
-        a = f.append_inst(
-            bb,
-            InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, a.0, 0),
-            arg,
-            ValueFact::Unknown,
-        );
+        a = f.emit(bb, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, a.0, 0), arg);
     }
     let rec = match op {
         Operation::Saturate => {
@@ -90,7 +78,7 @@ fn program(op: Operation, width: IntegerWidth, signed: bool) -> Function {
             )
         }
     };
-    let value = f.append_inst(bb, rec, result, ValueFact::Unknown);
+    let value = f.emit(bb, rec, result);
     f.set_term(bb, Terminator::Return(Some(value)));
     f
 }
@@ -105,20 +93,14 @@ fn splitting_a_shared_constant_can_reject_the_whole_merge() {
         let mut v = *f.blocks[0].insts.last().unwrap();
         for _ in 0..12 {
             let rec = InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, v.0, 0);
-            v = f.append_inst(bb, rec, f.return_ty, ValueFact::Unknown);
+            v = f.emit(bb, rec, f.return_ty);
         }
         for c in constants {
             let id = f.add_const(crate::ir::ConstData::Scalar(c.into()));
             let rec = InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0);
             let k = f.append_inst(bb, rec, f.return_ty, ValueFact::Const(c));
-            let rec = InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Add),
-                v.0,
-                k.0,
-            );
-            v = f.append_inst(bb, rec, f.return_ty, ValueFact::Unknown);
+            let rec = InstRec::binop(BinaryOp::Add, false, v.0, k.0);
+            v = f.emit(bb, rec, f.return_ty);
         }
         f.set_term(bb, Terminator::Return(Some(v)));
         f
@@ -143,11 +125,7 @@ fn cache_tracks_parameter_type_even_without_typed_intermediates() {
             signed,
         });
         let ret = types.intern_shape(TypeShape::Unit);
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore);
         let mut f = Function::new("ignore", abi, ret, types);
         f.add_param(arg, ValueFact::Unknown, 0);
         let bb = f.new_block();

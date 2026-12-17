@@ -27,10 +27,7 @@ pub struct AnalysisCache {
 
 impl AnalysisCache {
     pub fn new(func: &Function) -> Self {
-        Self {
-            graph_id: func.graph_id,
-            ..Self::default()
-        }
+        Self { graph_id: func.graph_id, ..Self::default() }
     }
 
     #[inline]
@@ -83,10 +80,7 @@ impl AnalysisCache {
     /// Return cached CFG predecessor lists (keyed by `(graph_id, cfg_epoch)`).
     pub fn preds(&mut self, func: &Function) -> &[Vec<BlockId>] {
         self.sync_graph(func);
-        let hit = self
-            .preds
-            .as_ref()
-            .is_some_and(|(ep, _)| *ep == func.cfg_epoch);
+        let hit = self.preds.as_ref().is_some_and(|(ep, _)| *ep == func.cfg_epoch);
         if hit {
             if PassEnv::get().verify {
                 let fresh = func.predecessors();
@@ -106,10 +100,7 @@ impl AnalysisCache {
     /// Return cached RPO block order (keyed by `(graph_id, cfg_epoch)`).
     pub fn rpo(&mut self, func: &Function) -> &[BlockId] {
         self.sync_graph(func);
-        let hit = self
-            .rpo
-            .as_ref()
-            .is_some_and(|(ep, _)| *ep == func.cfg_epoch);
+        let hit = self.rpo.as_ref().is_some_and(|(ep, _)| *ep == func.cfg_epoch);
         if !hit {
             if let Some((ep, dom)) = &self.dom
                 && *ep == func.cfg_epoch
@@ -130,20 +121,13 @@ impl AnalysisCache {
         let hit = self.escapes.as_ref().is_some_and(|(k, _)| *k == key);
         if !hit {
             func.analyze_cfg_and_escapes();
-            let states = func
-                .blocks
-                .iter()
-                .map(|b| (b.escape_in, b.escape_out))
-                .collect();
+            let states = func.blocks.iter().map(|b| (b.escape_in, b.escape_out)).collect();
             self.escapes = Some((key, states));
         } else if PassEnv::get().verify {
             let mut probe = func.clone();
             probe.analyze_cfg_and_escapes();
-            let fresh: Vec<(EscapeState, EscapeState)> = probe
-                .blocks
-                .iter()
-                .map(|b| (b.escape_in, b.escape_out))
-                .collect();
+            let fresh: Vec<(EscapeState, EscapeState)> =
+                probe.blocks.iter().map(|b| (b.escape_in, b.escape_out)).collect();
             let cached = &self.escapes.as_ref().unwrap().1;
             assert_eq!(
                 *cached, fresh,

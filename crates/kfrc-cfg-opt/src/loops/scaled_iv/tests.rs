@@ -1,26 +1,16 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{ConstData, JumpTarget, Terminator, ValueFact};
 use kfrc_cfg_ir::verify::verify_function;
 
 fn loop_sum(initial: u64, different_latch: bool, offset: bool) -> Function {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let word = types.intern_int(IntegerWidth::W64, false);
+    let bit = types.intern_bool();
     let mut f = Function::new(
         "loop_sum",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         word,
         types,
     );
@@ -40,36 +30,15 @@ fn loop_sum(initial: u64, different_latch: bool, offset: bool) -> Function {
     let [zero, init, one, two, k] = [0, initial, 1, 2, 24].map(|x| literal(&mut f, x));
     let back = |f: &mut Function, from, val, sum| {
         let args = f.push_edge_args(&[val, sum]);
-        f.set_term(
-            from,
-            Terminator::Goto(JumpTarget {
-                block: header,
-                args,
-            }),
-        );
+        f.set_term(from, Terminator::Goto(JumpTarget::new(header, args)));
     };
-    let edge = |block| JumpTarget {
-        block,
-        args: Default::default(),
-    };
+    let edge = |block| JumpTarget::new(block, Default::default());
     let op = |f: &mut Function, bb, code, a: ValueId, b: ValueId, ty| {
-        f.append_inst(
-            bb,
-            InstRec::binop(code, false, a.0, b.0),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit_binop(bb, code, a, b, ty)
     };
     back(&mut f, entry, init, zero);
     let cond = op(&mut f, header, BinaryOp::Lt, i, n, bit);
-    f.set_term(
-        header,
-        Terminator::Branch {
-            cond,
-            then_target: edge(body),
-            else_target: edge(exit),
-        },
-    );
+    f.set_term(header, Terminator::branch(cond, edge(body), edge(exit)));
     let next = op(&mut f, body, BinaryOp::Add, i, one, word);
     let first = op(&mut f, body, BinaryOp::Mul, i, k, word);
     let (first, second) = if offset {
@@ -82,14 +51,7 @@ fn loop_sum(initial: u64, different_latch: bool, offset: bool) -> Function {
     let total = op(&mut f, body, BinaryOp::Add, acc, first, word);
     let total = op(&mut f, body, BinaryOp::Add, total, second, word);
     let parity = op(&mut f, body, BinaryOp::BitAnd, i, one, word);
-    f.set_term(
-        body,
-        Terminator::Branch {
-            cond: parity,
-            then_target: edge(odd),
-            else_target: edge(even),
-        },
-    );
+    f.set_term(body, Terminator::branch(parity, edge(odd), edge(even)));
     back(&mut f, odd, next, total);
     let alt = if different_latch {
         op(&mut f, even, BinaryOp::Add, i, two, word)

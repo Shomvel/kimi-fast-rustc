@@ -35,11 +35,7 @@ fn build(niche_start: u128, initialize: bool) -> Function {
     );
     types.record_semantic_enum(option, vec![0, 1]);
     let addr = types.intern(TypeShape::PlaceAddress { pointee: option }, layout);
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("optional_word", abi, option, types);
     let yes = f.add_param(boolean, ValueFact::Unknown, 0);
     let data = f.add_param(ptr, ValueFact::Unknown, 0);
@@ -47,64 +43,22 @@ fn build(niche_start: u128, initialize: bool) -> Function {
     let some = f.new_block();
     let absent = f.new_block();
     let done = f.new_block();
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
+    let edge = |block| JumpTarget::empty(block);
     let d = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: option,
-        size: 8,
-        align: 8,
-        alias: d,
-        is_indirect_ret: false,
-    });
-    let place = f.append_inst(
-        entry,
-        InstRec::new(Opcode::SlotAddr, d, slot.0, 0, 0),
-        addr,
-        ValueFact::NonNull,
-    );
-    let id = f.add_const(ConstData::Scalar(0));
-    let zero = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-        word,
-        ValueFact::Const(0),
-    );
-    f.blocks[entry.index()].term = Terminator::Branch {
-        cond: yes,
-        then_target: edge(some),
-        else_target: edge(absent),
-    };
+    let slot = f.add_slot(StackSlotDecl::new(option, 8, 8, d));
+    let place = f.emit_slot_addr(entry, slot, d, addr);
+    let zero = f.emit_scalar(entry, 0, word);
+    f.blocks[entry.index()].term = Terminator::branch(yes, edge(some), edge(absent));
     for (b, value) in [(some, data), (absent, zero)] {
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::Store, d, 0, place.0, value.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit_store(b, d, place, 0, value, unit);
         f.blocks[b.index()].term = Terminator::Goto(edge(done));
     }
     if !initialize {
         let skip = f.new_block();
-        f.blocks[skip.index()].term = Terminator::Branch {
-            cond: yes,
-            then_target: edge(absent),
-            else_target: edge(done),
-        };
-        f.blocks[entry.index()].term = Terminator::Branch {
-            cond: yes,
-            then_target: edge(some),
-            else_target: edge(skip),
-        };
+        f.blocks[skip.index()].term = Terminator::branch(yes, edge(absent), edge(done));
+        f.blocks[entry.index()].term = Terminator::branch(yes, edge(some), edge(skip));
     }
-    let ret = f.append_inst(
-        done,
-        InstRec::new(Opcode::Load, d, 0, place.0, 0),
-        option,
-        ValueFact::Unknown,
-    );
+    let ret = f.emit_load(done, d, place, 0, option);
     f.blocks[done.index()].term = Terminator::Return(Some(ret));
     f.analyze_cfg_and_escapes();
     f

@@ -14,20 +14,10 @@ enum Input {
 
 fn fill(input: Input, lanes: u32, mixed: bool, reverse: bool) -> Function {
     let (mut types, byte, _, _, u64_ty, _, _, unit, ptr) = std_types();
-    let signed = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: true,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let signed = types.intern_int(IntegerWidth::W8, true);
     let mut f = Function::new(
         "fill",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(vec![PassMode::Direct; 2], PassMode::Ignore),
         unit,
         types,
     );
@@ -55,18 +45,7 @@ fn fill(input: Input, lanes: u32, mixed: bool, reverse: bool) -> Function {
         )
     };
     let source = match input {
-        Input::Byte | Input::Signed => f.append_inst(
-            bb,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                x.0,
-                0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        ),
+        Input::Byte | Input::Signed => f.emit_cast(bb, CastKind::IntToInt, x, u64_ty),
         Input::Mask | Input::MaskLeft => {
             let c = lit(&mut f, 255);
             let (a, b) = if matches!(input, Input::Mask) {
@@ -74,12 +53,7 @@ fn fill(input: Input, lanes: u32, mixed: bool, reverse: bool) -> Function {
             } else {
                 (c, x)
             };
-            f.append_inst(
-                bb,
-                InstRec::binop(BinaryOp::BitAnd, false, a.0, b.0),
-                u64_ty,
-                ValueFact::Unknown,
-            )
+            f.emit_binop(bb, BinaryOp::BitAnd, a, b, u64_ty)
         }
         _ => x,
     };
@@ -89,12 +63,7 @@ fn fill(input: Input, lanes: u32, mixed: bool, reverse: bool) -> Function {
         let c = lit(&mut f, 0x0101_0101_0101_0101);
         let (a, b) = if reverse { (source, c) } else { (c, source) };
         (
-            f.append_inst(
-                bb,
-                InstRec::binop(BinaryOp::Mul, false, a.0, b.0),
-                u64_ty,
-                ValueFact::Unknown,
-            ),
+            f.emit_binop(bb, BinaryOp::Mul, a, b, u64_ty),
             8,
         )
     };
@@ -109,12 +78,7 @@ fn fill(input: Input, lanes: u32, mixed: bool, reverse: bool) -> Function {
         } else {
             AliasDomain::SHARED_UNKNOWN
         };
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::Store, alias, off * stride, dst.0, value.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit_store(bb, alias, dst, off * stride, value, unit);
     }
     f.set_term(bb, Terminator::Return(None));
     f.analyze_cfg_and_escapes();

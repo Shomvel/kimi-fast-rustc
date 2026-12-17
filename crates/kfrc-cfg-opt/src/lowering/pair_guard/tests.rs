@@ -1,29 +1,17 @@
 use super::*;
 use kfrc_body::{
-    BinaryOp, CastKind, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    BinaryOp, CastKind, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::{
     eval::{EvalValue, eval_function},
-    ir::{StackSlotDecl, ValueFact, encode_cast, inst_flags},
+    ir::{StackSlotDecl, ValueFact, inst_flags},
     verify::verify_function,
 };
 
 fn fixture() -> Function {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let byte = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let word = types.intern_int(IntegerWidth::W64, false);
+    let byte = types.intern_int(IntegerWidth::W8, false);
     let pair = types.intern(
         TypeShape::Tuple(vec![word, byte]),
         Some(SizeAlign { size: 16, align: 8 }),
@@ -39,11 +27,7 @@ fn fixture() -> Function {
     let unit = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "pair_guard",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 3],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         word,
         types,
     );
@@ -52,91 +36,32 @@ fn fixture() -> Function {
     let y = f.add_param(byte, ValueFact::Unknown, 0);
     let [entry, full, empty, join, ok, fail] = [(); 6].map(|_| f.new_block());
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: record,
-        size: 24,
-        align: 8,
-        alias,
-        is_indirect_ret: false,
-    });
-    let tag = f.append_inst(
-        entry,
-        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-        ptr,
-        ValueFact::Unknown,
-    );
+    let slot = f.add_slot(StackSlotDecl::new(record, 24, 8, alias));
+    let tag = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
     let [first, second] = [8, 16].map(|off| {
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::FieldAddr, alias, off, tag.0, 0),
-            ptr,
-            ValueFact::Unknown,
-        )
+        f.emit(entry, InstRec::field_addr(alias, tag, off), ptr)
     });
     let [zero, one] = [0, 1].map(|k| crate::reducers::emit_scalar_const(&mut f, entry, k, word));
-    let edge = |block| JumpTarget {
-        block,
-        args: Default::default(),
-    };
-    let br = |cond, a, b| Terminator::Branch {
-        cond,
-        then_target: edge(a),
-        else_target: edge(b),
-    };
+    let edge = |block| JumpTarget::new(block, Default::default());
+    let br = |cond, a, b| Terminator::branch(cond, edge(a), edge(b));
     f.set_term(entry, br(test, full, empty));
     let merged = f.add_block_param(join, word);
-    let packed = f.append_inst(
-        full,
-        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, x.0, y.0),
-        pair,
-        ValueFact::Unknown,
-    );
+    let packed = f.emit(full, InstRec::pack_words(x, y), pair);
     for (bb, addr, val) in [(full, first, packed), (full, tag, one), (empty, tag, zero)] {
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::Store, alias, 0, addr.0, val.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        f.emit_store(bb, alias, addr, 0, val, unit);
     }
     for (bb, n) in [(full, one), (empty, zero)] {
         let args = f.push_edge_args(&[n]);
-        f.set_term(bb, Terminator::Goto(JumpTarget { block: join, args }));
+        f.set_term(bb, Terminator::Goto(JumpTarget::new(join, args)));
     }
-    let cond = f.append_inst(
-        join,
-        InstRec::new(Opcode::Load, alias, 0, tag.0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let cond = f.emit_load(join, alias, tag, 0, word);
     f.set_term(join, br(cond, ok, fail));
     let [a, b] = [(first, word), (second, byte)].map(|(addr, ty)| {
-        f.append_inst(
-            ok,
-            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit_load(ok, alias, addr, 0, ty)
     });
-    let wide = f.append_inst(
-        ok,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            b.0,
-            0,
-        ),
-        word,
-        ValueFact::Unknown,
-    );
+    let wide = f.emit_cast(ok, CastKind::IntToInt, b, word);
     let sum = [wide, merged].into_iter().fold(a, |v, w| {
-        f.append_inst(
-            ok,
-            InstRec::binop(BinaryOp::Add, false, v.0, w.0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit_binop(ok, BinaryOp::Add, v, w, word)
     });
     f.set_term(ok, Terminator::Return(Some(sum)));
     f.set_term(fail, Terminator::Return(Some(zero)));

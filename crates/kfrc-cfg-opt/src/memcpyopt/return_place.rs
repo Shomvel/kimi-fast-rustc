@@ -22,9 +22,8 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
 /// Keep a shared epilogue for inlining and aggregate simplification in S-IR.
 /// Once layout is fixed, a full-copy predecessor can return independently.
 pub(crate) fn forward_final_return(f: &mut Function) -> bool {
-    return_place(f).is_some_and(|(slot, dst)| {
-        forward_whole_return(f, slot, dst, true) || super::return_relay::fold(f, slot, dst)
-    })
+    return_place(f)
+        .is_some_and(|(slot, dst)| forward_whole_return(f, slot, dst, true) || super::return_relay::fold(f, slot, dst))
 }
 
 // Both words of a by-value ABI pair are captured at the definition,
@@ -49,14 +48,8 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
     let is_addr = |v| offset(v).is_some();
     let mut matched = None;
     for (bi, b) in f.blocks.iter().enumerate() {
-        if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) {
-            continue;
-        }
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) { continue; }
+        for (v, r) in f.live_insts(&b.insts) {
             match r.op {
                 Opcode::Const | Opcode::SlotAddr => {}
                 Opcode::StorageLive | Opcode::StorageDead if r.aux != slot.0 => {}
@@ -75,9 +68,7 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
             }
         }
     }
-    let Some((exit, copy)) = matched else {
-        return false;
-    };
+    let Some((exit, copy)) = matched else { return false; };
 
     // The slot cannot escape or be observed except by the final copy. Every
     // construction block jumps straight to that copy. Delay its stores until
@@ -91,36 +82,24 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
             return false;
         }
         let mut escapes = false;
-        b.term
-            .for_each_target(|t| escapes |= f.edge_arg_slice(t.args).iter().copied().any(is_addr));
-        if escapes {
-            return false;
-        }
+        b.term.for_each_target(|t| escapes |= f.edge_arg_slice(t.args).iter().copied().any(is_addr));
+        if escapes { return false; }
         let mut block_writes = Vec::new();
         let mut copying = false;
-        for &v in &b.insts {
-            let r = f.inst(v);
-            if r.is_dead() || v == copy {
-                continue;
-            }
+        for (v, r) in f.live_insts(&b.insts) {
+            if v == copy { continue; }
             if is_addr(v) {
                 addresses.push(v);
             } else if r.op == Opcode::Store && is_addr(ValueId(r.a)) {
-                if is_addr(ValueId(r.b))
-                    || !matches!(b.term, Terminator::Goto(t) if t.block == exit)
-                {
-                    return false;
-                }
-                let Some(sa) = f.types.size_align(f.ty(ValueId(r.b))) else {
-                    return false;
-                };
+                if is_addr(ValueId(r.b)) || !matches!(b.term, Terminator::Goto(t) if t.block == exit) { return false; }
+                let Some(sa) = f.types.size_align(f.ty(ValueId(r.b))) else { return false; };
                 let off = offset(ValueId(r.a)).unwrap() + u64::from(r.aux);
                 // After ABI lowering a scalar pair is an SSA snapshot, just
                 // like a vector. Neither word is read from the slot at commit.
                 let pair = lowered && sa.size == 16 && pair_snapshot(f, ValueId(r.b));
-                if !(matches!(sa.size, 1 | 2 | 4 | 8) || pair
-                    || f.vec_width_bits(f.ty(ValueId(r.b))).is_some()
-                        && matches!(sa.size, 16 | 32 | 64))
+                if !(matches!(sa.size, 1 | 2 | 4 | 8)
+                    || pair
+                    || f.vec_width_bits(f.ty(ValueId(r.b))).is_some() && matches!(sa.size, 16 | 32 | 64))
                     || off + sa.size > u64::from(f.slots[si].size)
                 {
                     return false;
@@ -146,31 +125,23 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
                 // A copy's source bytes, unlike a scalar store's SSA value,
                 // are read when the copy executes. Do not delay that read
                 // across a call, a store, a trap or a lifetime boundary.
-                if copying && !matches!(r.op, Opcode::Const | Opcode::SlotAddr) {
-                    return false;
-                }
+                if copying && !matches!(r.op, Opcode::Const | Opcode::SlotAddr) { return false; }
                 f.for_each_operand(v, |op| escapes |= is_addr(op));
-                if escapes {
-                    return false;
-                }
+                if escapes { return false; }
             }
         }
         // A lifetime restart between stores can discard their contents.
         if !block_writes.is_empty() {
             if b.insts.iter().any(|&v| {
                 let r = f.inst(v);
-                !r.is_dead()
-                    && matches!(r.op, Opcode::StorageLive | Opcode::StorageDead)
-                    && r.aux == slot.0
+                !r.is_dead() && matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) && r.aux == slot.0
             }) {
                 return false;
             }
             writes.push((bi, block_writes));
         }
     }
-    if writes.is_empty() {
-        return false;
-    }
+    if writes.is_empty() { return false; }
     for (bi, stores) in writes {
         let alias = f.ptr_access_alias(dst);
         for &v in &stores {
@@ -214,7 +185,7 @@ mod tests {
     use super::*;
     use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
-    use kfrc_cfg_ir::ir::{JumpTarget, RangeU32, StackSlotDecl};
+    use kfrc_cfg_ir::ir::{JumpTarget, StackSlotDecl};
 
     struct Fixture {
         f: Function,
@@ -233,13 +204,7 @@ mod tests {
 
     fn sized_fixture(size: u32) -> Fixture {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W64, false);
         let record = types.intern(
             TypeShape::Adt {
                 name: "Record".into(),
@@ -253,11 +218,7 @@ mod tests {
             TypeShape::PlaceAddress { pointee: record },
             Some(SizeAlign { size: 8, align: 8 }),
         );
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::direct(1);
         let mut f = Function::new("construct", abi, ptr, types);
         let dst = f.add_param(ptr, ValueFact::NonNull, size);
         let build = f.new_block();
@@ -270,12 +231,7 @@ mod tests {
             alias: local,
             is_indirect_ret: true,
         });
-        let addr = f.append_inst(
-            build,
-            InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        );
+        let addr = f.emit_slot_addr(build, slot, local, ptr);
         let cid = f.add_const(ConstData::Scalar(size.into()));
         let n = f.append_inst(
             build,
@@ -283,41 +239,13 @@ mod tests {
             word,
             ValueFact::Const(size.into()),
         );
-        f.append_inst(
-            build,
-            InstRec::new(Opcode::Store, local, 0, addr.0, n.0),
-            word,
-            ValueFact::Unknown,
-        );
-        let old = f.append_inst(
-            build,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
-            word,
-            ValueFact::Unknown,
-        );
-        let field = f.append_inst(
-            build,
-            InstRec::new(Opcode::FieldAddr, local, 8, addr.0, 0),
-            ptr,
-            ValueFact::NonNull,
-        );
-        f.append_inst(
-            build,
-            InstRec::new(Opcode::Store, local, 0, field.0, old.0),
-            word,
-            ValueFact::Unknown,
-        );
-        f.blocks[build.index()].term = Terminator::Goto(JumpTarget {
-            block: ret,
-            args: RangeU32::EMPTY,
-        });
+        f.emit_store(build, local, addr, 0, n, word);
+        let old = f.emit_load(build, AliasDomain::SHARED_UNKNOWN, dst, 0, word);
+        let field = f.append_inst(build, InstRec::field_addr(local, addr, 8), ptr, ValueFact::NonNull);
+        f.emit_store(build, local, field, 0, old, word);
+        f.blocks[build.index()].term = Terminator::Goto(JumpTarget::empty(ret));
         let (a, b) = f.push_extra(&[dst.0, addr.0, n.0]);
-        f.append_inst(
-            ret,
-            InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, a, b),
-            word,
-            ValueFact::Unknown,
-        );
+        f.emit(ret, InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, a, b), word);
         f.blocks[ret.index()].term = Terminator::Return(Some(dst));
 
         Fixture {
@@ -373,18 +301,7 @@ mod tests {
 
         let mut escaped = f.clone();
         let word = f.ty(old);
-        escaped.append_inst(
-            build,
-            InstRec::new(
-                Opcode::Store,
-                AliasDomain::SHARED_UNKNOWN,
-                0,
-                dst.0,
-                field.0,
-            ),
-            word,
-            ValueFact::Unknown,
-        );
+        escaped.emit_store(build, AliasDomain::SHARED_UNKNOWN, dst, 0, field, word);
         assert!(
             !forward_return_stores(&mut escaped),
             "a projected scratch address escapes"
@@ -394,18 +311,10 @@ mod tests {
     #[test]
     fn incoming_pair_can_fill_a_projected_return_field() {
         let Fixture { mut f, build, field, .. } = sized_fixture(24);
-        let pair = f.types.intern(
-            TypeShape::Adt { name: "Pair".into() },
-            Some(SizeAlign { size: 16, align: 8 }),
-        );
+        let pair = f.types.intern_adt("Pair", 16, 8);
         f.abi.args.push(PassMode::Pair);
         let input = f.add_param(pair, ValueFact::Unknown, 0);
-        f.append_inst(
-            build,
-            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, field.0, input.0),
-            pair,
-            ValueFact::Unknown,
-        );
+        f.emit_store(build, AliasDomain::local(0), field, 0, input, pair);
         let mut indirect = f.clone();
         indirect.abi.args[1] = PassMode::Indirect;
         assert!(!forward_final_return(&mut indirect));
@@ -427,18 +336,9 @@ mod tests {
     #[test]
     fn lowered_pair_is_committed_after_reading_the_caller() {
         let Fixture { mut f, build, addr, field, old, n, record, .. } = fixture();
-        let pair = f.append_inst(
-            build,
-            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, old.0, n.0),
-            record,
-            ValueFact::Unknown,
-        );
-        let store = f.append_inst(
-            build,
-            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, addr.0, pair.0),
-            record,
-            ValueFact::Unknown,
-        );
+        let pair =
+            f.emit(build, InstRec::pack_words(old, n), record);
+        let store = f.emit_store(build, AliasDomain::local(0), addr, 0, pair, record);
         let mut projected = f.clone();
         projected.inst_mut(store).a = field.0;
         assert!(!forward_final_return(&mut projected), "pair extends past return slot");
@@ -455,21 +355,12 @@ mod tests {
         use kfrc_cfg_ir::ir::CalleeDecl;
 
         let Fixture { mut f, build, addr, old, n, record, dst, .. } = fixture();
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Pair,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::fixed(vec![PassMode::Direct; 2], PassMode::Pair);
         let mut pair = Function::new("pair", abi.clone(), record, f.types.clone());
         let entry = pair.new_block();
         let lo = pair.add_param(f.ty(old), ValueFact::Unknown, 0);
         let hi = pair.add_param(f.ty(n), ValueFact::Unknown, 0);
-        let words = pair.append_inst(
-            entry,
-            InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, lo.0, hi.0),
-            record,
-            ValueFact::Unknown,
-        );
+        let words = pair.emit(entry, InstRec::pack_words(lo, hi), record);
         pair.set_term(entry, Terminator::Return(Some(words)));
         let callee = f.add_callee(CalleeDecl {
             symbol: pair.symbol.clone(),
@@ -478,18 +369,12 @@ mod tests {
             atomic_kind: None,
         });
         let (a, b) = f.push_extra(&[old.0, n.0]);
-        let value = f.append_inst(
+        let value = f.emit(
             build,
             InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee.0, a, b),
             record,
-            ValueFact::Unknown,
         );
-        let store = f.append_inst(
-            build,
-            InstRec::new(Opcode::Store, AliasDomain::local(0), 0, addr.0, value.0),
-            record,
-            ValueFact::Unknown,
-        );
+        let store = f.emit_store(build, AliasDomain::local(0), addr, 0, value, record);
         let ret = f.blocks.pop().unwrap();
         f.set_term(build, Terminator::Return(Some(dst)));
         f.blocks[build.index()].insts.extend(ret.insts);
@@ -506,10 +391,9 @@ mod tests {
         outside.inst_mut(store).aux = 1;
         assert_eq!(optimize(&mut outside), 0);
         let mut restarted = f.clone();
-        let marker = restarted.alloc_inst(
+        let marker = restarted.alloc_value(
             InstRec::new(Opcode::StorageLive, AliasDomain::local(0), 0, 0, 0),
             f.ty(store),
-            ValueFact::Unknown,
         );
         let pos = restarted.blocks[0].insts.len() - 1;
         restarted.blocks[0].insts.insert(pos, marker);
@@ -550,18 +434,8 @@ mod tests {
             },
             Some(SizeAlign { size: 16, align: 8 }),
         );
-        let val = wide.append_inst(
-            build,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, dst.0, 0),
-            vec,
-            ValueFact::Unknown,
-        );
-        wide.append_inst(
-            build,
-            InstRec::new(Opcode::Store, local, 0, addr.0, val.0),
-            vec,
-            ValueFact::Unknown,
-        );
+        let val = wide.emit_load(build, AliasDomain::SHARED_UNKNOWN, dst, 0, vec);
+        wide.emit_store(build, local, addr, 0, val, vec);
         let expected_wide = run(&wide);
         assert!(forward_return_stores(&mut wide));
         assert_eq!(run(&wide), expected_wide);
@@ -583,34 +457,13 @@ mod tests {
         let word = staged.ty(old);
         let ptr = staged.ty(addr);
         let src_alias = AliasDomain::local(1);
-        let src_slot = staged.add_slot(StackSlotDecl {
-            ty: record,
-            size: 16,
-            align: 8,
-            alias: src_alias,
-            is_indirect_ret: false,
-        });
-        let src = staged.append_inst(
-            build,
-            InstRec::new(Opcode::SlotAddr, src_alias, src_slot.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        );
+        let src_slot = staged.add_slot(StackSlotDecl::new(record, 16, 8, src_alias));
+        let src = staged.emit_slot_addr(build, src_slot, src_alias, ptr);
         for (off, value) in [(0, old), (8, n)] {
-            staged.append_inst(
-                build,
-                InstRec::new(Opcode::Store, src_alias, off, src.0, value.0),
-                word,
-                ValueFact::Unknown,
-            );
+            staged.emit_store(build, src_alias, src, off, value, word);
         }
         let (a, b) = staged.push_extra(&[addr.0, src.0, n.0]);
-        let copy = staged.append_inst(
-            build,
-            InstRec::new(Opcode::CopyBytes, local, 1, a, b),
-            word,
-            ValueFact::Unknown,
-        );
+        let copy = staged.emit(build, InstRec::new(Opcode::CopyBytes, local, 1, a, b), word);
 
         // Retargeting a non-overlapping copy from an external pointer could
         // make it overlap with the caller's result. A separate local is safe.
@@ -625,12 +478,7 @@ mod tests {
         assert!(!forward_return_stores(&mut undersized));
 
         let mut modified = staged.clone();
-        modified.append_inst(
-            build,
-            InstRec::new(Opcode::Store, src_alias, 0, src.0, n.0),
-            word,
-            ValueFact::Unknown,
-        );
+        modified.emit_store(build, src_alias, src, 0, n, word);
         assert_eq!(run(&modified), (0x1122334455667788, 16));
         assert!(
             !forward_return_stores(&mut modified),

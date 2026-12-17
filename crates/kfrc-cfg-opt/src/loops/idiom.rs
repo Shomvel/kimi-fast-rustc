@@ -22,40 +22,18 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
     for bi in 0..n_blocks {
         let bb = BlockId(bi as u32);
         let blk = &func.blocks[bi];
-        if blk.loop_depth == 0 || blk.is_cold || blk.params.len() != 1 || preds[bi].len() != 2 {
-            continue;
-        }
+        if blk.loop_depth == 0 || blk.is_cold || blk.params.len() != 1 || preds[bi].len() != 2 { continue; }
         let iv = blk.params[0];
-        let Some(pre_bb) = preds[bi].iter().copied().find(|&p| p != bb) else {
-            continue;
-        };
-        if !preds[bi].contains(&bb) {
-            continue;
-        }
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = blk.term
+        let Some(pre_bb) = preds[bi].iter().copied().find(|&p| p != bb) else { continue; };
+        if !preds[bi].contains(&bb) { continue; }
+        let Some(single_block::Latch { cond, back: back_target, exit: exit_target, back_on_true: cont_on_true }) =
+            single_block::Latch::read(func, bb)
         else {
             continue;
         };
-        let (back_target, exit_target, cont_on_true) = if then_target.block == bb
-            && else_target.block != bb
-        {
-            (then_target, else_target, true)
-        } else if else_target.block == bb && then_target.block != bb {
-            (else_target, then_target, false)
-        } else {
-            continue;
-        };
-        if !exit_target.args.is_empty() {
-            continue;
-        }
+        if !exit_target.args.is_empty() { continue; }
         let back_args = func.edge_arg_slice(back_target.args);
-        if back_args.len() != 1 {
-            continue;
-        }
+        if back_args.len() != 1 { continue; }
         let iv_next = back_args[0];
         // Preheader must initialize `iv` to `0`.
         let mut init_zero = false;
@@ -67,42 +45,23 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 }
             }
         });
-        if !init_zero {
-            continue;
-        }
+        if !init_zero { continue; }
         // Check `iv_next = iv + 1` (unsigned step +1).
         let iv_next_rec = func.inst(iv_next);
-        if iv_next_rec.is_dead()
-            || iv_next_rec.op != Opcode::BinOp
-            || decode_binop(iv_next_rec.aux) != BinaryOp::Add
-        {
-            continue;
-        }
+        if iv_next_rec.is_dead() || iv_next_rec.binary_op() != Some(BinaryOp::Add) { continue; }
         let step_ok = (ValueId(iv_next_rec.a) == iv && const_u64(func, ValueId(iv_next_rec.b)) == Some(1))
             || (ValueId(iv_next_rec.b) == iv && const_u64(func, ValueId(iv_next_rec.a)) == Some(1));
-        if !step_ok {
-            continue;
-        }
+        if !step_ok { continue; }
         // Check exit condition: `iv_next < limit` or `iv_next != limit` (continuing on true),
         // or `iv_next >= limit` / `iv_next == limit` (continuing on false).
         let cond_rec = func.inst(cond);
-        if cond_rec.is_dead() || cond_rec.op != Opcode::BinOp || cond_rec.is_signed() {
-            continue;
-        }
+        if cond_rec.is_dead() || cond_rec.op != Opcode::BinOp || cond_rec.is_signed() { continue; }
         let cond_op = decode_binop(cond_rec.aux);
         let limit = match (cont_on_true, cond_op) {
-            (true, BinaryOp::Lt | BinaryOp::Ne) if ValueId(cond_rec.a) == iv_next => {
-                ValueId(cond_rec.b)
-            }
-            (true, BinaryOp::Gt | BinaryOp::Ne) if ValueId(cond_rec.b) == iv_next => {
-                ValueId(cond_rec.a)
-            }
-            (false, BinaryOp::Ge | BinaryOp::Eq) if ValueId(cond_rec.a) == iv_next => {
-                ValueId(cond_rec.b)
-            }
-            (false, BinaryOp::Le | BinaryOp::Eq) if ValueId(cond_rec.b) == iv_next => {
-                ValueId(cond_rec.a)
-            }
+            (true, BinaryOp::Lt | BinaryOp::Ne) if ValueId(cond_rec.a) == iv_next => ValueId(cond_rec.b),
+            (true, BinaryOp::Gt | BinaryOp::Ne) if ValueId(cond_rec.b) == iv_next => ValueId(cond_rec.a),
+            (false, BinaryOp::Ge | BinaryOp::Eq) if ValueId(cond_rec.a) == iv_next => ValueId(cond_rec.b),
+            (false, BinaryOp::Le | BinaryOp::Eq) if ValueId(cond_rec.b) == iv_next => ValueId(cond_rec.a),
             _ => continue,
         };
         let mut defined_in_loop: HashSet<ValueId> = HashSet::default();
@@ -112,9 +71,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 defined_in_loop.insert(v);
             }
         }
-        if defined_in_loop.contains(&limit) {
-            continue;
-        }
+        if defined_in_loop.contains(&limit) { continue; }
         // Soundness check: rotated `do-while` executes `>= 1` iteration, so `limit >= 1` MUST be
         // guaranteed on entry (either via `ValueFact` or preheader `Branch` guard `limit > 0` / `!= 0`).
         let limit_positive = match func.fact(limit) {
@@ -122,12 +79,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             ValueFact::UnsignedRange { min, .. } => min >= 1,
             ValueFact::NonNull => true,
             _ => {
-                if let Terminator::Branch {
-                    cond: pcond,
-                    then_target: pthen,
-                    else_target: pelse,
-                } = func.blocks[pre_bb.index()].term
-                {
+                if let Some((pcond, pthen, pelse)) = func.blocks[pre_bb.index()].term.as_branch() {
                     let prec = func.inst(pcond);
                     if !prec.is_dead() && prec.op == Opcode::BinOp && !prec.is_signed() {
                         let pop = decode_binop(prec.aux);
@@ -154,66 +106,16 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 }
             }
         };
-        if !limit_positive {
-            continue;
-        }
+        if !limit_positive { continue; }
         // Ensure NO value defined in `bb` is used outside `bb`.
-        let mut live_out = false;
-        for (obi, oblk) in func.blocks.iter().enumerate() {
-            if obi == bi {
-                continue;
-            }
-            for &ov in &oblk.insts {
-                if func.inst(ov).is_dead() {
-                    continue;
-                }
-                func.for_each_operand(ov, |op| {
-                    if defined_in_loop.contains(&op) {
-                        live_out = true;
-                    }
-                });
-                if live_out {
-                    break;
-                }
-            }
-            if live_out {
-                break;
-            }
-            match &oblk.term {
-                Terminator::Return(Some(rv)) if defined_in_loop.contains(rv) => live_out = true,
-                Terminator::Branch { cond: c, .. } if defined_in_loop.contains(c) => {
-                    live_out = true;
-                }
-                Terminator::Switch { discriminant: d, .. } if defined_in_loop.contains(d) => {
-                    live_out = true;
-                }
-                _ => {}
-            }
-            oblk.term.for_each_target(|t| {
-                for &a in func.edge_arg_slice(t.args) {
-                    if defined_in_loop.contains(&a) {
-                        live_out = true;
-                    }
-                }
-            });
-            if live_out {
-                break;
-            }
-        }
-        if live_out {
-            continue;
-        }
+        if used_outside_block(func, bb, &defined_in_loop) { continue; }
 
         // Scan loop body: allow ONLY `{iv_next, cond, IndexAddr, Const, Copy, PtrToPtr}`
         // plus either `(1 Load + 1 Store)` (CopyBytes) or `(0 Load + 1 Store)` (memset)!
         let mut loads: Vec<ValueId> = Vec::new();
         let mut stores: Vec<ValueId> = Vec::new();
         let mut pure_ok = true;
-        for &v in &func.blocks[bi].insts {
-            let r = func.inst(v);
-            if r.is_dead() {
-                continue;
-            }
+        for (v, r) in func.live_insts(&func.blocks[bi].insts) {
             match r.op {
                 Opcode::Load => loads.push(v),
                 Opcode::Store => stores.push(v),
@@ -230,74 +132,46 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 }
             }
         }
-        if !pure_ok || stores.len() != 1 || loads.len() > 1 {
-            continue;
-        }
+        if !pure_ok || stores.len() != 1 || loads.len() > 1 { continue; }
 
-        let trace_indexed_iv =
-            |f: &Function, mut ptr: ValueId, expected_stride: u32| -> Option<ValueId> {
-                for _ in 0..4 {
-                    let r = f.inst(ptr);
-                    match r.op {
-                        Opcode::Copy => ptr = ValueId(r.a),
-                        Opcode::Cast
-                            if matches!(
-                                kfrc_cfg_ir::ir::decode_cast(r.aux),
-                                kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                            ) =>
-                        {
-                            ptr = ValueId(r.a);
+        let trace_indexed_iv = |f: &Function, mut ptr: ValueId, expected_stride: u32| -> Option<ValueId> {
+            for _ in 0..4 {
+                let r = f.inst(ptr);
+                match r.op {
+                    _ if r.is_copy_or_pointer_cast() => ptr = ValueId(r.a),
+                    Opcode::IndexAddr if r.aux == expected_stride && ValueId(r.b) == iv => {
+                        let base = ValueId(r.a);
+                        if !defined_in_loop.contains(&base) {
+                            return Some(base);
                         }
-                        Opcode::IndexAddr if r.aux == expected_stride && ValueId(r.b) == iv => {
-                            let base = ValueId(r.a);
-                            if !defined_in_loop.contains(&base) {
-                                return Some(base);
-                            }
-                            return None;
-                        }
-                        _ => return None,
+                        return None;
                     }
+                    _ => return None,
                 }
-                None
-            };
+            }
+            None
+        };
 
         let st_v = stores[0];
         let st_rec = func.inst(st_v);
-        if st_rec.aux != 0 {
-            continue;
-        }
+        if st_rec.aux != 0 { continue; }
         let st_val = ValueId(st_rec.b);
         let elem_sz = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(st_val));
-        if !matches!(elem_sz, 1 | 2 | 4 | 8) {
-            continue;
-        }
-        let Some(dst_base) = trace_indexed_iv(func, ValueId(st_rec.a), elem_sz as u32) else {
-            continue;
-        };
+        if !matches!(elem_sz, 1 | 2 | 4 | 8) { continue; }
+        let Some(dst_base) = trace_indexed_iv(func, ValueId(st_rec.a), elem_sz as u32) else { continue; };
 
-        let unit_ty = func.types.intern(
-            TypeShape::Unit,
-            Some(kfrc_body::SizeAlign { size: 0, align: 1 }),
-        );
+        let unit_ty = func.types.intern_unit();
 
         // Pattern A: Element Copy (`dst[i] = src[i]`, disjoint AliasDomains -> `CopyBytes`).
         if loads.len() == 1 {
             let ld_v = loads[0];
             let ld_rec = func.inst(ld_v);
-            if ld_rec.aux != 0 || st_val != ld_v {
-                continue;
-            }
-            let Some(src_base) = trace_indexed_iv(func, ValueId(ld_rec.a), elem_sz as u32) else {
-                continue;
-            };
-            if src_base == dst_base {
-                continue;
-            }
+            if ld_rec.aux != 0 || st_val != ld_v { continue; }
+            let Some(src_base) = trace_indexed_iv(func, ValueId(ld_rec.a), elem_sz as u32) else { continue; };
+            if src_base == dst_base { continue; }
             let esc = func.blocks[bi].escape_out;
             let dst_alias = func.memory_access_alias(st_rec);
-            if write_may_clobber_read(dst_alias, func.memory_access_alias(ld_rec), esc) {
-                continue;
-            }
+            if write_may_clobber_read(dst_alias, func.memory_access_alias(ld_rec), esc) { continue; }
             for &v in &func.blocks[bi].insts {
                 func.inst_table.get_mut(v).mark_dead();
             }
@@ -305,12 +179,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             func.blocks[bi].params.clear();
             func.blocks[bi].insts.clear();
             let (es, el) = func.push_extra(&[dst_base.0, src_base.0, limit.0]);
-            func.append_inst(
-                bb,
-                InstRec::new(Opcode::CopyBytes, dst_alias, elem_sz as u32, es, el),
-                unit_ty,
-                ValueFact::Unknown,
-            );
+            func.emit(bb, InstRec::new(Opcode::CopyBytes, dst_alias, elem_sz as u32, es, el), unit_ty);
             func.blocks[bi].term = Terminator::Goto(exit_target);
             func.blocks[pre_bb.index()].term.for_each_target_mut(|t| {
                 if t.block == bb {
@@ -354,34 +223,18 @@ pub(super) fn emit_fill(
     limit: ValueId,
     alias: AliasDomain,
 ) {
-    let u32_ty = func.types.intern(
-        TypeShape::Int {
-            width: kfrc_body::IntegerWidth::W32,
-            signed: false,
-        },
-        Some(kfrc_body::SizeAlign { size: 4, align: 4 }),
-    );
+    let u32_ty = func.types.intern_int(kfrc_body::IntegerWidth::W32, false);
     let dst_ty = func.ty(dst_base);
     let val_u32 = func.append_inst(
         bb,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            kfrc_cfg_ir::ir::encode_cast(kfrc_body::CastKind::IntToInt),
-            st_val.0,
-            0,
-        ),
+        InstRec::cast(kfrc_body::CastKind::IntToInt, st_val),
         u32_ty,
         ValueFact::UnsignedRange { min: 0, max: 255 },
     );
     let callee_id = func.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
         symbol: "memset".to_owned(),
         abi: kfrc_body::FunctionAbi {
-            args: vec![
-                kfrc_body::PassMode::Direct,
-                kfrc_body::PassMode::Direct,
-                kfrc_body::PassMode::Direct,
-            ],
+            args: vec![kfrc_body::PassMode::Direct, kfrc_body::PassMode::Direct, kfrc_body::PassMode::Direct],
             ret: kfrc_body::PassMode::Direct,
             c_variadic: false,
         },
@@ -389,10 +242,5 @@ pub(super) fn emit_fill(
         atomic_kind: None,
     });
     let (es, el) = func.push_extra(&[dst_base.0, val_u32.0, limit.0]);
-    func.append_inst(
-        bb,
-        InstRec::new(Opcode::Call, alias, callee_id.0, es, el),
-        dst_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb, InstRec::new(Opcode::Call, alias, callee_id.0, es, el), dst_ty);
 }

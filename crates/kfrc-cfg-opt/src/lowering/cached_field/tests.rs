@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{InstRec, RangeU32, StackSlotDecl, ValueFact, inst_flags};
@@ -21,13 +21,7 @@ enum Case {
 
 fn check(case: Case, op: BinaryOp) {
     let mut types = RecordedTypes::new();
-    let byte = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let byte = types.intern_int(IntegerWidth::W8, false);
     let buf = types.intern(
         TypeShape::Array {
             element: byte,
@@ -39,23 +33,13 @@ fn check(case: Case, op: BinaryOp) {
         TypeShape::PlaceAddress { pointee: buf },
         Some(SizeAlign { size: 8, align: 8 }),
     );
-    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let bit = types.intern_bool();
     let unit = types.intern_shape(TypeShape::Unit);
-    let double = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W16,
-            signed: false,
-        },
-        Some(SizeAlign { size: 2, align: 2 }),
-    );
+    let double = types.intern_int(IntegerWidth::W16, false);
     let word = if case == Case::Partial { double } else { byte };
     let mut f = Function::new(
         "cache_entry",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         word,
         types,
     );
@@ -74,47 +58,19 @@ fn check(case: Case, op: BinaryOp) {
     );
     let [entry, from, init, join, hit, fail] = std::array::from_fn(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: buf,
-        size: 2,
-        align: 1,
-        alias: local,
-        is_indirect_ret: false,
-    });
-    let addr = f.append_inst(
-        entry,
-        InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0),
-        ptr,
-        ValueFact::Unknown,
-    );
+    let slot = f.add_slot(StackSlotDecl::new(buf, 2, 1, local));
+    let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0), ptr);
     let k = crate::reducers::emit_scalar_const(&mut f, entry, 16, word);
     let err = crate::reducers::emit_scalar_const(&mut f, entry, 99, word);
     let store = |f: &mut Function, bb, off, val: ValueId| {
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::Store, local, off, addr.0, val.0),
-            unit,
-            ValueFact::Unknown,
-        )
+        f.emit_store(bb, local, addr, off, val, unit)
     };
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::default(),
-    };
+    let edge = |block| JumpTarget::new(block, RangeU32::default());
     store(&mut f, entry, 0, old);
-    let route = f.append_inst(
-        entry,
-        InstRec::binop(BinaryOp::Eq, false, old.0, k.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let route = f.emit_binop(entry, BinaryOp::Eq, old, k, bit);
     let delayed = matches!(case, Case::Delayed | Case::SharedCheck);
     let check = if delayed { f.new_block() } else { join };
-    let branch = |cond, yes, no| Terminator::Branch {
-        cond,
-        then_target: edge(yes),
-        else_target: edge(no),
-    };
+    let branch = |cond, yes, no| Terminator::branch(cond, edge(yes), edge(no));
     f.set_term(
         entry,
         match case {
@@ -124,22 +80,17 @@ fn check(case: Case, op: BinaryOp) {
         },
     );
     let load = |f: &mut Function, bb| {
-        let mut r = InstRec::new(Opcode::Load, local, 0, addr.0, 0);
+        let mut r = InstRec::load(local, addr, 0);
         if case == Case::Pinned && bb == check {
             r.flags |= inst_flags::PINNED;
         }
-        f.append_inst(bb, r, word, ValueFact::Unknown)
+        f.emit(bb, r, word)
     };
     let val = load(&mut f, from);
     if case == Case::ClobberHit {
         store(&mut f, from, 0, k);
     }
-    let cond = f.append_inst(
-        from,
-        InstRec::binop(op, false, k.0, val.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let cond = f.emit_binop(from, op, k, val, bit);
     f.set_term(
         from,
         if op == BinaryOp::Eq {
@@ -157,12 +108,7 @@ fn check(case: Case, op: BinaryOp) {
         f.set_term(join, branch(route, check, fail));
     }
     let reloaded = load(&mut f, check);
-    let ok = f.append_inst(
-        check,
-        InstRec::binop(BinaryOp::Ne, false, reloaded.0, k.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let ok = f.emit_binop(check, BinaryOp::Ne, reloaded, k, bit);
     f.set_term(check, branch(ok, hit, fail));
     f.set_term(hit, Terminator::Return(Some(reloaded)));
     f.set_term(fail, Terminator::Return(Some(err)));

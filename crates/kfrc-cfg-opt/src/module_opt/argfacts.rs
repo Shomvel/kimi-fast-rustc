@@ -2,14 +2,11 @@
 //! non-capturing internal callees (`deref_args` + `AliasDomain::unique`).
 
 use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet, HashSet as FxHashSet};
-use kfrc_body::{BinaryOp, CastKind, PassMode, TypeShape};
+use kfrc_body::{BinaryOp, PassMode};
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{Function, Opcode, Terminator, ValueId, decode_binop, decode_cast};
+use kfrc_cfg_ir::ir::{Function, Opcode, Terminator, ValueId, decode_binop};
 
-use super::{
-    ArgFactsStats, collect_ir_addr_taken, for_each_inst_operand, for_each_term_operand,
-    term_targets,
-};
+use super::{ArgFactsStats, collect_ir_addr_taken};
 
 // ============================================================================
 // 2. `argfacts`: Non-escaping caller stack-slot `deref_args` + `noalias`
@@ -29,43 +26,27 @@ fn captures_param(func: &Function, p: ValueId) -> bool {
     for _ in 0..16 {
         let mut grew = false;
         for blk in &func.blocks {
-            for &v in &blk.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&blk.insts) {
                 let mut uses = false;
-                for_each_inst_operand(func, v, |op| {
+                func.for_each_live_operand(v, |op| {
                     if derived.contains(&op) {
                         uses = true;
                     }
                 });
-                if !uses {
-                    continue;
-                }
+                if !uses { continue; }
                 match rec.op {
                     Opcode::Load => {}
                     Opcode::Store => {
-                        if derived.contains(&ValueId(rec.b)) {
-                            return true;
-                        }
+                        if derived.contains(&ValueId(rec.b)) { return true; }
                     }
-                    Opcode::Copy
-                    | Opcode::Cast
-                    | Opcode::FieldAddr
-                    | Opcode::IndexAddr
-                    | Opcode::Select => {
+                    Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr | Opcode::Select => {
                         grew |= derived.insert(v);
                     }
                     Opcode::BinOp => {
                         let bop = decode_binop(rec.aux);
                         match bop {
-                            BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge => {}
+                            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                            }
                             BinaryOp::Add
                             | BinaryOp::AddUnchecked
                             | BinaryOp::Sub
@@ -83,11 +64,9 @@ fn captures_param(func: &Function, p: ValueId) -> bool {
             match &blk.term {
                 Terminator::Return(Some(rv)) if derived.contains(rv) => return true,
                 _ => {
-                    for jt in term_targets(&blk.term) {
-                        for (&arg, &bp) in func
-                            .edge_arg_slice(jt.args)
-                            .iter()
-                            .zip(func.blocks[jt.block.index()].params.iter())
+                    for jt in blk.term.targets() {
+                        for (&arg, &bp) in
+                            func.edge_arg_slice(jt.args).iter().zip(func.blocks[jt.block.index()].params.iter())
                         {
                             if derived.contains(&arg) {
                                 grew |= derived.insert(bp);
@@ -97,9 +76,7 @@ fn captures_param(func: &Function, p: ValueId) -> bool {
                 }
             }
         }
-        if !grew {
-            return false;
-        }
+        if !grew { return false; }
     }
     true
 }
@@ -110,15 +87,7 @@ fn slot_offset_of(func: &Function, mut v: ValueId) -> Option<(usize, u32)> {
     for _ in 0..8 {
         let rec = func.inst(v);
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => {
                 off = off.checked_add(u64::from(rec.aux))?;
                 v = ValueId(rec.a);
@@ -134,10 +103,7 @@ fn slot_offset_of(func: &Function, mut v: ValueId) -> Option<(usize, u32)> {
 
 /// Check which stack slots in `caller` stay completely private (never stored as values, never
 /// returned, never passed to any call other than a nocapture candidate parameter).
-fn private_caller_slots(
-    caller: &Function,
-    nocapture: &HashMap<String, Vec<bool>>,
-) -> Vec<bool> {
+fn private_caller_slots(caller: &Function, nocapture: &HashMap<String, Vec<bool>>) -> Vec<bool> {
     let n_slots = caller.slots.len();
     if n_slots == 0 {
         return Vec::new();
@@ -154,16 +120,10 @@ fn private_caller_slots(
     // A bounded number of layout-order scans can silently lose long chains.
     for bb in caller.compute_rpo() {
         let blk = &caller.blocks[bb.index()];
-        for &v in &blk.insts {
-            let rec = caller.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in caller.live_insts(&blk.insts) {
             val_slot[v.index()] = match rec.op {
                 Opcode::SlotAddr => Some(rec.aux as usize),
-                Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr => {
-                    val_slot[rec.a as usize]
-                }
+                Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr => val_slot[rec.a as usize],
                 Opcode::BinOp
                     if matches!(
                         decode_binop(rec.aux),
@@ -173,20 +133,14 @@ fn private_caller_slots(
                             | BinaryOp::SubUnchecked
                             | BinaryOp::Offset
                     ) =>
-                {
-                    val_slot[rec.a as usize].or(val_slot[rec.b as usize])
-                }
+                val_slot[rec.a as usize].or(val_slot[rec.b as usize]),
                 _ => None,
             };
         }
     }
 
     for blk in &caller.blocks {
-        for &v in &blk.insts {
-            let rec = caller.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in caller.live_insts(&blk.insts) {
             match rec.op {
                 Opcode::Load => {}
                 Opcode::Store => {
@@ -212,13 +166,9 @@ fn private_caller_slots(
                         }
                     }
                 }
-                Opcode::Copy
-                | Opcode::Cast
-                | Opcode::FieldAddr
-                | Opcode::IndexAddr
-                | Opcode::BinOp => {}
+                Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr | Opcode::BinOp => {}
                 _ => {
-                    for_each_inst_operand(caller, v, |op| {
+                    caller.for_each_live_operand(v, |op| {
                         if let Some(si) = val_slot[op.index()] {
                             escaped[si] = true;
                         }
@@ -226,7 +176,7 @@ fn private_caller_slots(
                 }
             }
         }
-        for_each_term_operand(caller, &blk.term, |op| {
+        caller.for_each_term_operand(&blk.term, |op| {
             if let Some(si) = val_slot[op.index()] {
                 escaped[si] = true;
             }
@@ -264,15 +214,8 @@ pub fn run_module_argfacts(
         let mut st = Vec::with_capacity(f.param_values.len());
         let mut nc = Vec::with_capacity(f.param_values.len());
         for (k, &pv) in f.param_values.iter().enumerate() {
-            let is_ptr = matches!(
-                f.types.shape(f.ty(pv)),
-                TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-            );
-            let plain = f
-                .abi
-                .args
-                .get(k)
-                .is_some_and(|m| matches!(m, PassMode::Direct | PassMode::Indirect { .. }));
+            let is_ptr = f.types.shape(f.ty(pv)).is_rust_pointer();
+            let plain = f.abi.args.get(k).is_some_and(|m| matches!(m, PassMode::Direct | PassMode::Indirect { .. }));
             if is_ptr && plain && !captures_param(f, pv) {
                 st.push(SlotArgState::Unseen);
                 nc.push(true);
@@ -294,24 +237,17 @@ pub fn run_module_argfacts(
     for caller in funcs.values() {
         let priv_slots = private_caller_slots(caller, &nocapture);
         for blk in &caller.blocks {
-            for &v in &blk.insts {
-                let rec = caller.inst(v);
-                if rec.is_dead() || rec.op != Opcode::Call {
-                    continue;
-                }
+            for (_, rec) in caller.live_insts(&blk.insts) {
+                if rec.op != Opcode::Call { continue; }
                 let callee = &caller.callees[rec.aux as usize].symbol;
-                let Some(st) = cand.get_mut(callee) else {
-                    continue;
-                };
+                let Some(st) = cand.get_mut(callee) else { continue; };
                 let args = caller.extra_slice(rec.a, rec.b);
                 if args.len() != st.len() {
                     st.fill(SlotArgState::Varies);
                     continue;
                 }
                 for (&raw, state) in args.iter().zip(st.iter_mut()) {
-                    if *state == SlotArgState::Varies {
-                        continue;
-                    }
+                    if *state == SlotArgState::Varies { continue; }
                     let next = if let Some((si, off)) = slot_offset_of(caller, ValueId(raw))
                         && priv_slots.get(si).copied().unwrap_or(false)
                         && off <= caller.slots[si].size
@@ -333,9 +269,7 @@ pub fn run_module_argfacts(
     // Apply upgraded `deref_args` + promote derived `SHARED_UNKNOWN` loads/stores to fresh `Unique`!
     let mut touched_set: HashSet<String> = HashSet::default();
     for (sym, st) in cand {
-        let Some(f) = funcs.get_mut(&sym) else {
-            continue;
-        };
+        let Some(f) = funcs.get_mut(&sym) else { continue; };
         if f.deref_args.len() < f.param_values.len() {
             f.deref_args.resize(f.param_values.len(), 0);
         }
@@ -351,9 +285,7 @@ pub fn run_module_argfacts(
 
         let mut changed = false;
         for (k, state) in st.into_iter().enumerate() {
-            let SlotArgState::Slot(bytes) = state else {
-                continue;
-            };
+            let SlotArgState::Slot(bytes) = state else { continue; };
             if bytes > f.deref_args[k] {
                 f.deref_args[k] = bytes;
                 stats.deref_args_upgraded += 1;
@@ -366,26 +298,15 @@ pub fn run_module_argfacts(
                 for _ in 0..8 {
                     let prev = derived.len();
                     for blk in &f.blocks {
-                        for &v in &blk.insts {
-                            let r = f.inst(v);
-                            if r.is_dead() {
-                                continue;
-                            }
-                            if matches!(
-                                r.op,
-                                Opcode::Copy
-                                    | Opcode::Cast
-                                    | Opcode::FieldAddr
-                                    | Opcode::IndexAddr
-                            ) && derived.contains(&ValueId(r.a))
+                        for (v, r) in f.live_insts(&blk.insts) {
+                            if matches!(r.op, Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr)
+                                && derived.contains(&ValueId(r.a))
                             {
                                 derived.insert(v);
                             }
                         }
                     }
-                    if derived.len() == prev {
-                        break;
-                    }
+                    if derived.len() == prev { break; }
                 }
                 let mut promoted = 0u32;
                 for blk in &f.blocks {
@@ -417,4 +338,3 @@ pub fn run_module_argfacts(
     stats.touched_funcs = touched_set.into_iter().collect();
     stats
 }
-

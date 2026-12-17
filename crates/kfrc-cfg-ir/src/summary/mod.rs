@@ -13,7 +13,7 @@ pub use self::merge::{MergedGroup, merge_parameterized_functions};
 use std::hash::{Hash, Hasher};
 
 use kfrc_body::fx_hash::{FxHasher, HashMap};
-use kfrc_body::{PassMode, TyId, TypeOracle};
+use kfrc_body::{BinaryOp, PassMode, TyId, TypeOracle};
 
 use crate::ir::{ConstData, Function, Opcode, Terminator, ValueFact, ValueId};
 
@@ -30,11 +30,7 @@ fn machine_type_tag(f: &Function, t: TyId) -> u32 {
         TypeShape::Bool => 0x4001,
         TypeShape::Char => 0x4002,
         _ => f.scalar_int_info(t).map_or_else(
-            || {
-                f.types
-                    .size_align(t)
-                    .map_or(0, |sa| 0x2000 | (sa.size.min(255) as u32))
-            },
+            || f.types.size_of(t).map_or(0, |size| 0x2000 | (size.min(255) as u32)),
             |(b, s)| (u32::from(b) << 1) | u32::from(s),
         ),
     }
@@ -104,27 +100,22 @@ impl FastExitCmp {
     }
 
     #[inline]
-    pub fn eval(self, a: u64, b: u64, signed: bool) -> bool {
-        if signed {
-            let (sa, sb) = (a as i64, b as i64);
-            match self {
-                Self::Eq => sa == sb,
-                Self::Ne => sa != sb,
-                Self::Lt => sa < sb,
-                Self::Le => sa <= sb,
-                Self::Gt => sa > sb,
-                Self::Ge => sa >= sb,
-            }
-        } else {
-            match self {
-                Self::Eq => a == b,
-                Self::Ne => a != b,
-                Self::Lt => a < b,
-                Self::Le => a <= b,
-                Self::Gt => a > b,
-                Self::Ge => a >= b,
-            }
+    pub fn predicate(self) -> BinaryOp {
+        match self {
+            Self::Eq => BinaryOp::Eq,
+            Self::Ne => BinaryOp::Ne,
+            Self::Lt => BinaryOp::Lt,
+            Self::Le => BinaryOp::Le,
+            Self::Gt => BinaryOp::Gt,
+            Self::Ge => BinaryOp::Ge,
         }
+    }
+
+    #[inline]
+    pub fn eval(self, a: u64, b: u64, signed: bool) -> bool {
+        let op = self.predicate();
+        if signed { op.compare(a as i64, b as i64) } else { op.compare(a, b) }
+            .expect("fast exit always uses a comparison")
     }
 }
 
@@ -259,11 +250,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
     while changed {
         changed = false;
         for block in &func.blocks {
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 let prop = match rec.op {
                     Opcode::Copy
                     | Opcode::FieldAddr
@@ -273,14 +260,10 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                     | Opcode::VariantPayload
                     | Opcode::ExtractWord
                     | Opcode::Opaque => origin_of(&param_origin, rec.a),
-                    Opcode::Cast
-                        if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr =>
-                    {
+                    Opcode::Cast if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr => {
                         origin_of(&param_origin, rec.a)
                     }
-                    Opcode::Select => {
-                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b)
-                    }
+                    Opcode::Select => origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b),
                     _ => 0,
                 };
                 if prop != 0 {
@@ -328,11 +311,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
         if let Terminator::Return(Some(rv)) = block.term {
             local_captured |= origin_of(&param_origin, rv.0);
         }
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (_, rec) in func.live_insts(&block.insts) {
             match rec.op {
                 Opcode::Cast => {
                     if crate::ir::decode_cast(rec.aux) != kfrc_body::CastKind::PtrToPtr {
@@ -369,8 +348,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                     if rec.is_pinned() {
                         local_traps = true;
                     }
-                    local_captured |=
-                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
+                    local_captured |= origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
                 }
                 Opcode::UnaryOp => {
                     local_captured |= origin_of(&param_origin, rec.a);
@@ -378,11 +356,8 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                 Opcode::Call => {
                     has_any_call = true;
                     let callee = &func.callees[rec.aux as usize];
-                    let arg_masks: Vec<u64> = func
-                        .extra_slice(rec.a, rec.b)
-                        .iter()
-                        .map(|&raw| origin_of(&param_origin, raw))
-                        .collect();
+                    let arg_masks: Vec<u64> =
+                        func.extra_slice(rec.a, rec.b).iter().map(|&raw| origin_of(&param_origin, raw)).collect();
                     if callee.atomic_kind.is_some() {
                         local_writes = true;
                         has_fence_or_atomic = true;
@@ -416,8 +391,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                     }
                 }
                 Opcode::MakeSlice | Opcode::PackWords | Opcode::UpdateField => {
-                    local_captured |=
-                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
+                    local_captured |= origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
                 }
                 Opcode::Escape => {
                     local_captured |= origin_of(&param_origin, rec.a);
@@ -431,8 +405,7 @@ fn scan_local_effects_and_captures(func: &Function) -> LocalEffectScan {
                     local_captured |= origin_of(&param_origin, rec.a);
                 }
                 Opcode::VecBinOp => {
-                    local_captured |=
-                        origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
+                    local_captured |= origin_of(&param_origin, rec.a) | origin_of(&param_origin, rec.b);
                 }
                 Opcode::Param
                 | Opcode::BlockParam
@@ -477,10 +450,7 @@ impl FunctionSummary {
 
     /// Publish a freshly optimized wrapper using already proven callee effects.
     /// This does not imply purity, termination, or absence of traps.
-    pub fn compute_with_callees<'a>(
-        func: &Function,
-        lookup: impl Fn(&str) -> Option<&'a Self>,
-    ) -> Self {
+    pub fn compute_with_callees<'a>(func: &Function, lookup: impl Fn(&str) -> Option<&'a Self>) -> Self {
         let scan = scan_local_effects_and_captures(func);
         let param_origin = &scan.param_origin;
         let mut live_insts = 0u32;
@@ -524,9 +494,7 @@ impl FunctionSummary {
             && sz > 0
         {
             sret_bytes = sz.min(u64::from(u16::MAX)) as u16;
-        } else if func.abi.ret == PassMode::Indirect
-            || func.slots.iter().any(|s| s.is_indirect_ret)
-        {
+        } else if func.abi.ret == PassMode::Indirect || func.slots.iter().any(|s| s.is_indirect_ret) {
             sret_bytes = func
                 .deref_args
                 .first()
@@ -537,7 +505,7 @@ impl FunctionSummary {
                         kfrc_body::TypeShape::PlaceAddress { pointee } => *pointee,
                         _ => func.return_ty,
                     };
-                    func.types.size_align(ret_ty).map(|sa| sa.size as u32)
+                    func.types.size_of(ret_ty).map(|size| size as u32)
                 })
                 .unwrap_or(16)
                 .min(u16::MAX as u32) as u16;
@@ -557,26 +525,13 @@ impl FunctionSummary {
                 loop_blocks += 1;
                 loop_body_insts += branch_insts;
             }
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 live_insts += 1;
                 // Don't charge zero-cost `Copy` or identity `Cast`s against machine hot-inst budgets.
                 let is_free = matches!(
                     rec.op,
-                    Opcode::Copy
-                        | Opcode::Assume
-                        | Opcode::Escape
-                        | Opcode::StorageLive
-                        | Opcode::StorageDead
-                )
-                    || (rec.op == Opcode::Cast
-                        && matches!(
-                            crate::ir::decode_cast(rec.aux),
-                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                        ));
+                    Opcode::Copy | Opcode::Assume | Opcode::Escape | Opcode::StorageLive | Opcode::StorageDead
+                ) || rec.is_pointer_cast();
                 let res_cost = path_cost::residual_cost(func, v, rec);
                 let emitted_insts = match rec.op {
                     Opcode::BinOp => 1,
@@ -595,7 +550,9 @@ impl FunctionSummary {
                     }
 
                     if block.loop_depth > 0 {
-                        if !block.infrequent() { loop_body_insts += emitted_insts; }
+                        if !block.infrequent() {
+                            loop_body_insts += emitted_insts;
+                        }
                         if matches!(rec.op, Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3) {
                             loop_has_simd = true;
                         }
@@ -610,34 +567,26 @@ impl FunctionSummary {
                 if !block.is_cold {
                     match rec.op {
                         Opcode::Load => {
-                            let orig = if (rec.a as usize) < param_origin.len() {
-                                param_origin[rec.a as usize]
-                            } else {
-                                0
-                            };
+                            let orig =
+                                if (rec.a as usize) < param_origin.len() { param_origin[rec.a as usize] } else { 0 };
                             if orig != 0 && (orig & (orig - 1)) == 0 {
                                 let pi = orig.trailing_zeros() as usize;
                                 if pi < 8 {
                                     let w = mem_access_bytes(func, func.ty(v)).div_ceil(8).clamp(1, 4) as u16;
-                                    param_sroa_discount[pi] =
-                                        param_sroa_discount[pi].saturating_add(w * 2).min(24);
+                                    param_sroa_discount[pi] = param_sroa_discount[pi].saturating_add(w * 2).min(24);
                                 }
                             }
                         }
                         Opcode::Store => {
-                            let orig = if (rec.a as usize) < param_origin.len() {
-                                param_origin[rec.a as usize]
-                            } else {
-                                0
-                            };
+                            let orig =
+                                if (rec.a as usize) < param_origin.len() { param_origin[rec.a as usize] } else { 0 };
                             if orig != 0 && (orig & (orig - 1)) == 0 {
                                 let pi = orig.trailing_zeros() as usize;
                                 if pi < 8 {
                                     let w = mem_access_bytes(func, func.ty(crate::ir::ValueId(rec.b)))
                                         .div_ceil(8)
                                         .clamp(1, 4) as u16;
-                                    param_sroa_discount[pi] =
-                                        param_sroa_discount[pi].saturating_add(w * 2).min(24);
+                                    param_sroa_discount[pi] = param_sroa_discount[pi].saturating_add(w * 2).min(24);
                                 }
                             }
                         }
@@ -650,9 +599,7 @@ impl FunctionSummary {
                                 let mut cur = fn_raw as usize;
                                 let mut orig = 0u64;
                                 for _ in 0..6 {
-                                    if cur >= param_origin.len() {
-                                        break;
-                                    }
+                                    if cur >= param_origin.len() { break; }
                                     if param_origin[cur] != 0 {
                                         orig = param_origin[cur];
                                         break;
@@ -671,8 +618,7 @@ impl FunctionSummary {
                                         Opcode::Cast
                                             if matches!(
                                                 crate::ir::decode_cast(r.aux),
-                                                kfrc_body::CastKind::PtrToPtr
-                                                    | kfrc_body::CastKind::Transmute
+                                                kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                                             ) =>
                                         {
                                             cur = r.a as usize;
@@ -707,8 +653,7 @@ impl FunctionSummary {
                                         kfrc_body::BinaryOp::Div | kfrc_body::BinaryOp::Rem => 10,
                                         _ => 3,
                                     };
-                                    param_const_discount[pi] =
-                                        param_const_discount[pi].saturating_add(bonus).min(48);
+                                    param_const_discount[pi] = param_const_discount[pi].saturating_add(bonus).min(48);
                                 }
                             }
                         }
@@ -716,21 +661,15 @@ impl FunctionSummary {
                     }
                 }
                 match rec.op {
-                    Opcode::Copy
-                    | Opcode::Cast
-                    | Opcode::Discriminant
-                    | Opcode::ExtractWord
-                    | Opcode::UnaryOp => {
+                    Opcode::Copy | Opcode::Cast | Opcode::Discriminant | Opcode::ExtractWord | Opcode::UnaryOp => {
                         if (rec.a as usize) < param_derived.len() && param_derived[rec.a as usize] {
                             param_derived[v.index()] = true;
                             param_derived_mask[v.index()] |= param_derived_mask[rec.a as usize];
                         }
                     }
                     Opcode::BinOp => {
-                        let la = (rec.a as usize) < param_derived.len()
-                            && param_derived[rec.a as usize];
-                        let rb = (rec.b as usize) < param_derived.len()
-                            && param_derived[rec.b as usize];
+                        let la = (rec.a as usize) < param_derived.len() && param_derived[rec.a as usize];
+                        let rb = (rec.b as usize) < param_derived.len() && param_derived[rec.b as usize];
                         if la || rb {
                             param_derived[v.index()] = true;
                             if la {
@@ -745,12 +684,8 @@ impl FunctionSummary {
                 }
             }
             match &block.term {
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    ..
-                } if discriminant.index() < param_derived.len()
-                    && param_derived[discriminant.index()] =>
+                Terminator::Switch { discriminant, cases, .. }
+                    if discriminant.index() < param_derived.len() && param_derived[discriminant.index()] =>
                 {
                     switches_on_param = true;
                     let m = param_derived_mask[discriminant.index()];
@@ -759,18 +694,14 @@ impl FunctionSummary {
                         // Switching on a constant parameter eliminates `(N-1)/N` of the switch arms!
                         let arms = cases.len().max(2) as u16;
                         let est = (arms * 6).min(64);
-                        param_const_discount[pi] =
-                            param_const_discount[pi].saturating_add(est).min(96);
+                        param_const_discount[pi] = param_const_discount[pi].saturating_add(est).min(96);
                     }
                 }
-                Terminator::Branch { cond, .. }
-                    if !block.is_cold && cond.index() < param_derived_mask.len() =>
-                {
+                Terminator::Branch { cond, .. } if !block.is_cold && cond.index() < param_derived_mask.len() => {
                     let m = param_derived_mask[cond.index()];
                     if m != 0 && (m & (m - 1)) == 0 {
                         let pi = m.trailing_zeros() as usize;
-                        param_const_discount[pi] =
-                            param_const_discount[pi].saturating_add(8).min(64);
+                        param_const_discount[pi] = param_const_discount[pi].saturating_add(8).min(64);
                     }
                 }
                 _ => {}
@@ -780,24 +711,16 @@ impl FunctionSummary {
         // Check return properties (identity param passthrough and return facts).
         let mut ret_param: Option<Option<u32>> = None;
         let mut ret_fact: Option<ValueFact> = None;
-        let ret_is_float = matches!(func.types.shape(func.return_ty), kfrc_body::TypeShape::Float { .. });
+        let ret_is_float = func.types.shape(func.return_ty).is_float();
         for block in &func.blocks {
             if let Terminator::Return(Some(rv)) = block.term {
-                let rf = if ret_is_float {
-                    ValueFact::Unknown
-                } else {
-                    extract_block_return_fact(func, block, rv)
-                };
+                let rf = if ret_is_float { ValueFact::Unknown } else { extract_block_return_fact(func, block, rv) };
                 ret_fact = Some(match ret_fact {
                     None => rf,
                     Some(prev) => join_return_facts(prev, rf),
                 });
                 let rec = func.inst(rv);
-                let pp = if rec.op == Opcode::Param {
-                    Some(rec.aux)
-                } else {
-                    None
-                };
+                let pp = if rec.op == Opcode::Param { Some(rec.aux) } else { None };
                 ret_param = match ret_param {
                     None => Some(pp),
                     Some(prev) if prev == pp => Some(prev),
@@ -818,24 +741,16 @@ impl FunctionSummary {
         let has_fence_or_atomic = scan.has_fence_or_atomic;
         let has_general_call = scan.has_general_call;
         let is_pure = !may_write_memory && !may_trap && !calls_external;
-        let no_write = !scan.local_writes && !has_fence_or_atomic
-            && scan.direct_calls.iter().all(|(id, _)| {
-                lookup(&func.callees[*id].symbol).is_some_and(|s| s.no_write)
-            });
-        let param_bits = if func.param_values.len() >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << func.param_values.len()) - 1
-        };
+        let no_write = !scan.local_writes
+            && !has_fence_or_atomic
+            && scan.direct_calls.iter().all(|(id, _)| lookup(&func.callees[*id].symbol).is_some_and(|s| s.no_write));
+        let param_bits = if func.param_values.len() >= 64 { u64::MAX } else { (1u64 << func.param_values.len()) - 1 };
         let nocapture_mask = param_bits & !captured_params;
 
         let loop_profile = if !func.has_loops {
             LoopProfile::None
         } else if func.single_natural_loop && loop_body_insts <= 48 {
-            LoopProfile::SingleSmallLoop {
-                body_insts: loop_body_insts as u16,
-                is_simd: loop_has_simd,
-            }
+            LoopProfile::SingleSmallLoop { body_insts: loop_body_insts as u16, is_simd: loop_has_simd }
         } else if !func.single_natural_loop && (1..=6).contains(&loop_blocks) && loop_body_insts <= 48 {
             LoopProfile::CompactLoopRegion { body_insts: loop_body_insts as u16 }
         } else {
@@ -897,19 +812,11 @@ impl FunctionSummary {
             atomic_or_leaf_dispatcher: !has_general_call,
             switches_on_param,
             return_fact: ret_fact.unwrap_or(ValueFact::Unknown),
-            fast_exit: if sret_bytes == 0 {
-                compute_fast_exit_rule(func)
-            } else {
-                None
-            },
+            fast_exit: if sret_bytes == 0 { compute_fast_exit_rule(func) } else { None },
             // Only mark a function as an identity `passthrough_param` wrapper if it is genuinely
             // pure, loop-free, and trivial (`hot_insts <= 8`) — NEVER a side-effecting `sret`
             // function that writes to `*param_0` and returns `param_0` in `%rax`!
-            passthrough_param: if is_pure && !func.has_loops && hot_insts <= 8 {
-                ret_param.flatten()
-            } else {
-                None
-            },
+            passthrough_param: if is_pure && !func.has_loops && hot_insts <= 8 { ret_param.flatten() } else { None },
             no_write,
             nocapture_mask,
             nounwind: !may_trap && !calls_external,
@@ -951,19 +858,14 @@ pub fn func_has_non_numeric_asm_labels(func: &Function) -> bool {
         }
         for stmt in combined.split(['\n', ';']) {
             let trimmed = stmt.trim_start();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.starts_with("//")
-                || trimmed.starts_with("/*")
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") || trimmed.starts_with("/*")
             {
                 continue;
             }
             if let Some(colon) = trimmed.find(':') {
                 let label = &trimmed[..colon];
                 if !label.is_empty()
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
                     && !label.bytes().all(|b| b.is_ascii_digit())
                 {
                     return true;
@@ -976,9 +878,7 @@ pub fn func_has_non_numeric_asm_labels(func: &Function) -> bool {
 
 fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     let b0 = func.blocks.first()?;
-    if b0.insts.len() > 32 {
-        return None;
-    }
+    if b0.insts.len() > 32 { return None; }
     let is_pure_entry_op = |op: Opcode, aux: u32| -> bool {
         match op {
             Opcode::Param
@@ -999,23 +899,12 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     };
     for &v in &b0.insts {
         let r = func.inst(v);
-        if !r.is_dead() && !is_pure_entry_op(r.op, r.aux) {
-            return None;
-        }
+        if !r.is_dead() && !is_pure_entry_op(r.op, r.aux) { return None; }
     }
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = b0.term
-    else {
-        return None;
-    };
+    let (cond, then_target, else_target) = b0.term.as_branch()?;
 
     let const_val = |v: crate::ir::ValueId| -> Option<u64> {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            return None;
-        }
+        if !v.is_valid() || v.index() >= func.num_insts() { return None; }
         if let ValueFact::Const(c) = func.fact(v) {
             return Some(c);
         }
@@ -1030,18 +919,12 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
 
     let pure_const_return = |tgt: crate::ir::JumpTarget| -> Option<u64> {
         let tb = &func.blocks[tgt.block.index()];
-        if tb.insts.len() > 8 {
-            return None;
-        }
+        if tb.insts.len() > 8 { return None; }
         for &v in &tb.insts {
             let r = func.inst(v);
-            if !r.is_dead() && !is_pure_entry_op(r.op, r.aux) {
-                return None;
-            }
+            if !r.is_dead() && !is_pure_entry_op(r.op, r.aux) { return None; }
         }
-        let Terminator::Return(Some(rv)) = tb.term else {
-            return None;
-        };
+        let Terminator::Return(Some(rv)) = tb.term else { return None; };
         if let Some(c) = const_val(rv) {
             return Some(c);
         }
@@ -1064,9 +947,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     };
 
     let crec = func.inst(cond);
-    if crec.is_dead() || crec.op != Opcode::BinOp {
-        return None;
-    }
+    if crec.is_dead() || crec.op != Opcode::BinOp { return None; }
     let base_cmp = match crate::ir::decode_binop(crec.aux) {
         kfrc_body::BinaryOp::Eq => FastExitCmp::Eq,
         kfrc_body::BinaryOp::Ne => FastExitCmp::Ne,
@@ -1082,10 +963,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     let trace_param = |mut v: crate::ir::ValueId| -> Option<(u8, Option<u8>)> {
         let mut word: Option<u8> = None;
         for _ in 0..4 {
-            if !v.is_valid() || v.index() >= func.num_insts() {
-                return None;
-            }
-            let r = func.inst(v);
+            let r = func.get_inst(v)?;
             match r.op {
                 Opcode::Copy => v = crate::ir::ValueId(r.a),
                 Opcode::Param => {
@@ -1108,9 +986,9 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
                     let dst_ty = func.ty(v);
                     let [f0, f1] = func.types.abi_pair(src_ty)?;
                     let off = crate::abi::field_byte_offset_in(&func.types, src_ty, None, r.aux)?;
-                    let dst_sz = func.types.size_align(dst_ty)?.size;
-                    let f0_sz = func.types.size_align(f0.ty).map_or(8, |sa| sa.size);
-                    let f1_sz = func.types.size_align(f1.ty).map_or(8, |sa| sa.size);
+                    let dst_sz = func.types.size_of(dst_ty)?;
+                    let f0_sz = func.types.size_of(f0.ty).unwrap_or(8);
+                    let f1_sz = func.types.size_of(f1.ty).unwrap_or(8);
                     if off == f0.offset && dst_sz == f0_sz {
                         word = Some(0);
                         v = src_v;
@@ -1130,32 +1008,19 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     let a = crate::ir::ValueId(crec.a);
     let b = crate::ir::ValueId(crec.b);
     // L5: Exclude IEEE-754 float comparisons and sign-extend narrow signed constants (`i8`/`i16`/`i32`).
-    if matches!(func.types.shape(func.ty(a)), kfrc_body::TypeShape::Float { .. })
-        || matches!(func.types.shape(func.ty(b)), kfrc_body::TypeShape::Float { .. })
-    {
-        return None;
-    }
+    if func.types.shape(func.ty(a)).is_float() || func.types.shape(func.ty(b)).is_float() { return None; }
     let sext_if_signed = |val: u64| -> Option<u64> {
         if !signed {
             return Some(val);
         }
-        let (bits, true) = func.scalar_int_info(func.ty(a))? else {
-            return None;
-        };
-        if bits < 64 {
-            let sh = 64 - bits;
-            Some((((val as i64) << sh) >> sh) as u64)
-        } else {
-            Some(val)
-        }
+        let (bits, true) = func.scalar_int_info(func.ty(a))? else { return None; };
+        Some(crate::eval::mask_or_sext(val, bits, true))
     };
     let (lhs_param, lhs_word, rhs) = if let Some((pi, pw)) = trace_param(a) {
         if let Some(c) = const_val(b) {
             (pi, pw, FastExitRhs::Const(sext_if_signed(c)?))
         } else if let Some((pj, qj)) = trace_param(b) {
-            if signed && func.scalar_int_info(func.ty(a)).is_none() {
-                return None;
-            }
+            if signed && func.scalar_int_info(func.ty(a)).is_none() { return None; }
             (pi, pw, FastExitRhs::Param { idx: pj, word: qj })
         } else {
             return None;
@@ -1169,22 +1034,12 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
         return None;
     };
 
-    Some(FastExitRule {
-        lhs_param,
-        lhs_word,
-        rhs,
-        op,
-        signed,
-        ret_val,
-    })
+    Some(FastExitRule { lhs_param, lhs_word, rhs, op, signed, ret_val })
 }
 
 fn resolve_return_value(func: &Function, block: &crate::ir::BlockData, mut v: ValueId) -> ValueId {
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
+        let Some(rec) = func.get_inst(v) else { break; };
         if rec.op == Opcode::Copy {
             v = ValueId(rec.a);
             continue;
@@ -1194,18 +1049,11 @@ fn resolve_return_value(func: &Function, block: &crate::ir::BlockData, mut v: Va
         // un-promoted MIR `_0 = Result::Ok(())` return slots prior to SROA).
         if rec.op == Opcode::Load && rec.aux == 0 {
             let ptr = ValueId(rec.a);
-            if ptr.is_valid()
-                && ptr.index() < func.num_insts()
-                && func.inst(ptr).op == Opcode::SlotAddr
-            {
+            if ptr.is_valid() && ptr.index() < func.num_insts() && func.inst(ptr).op == Opcode::SlotAddr {
                 let sid = func.inst(ptr).aux;
                 if let Some(load_pos) = block.insts.iter().rposition(|&iv| iv == v) {
                     let mut found = None;
-                    for &prev in block.insts[..load_pos].iter().rev() {
-                        let prec = func.inst(prev);
-                        if prec.is_dead() {
-                            continue;
-                        }
+                    for (_, prec) in func.live_insts(&block.insts[..load_pos]).rev() {
                         if prec.op == Opcode::Store && prec.aux == 0 {
                             let sp = ValueId(prec.a);
                             if sp.is_valid()
@@ -1263,10 +1111,7 @@ fn extract_block_return_fact(func: &Function, block: &crate::ir::BlockData, rv: 
         Opcode::Const => {
             if let Some(ConstData::Scalar(c)) = func.consts.get(rec.aux as usize)
                 && *c <= u128::from(u64::MAX)
-                && !matches!(
-                    func.types.shape(func.ty(resolved)),
-                    kfrc_body::TypeShape::Float { .. }
-                )
+                && !func.types.shape(func.ty(resolved)).is_float()
             {
                 ValueFact::Const(*c as u64)
             } else {
@@ -1282,39 +1127,26 @@ fn join_return_facts(a: ValueFact, b: ValueFact) -> ValueFact {
         return a;
     }
     match (a, b) {
-        (ValueFact::Const(x), ValueFact::Const(y)) => ValueFact::UnsignedRange {
-            min: x.min(y),
-            max: x.max(y),
-        },
+        (ValueFact::Const(x), ValueFact::Const(y)) => ValueFact::UnsignedRange { min: x.min(y), max: x.max(y) },
         (ValueFact::Const(x), ValueFact::UnsignedRange { min, max })
-        | (ValueFact::UnsignedRange { min, max }, ValueFact::Const(x)) => ValueFact::UnsignedRange {
-            min: min.min(x),
-            max: max.max(x),
-        },
-        (
-            ValueFact::UnsignedRange { min: a0, max: a1 },
-            ValueFact::UnsignedRange { min: b0, max: b1 },
-        ) => ValueFact::UnsignedRange {
-            min: a0.min(b0),
-            max: a1.max(b1),
-        },
-        (ValueFact::NonNull, ValueFact::Const(c)) | (ValueFact::Const(c), ValueFact::NonNull)
-            if c != 0 =>
-        {
+        | (ValueFact::UnsignedRange { min, max }, ValueFact::Const(x)) => {
+            ValueFact::UnsignedRange { min: min.min(x), max: max.max(x) }
+        }
+        (ValueFact::UnsignedRange { min: a0, max: a1 }, ValueFact::UnsignedRange { min: b0, max: b1 }) => {
+            ValueFact::UnsignedRange { min: a0.min(b0), max: a1.max(b1) }
+        }
+        (ValueFact::NonNull, ValueFact::Const(c)) | (ValueFact::Const(c), ValueFact::NonNull) if c != 0 => {
             ValueFact::NonNull
         }
         (ValueFact::NonNull, ValueFact::UnsignedRange { min, .. })
         | (ValueFact::UnsignedRange { min, .. }, ValueFact::NonNull)
             if min >= 1 =>
-        {
-            ValueFact::NonNull
-        }
+        ValueFact::NonNull,
         _ => ValueFact::Unknown,
     }
 }
 
 impl FunctionSummary {
-
     /// Compute `(net_growth, savings_plus_discount)` in residual machine work units for a callsite.
     ///
     /// - `arg_const_mask`: bit `i` set if argument `i` (`0..8`) is `Const` or `KnownVariant`.
@@ -1328,10 +1160,8 @@ impl FunctionSummary {
         callsite_in_loop: bool,
     ) -> (u32, u32) {
         let sret_words = u32::from(self.sret_bytes).div_ceil(8);
-        let call_boundary_savings = 4
-            + u32::from(self.abi_param_regs) / 2
-            + sret_words
-            + if callsite_in_loop { 3 } else { 0 };
+        let call_boundary_savings =
+            4 + u32::from(self.abi_param_regs) / 2 + sret_words + if callsite_in_loop { 3 } else { 0 };
         let mut discount = 0u32;
         for i in 0..8 {
             let bit = 1u8 << i;
@@ -1349,7 +1179,6 @@ impl FunctionSummary {
         let total_savings = call_boundary_savings + discount;
         (raw_cost.saturating_sub(total_savings), total_savings)
     }
-
 }
 
 /// Module-level greatest-fixpoint interprocedural `fnattr` solver (inspired by
@@ -1358,10 +1187,7 @@ impl FunctionSummary {
 /// Refines `no_write`, `nocapture_mask`, and `nounwind` across direct call edges
 /// inside the crate so `forward.rs` `mem_cache`, escape tracking, and `loops.rs` LICM/promote
 /// stay alive across calls to non-writing / non-capturing helpers.
-pub fn compute_module_fnattrs(
-    irs: &HashMap<String, Function>,
-    summaries: &mut HashMap<String, FunctionSummary>,
-) {
+pub fn compute_module_fnattrs(irs: &HashMap<String, Function>, summaries: &mut HashMap<String, FunctionSummary>) {
     struct LocalFacts {
         symbol: String,
         /// Call edges `(callee_idx, arg_param_origin_masks)`
@@ -1373,9 +1199,7 @@ pub fn compute_module_fnattrs(
     }
 
     let syms: Vec<String> = irs.keys().cloned().collect();
-    if syms.is_empty() {
-        return;
-    }
+    if syms.is_empty() { return; }
     let mut sym_to_idx: HashMap<&str, usize> = HashMap::default();
     for (i, s) in syms.iter().enumerate() {
         sym_to_idx.insert(s.as_str(), i);
@@ -1402,29 +1226,15 @@ pub fn compute_module_fnattrs(
                 }
             }
         }
-        let param_bits = if func.param_values.len() >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << func.param_values.len()) - 1
-        };
-        locals.push(LocalFacts {
-            symbol: sym.clone(),
-            calls,
-            local_writes,
-            local_traps,
-            local_captured,
-            param_bits,
-        });
+        let param_bits = if func.param_values.len() >= 64 { u64::MAX } else { (1u64 << func.param_values.len()) - 1 };
+        locals.push(LocalFacts { symbol: sym.clone(), calls, local_writes, local_traps, local_captured, param_bits });
     }
 
     // Greatest fixpoint: start optimistic from local facts, monotonically clear bits across calls.
     let n = locals.len();
     let mut no_write: Vec<bool> = locals.iter().map(|l| !l.local_writes).collect();
     let mut nounwind: Vec<bool> = locals.iter().map(|l| !l.local_traps).collect();
-    let mut nocapture: Vec<u64> = locals
-        .iter()
-        .map(|l| l.param_bits & !l.local_captured)
-        .collect();
+    let mut nocapture: Vec<u64> = locals.iter().map(|l| l.param_bits & !l.local_captured).collect();
 
     let mut changed = true;
     while changed {
@@ -1459,10 +1269,8 @@ pub fn compute_module_fnattrs(
     // propagates proven single-variant / constant return facts (e.g. `<Vec<u8> as Write>::write_all`
     // -> `<&mut Vec<u8> as Write>::write_all` -> `Formatter::write_*` all unconditionally returning
     // `Ok(())`) so callers fold dead `Err` branches and price infallible wrappers accurately.
-    let mut prop_ret_facts: Vec<ValueFact> = syms
-        .iter()
-        .map(|s| summaries.get(s).map_or(ValueFact::Unknown, |sum| sum.return_fact))
-        .collect();
+    let mut prop_ret_facts: Vec<ValueFact> =
+        syms.iter().map(|s| summaries.get(s).map_or(ValueFact::Unknown, |sum| sum.return_fact)).collect();
     if !crate::PassEnv::get().is_disabled("ipa_return_fact") {
         #[derive(Clone, Copy)]
         enum RetSource {
@@ -1471,16 +1279,9 @@ pub fn compute_module_fnattrs(
         }
         let mut ret_sources: Vec<Option<Vec<RetSource>>> = vec![None; n];
         for (i, sym) in syms.iter().enumerate() {
-            if prop_ret_facts[i] != ValueFact::Unknown {
-                continue;
-            }
+            if prop_ret_facts[i] != ValueFact::Unknown { continue; }
             let func = &irs[sym];
-            if matches!(
-                func.types.shape(func.return_ty),
-                kfrc_body::TypeShape::Float { .. }
-            ) {
-                continue;
-            }
+            if func.types.shape(func.return_ty).is_float() { continue; }
             let mut srcs = Vec::new();
             let mut ok = true;
             let mut has_call_dep = false;
@@ -1500,8 +1301,7 @@ pub fn compute_module_fnattrs(
                             && let Some(&ci) = sym_to_idx.get(cdecl.symbol.as_str())
                             && let Some(cfunc) = irs.get(&syms[ci])
                             && cfunc.abi.ret == func.abi.ret
-                            && cfunc.types.size_align(cfunc.return_ty)
-                                == func.types.size_align(func.return_ty)
+                            && cfunc.types.size_align(cfunc.return_ty) == func.types.size_align(func.return_ty)
                         {
                             srcs.push(RetSource::FromCall(ci));
                             has_call_dep = true;
@@ -1524,12 +1324,8 @@ pub fn compute_module_fnattrs(
         for _ in 0..16 {
             let mut rchanged = false;
             for i in 0..n {
-                let Some(srcs) = &ret_sources[i] else {
-                    continue;
-                };
-                if prop_ret_facts[i] != ValueFact::Unknown {
-                    continue;
-                }
+                let Some(srcs) = &ret_sources[i] else { continue; };
+                if prop_ret_facts[i] != ValueFact::Unknown { continue; }
                 let mut acc: Option<ValueFact> = None;
                 let mut all_ready = true;
                 for s in srcs {
@@ -1554,9 +1350,7 @@ pub fn compute_module_fnattrs(
                     rchanged = true;
                 }
             }
-            if !rchanged {
-                break;
-            }
+            if !rchanged { break; }
         }
     }
 
@@ -1586,14 +1380,13 @@ pub fn compute_module_fnattrs(
     }
 }
 
-
 /// Exact byte width that `isel.rs` loads or stores for `ty` (shared single source of truth
 /// for both ISel and parameterized function merging).
 pub fn mem_access_bytes(func: &Function, ty: TyId) -> u32 {
     if let Some(bits) = func.vec_width_bits(ty) {
         return u32::from(bits / 8);
     }
-    let sa = func.types.size_align(ty).map_or(8, |s| s.size);
+    let sa = func.types.size_of(ty).unwrap_or(8);
     if sa == 0 {
         0
     } else if sa > 8 && sa <= 16 {
@@ -1604,4 +1397,3 @@ pub fn mem_access_bytes(func: &Function, ty: TyId) -> u32 {
         sa.min(8) as u32
     }
 }
-

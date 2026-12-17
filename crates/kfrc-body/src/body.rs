@@ -59,10 +59,7 @@ pub struct Place {
 
 impl Place {
     pub fn local(local: LocalId) -> Self {
-        Self {
-            local,
-            projection: ProjectionListId::EMPTY,
-        }
+        Self { local, projection: ProjectionListId::EMPTY }
     }
 
     pub fn is_local(self) -> bool {
@@ -156,8 +153,11 @@ impl DataObject {
     /// Literal tables have neither observable address identity nor a local
     /// relocation graph to import. Their bytes are shared across inlined IRs.
     pub fn shareable_table(&self) -> bool {
-        self.binding == DataBinding::Local && self.unnamed_address
-            && !self.writable && !self.thread_local && self.relocations.is_empty()
+        self.binding == DataBinding::Local
+            && self.unnamed_address
+            && !self.writable
+            && !self.thread_local
+            && self.relocations.is_empty()
     }
 }
 
@@ -198,11 +198,7 @@ impl RuntimeComparison {
     }
 
     pub fn abi(self) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; 3],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        }
+        FunctionAbi::direct(3)
     }
 }
 
@@ -212,6 +208,17 @@ pub struct FunctionAbi {
     pub args: Vec<PassMode>,
     pub ret: PassMode,
     pub c_variadic: bool,
+}
+
+impl FunctionAbi {
+    pub fn fixed(args: Vec<PassMode>, ret: PassMode) -> Self {
+        Self { args, ret, c_variadic: false }
+    }
+
+    /// Synthetic signature with one direct lane per argument and one for the result.
+    pub fn direct(arity: usize) -> Self {
+        Self::fixed(vec![PassMode::Direct; arity], PassMode::Direct)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -251,6 +258,66 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// Comparisons with a boolean result, excluding three-way `Cmp`.
+    #[inline]
+    pub const fn is_predicate(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge)
+    }
+
+    #[inline]
+    pub const fn is_comparison(self) -> bool {
+        self.is_predicate() || matches!(self, Self::Cmp)
+    }
+
+    /// Complement on a total order. Float callers must account for NaN.
+    #[inline]
+    pub const fn inverted_predicate(self) -> Option<Self> {
+        Some(match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+            _ => return None,
+        })
+    }
+
+    /// Reverse a predicate's operand order. Leave other operations intact.
+    #[inline]
+    pub const fn swapped_predicate(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            other => other,
+        }
+    }
+
+    #[inline]
+    pub fn compare<T: PartialOrd>(self, a: T, b: T) -> Option<bool> {
+        Some(match self {
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            _ => return None,
+        })
+    }
+
+    /// Wrapping operation producing the value field of a checked result.
+    pub const fn checked_value_op(self) -> Option<Self> {
+        Some(match self {
+            Self::AddWithOverflow => Self::Add,
+            Self::SubWithOverflow => Self::Sub,
+            Self::MulWithOverflow => Self::Mul,
+            _ => return None,
+        })
+    }
+
     /// The total integer operation with the same result wherever this
     /// operation's extra precondition holds. Excludes trapping operations.
     pub const fn without_precondition(self) -> Option<Self> {
@@ -317,16 +384,10 @@ pub enum AggregateKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IntegerIntrinsic {
-    BitCount {
-        kind: BitCountKind,
-        zero_poison: bool,
-    },
+    BitCount { kind: BitCountKind, zero_poison: bool },
     ByteSwap,
     BitReverse,
-    FunnelShift {
-        direction: FunnelDirection,
-        amount_in_range: bool,
-    },
+    FunnelShift { direction: FunnelDirection, amount_in_range: bool },
     SaturatingAdd,
     SaturatingSub,
 }
@@ -525,213 +586,68 @@ pub enum Simd128Op {
     PermD,
 }
 
-impl Simd128Op {
-    pub const ALL: [Self; 81] = [
-        Self::BitAnd,
-        Self::BitOr,
-        Self::BitXor,
-        Self::Add8,
-        Self::Add16,
-        Self::Add32,
-        Self::Add64,
-        Self::Sub8,
-        Self::Sub16,
-        Self::Sub32,
-        Self::Sub64,
-        Self::CmpEq8,
-        Self::CmpEq16,
-        Self::CmpEq32,
-        Self::CmpEq64,
-        Self::CmpGtS8,
-        Self::CmpGtS16,
-        Self::CmpGtS32,
-        Self::CmpLtS8,
-        Self::CmpLtS16,
-        Self::CmpLtS32,
-        Self::CmpGtU8,
-        Self::CmpGtU16,
-        Self::CmpGtU32,
-        Self::CmpLtU8,
-        Self::CmpLtU16,
-        Self::CmpLtU32,
-        Self::MinU8,
-        Self::MaxU8,
-        Self::MinS8,
-        Self::MaxS8,
-        Self::Bitmask8,
-        Self::Bitmask16,
-        Self::Bitmask32,
-        Self::Bitmask64,
-        Self::Pshufb,
-        Self::Pclmul00,
-        Self::Pclmul01,
-        Self::Pclmul10,
-        Self::Pclmul11,
-        Self::PsadBw,
-        Self::PmaddUbSw,
-        Self::PmaddWd,
-        Self::Shl32,
-        Self::Splat8,
-        Self::Splat16,
-        Self::Splat32,
-        Self::Splat64,
-        Self::Sha1NextE,
-        Self::Sha1Msg1,
-        Self::Sha1Msg2,
-        Self::Sha256Rnds2,
-        Self::Sha256Msg1,
-        Self::Sha256Msg2,
-        Self::AesImc,
-        Self::AesEnc,
-        Self::AesEncLast,
-        Self::AesDec,
-        Self::AesDecLast,
-        Self::VcvtPh2Ps,
-        Self::PackSsDw,
-        Self::PackSsWb,
-        Self::PackUsWb,
-        Self::PackUsDw,
-        Self::PunpcklQdq,
-        Self::PunpckhQdq,
-        Self::ScalarToVecZero,
-        Self::ExtractLane0,
-        Self::ZeroExt128To256,
-        Self::UnpackLo8,
-        Self::UnpackLo16,
-        Self::UnpackHi8,
-        Self::UnpackHi16,
-        Self::Broadcast128,
-        Self::MulLo16,
-        Self::MulHiU16,
-        Self::SatSubU8,
-        Self::SatSubU16,
-        Self::SatSubS8,
-        Self::SatSubS16,
-        Self::PermD,
-    ];
+// Fixed operations use one byte; an immediate operation stores its tag
+// above the low byte. These numbers are IR payloads, not enum discriminants.
+macro_rules! simd_payloads {
+    (fixed { $($op:ident = $id:literal),+ $(,)? }
+     imm8 { $($imm:ident = $tag:literal),+ $(,)? }) => {
+        pub const ALL: [Self; 81] = [$(Self::$op,)+];
 
-    pub fn to_payload(self) -> u32 {
-        match self {
-            Self::BitAnd => 0,
-            Self::BitOr => 1,
-            Self::BitXor => 2,
-            Self::Add8 => 3,
-            Self::Add16 => 4,
-            Self::Add32 => 5,
-            Self::Add64 => 6,
-            Self::Sub8 => 7,
-            Self::Sub16 => 8,
-            Self::Sub32 => 9,
-            Self::Sub64 => 10,
-            Self::CmpEq8 => 11,
-            Self::CmpEq16 => 12,
-            Self::CmpEq32 => 13,
-            Self::CmpEq64 => 14,
-            Self::CmpGtS8 => 15,
-            Self::CmpGtS16 => 16,
-            Self::CmpGtS32 => 17,
-            Self::CmpLtS8 => 18,
-            Self::CmpLtS16 => 19,
-            Self::CmpLtS32 => 20,
-            Self::CmpGtU8 => 21,
-            Self::CmpGtU16 => 22,
-            Self::CmpGtU32 => 23,
-            Self::CmpLtU8 => 24,
-            Self::CmpLtU16 => 25,
-            Self::CmpLtU32 => 26,
-            Self::MinU8 => 27,
-            Self::MaxU8 => 28,
-            Self::MinS8 => 29,
-            Self::MaxS8 => 30,
-            Self::Bitmask8 => 31,
-            Self::Bitmask16 => 32,
-            Self::Bitmask32 => 33,
-            Self::Bitmask64 => 34,
-            Self::Pshufb => 35,
-            Self::Pclmul00 => 36,
-            Self::Pclmul01 => 37,
-            Self::Pclmul10 => 38,
-            Self::Pclmul11 => 39,
-            Self::PsadBw => 40,
-            Self::PmaddUbSw => 41,
-            Self::PmaddWd => 42,
-            Self::Shl32 => 43,
-            Self::Splat8 => 44,
-            Self::Splat16 => 45,
-            Self::Splat32 => 46,
-            Self::Splat64 => 47,
-            Self::Sha1NextE => 48,
-            Self::Sha1Msg1 => 49,
-            Self::Sha1Msg2 => 50,
-            Self::Sha256Rnds2 => 51,
-            Self::Sha256Msg1 => 52,
-            Self::Sha256Msg2 => 53,
-            Self::AesImc => 54,
-            Self::AesEnc => 55,
-            Self::AesEncLast => 56,
-            Self::AesDec => 57,
-            Self::AesDecLast => 58,
-            Self::VcvtPh2Ps => 59,
-            Self::PackSsDw => 60,
-            Self::PackSsWb => 61,
-            Self::PackUsWb => 62,
-            Self::PackUsDw => 63,
-            Self::PunpcklQdq => 64,
-            Self::PunpckhQdq => 65,
-            Self::ScalarToVecZero => 66,
-            Self::ExtractLane0 => 67,
-            Self::ZeroExt128To256 => 68,
-            Self::UnpackLo8 => 69,
-            Self::UnpackLo16 => 70,
-            Self::UnpackHi8 => 71,
-            Self::UnpackHi16 => 72,
-            Self::Broadcast128 => 73,
-            Self::MulLo16 => 74,
-            Self::MulHiU16 => 75,
-            Self::SatSubU8 => 76,
-            Self::SatSubU16 => 77,
-            Self::SatSubS8 => 78,
-            Self::SatSubS16 => 79,
-            Self::PermD => 80,
-            Self::Palignr(imm) => 0x0100 | u32::from(imm),
-            Self::Perm2x128(imm) => 0x0200 | u32::from(imm),
-            Self::ShrU16Imm(imm) => 0x0300 | u32::from(imm),
-            Self::Shl16Imm(imm) => 0x0400 | u32::from(imm),
-            Self::ShrU32Imm(imm) => 0x0500 | u32::from(imm),
-            Self::ShrU64Imm(imm) => 0x0600 | u32::from(imm),
-            Self::Sha1Rnds4(imm) => 0x0700 | u32::from(imm),
-            Self::AesKeygenAssist(imm) => 0x0800 | u32::from(imm),
-            Self::VcvtPs2Ph(imm) => 0x0900 | u32::from(imm),
-            Self::Pshufd(imm) => 0x0A00 | u32::from(imm),
-            Self::Pslldq(imm) => 0x0B00 | u32::from(imm),
-            Self::Psrldq(imm) => 0x0C00 | u32::from(imm),
-            Self::Shl32Imm(imm) => 0x0D00 | u32::from(imm),
-            Self::Shl64Imm(imm) => 0x0E00 | u32::from(imm),
-            Self::Insert128(imm) => 0x0F00 | u32::from(imm),
-            Self::Extract128(imm) => 0x1000 | u32::from(imm),
+        pub fn to_payload(self) -> u32 {
+            match self {
+                $(Self::$op => $id,)+
+                $(Self::$imm(x) => ($tag << 8) | u32::from(x),)+
+            }
         }
-    }
 
-    pub fn from_payload(payload: u32) -> Option<Self> {
-        match payload >> 8 {
-            0 => Self::ALL.get((payload & 0xFF) as usize).copied(),
-            1 => Some(Self::Palignr((payload & 0xFF) as u8)),
-            2 => Some(Self::Perm2x128((payload & 0xFF) as u8)),
-            3 => Some(Self::ShrU16Imm((payload & 0xFF) as u8)),
-            4 => Some(Self::Shl16Imm((payload & 0xFF) as u8)),
-            5 => Some(Self::ShrU32Imm((payload & 0xFF) as u8)),
-            6 => Some(Self::ShrU64Imm((payload & 0xFF) as u8)),
-            7 => Some(Self::Sha1Rnds4((payload & 0xFF) as u8)),
-            8 => Some(Self::AesKeygenAssist((payload & 0xFF) as u8)),
-            9 => Some(Self::VcvtPs2Ph((payload & 0xFF) as u8)),
-            10 => Some(Self::Pshufd((payload & 0xFF) as u8)),
-            11 => Some(Self::Pslldq((payload & 0xFF) as u8)),
-            12 => Some(Self::Psrldq((payload & 0xFF) as u8)),
-            13 => Some(Self::Shl32Imm((payload & 0xFF) as u8)),
-            14 => Some(Self::Shl64Imm((payload & 0xFF) as u8)),
-            15 => Some(Self::Insert128((payload & 0xFF) as u8)),
-            16 => Some(Self::Extract128((payload & 0xFF) as u8)),
-            _ => None,
+        pub fn from_payload(payload: u32) -> Option<Self> {
+            match payload >> 8 {
+                0 => Self::ALL.get(payload as usize).copied(),
+                $($tag => Some(Self::$imm(payload as u8)),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+impl Simd128Op {
+    simd_payloads! {
+        fixed {
+            BitAnd = 0, BitOr = 1, BitXor = 2,
+            Add8 = 3, Add16 = 4, Add32 = 5, Add64 = 6,
+            Sub8 = 7, Sub16 = 8, Sub32 = 9, Sub64 = 10,
+            CmpEq8 = 11, CmpEq16 = 12, CmpEq32 = 13, CmpEq64 = 14,
+            CmpGtS8 = 15, CmpGtS16 = 16, CmpGtS32 = 17,
+            CmpLtS8 = 18, CmpLtS16 = 19, CmpLtS32 = 20,
+            CmpGtU8 = 21, CmpGtU16 = 22, CmpGtU32 = 23,
+            CmpLtU8 = 24, CmpLtU16 = 25, CmpLtU32 = 26,
+            MinU8 = 27, MaxU8 = 28, MinS8 = 29, MaxS8 = 30,
+            Bitmask8 = 31, Bitmask16 = 32, Bitmask32 = 33, Bitmask64 = 34,
+            Pshufb = 35,
+            Pclmul00 = 36, Pclmul01 = 37, Pclmul10 = 38, Pclmul11 = 39,
+            PsadBw = 40, PmaddUbSw = 41, PmaddWd = 42, Shl32 = 43,
+            Splat8 = 44, Splat16 = 45, Splat32 = 46, Splat64 = 47,
+            Sha1NextE = 48, Sha1Msg1 = 49, Sha1Msg2 = 50,
+            Sha256Rnds2 = 51, Sha256Msg1 = 52, Sha256Msg2 = 53,
+            AesImc = 54, AesEnc = 55, AesEncLast = 56, AesDec = 57, AesDecLast = 58,
+            VcvtPh2Ps = 59,
+            PackSsDw = 60, PackSsWb = 61, PackUsWb = 62, PackUsDw = 63,
+            PunpcklQdq = 64, PunpckhQdq = 65,
+            ScalarToVecZero = 66, ExtractLane0 = 67,
+            ZeroExt128To256 = 68,
+            UnpackLo8 = 69, UnpackLo16 = 70, UnpackHi8 = 71, UnpackHi16 = 72,
+            Broadcast128 = 73,
+            MulLo16 = 74, MulHiU16 = 75,
+            SatSubU8 = 76, SatSubU16 = 77, SatSubS8 = 78, SatSubS16 = 79,
+            PermD = 80,
+        }
+        imm8 {
+            Palignr = 1, Perm2x128 = 2,
+            ShrU16Imm = 3, Shl16Imm = 4, ShrU32Imm = 5, ShrU64Imm = 6,
+            Sha1Rnds4 = 7, AesKeygenAssist = 8, VcvtPs2Ph = 9,
+            Pshufd = 10, Pslldq = 11, Psrldq = 12,
+            Shl32Imm = 13, Shl64Imm = 14,
+            Insert128 = 15, Extract128 = 16,
         }
     }
 
@@ -748,43 +664,27 @@ impl Simd128Op {
     }
 
     pub fn arity(self) -> usize {
+        if self.is_unary() || self.is_bitmask() {
+            1
+        } else if self == Self::Sha256Rnds2 {
+            3
+        } else {
+            2
+        }
+    }
+
+    pub fn bitmask_lane_bits(self) -> Option<u16> {
         match self {
-            Self::Bitmask8
-            | Self::Bitmask16
-            | Self::Bitmask32
-            | Self::Bitmask64
-            | Self::Splat8
-            | Self::Splat16
-            | Self::Splat32
-            | Self::Splat64
-            | Self::ShrU16Imm(_)
-            | Self::Shl16Imm(_)
-            | Self::ShrU32Imm(_)
-            | Self::ShrU64Imm(_)
-            | Self::AesImc
-            | Self::AesKeygenAssist(_)
-            | Self::VcvtPh2Ps
-            | Self::VcvtPs2Ph(_)
-            | Self::Pshufd(_)
-            | Self::Pslldq(_)
-            | Self::Psrldq(_)
-            | Self::ScalarToVecZero
-            | Self::ExtractLane0
-            | Self::Shl32Imm(_)
-            | Self::Shl64Imm(_)
-            | Self::Extract128(_)
-            | Self::ZeroExt128To256
-            | Self::Broadcast128 => 1,
-            Self::Sha256Rnds2 => 3,
-            _ => 2,
+            Self::Bitmask8 => Some(8),
+            Self::Bitmask16 => Some(16),
+            Self::Bitmask32 => Some(32),
+            Self::Bitmask64 => Some(64),
+            _ => None,
         }
     }
 
     pub fn is_bitmask(self) -> bool {
-        matches!(
-            self,
-            Self::Bitmask8 | Self::Bitmask16 | Self::Bitmask32 | Self::Bitmask64
-        )
+        self.bitmask_lane_bits().is_some()
     }
 
     /// True for vector-to-scalar ops whose SIMD width comes from the input operand.
@@ -826,8 +726,8 @@ impl Simd128Op {
         matches!(self, Self::Shl32)
     }
 
-    /// Returns `true` for 1-vector-input ops (`Splat*`, immediate lane shifts, `AesImc`,
-    /// `AesKeygenAssist`, `VcvtPh2Ps`, `VcvtPs2Ph`) that ignore `rhs`.
+    /// Operations that ignore `rhs` in vector lowering. Bitmasks also have
+    /// arity one, but their scalar result is lowered separately.
     pub const fn is_unary(self) -> bool {
         matches!(
             self,
@@ -854,6 +754,31 @@ impl Simd128Op {
                 | Self::ZeroExt128To256
                 | Self::Broadcast128
         )
+    }
+}
+
+#[test]
+fn simd_payload_space() {
+    use Simd128Op::*;
+    for (id, op) in Simd128Op::ALL.into_iter().enumerate() {
+        assert_eq!(op.to_payload(), id as u32);
+        assert_eq!(Simd128Op::from_payload(id as u32), Some(op));
+    }
+    for imm in 0..=u8::MAX {
+        let variants = [
+            Palignr(imm), Perm2x128(imm), ShrU16Imm(imm), Shl16Imm(imm),
+            ShrU32Imm(imm), ShrU64Imm(imm), Sha1Rnds4(imm), AesKeygenAssist(imm),
+            VcvtPs2Ph(imm), Pshufd(imm), Pslldq(imm), Psrldq(imm),
+            Shl32Imm(imm), Shl64Imm(imm), Insert128(imm), Extract128(imm),
+        ];
+        for (index, op) in variants.into_iter().enumerate() {
+            let raw = (index as u32 + 1) * 256 + u32::from(imm);
+            assert_eq!(Simd128Op::from_payload(raw), Some(op));
+            assert_eq!(op.to_payload(), raw);
+        }
+    }
+    for invalid in [81, 255, 0x1100, 0x1_0000, u32::MAX] {
+        assert_eq!(Simd128Op::from_payload(invalid), None);
     }
 }
 
@@ -980,34 +905,15 @@ pub enum AsmRegSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AsmTemplatePiece {
     Str(String),
-    Placeholder {
-        operand_idx: u16,
-        modifier: Option<char>,
-    },
+    Placeholder { operand_idx: u16, modifier: Option<char> },
 }
 
 /// Operand of a `Terminator::InlineAsm`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AsmOperand {
-    In {
-        reg: AsmRegSpec,
-        val: Operand,
-        ty: TyId,
-    },
-    Out {
-        reg: AsmRegSpec,
-        late: bool,
-        place: Option<Place>,
-        ty: Option<TyId>,
-    },
-    InOut {
-        reg: AsmRegSpec,
-        late: bool,
-        in_val: Operand,
-        out_place: Option<Place>,
-        in_ty: TyId,
-        out_ty: Option<TyId>,
-    },
+    In { reg: AsmRegSpec, val: Operand, ty: TyId },
+    Out { reg: AsmRegSpec, late: bool, place: Option<Place>, ty: Option<TyId> },
+    InOut { reg: AsmRegSpec, late: bool, in_val: Operand, out_place: Option<Place>, in_ty: TyId, out_ty: Option<TyId> },
     Const(String),
     SymFn(String),
     SymStatic(String),
@@ -1082,9 +988,7 @@ impl Terminator {
     pub fn normal_successors(&self) -> impl Iterator<Item = BlockId> + '_ {
         let mut cases: &[(u128, BlockId)] = &[];
         let last = match self {
-            Self::Goto(target) | Self::Assert { target, .. } | Self::Drop { target, .. } => {
-                Some(*target)
-            }
+            Self::Goto(target) | Self::Assert { target, .. } | Self::Drop { target, .. } => Some(*target),
             Self::SwitchInt { targets, .. } => {
                 cases = &targets.cases;
                 Some(targets.otherwise)
@@ -1177,9 +1081,7 @@ impl Body {
     /// Look up frontend-certified `HeapAllocDecl` metadata for the `Terminator::Call`
     /// in `block`, if any.
     pub fn call_heap_alloc(&self, block: BlockId) -> Option<HeapAllocDecl> {
-        self.call_heap_allocs
-            .iter()
-            .find_map(|&(bb, decl)| (bb == block).then_some(decl))
+        self.call_heap_allocs.iter().find_map(|&(bb, decl)| (bb == block).then_some(decl))
     }
 
     /// Predecessor lists over normal edges.
@@ -1236,6 +1138,10 @@ impl BodyBuilder {
         LocalId(self.body.locals.len() as u32 - 1)
     }
 
+    pub fn add_unnamed(&mut self, ty: TyId, mutability: Mutability) -> LocalId {
+        self.add_local(LocalDecl { ty, mutability, name: None })
+    }
+
     pub fn set_arg_count(&mut self, count: usize) {
         self.body.arg_count = count;
     }
@@ -1258,12 +1164,7 @@ impl BodyBuilder {
     }
 
     pub fn record_call_heap_alloc(&mut self, block: BlockId, decl: HeapAllocDecl) {
-        if let Some((_, existing)) = self
-            .body
-            .call_heap_allocs
-            .iter_mut()
-            .find(|(bb, _)| *bb == block)
-        {
+        if let Some((_, existing)) = self.body.call_heap_allocs.iter_mut().find(|(bb, _)| *bb == block) {
             *existing = decl;
         } else {
             self.body.call_heap_allocs.push((block, decl));
@@ -1275,23 +1176,22 @@ impl BodyBuilder {
     }
 
     pub fn add_data_object(&mut self, object: DataObject) {
-        if !self
-            .body
-            .data_objects
-            .iter()
-            .any(|existing| existing.symbol == object.symbol)
-        {
+        if !self.body.data_objects.iter().any(|existing| existing.symbol == object.symbol) {
             self.body.data_objects.push(object);
         }
     }
 
+    pub fn add_scalar(&mut self, ty: TyId, value: u128) -> ConstantId {
+        self.add_constant(Constant { ty, kind: ConstantKind::Scalar(value) })
+    }
+
+    pub fn add_function(&mut self, ty: TyId, symbol: String, abi: FunctionAbi) -> ConstantId {
+        let kind = ConstantKind::Function(Callee::Function { symbol, abi });
+        self.add_constant(Constant { ty, kind })
+    }
+
     pub fn add_constant(&mut self, constant: Constant) -> ConstantId {
-        if let Some(index) = self
-            .body
-            .constants
-            .iter()
-            .position(|existing| *existing == constant)
-        {
+        if let Some(index) = self.body.constants.iter().position(|existing| *existing == constant) {
             return ConstantId(index as u32);
         }
         self.body.constants.push(constant);
@@ -1310,12 +1210,7 @@ impl BodyBuilder {
         if elements.is_empty() {
             return ProjectionListId::EMPTY;
         }
-        if let Some(index) = self
-            .body
-            .projections
-            .iter()
-            .position(|existing| *existing == elements)
-        {
+        if let Some(index) = self.body.projections.iter().position(|existing| *existing == elements) {
             return ProjectionListId(index as u32);
         }
         self.body.projections.push(elements);
@@ -1324,6 +1219,10 @@ impl BodyBuilder {
 
     pub fn push_statement(&mut self, statement: StatementKind) {
         self.open_statements.push(statement);
+    }
+
+    pub fn assign(&mut self, dst: Place, value: Rvalue) {
+        self.push_statement(StatementKind::Assign(dst, value));
     }
 
     pub fn open_statements(&self) -> &[StatementKind] {
@@ -1361,24 +1260,12 @@ impl fmt::Display for Body {
             if index > 1 {
                 out.push_str(", ");
             }
-            let _ = write!(
-                out,
-                "_{index}: {}",
-                self.types.describe(self.locals[index].ty)
-            );
+            let _ = write!(out, "_{index}: {}", self.types.describe(self.locals[index].ty));
         }
         let _ = writeln!(out, ") -> {} {{", self.types.describe(self.return_ty()));
         for (index, local) in self.locals.iter().enumerate().skip(self.arg_count + 1) {
-            let name = local
-                .name
-                .as_deref()
-                .map(|name| format!(" // {name}"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "    let _{index}: {};{name}",
-                self.types.describe(local.ty)
-            );
+            let name = local.name.as_deref().map(|name| format!(" // {name}")).unwrap_or_default();
+            let _ = writeln!(out, "    let _{index}: {};{name}", self.types.describe(local.ty));
         }
         for (index, block) in self.blocks.iter().enumerate() {
             let cleanup = if block.is_cleanup { " (cleanup)" } else { "" };
@@ -1418,21 +1305,13 @@ impl Body {
                 let constant = self.constant(*id);
                 match &constant.kind {
                     ConstantKind::Address { symbol, addend } => format!("&{symbol}{addend:+}"),
-                    ConstantKind::Scalar(bits) => {
-                        format!("const {bits}_{}", self.types.describe(constant.ty))
-                    }
-                    ConstantKind::ZeroSized => {
-                        format!("const ZST::{}", self.types.describe(constant.ty))
-                    }
-                    ConstantKind::Function(Callee::Function { symbol, .. }) => {
-                        format!("const fn {symbol}")
-                    }
+                    ConstantKind::Scalar(bits) => format!("const {bits}_{}", self.types.describe(constant.ty)),
+                    ConstantKind::ZeroSized => format!("const ZST::{}", self.types.describe(constant.ty)),
+                    ConstantKind::Function(Callee::Function { symbol, .. }) => format!("const fn {symbol}"),
                     ConstantKind::Function(Callee::RuntimeComparison(comparison)) => {
                         format!("const runtime {}", comparison.symbol())
                     }
-                    ConstantKind::Function(Callee::Intrinsic { name }) => {
-                        format!("const intrinsic {name}")
-                    }
+                    ConstantKind::Function(Callee::Intrinsic { name }) => format!("const intrinsic {name}"),
                 }
             }
         }
@@ -1446,67 +1325,36 @@ impl Body {
                     Rvalue::Expect(op, value) => format!("Expect({}, {value})", self.operand_text(op)),
                     Rvalue::Opaque(operand) => format!("Opaque({})", self.operand_text(operand)),
                     Rvalue::Ref(kind, place) => format!("&{kind:?} {}", self.place_text(*place)),
-                    Rvalue::RawPointer(mutability, place) => {
-                        format!("&raw {mutability:?} {}", self.place_text(*place))
-                    }
+                    Rvalue::RawPointer(mutability, place) => format!("&raw {mutability:?} {}", self.place_text(*place)),
                     Rvalue::BinaryOp(op, lhs, rhs) => {
-                        format!(
-                            "{op:?}({}, {})",
-                            self.operand_text(lhs),
-                            self.operand_text(rhs)
-                        )
+                        format!("{op:?}({}, {})", self.operand_text(lhs), self.operand_text(rhs))
                     }
-                    Rvalue::UnaryOp(op, operand) => {
-                        format!("{op:?}({})", self.operand_text(operand))
-                    }
+                    Rvalue::UnaryOp(op, operand) => format!("{op:?}({})", self.operand_text(operand)),
                     Rvalue::IntegerIntrinsic(op, operands) => {
-                        let operands: Vec<_> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{op:?}({})", operands.join(", "))
                     }
                     Rvalue::FloatIntrinsic(op, operands) => {
-                        let operands: Vec<_> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{op:?}({})", operands.join(", "))
                     }
                     Rvalue::Simd128(op, operands) => {
-                        let operands: Vec<_> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("simd128.{op:?}({})", operands.join(", "))
                     }
                     Rvalue::SimdWide { bits, op, args } => {
-                        let operands: Vec<_> = args
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = args.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("simd{bits}.{op:?}({})", operands.join(", "))
                     }
                     Rvalue::Cast(kind, operand, ty) => {
-                        format!(
-                            "{} as {} ({kind:?})",
-                            self.operand_text(operand),
-                            self.types.describe(*ty)
-                        )
+                        format!("{} as {} ({kind:?})", self.operand_text(operand), self.types.describe(*ty))
                     }
-                    Rvalue::Repeat(operand, length) => {
-                        format!("[{}; {length}]", self.operand_text(operand))
-                    }
+                    Rvalue::Repeat(operand, length) => format!("[{}; {length}]", self.operand_text(operand)),
                     Rvalue::Aggregate(kind, operands) => {
-                        let operands: Vec<String> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<String> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{kind:?}({})", operands.join(", "))
                     }
-                    Rvalue::Discriminant(place) => {
-                        format!("discriminant({})", self.place_text(*place))
-                    }
+                    Rvalue::Discriminant(place) => format!("discriminant({})", self.place_text(*place)),
                     Rvalue::Len(place) => format!("Len({})", self.place_text(*place)),
                     Rvalue::ThreadLocalRef { symbol } => format!("thread_local_address({symbol})"),
                     Rvalue::Unsupported(what) => format!("<unsupported {what}>"),
@@ -1514,12 +1362,7 @@ impl Body {
                 format!("{} = {rvalue}", self.place_text(*place))
             }
             StatementKind::Assume(predicate) => format!("assume({})", self.operand_text(predicate)),
-            StatementKind::CopyNonOverlapping {
-                src,
-                dst,
-                count,
-                element_size,
-            } => format!(
+            StatementKind::CopyNonOverlapping { src, dst, count, element_size } => format!(
                 "copy_nonoverlapping({}, {}, {}, element_size={element_size})",
                 self.operand_text(src),
                 self.operand_text(dst),
@@ -1537,15 +1380,9 @@ impl Body {
     fn terminator_text(&self, terminator: &Terminator) -> String {
         match terminator {
             Terminator::Goto(target) => format!("goto -> bb{}", target.0),
-            Terminator::SwitchInt {
-                discriminant,
-                targets,
-            } => {
-                let cases: Vec<String> = targets
-                    .cases
-                    .iter()
-                    .map(|(value, target)| format!("{value}: bb{}", target.0))
-                    .collect();
+            Terminator::SwitchInt { discriminant, targets } => {
+                let cases: Vec<String> =
+                    targets.cases.iter().map(|(value, target)| format!("{value}: bb{}", target.0)).collect();
                 format!(
                     "switchInt({}) -> [{}, otherwise: bb{}]",
                     self.operand_text(discriminant),
@@ -1557,16 +1394,9 @@ impl Body {
             Terminator::Unreachable => "unreachable".to_owned(),
             Terminator::UnwindResume => "resume".to_owned(),
             Terminator::UnwindTerminate => "terminate".to_owned(),
-            Terminator::Call {
-                callee,
-                args,
-                destination,
-                target,
-                unwind,
-            } => {
+            Terminator::Call { callee, args, destination, target, unwind } => {
                 let args: Vec<String> = args.iter().map(|arg| self.operand_text(arg)).collect();
-                let target =
-                    target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
+                let target = target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
                 format!(
                     "{} = {}({}) -> [return: {target}, unwind: {unwind:?}]",
                     self.place_text(*destination),
@@ -1574,17 +1404,9 @@ impl Body {
                     args.join(", ")
                 )
             }
-            Terminator::CallIndirect {
-                function,
-                abi,
-                args,
-                destination,
-                target,
-                unwind,
-            } => {
+            Terminator::CallIndirect { function, abi, args, destination, target, unwind } => {
                 let args: Vec<String> = args.iter().map(|arg| self.operand_text(arg)).collect();
-                let target =
-                    target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
+                let target = target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
                 format!(
                     "{} = indirect {}({}) [{abi:?}] -> [return: {target}, unwind: {unwind:?}]",
                     self.place_text(*destination),
@@ -1592,33 +1414,17 @@ impl Body {
                     args.join(", ")
                 )
             }
-            Terminator::Assert {
-                condition,
-                expected,
-                message,
-                target,
-                unwind,
-            } => format!(
+            Terminator::Assert { condition, expected, message, target, unwind } => format!(
                 "assert({}{}, {message:?}) -> [success: bb{}, unwind: {unwind:?}]",
                 if *expected { "" } else { "!" },
                 self.operand_text(condition),
                 target.0
             ),
-            Terminator::Drop {
-                place,
-                target,
-                unwind,
-            } => {
-                format!(
-                    "drop({}) -> [return: bb{}, unwind: {unwind:?}]",
-                    self.place_text(*place),
-                    target.0
-                )
+            Terminator::Drop { place, target, unwind } => {
+                format!("drop({}) -> [return: bb{}, unwind: {unwind:?}]", self.place_text(*place), target.0)
             }
             Terminator::InlineAsm(asm) => {
-                let target = asm
-                    .target
-                    .map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
+                let target = asm.target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
                 format!(
                     "asm!(ops={}, att={}) -> [return: {target}, unwind: {:?}]",
                     asm.operands.len(),
@@ -1628,4 +1434,20 @@ impl Body {
             }
         }
     }
+}
+
+#[test]
+fn comparison_predicates_preserve_polarity_and_unordered_floats() {
+    use BinaryOp::*;
+    for op in [Eq, Ne, Ge, Gt, Le, Lt] {
+        let inverse = op.inverted_predicate().unwrap();
+        for b in [-1, 0, 1] {
+            assert_eq!(op.compare(0, b), op.swapped_predicate().compare(b, 0));
+            assert_ne!(op.compare(0, b), inverse.compare(0, b));
+        }
+        assert_eq!(op.compare(f32::NAN, 0.0), Some(op == Ne));
+    }
+    assert!(Cmp.is_comparison() && !Cmp.is_predicate());
+    assert_eq!(Cmp.inverted_predicate(), None);
+    assert_eq!(Add.compare(0, 0), None);
 }

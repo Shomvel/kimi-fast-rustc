@@ -1,8 +1,9 @@
 use super::*;
 use crate::lowering::post_lir::lir_cleanup;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, TyId};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, TyId};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-use kfrc_cfg_ir::ir::inst_flags;
+use kfrc_cfg_ir::alias::AliasDomain;
+use kfrc_cfg_ir::ir::{ConstData, InstRec, ValueFact, inst_flags};
 use kfrc_cfg_ir::verify::verify_function;
 
 fn fixture() -> (Function, ValueId, TyId) {
@@ -11,11 +12,7 @@ fn fixture() -> (Function, ValueId, TyId) {
         width: IntegerWidth::W8,
         signed: false,
     });
-    let f_abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let f_abi = FunctionAbi::direct(1);
     let mut f = Function::new("byte_predicate", f_abi, byte, types);
     let x = f.add_param(byte, ValueFact::Unknown, 0);
     (f, x, byte)
@@ -32,10 +29,7 @@ fn constant(f: &mut Function, bb: BlockId, ty: TyId, value: u64) -> ValueId {
 }
 
 fn edge(bb: BlockId) -> JumpTarget {
-    JumpTarget {
-        block: bb,
-        args: Default::default(),
-    }
+    JumpTarget::new(bb, Default::default())
 }
 
 fn compare_all_bytes(before: &Function, after: &Function) {
@@ -67,21 +61,9 @@ fn bypass_only_the_weaker_bound_with_identical_rejections() {
         let result = f.add_block_param(miss, ty);
         for (bb, bound, next, arg) in [(entry, a, mid, x), (mid, b, hit, if same { x } else { b })]
         {
-            let cond = f.append_inst(
-                bb,
-                InstRec::binop(BinaryOp::Lt, false, x.0, bound.0),
-                ty,
-                ValueFact::Unknown,
-            );
+            let cond = f.emit_binop(bb, BinaryOp::Lt, x, bound, ty);
             let args = f.push_edge_args(&[arg]);
-            f.set_term(
-                bb,
-                Terminator::Branch {
-                    cond,
-                    then_target: edge(next),
-                    else_target: JumpTarget { block: miss, args },
-                },
-            );
+            f.set_term(bb, Terminator::branch(cond, edge(next), JumpTarget::new(miss, args)));
         }
         f.set_term(hit, Terminator::Return(Some(a)));
         f.set_term(miss, Terminator::Return(Some(result)));
@@ -100,23 +82,12 @@ fn comparison_switch_preserves_polarity_and_edge_arguments() {
             let output = f.add_block_param(join, ty);
             let k = constant(&mut f, entry, ty, 32);
             let d = if is_comparison {
-                f.append_inst(
-                    entry,
-                    InstRec::binop(BinaryOp::Lt, false, x.0, k.0),
-                    ty,
-                    ValueFact::Unknown,
-                )
+                f.emit_binop(entry, BinaryOp::Lt, x, k, ty)
             } else {
                 x
             };
-            let if_key = JumpTarget {
-                block: join,
-                args: f.push_edge_args(&[k]),
-            };
-            let default = JumpTarget {
-                block: join,
-                args: f.push_edge_args(&[x]),
-            };
+            let if_key = f.edge(join, &[k]);
+            let default = f.edge(join, &[x]);
             f.set_term(
                 entry,
                 Terminator::Switch {
@@ -162,26 +133,11 @@ fn interval_union_preserves_all_bytes_and_skipped_work() {
             if pinned && bb == middle {
                 sub.flags |= inst_flags::PINNED;
             }
-            let off = f.append_inst(bb, sub, ty, ValueFact::Unknown);
-            let cond = f.append_inst(
-                bb,
-                InstRec::binop(BinaryOp::Le, false, off.0, width.0),
-                bit,
-                ValueFact::Unknown,
-            );
+            let off = f.emit(bb, sub, ty);
+            let cond = f.emit_binop(bb, BinaryOp::Le, off, width, bit);
             let value = if unequal_args && bb == middle { x } else { k };
-            let target = JumpTarget {
-                block: hit,
-                args: f.push_edge_args(&[value]),
-            };
-            f.set_term(
-                bb,
-                Terminator::Branch {
-                    cond,
-                    then_target: target,
-                    else_target: edge(other),
-                },
-            );
+            let target = f.edge(hit, &[value]);
+            f.set_term(bb, Terminator::branch(cond, target, edge(other)));
         }
         f.set_term(hit, Terminator::Return(Some(output)));
         f.set_term(miss, Terminator::Return(Some(z)));

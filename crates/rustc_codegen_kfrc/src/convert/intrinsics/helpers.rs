@@ -4,11 +4,7 @@ use super::*;
 
 impl<'tcx> Converter<'tcx> {
     pub(super) fn intrinsic_result_ty(&self, instance: Instance<'tcx>) -> Ty<'tcx> {
-        let signature = self
-            .tcx
-            .fn_sig(instance.def_id())
-            .instantiate(self.tcx, instance.args)
-            .skip_binder();
+        let signature = self.tcx.fn_sig(instance.def_id()).instantiate(self.tcx, instance.args).skip_binder();
         self.monomorphize(signature.output())
     }
 
@@ -18,13 +14,8 @@ impl<'tcx> Converter<'tcx> {
     }
 
     pub(in super::super) fn intrinsic_temp_id(&mut self, ty: kfrc_body::TyId, value: Rvalue) -> Operand {
-        let local = self.builder.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        self.builder
-            .push_statement(StatementKind::Assign(Place::local(local), value));
+        let local = self.builder.add_unnamed(ty, Mutability::Mut);
+        self.builder.assign(Place::local(local), value);
         Operand::Copy(Place::local(local))
     }
 
@@ -33,46 +24,24 @@ impl<'tcx> Converter<'tcx> {
     pub(in super::super) fn simd_vec128_ty_id(&mut self) -> kfrc_body::TyId {
         let u8_id = self.ty(self.tcx.types.u8);
         let id = self.builder.types().intern(
-            kfrc_body::TypeShape::Simd {
-                element: u8_id,
-                lanes: 16,
-                nominal: None,
-            },
-            Some(kfrc_body::SizeAlign {
-                size: 16,
-                align: 16,
-            }),
+            kfrc_body::TypeShape::Simd { element: u8_id, lanes: 16, nominal: None },
+            Some(kfrc_body::SizeAlign { size: 16, align: 16 }),
         );
-        self.builder.types().record_vector(
-            id,
-            kfrc_body::VectorLayout {
-                element: u8_id,
-                lanes: 16,
-            },
-        );
+        self.builder.types().record_vector(id, kfrc_body::VectorLayout { element: u8_id, lanes: 16 });
         id
     }
 
     pub(in super::super) fn simd_vec128_array_ty_id(&mut self, chunks: usize) -> kfrc_body::TyId {
         let vec128_id = self.simd_vec128_ty_id();
         self.builder.types().intern(
-            kfrc_body::TypeShape::Array {
-                element: vec128_id,
-                length: chunks as u64,
-            },
-            Some(kfrc_body::SizeAlign {
-                size: (chunks as u64) * 16,
-                align: 16,
-            }),
+            kfrc_body::TypeShape::Array { element: vec128_id, length: chunks as u64 },
+            Some(kfrc_body::SizeAlign { size: (chunks as u64) * 16, align: 16 }),
         )
     }
 
     pub(super) fn intrinsic_constant(&mut self, ty: Ty<'tcx>, value: u128) -> Operand {
         let ty = self.ty(ty);
-        Operand::Constant(self.builder.add_constant(Constant {
-            ty,
-            kind: ConstantKind::Scalar(value),
-        }))
+        Operand::Constant(self.builder.add_scalar(ty, value))
     }
 
     pub(super) fn intrinsic_cast(&mut self, value: Operand, ty: Ty<'tcx>) -> Operand {
@@ -91,35 +60,20 @@ impl<'tcx> Converter<'tcx> {
         Ok((layout.size.bytes(), layout.align.abi.bytes()))
     }
 
-    pub(super) fn intrinsic_scale(
-        &mut self,
-        count: Operand,
-        element: Ty<'tcx>,
-    ) -> Result<Operand, String> {
+    pub(super) fn intrinsic_scale(&mut self, count: Operand, element: Ty<'tcx>) -> Result<Operand, String> {
         let size = self.intrinsic_layout(element)?.0;
         let count = self.intrinsic_cast(count, self.tcx.types.usize);
         let size = self.intrinsic_constant(self.tcx.types.usize, u128::from(size));
-        Ok(self.intrinsic_temp(
-            self.tcx.types.usize,
-            Rvalue::BinaryOp(BinaryOp::Mul, count, size),
-        ))
+        Ok(self.intrinsic_temp(self.tcx.types.usize, Rvalue::BinaryOp(BinaryOp::Mul, count, size)))
     }
 
     pub(super) fn intrinsic_deref(&mut self, pointer: Operand, pointee: Ty<'tcx>) -> Place {
         let pointer_ty = Ty::new_mut_ptr(self.tcx, pointee);
         let pointer_id = self.ty(pointer_ty);
-        let pointer = self.intrinsic_temp(
-            pointer_ty,
-            Rvalue::Cast(CastKind::PtrToPtr, pointer, pointer_id),
-        );
-        let Operand::Copy(place) = pointer else {
-            unreachable!()
-        };
+        let pointer = self.intrinsic_temp(pointer_ty, Rvalue::Cast(CastKind::PtrToPtr, pointer, pointer_id));
+        let Operand::Copy(place) = pointer else { unreachable!() };
         let projection = self.builder.add_projection(vec![ProjectionElem::Deref]);
-        Place {
-            local: place.local,
-            projection,
-        }
+        Place { local: place.local, projection }
     }
 
     pub(super) fn intrinsic_libcall(
@@ -132,11 +86,7 @@ impl<'tcx> Converter<'tcx> {
     ) -> Terminator {
         let result = result.unwrap_or(self.tcx.types.unit);
         let result_id = self.ty(result);
-        let destination = self.builder.add_local(LocalDecl {
-            ty: result_id,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let destination = self.builder.add_unnamed(result_id, Mutability::Mut);
         let fn_ty = self.ty(self.tcx.types.unit);
         let callee = self.builder.add_constant(Constant {
             ty: fn_ty,
@@ -145,15 +95,10 @@ impl<'tcx> Converter<'tcx> {
                 "bcmp" => Callee::RuntimeComparison(kfrc_body::RuntimeComparison::Bcmp),
                 _ => Callee::Function {
                     symbol: symbol.to_owned(),
-                    abi: FunctionAbi {
-                        args: vec![PassMode::Direct; args.len()],
-                        ret: if result.is_unit() {
-                            PassMode::Ignore
-                        } else {
-                            PassMode::Direct
-                        },
-                        c_variadic: false,
-                    },
+                    abi: FunctionAbi::fixed(
+                        vec![PassMode::Direct; args.len()],
+                        if result.is_unit() { PassMode::Ignore } else { PassMode::Direct },
+                    ),
                 },
             }),
         });
@@ -179,9 +124,7 @@ impl<'tcx> Converter<'tcx> {
             64 => self.tcx.types.u64,
             128 => self.tcx.types.u128,
             _ => {
-                return Err(format!(
-                    "bit intrinsic on {bits}-bit integer is not implemented"
-                ));
+                return Err(format!("bit intrinsic on {bits}-bit integer is not implemented"));
             }
         };
         Ok((unsigned, bits as u32))

@@ -1,12 +1,12 @@
 use kfrc_body::{
-    FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, Simd128Op, SizeAlign, TypeShape,
+    FunctionAbi, IntegerWidth, Mutability, RecordedTypes, Simd128Op, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::{
     LirFunction, TargetFeatureSet,
     alias::AliasDomain,
     eval::eval_function,
     ir::{
-        ConstData, Function, InstRec, Opcode, StackSlotDecl, Terminator, ValueFact, encode_simd_op,
+        ConstData, Function, InstRec, Opcode, StackSlotDecl, Terminator, ValueFact,
     },
     target_features::{SimdLegality, simd_legality},
 };
@@ -34,14 +34,8 @@ fn permd_requires_avx2_and_cannot_split_into_xmm_halves() {
 #[test]
 fn permd_crosses_halves_and_masks_indices_with_register_and_memory_data() {
     let mut types = RecordedTypes::new();
-    let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
+    let unit = types.intern_unit();
+    let word = types.intern_int(IntegerWidth::W32, false);
     let vector = types.intern(
         TypeShape::Simd {
             nominal: None,
@@ -53,35 +47,14 @@ fn permd_crosses_halves_and_masks_indices_with_register_and_memory_data() {
             align: 32,
         }),
     );
-    let ptr = types.intern(
-        TypeShape::RawPointer {
-            pointee: word,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let abi = FunctionAbi {
-        args: vec![],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let ptr = types.intern_thin_ptr(word, Mutability::Mut);
+    let abi = FunctionAbi::direct(0);
     let mut f = Function::new("permd", abi, word, types);
     f.target_features.enable("avx2");
     let b = f.new_block();
     let mut load = |alias, lanes: [u32; 8]| {
-        let slot = f.add_slot(StackSlotDecl {
-            ty: vector,
-            size: 32,
-            align: 32,
-            alias,
-            is_indirect_ret: false,
-        });
-        let addr = f.append_inst(
-            b,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            ptr,
-            ValueFact::NonNull,
-        );
+        let slot = f.add_slot(StackSlotDecl::new(vector, 32, 32, alias));
+        let addr = f.emit_slot_addr(b, slot, alias, ptr);
         for (i, value) in lanes.into_iter().enumerate() {
             let c = f.add_const(ConstData::Scalar(value.into()));
             let v = f.append_inst(
@@ -90,19 +63,9 @@ fn permd_crosses_halves_and_masks_indices_with_register_and_memory_data() {
                 word,
                 ValueFact::Const(value.into()),
             );
-            f.append_inst(
-                b,
-                InstRec::new(Opcode::Store, alias, i as u32 * 4, addr.0, v.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit_store(b, alias, addr, i as u32 * 4, v, unit);
         }
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-            vector,
-            ValueFact::Unknown,
-        )
+        f.emit_load(b, alias, addr, 0, vector)
     };
     let idx = load(
         AliasDomain::local(0),
@@ -116,31 +79,9 @@ fn permd_crosses_halves_and_masks_indices_with_register_and_memory_data() {
         ],
     );
     for _ in 0..2 {
-        data = f.append_inst(
-            b,
-            InstRec::new(
-                Opcode::VecBinOp,
-                AliasDomain::NONE,
-                encode_simd_op(Simd128Op::PermD),
-                idx.0,
-                data.0,
-            ),
-            vector,
-            ValueFact::Unknown,
-        );
+        data = f.emit(b, InstRec::vec_binary(Simd128Op::PermD, idx, data), vector);
     }
-    let mask = f.append_inst(
-        b,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(Simd128Op::Bitmask8),
-            data.0,
-            0,
-        ),
-        word,
-        ValueFact::Unknown,
-    );
+    let mask = f.emit(b, InstRec::vec_unary(Simd128Op::Bitmask8, data), word);
     f.set_term(b, Terminator::Return(Some(mask)));
     f.analyze_cfg_and_escapes();
     f.recompute_uses();

@@ -10,41 +10,27 @@ pub(super) fn mark_err_returns(f: &mut Function) {
         kfrc_body::TypeShape::PlaceAddress { pointee }
             if (sret_cold_en && kfrc_cfg_ir::abi::sret_return_size(f).is_some())
                 || f.slots.iter().any(|s| s.is_indirect_ret) =>
-        {
-            (*pointee, f.param_values.first().copied())
-        }
+        (*pointee, f.param_values.first().copied()),
         _ => (f.return_ty, None),
     };
-    let Some(err) = f.types.semantic().result_err(ret) else {
-        return;
-    };
+    let Some(err) = f.types.semantic().result_err(ret) else { return; };
     let err_direct_tag: Option<(u32, u64)> = if sret_cold_en && sret.is_some() {
         f.types.enum_layout(ret).and_then(|el| {
             let tag = el.tag?;
-            let kfrc_body::TagEncoding::Direct { discriminants } = &el.encoding else {
-                return None;
-            };
+            let kfrc_body::TagEncoding::Direct { discriminants } = &el.encoding else { return None; };
             let &disc = discriminants.get(err as usize)?;
             Some((tag.offset as u32, u64::try_from(disc).ok()?))
         })
     } else {
         None
     };
-    fn is_sret_ret_join(
-        f: &Function,
-        dest: kfrc_cfg_ir::ir::BlockId,
-        sret_p: kfrc_cfg_ir::ir::ValueId,
-    ) -> bool {
+    fn is_sret_ret_join(f: &Function, dest: kfrc_cfg_ir::ir::BlockId, sret_p: kfrc_cfg_ir::ir::ValueId) -> bool {
         let b = &f.blocks[dest.index()];
         matches!(b.term, kfrc_cfg_ir::ir::Terminator::Return(Some(v)) if v == sret_p)
             && b.insts.iter().all(|&iv| {
                 let r = f.inst(iv);
                 r.is_dead()
-                    || matches!(
-                        r.op,
-                        kfrc_cfg_ir::ir::Opcode::StorageDead
-                            | kfrc_cfg_ir::ir::Opcode::StorageLive
-                    )
+                    || matches!(r.op, kfrc_cfg_ir::ir::Opcode::StorageDead | kfrc_cfg_ir::ir::Opcode::StorageLive)
             })
     }
     for bi in 1..f.blocks.len() {
@@ -56,11 +42,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                 || matches!(block.term, Terminator::Goto(t) if is_sret_ret_join(f, t.block, sret_p)))
         {
             let mut found_err = false;
-            for &iv in block.insts.iter().rev() {
-                let r = f.inst(iv);
-                if r.is_dead() {
-                    continue;
-                }
+            for (_, r) in f.live_insts(&block.insts).rev() {
                 match r.op {
                     Opcode::Store => {
                         let (base_p, off) = {
@@ -69,16 +51,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                             for _ in 0..4 {
                                 let cr = f.inst(cur);
                                 match cr.op {
-                                    Opcode::Copy => cur = ValueId(cr.a),
-                                    Opcode::Cast
-                                        if matches!(
-                                            kfrc_cfg_ir::ir::decode_cast(cr.aux),
-                                            kfrc_body::CastKind::PtrToPtr
-                                                | kfrc_body::CastKind::Transmute
-                                        ) =>
-                                    {
-                                        cur = ValueId(cr.a);
-                                    }
+                                    _ if cr.is_copy_or_pointer_cast() => cur = ValueId(cr.a),
                                     Opcode::FieldAddr => {
                                         acc = acc.saturating_add(cr.aux);
                                         cur = ValueId(cr.a);
@@ -92,9 +65,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                             if off == 0 {
                                 let mut sv = ValueId(r.b);
                                 for _ in 0..4 {
-                                    if f.ty(sv) != ret {
-                                        break;
-                                    }
+                                    if f.ty(sv) != ret { break; }
                                     let srec = f.inst(sv);
                                     if f.fact(sv) == ValueFact::KnownVariant(err)
                                         || (srec.op == Opcode::MakeVariant && srec.aux == err)
@@ -102,21 +73,15 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                                         found_err = true;
                                         break;
                                     }
-                                    if srec.op != Opcode::Copy {
-                                        break;
-                                    }
+                                    if srec.op != Opcode::Copy { break; }
                                     sv = ValueId(srec.a);
                                 }
-                                if found_err {
-                                    break;
-                                }
+                                if found_err { break; }
                             }
                             if let Some((tag_off, err_disc)) = err_direct_tag
                                 && off == tag_off
                             {
-                                if kfrc_cfg_ir::pointer::scalar_const_u64(f, ValueId(r.b))
-                                    == Some(err_disc)
-                                {
+                                if kfrc_cfg_ir::pointer::scalar_const_u64(f, ValueId(r.b)) == Some(err_disc) {
                                     found_err = true;
                                 }
                                 break;
@@ -135,48 +100,32 @@ pub(super) fn mark_err_returns(f: &mut Function) {
         }
         let value = match &block.term {
             Terminator::Return(Some(v)) if Some(*v) == sret => {
-                let Some(&last) = block.insts.iter().rev().find(|&&v| !f.inst(v).is_dead()) else {
-                    continue;
-                };
+                let Some(&last) = block.insts.iter().rev().find(|&&v| !f.inst(v).is_dead()) else { continue; };
                 let store = f.inst(last);
-                if store.op != Opcode::Store || store.aux != 0 || store.a != v.0 {
-                    continue;
-                }
+                if store.op != Opcode::Store || store.aux != 0 || store.a != v.0 { continue; }
                 ValueId(store.b)
             }
             Terminator::Return(Some(v)) => *v,
             Terminator::Goto(t) => {
                 let dest = &f.blocks[t.block.index()];
-                let Terminator::Return(Some(v)) = dest.term else {
-                    continue;
-                };
+                let Terminator::Return(Some(v)) = dest.term else { continue; };
                 let r = f.inst(v);
-                if r.op != Opcode::BlockParam || r.a != t.block.0 {
-                    continue;
-                }
-                let Some(&arg) = f.edge_arg_slice(t.args).get(r.aux as usize) else {
-                    continue;
-                };
+                if r.op != Opcode::BlockParam || r.a != t.block.0 { continue; }
+                let Some(&arg) = f.edge_arg_slice(t.args).get(r.aux as usize) else { continue; };
                 arg
             }
             _ => continue,
         };
         let mut v = value;
         for _ in 0..4 {
-            if f.ty(v) != ret {
-                break;
-            }
+            if f.ty(v) != ret { break; }
             let rec = f.inst(v);
-            if f.fact(v) == ValueFact::KnownVariant(err)
-                || (rec.op == Opcode::MakeVariant && rec.aux == err)
-            {
+            if f.fact(v) == ValueFact::KnownVariant(err) || (rec.op == Opcode::MakeVariant && rec.aux == err) {
                 f.blocks[bi].returns_err = true;
                 f.blocks[bi].is_cold = true;
                 break;
             }
-            if rec.op != Opcode::Copy {
-                break;
-            }
+            if rec.op != Opcode::Copy { break; }
             v = ValueId(rec.a);
         }
     }
@@ -185,7 +134,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, PassMode, RecordedTypes, TypeShape};
+    use kfrc_body::{FunctionAbi, RecordedTypes, TypeShape};
     use kfrc_cfg_ir::{alias::AliasDomain, ir::*};
 
     #[test]
@@ -197,36 +146,20 @@ mod tests {
         let bool_ty = types.intern_shape(TypeShape::Bool);
         let mut f = Function::new(
             "which",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             ty,
             types,
         );
         let [entry, yes, no, join] = [(); 4].map(|_| f.new_block());
         let cond = f.add_param(bool_ty, ValueFact::Unknown, 0);
-        let to = |block| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.blocks[entry.index()].term = Terminator::Branch {
-            cond,
-            then_target: to(yes),
-            else_target: to(no),
-        };
+        let to = |block| JumpTarget::empty(block);
+        f.blocks[entry.index()].term = Terminator::branch(cond, to(yes), to(no));
         let result = f.add_block_param(join, ty);
         f.blocks[join.index()].term = Terminator::Return(Some(result));
         for (i, b) in [yes, no].into_iter().enumerate() {
-            let v = f.append_inst(
-                b,
-                InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, i as u32, 0, 0),
-                ty,
-                ValueFact::Unknown,
-            );
+            let v = f.emit(b, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, i as u32, 0, 0), ty);
             let args = f.push_edge_args(&[v]);
-            f.blocks[b.index()].term = Terminator::Goto(JumpTarget { block: join, args });
+            f.blocks[b.index()].term = Terminator::Goto(JumpTarget::new(join, args));
         }
         mark_err_returns(&mut f);
         assert!(!f.blocks.iter().any(|b| b.is_cold));

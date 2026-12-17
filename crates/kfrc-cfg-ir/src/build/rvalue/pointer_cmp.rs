@@ -4,10 +4,7 @@
 use super::*;
 
 pub(super) fn wide(f: &Function, ty: TyId) -> bool {
-    matches!(
-        f.types.shape(ty),
-        TypeShape::RawPointer { .. } | TypeShape::Reference { .. }
-    ) && f.types.semantic().thin_pointee(ty).is_none()
+    f.types.shape(ty).is_rust_pointer() && f.types.semantic().thin_pointee(ty).is_none()
 }
 
 pub(super) fn emit(
@@ -23,17 +20,10 @@ pub(super) fn emit(
     let [[a, am], [b, bm]] = inputs.map(|p| {
         [Opcode::SlicePtr, Opcode::SliceLen].map(|projection| {
             let r = InstRec::new(projection, AliasDomain::NONE, 0, p.0, 0);
-            f.append_inst(bb, r, word, ValueFact::Unknown)
+            f.emit(bb, r, word)
         })
     });
-    let mut cmp = |op, x: ValueId, y: ValueId, ty| {
-        f.append_inst(
-            bb,
-            InstRec::binop(op, false, x.0, y.0),
-            ty,
-            ValueFact::Unknown,
-        )
-    };
+    let mut cmp = |op, x: ValueId, y: ValueId, ty| f.emit_binop(bb, op, x, y, ty);
     let address = cmp(op, a, b, result);
     let metadata = cmp(op, am, bm, result);
     let rec = match op {
@@ -41,22 +31,11 @@ pub(super) fn emit(
         BinaryOp::Ne => InstRec::binop(BinaryOp::BitOr, false, address.0, metadata.0),
         _ => {
             let boolean = f.types.intern_shape(TypeShape::Bool);
-            let tie = f.append_inst(
-                bb,
-                InstRec::binop(BinaryOp::Eq, false, a.0, b.0),
-                boolean,
-                ValueFact::Unknown,
-            );
-            InstRec::new(
-                Opcode::Select,
-                AliasDomain::NONE,
-                tie.0,
-                metadata.0,
-                address.0,
-            )
+            let tie = f.emit_binop(bb, BinaryOp::Eq, a, b, boolean);
+            InstRec::select(tie, metadata, address)
         }
     };
-    f.append_inst(bb, rec, result, ValueFact::Unknown)
+    f.emit(bb, rec, result)
 }
 
 #[cfg(test)]

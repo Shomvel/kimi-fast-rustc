@@ -5,7 +5,7 @@
 //! product implements it on kfrc's front end.
 
 use crate::fx_hash::{HashMap, HashSet};
-use crate::types::{TyId, TypeShape, TypeTable};
+use crate::types::{IntegerWidth, Mutability, TyId, TypeShape, TypeTable};
 use crate::{ScalarValidRange, ScalarValidity};
 
 /// How one argument or the return value crosses a call, named after
@@ -77,8 +77,7 @@ impl ScalarAbi {
         if self.is_float {
             matches!(self.bits, 32 | 64) && self.extension == CastExtension::None
         } else {
-            matches!(self.bits, 1 | 8 | 16 | 32 | 64 | 128)
-                && (self.bits != 1 || self.extension == CastExtension::Zero)
+            matches!(self.bits, 1 | 8 | 16 | 32 | 64 | 128) && (self.bits != 1 || self.extension == CastExtension::Zero)
         }
     }
 
@@ -159,9 +158,7 @@ impl SemanticTypes<'_> {
 
     /// Sizedness is a source fact, not absence of a physical layout in R.
     pub fn is_unsized(&self, ty: TyId) -> bool {
-        if matches!(self.shape(ty), TypeShape::Slice { .. } | TypeShape::Str) {
-            return true;
-        }
+        if matches!(self.shape(ty), TypeShape::Slice { .. } | TypeShape::Str) { return true; }
         if let Some(base) = self.types.base_for(ty)
             && base.unsized_types.contains(&ty)
         {
@@ -197,8 +194,7 @@ impl SemanticTypes<'_> {
 
     /// Index of Err for the producer-identified core::result::Result type.
     pub fn result_err(&self, ty: TyId) -> Option<u32> {
-        self.types.base_for(ty).and_then(|b| b.result_err.get(&ty))
-            .or_else(|| self.types.result_err.get(&ty)).copied()
+        self.types.base_for(ty).and_then(|b| b.result_err.get(&ty)).or_else(|| self.types.result_err.get(&ty)).copied()
     }
 
     pub fn is_ordering(&self, ty: TyId) -> bool {
@@ -218,9 +214,7 @@ impl SemanticTypes<'_> {
             TypeShape::PlaceAddress { pointee } => Some(*pointee),
             TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. }
                 if !self.is_product(ty) && !self.requires_pointer_metadata(*pointee) =>
-            {
-                Some(*pointee)
-            }
+            Some(*pointee),
             _ => None,
         }
     }
@@ -228,27 +222,15 @@ impl SemanticTypes<'_> {
     /// Number of logical fields without materializing an array-sized vector.
     pub fn field_count(&self, ty: TyId, variant: Option<u32>) -> Option<u64> {
         if let Some(variant) = variant {
-            if !self.is_enum(ty) {
-                return None;
-            }
-            return self
-                .types
-                .semantic_aggregate(ty)?
-                .variants
-                .get(variant as usize)
-                .map(|fields| fields.len() as u64);
+            if !self.is_enum(ty) { return None; }
+            return self.types.semantic_aggregate(ty)?.variants.get(variant as usize).map(|fields| fields.len() as u64);
         }
-        if self.is_enum(ty) {
-            return None;
-        }
+        if self.is_enum(ty) { return None; }
         match self.shape(ty) {
             TypeShape::Unit => Some(0),
             TypeShape::Tuple(fields) => Some(fields.len() as u64),
             TypeShape::Array { length, .. } => Some(*length),
-            _ => self
-                .types
-                .semantic_aggregate(ty)
-                .map(|aggregate| aggregate.fields.len() as u64),
+            _ => self.types.semantic_aggregate(ty).map(|aggregate| aggregate.fields.len() as u64),
         }
     }
 
@@ -260,19 +242,10 @@ impl SemanticTypes<'_> {
 
     pub fn field_types(&self, ty: TyId, variant: Option<u32>) -> Option<Vec<TyId>> {
         if let Some(variant) = variant {
-            if !self.is_enum(ty) {
-                return None;
-            }
-            return self
-                .types
-                .semantic_aggregate(ty)?
-                .variants
-                .get(variant as usize)
-                .cloned();
+            if !self.is_enum(ty) { return None; }
+            return self.types.semantic_aggregate(ty)?.variants.get(variant as usize).cloned();
         }
-        if self.is_enum(ty) {
-            return None;
-        }
+        if self.is_enum(ty) { return None; }
         match self.shape(ty) {
             TypeShape::Unit => Some(Vec::new()),
             TypeShape::Tuple(fields) => Some(fields.clone()),
@@ -280,40 +253,20 @@ impl SemanticTypes<'_> {
                 let length = usize::try_from(*length).ok()?;
                 Some(vec![*element; length])
             }
-            _ => self
-                .types
-                .semantic_aggregate(ty)
-                .map(|aggregate| aggregate.fields.clone()),
+            _ => self.types.semantic_aggregate(ty).map(|aggregate| aggregate.fields.clone()),
         }
     }
 
     pub fn field_type(&self, ty: TyId, variant: Option<u32>, index: u32) -> Option<TyId> {
         if let Some(variant) = variant {
-            if !self.is_enum(ty) {
-                return None;
-            }
-            return self
-                .types
-                .semantic_aggregate(ty)?
-                .variants
-                .get(variant as usize)?
-                .get(index as usize)
-                .copied();
+            if !self.is_enum(ty) { return None; }
+            return self.types.semantic_aggregate(ty)?.variants.get(variant as usize)?.get(index as usize).copied();
         }
-        if self.is_enum(ty) {
-            return None;
-        }
+        if self.is_enum(ty) { return None; }
         match self.shape(ty) {
             TypeShape::Tuple(fields) => fields.get(index as usize).copied(),
-            TypeShape::Array { element, length } => {
-                (u64::from(index) < *length).then_some(*element)
-            }
-            _ => self
-                .types
-                .semantic_aggregate(ty)?
-                .fields
-                .get(index as usize)
-                .copied(),
+            TypeShape::Array { element, length } => (u64::from(index) < *length).then_some(*element),
+            _ => self.types.semantic_aggregate(ty)?.fields.get(index as usize).copied(),
         }
     }
 
@@ -322,12 +275,8 @@ impl SemanticTypes<'_> {
     }
 
     pub fn variant_count(&self, ty: TyId) -> Option<usize> {
-        if !self.is_enum(ty) {
-            return None;
-        }
-        self.types
-            .semantic_aggregate(ty)
-            .map(|aggregate| aggregate.variants.len())
+        if !self.is_enum(ty) { return None; }
+        self.types.semantic_aggregate(ty).map(|aggregate| aggregate.variants.len())
     }
 
     /// Variants the producer proved can be inhabited. `None` means unknown,
@@ -339,19 +288,13 @@ impl SemanticTypes<'_> {
         {
             return Some(v);
         }
-        self.types
-            .semantic_inhabited_variants
-            .get(&ty)
-            .map(Vec::as_slice)
+        self.types.semantic_inhabited_variants.get(&ty).map(Vec::as_slice)
     }
 
     /// Source-level discriminant bits, never the physical tag or niche value.
     /// Producers must register these even for niche and single-variant enums.
     pub fn discriminant(&self, ty: TyId, variant: u32) -> Option<u128> {
-        self.types
-            .semantic_discriminants(ty)?
-            .get(variant as usize)
-            .copied()
+        self.types.semantic_discriminants(ty)?.get(variant as usize).copied()
     }
 
     pub fn is_union(&self, ty: TyId) -> bool {
@@ -383,18 +326,9 @@ pub struct VectorLayout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TagEncoding {
     Empty,
-    Single {
-        variant: u32,
-        discriminant: u128,
-    },
-    Direct {
-        discriminants: Vec<u128>,
-    },
-    Niche {
-        untagged_variant: u32,
-        niche_variants: std::ops::RangeInclusive<u32>,
-        niche_start: u128,
-    },
+    Single { variant: u32, discriminant: u128 },
+    Direct { discriminants: Vec<u128> },
+    Niche { untagged_variant: u32, niche_variants: std::ops::RangeInclusive<u32>, niche_start: u128 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,6 +341,17 @@ pub trait TypeOracle {
     fn shape(&self, ty: TyId) -> &TypeShape;
 
     fn size_align(&self, ty: TyId) -> Option<SizeAlign>;
+
+    /// Keep a missing layout distinct from a zero-sized type.
+    #[inline]
+    fn size_of(&self, ty: TyId) -> Option<u64> {
+        self.size_align(ty).map(|layout| layout.size)
+    }
+
+    #[inline]
+    fn is_wider_than_word(&self, ty: TyId) -> bool {
+        self.size_of(ty).is_some_and(|size| size > 8)
+    }
 
     /// Human-readable type, for dumps and diagnostics.
     fn describe(&self, ty: TyId) -> String;
@@ -467,6 +412,33 @@ pub struct RecordedTypes {
     field_permissions: HashMap<TyId, Vec<FieldPerm>>,
 }
 
+macro_rules! type_layer {
+    ($($field:ident),+ $(,)?) => {
+        pub(crate) fn encode_layer(&self, w: &mut crate::codec::BinWriter) {
+            use crate::codec::Wire;
+            let shapes = self.table.shapes();
+            w.write_usize(shapes.len());
+            for shape in shapes {
+                shape.encode(w);
+            }
+            $(self.$field.encode(w);)+
+        }
+
+        pub(crate) fn decode_layer(
+            r: &mut crate::codec::BinReader<'_>,
+            base: Option<std::sync::Arc<RecordedTypes>>,
+        ) -> Result<Self, String> {
+            use crate::codec::Wire;
+            let mut out = base.map_or_else(Self::new, Self::with_base);
+            for _ in 0..r.read_usize()? {
+                out.table.intern(TypeShape::decode(r)?);
+            }
+            $(out.$field = Wire::decode(r)?;)+
+            Ok(out)
+        }
+    };
+}
+
 impl RecordedTypes {
     pub fn new() -> Self {
         Self::default()
@@ -476,11 +448,7 @@ impl RecordedTypes {
     pub fn with_base(base: std::sync::Arc<RecordedTypes>) -> Self {
         debug_assert!(base.base.is_none(), "nested RecordedTypes base is unsupported");
         let base_len = base.table.len() as u32;
-        Self {
-            base: Some(base),
-            base_len,
-            ..Self::default()
-        }
+        Self { base: Some(base), base_len, ..Self::default() }
     }
 
     #[inline]
@@ -496,273 +464,14 @@ impl RecordedTypes {
         self.base.as_ref()
     }
 
-    /// Encode this `RecordedTypes` layer (excluding `self.base`, which is encoded once per crate).
-    pub(crate) fn encode_layer(&self, w: &mut crate::codec::BinWriter) {
-        use crate::codec::*;
-        let shapes = self.table.shapes();
-        w.write_usize(shapes.len());
-        for shape in shapes {
-            encode_type_shape(w, shape);
-        }
-        w.write_usize(self.layouts.len());
-        for sa in &self.layouts {
-            match sa {
-                None => w.write_u8(0),
-                Some(v) => {
-                    w.write_u8(1);
-                    encode_size_align(w, *v);
-                }
-            }
-        }
-        let mut aggs: Vec<_> = self.aggregates.iter().collect();
-        aggs.sort_by_key(|(k, _)| k.0);
-        w.write_usize(aggs.len());
-        for (&k, v) in aggs {
-            encode_ty_id(w, k);
-            encode_aggregate_layout(w, v);
-        }
-        let mut pairs: Vec<_> = self.abi_pairs.iter().collect();
-        pairs.sort_by_key(|(k, _)| k.0);
-        w.write_usize(pairs.len());
-        for (&k, v) in pairs {
-            encode_ty_id(w, k);
-            encode_field_layout(w, v[0]);
-            encode_field_layout(w, v[1]);
-        }
-        let mut enums: Vec<_> = self.enums.iter().collect();
-        enums.sort_by_key(|(k, _)| k.0);
-        w.write_usize(enums.len());
-        for (&k, v) in enums {
-            encode_ty_id(w, k);
-            encode_enum_layout(w, v);
-        }
-        let encode_ty_set = |w: &mut BinWriter, set: &HashSet<TyId>| {
-            let mut items: Vec<TyId> = set.iter().copied().collect();
-            items.sort_by_key(|t| t.0);
-            w.write_usize(items.len());
-            for t in items {
-                encode_ty_id(w, t);
-            }
-        };
-        encode_ty_set(w, &self.unions);
-        let mut vecs: Vec<_> = self.vectors.iter().collect();
-        vecs.sort_by_key(|(k, _)| k.0);
-        w.write_usize(vecs.len());
-        for (&k, &v) in vecs {
-            encode_ty_id(w, k);
-            encode_vector_layout(w, v);
-        }
-        let mut mu: Vec<_> = self.maybe_uninit.iter().collect();
-        mu.sort_by_key(|(k, _)| k.0);
-        w.write_usize(mu.len());
-        for (&k, &v) in mu {
-            encode_ty_id(w, k);
-            encode_ty_id(w, v);
-        }
-        encode_ty_set(w, &self.unsized_types);
-        encode_ty_set(w, &self.thin_unsized);
-        let mut sst: Vec<_> = self.static_slice_tails.iter().collect();
-        sst.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sst.len());
-        for (&k, &v) in sst {
-            encode_ty_id(w, k);
-            w.write_u32(v);
-        }
-        encode_ty_set(w, &self.ordering);
-        let mut re: Vec<_> = self.result_err.iter().collect();
-        re.sort_by_key(|(k, _)| k.0);
-        w.write_usize(re.len());
-        for (&k, &v) in re {
-            encode_ty_id(w, k);
-            w.write_u32(v);
-        }
-        let mut sa: Vec<_> = self.semantic_aggregates.iter().collect();
-        sa.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sa.len());
-        for (&k, v) in sa {
-            encode_ty_id(w, k);
-            encode_semantic_aggregate(w, v);
-        }
-        let mut sd: Vec<_> = self.semantic_discriminants.iter().collect();
-        sd.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sd.len());
-        for (&k, v) in sd {
-            encode_ty_id(w, k);
-            w.write_usize(v.len());
-            for &d in v {
-                w.write_u128(d);
-            }
-        }
-        let mut si: Vec<_> = self.semantic_inhabited_variants.iter().collect();
-        si.sort_by_key(|(k, _)| k.0);
-        w.write_usize(si.len());
-        for (&k, v) in si {
-            encode_ty_id(w, k);
-            w.write_usize(v.len());
-            for &iv in v {
-                w.write_u32(iv);
-            }
-        }
-        let mut sv: Vec<_> = self.scalar_validity.iter().collect();
-        sv.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sv.len());
-        for (&k, &v) in sv {
-            encode_ty_id(w, k);
-            encode_scalar_validity(w, v);
-        }
-        encode_ty_set(w, &self.freeze_types);
-        encode_ty_set(w, &self.unpin_types);
-        encode_ty_set(w, &self.unsafe_cells);
-        let mut ffm: Vec<_> = self.field_freeze_masks.iter().collect();
-        ffm.sort_by_key(|(k, _)| k.0);
-        w.write_usize(ffm.len());
-        for (&k, &v) in ffm {
-            encode_ty_id(w, k);
-            w.write_u64(v);
-        }
-        let mut fp: Vec<_> = self.field_permissions.iter().collect();
-        fp.sort_by_key(|(k, _)| k.0);
-        w.write_usize(fp.len());
-        for (&k, v) in fp {
-            encode_ty_id(w, k);
-            w.write_usize(v.len());
-            for &p in v {
-                encode_field_perm(w, p);
-            }
-        }
-    }
-
-    pub(crate) fn decode_layer(
-        r: &mut crate::codec::BinReader<'_>,
-        base: Option<std::sync::Arc<RecordedTypes>>,
-    ) -> Result<Self, String> {
-        use crate::codec::*;
-        let mut out = match base {
-            Some(b) => Self::with_base(b),
-            None => Self::new(),
-        };
-        let n_shapes = r.read_usize()?;
-        for _ in 0..n_shapes {
-            let shape = decode_type_shape(r)?;
-            out.table.intern(shape);
-        }
-        let n_layouts = r.read_usize()?;
-        out.layouts = Vec::with_capacity(n_layouts);
-        for _ in 0..n_layouts {
-            let v = match r.read_u8()? {
-                0 => None,
-                1 => Some(decode_size_align(r)?),
-                t => return Err(format!("kfrc-ir codec: bad layout option {t}")),
-            };
-            out.layouts.push(v);
-        }
-        let n_aggs = r.read_usize()?;
-        for _ in 0..n_aggs {
-            let k = decode_ty_id(r)?;
-            let v = decode_aggregate_layout(r)?;
-            out.aggregates.insert(k, v);
-        }
-        let n_pairs = r.read_usize()?;
-        for _ in 0..n_pairs {
-            let k = decode_ty_id(r)?;
-            let a = decode_field_layout(r)?;
-            let b = decode_field_layout(r)?;
-            out.abi_pairs.insert(k, [a, b]);
-        }
-        let n_enums = r.read_usize()?;
-        for _ in 0..n_enums {
-            let k = decode_ty_id(r)?;
-            let v = decode_enum_layout(r)?;
-            out.enums.insert(k, v);
-        }
-        let decode_ty_set = |r: &mut BinReader<'_>| -> Result<HashSet<TyId>, String> {
-            let n = r.read_usize()?;
-            let mut s = HashSet::with_capacity_and_hasher(n, Default::default());
-            for _ in 0..n {
-                s.insert(decode_ty_id(r)?);
-            }
-            Ok(s)
-        };
-        out.unions = decode_ty_set(r)?;
-        let n_vecs = r.read_usize()?;
-        for _ in 0..n_vecs {
-            let k = decode_ty_id(r)?;
-            let v = decode_vector_layout(r)?;
-            out.vectors.insert(k, v);
-        }
-        let n_mu = r.read_usize()?;
-        for _ in 0..n_mu {
-            let k = decode_ty_id(r)?;
-            let v = decode_ty_id(r)?;
-            out.maybe_uninit.insert(k, v);
-        }
-        out.unsized_types = decode_ty_set(r)?;
-        out.thin_unsized = decode_ty_set(r)?;
-        let n_sst = r.read_usize()?;
-        for _ in 0..n_sst {
-            let k = decode_ty_id(r)?;
-            let v = r.read_u32()?;
-            out.static_slice_tails.insert(k, v);
-        }
-        out.ordering = decode_ty_set(r)?;
-        let n_re = r.read_usize()?;
-        for _ in 0..n_re {
-            let k = decode_ty_id(r)?;
-            let v = r.read_u32()?;
-            out.result_err.insert(k, v);
-        }
-        let n_sa = r.read_usize()?;
-        for _ in 0..n_sa {
-            let k = decode_ty_id(r)?;
-            let v = decode_semantic_aggregate(r)?;
-            out.semantic_aggregates.insert(k, v);
-        }
-        let n_sd = r.read_usize()?;
-        for _ in 0..n_sd {
-            let k = decode_ty_id(r)?;
-            let len = r.read_usize()?;
-            let mut ds = Vec::with_capacity(len);
-            for _ in 0..len {
-                ds.push(r.read_u128()?);
-            }
-            out.semantic_discriminants.insert(k, ds);
-        }
-        let n_si = r.read_usize()?;
-        for _ in 0..n_si {
-            let k = decode_ty_id(r)?;
-            let len = r.read_usize()?;
-            let mut ivs = Vec::with_capacity(len);
-            for _ in 0..len {
-                ivs.push(r.read_u32()?);
-            }
-            out.semantic_inhabited_variants.insert(k, ivs);
-        }
-        let n_sv = r.read_usize()?;
-        for _ in 0..n_sv {
-            let k = decode_ty_id(r)?;
-            let v = decode_scalar_validity(r)?;
-            out.scalar_validity.insert(k, v);
-        }
-        out.freeze_types = decode_ty_set(r)?;
-        out.unpin_types = decode_ty_set(r)?;
-        out.unsafe_cells = decode_ty_set(r)?;
-        let n_ffm = r.read_usize()?;
-        for _ in 0..n_ffm {
-            let k = decode_ty_id(r)?;
-            let v = r.read_u64()?;
-            out.field_freeze_masks.insert(k, v);
-        }
-        let n_fp = r.read_usize()?;
-        for _ in 0..n_fp {
-            let k = decode_ty_id(r)?;
-            let len = r.read_usize()?;
-            let mut perms = Vec::with_capacity(len);
-            for _ in 0..len {
-                perms.push(decode_field_perm(r)?);
-            }
-            out.field_permissions.insert(k, perms);
-        }
-        Ok(out)
+    // Only local entries are serialized. Interning the shapes in their
+    // original order preserves the layer's indices relative to the base.
+    type_layer! {
+        layouts, aggregates, abi_pairs, enums, unions, vectors, maybe_uninit,
+        unsized_types, thin_unsized, static_slice_tails, ordering, result_err,
+        semantic_aggregates, semantic_discriminants, semantic_inhabited_variants,
+        scalar_validity, freeze_types, unpin_types, unsafe_cells, field_freeze_masks,
+        field_permissions,
     }
 
     #[inline]
@@ -782,11 +491,7 @@ impl RecordedTypes {
 
     #[inline]
     fn base_for(&self, ty: TyId) -> Option<&RecordedTypes> {
-        if ty.0 < self.base_len {
-            self.base.as_deref()
-        } else {
-            None
-        }
+        if ty.0 < self.base_len { self.base.as_deref() } else { None }
     }
 
     #[inline]
@@ -848,10 +553,7 @@ impl RecordedTypes {
             return Some(v);
         }
         if let TypeShape::Simd { element, lanes, .. } = self.shape(ty) {
-            return Some(VectorLayout {
-                element: *element,
-                lanes: u32::from(*lanes),
-            });
+            return Some(VectorLayout { element: *element, lanes: u32::from(*lanes) });
         }
         None
     }
@@ -875,9 +577,7 @@ impl RecordedTypes {
     }
 
     pub fn scalar_validity(&self, ty: TyId) -> Option<ScalarValidity> {
-        if self.is_union(ty) {
-            return None;
-        }
+        if self.is_union(ty) { return None; }
         if let Some(base) = self.base_for(ty)
             && let Some(v) = base.scalar_validity.get(&ty).copied()
         {
@@ -962,9 +662,7 @@ impl RecordedTypes {
 
     #[inline]
     pub fn field_freeze_mask(&self, ty: TyId) -> u64 {
-        if self.is_union(ty) || self.is_unsafe_cell(ty) {
-            return 0;
-        }
+        if self.is_union(ty) || self.is_unsafe_cell(ty) { return 0; }
         if let Some(base) = self.base_for(ty)
             && let Some(&m) = base.field_freeze_masks.get(&ty)
         {
@@ -975,12 +673,8 @@ impl RecordedTypes {
 
     #[inline]
     pub fn is_field_freeze(&self, ty: TyId, field_idx: usize) -> bool {
-        if self.is_union(ty) || self.is_unsafe_cell(ty) {
-            return false;
-        }
-        if self.is_freeze(ty) {
-            return true;
-        }
+        if self.is_union(ty) || self.is_unsafe_cell(ty) { return false; }
+        if self.is_freeze(ty) { return true; }
         field_idx < 64 && ((self.field_freeze_mask(ty) & (1u64 << field_idx)) != 0)
     }
 
@@ -1010,16 +704,11 @@ impl RecordedTypes {
         {
             return perms.get(field_idx).copied().unwrap_or(FieldPerm::None);
         }
-        self.field_permissions
-            .get(&ty)
-            .and_then(|perms| perms.get(field_idx).copied())
-            .unwrap_or(FieldPerm::None)
+        self.field_permissions.get(&ty).and_then(|perms| perms.get(field_idx).copied()).unwrap_or(FieldPerm::None)
     }
 
     pub fn field_permissions(&self, ty: TyId) -> Option<&[FieldPerm]> {
-        if self.is_union(ty) {
-            return None;
-        }
+        if self.is_union(ty) { return None; }
         if let Some(base) = self.base_for(ty)
             && let Some(perms) = base.field_permissions.get(&ty)
         {
@@ -1043,11 +732,7 @@ impl RecordedTypes {
             ty,
             SemanticAggregate {
                 fields: layout.fields.iter().map(|field| field.ty).collect(),
-                variants: layout
-                    .variants
-                    .iter()
-                    .map(|fields| fields.iter().map(|field| field.ty).collect())
-                    .collect(),
+                variants: layout.variants.iter().map(|fields| fields.iter().map(|field| field.ty).collect()).collect(),
             },
         );
         self.aggregates.insert(ty, layout);
@@ -1088,13 +773,7 @@ impl RecordedTypes {
     }
 
     pub fn record_union(&mut self, ty: TyId, fields: Vec<FieldLayout>) {
-        self.record_aggregate(
-            ty,
-            AggregateLayout {
-                fields,
-                variants: Vec::new(),
-            },
-        );
+        self.record_aggregate(ty, AggregateLayout { fields, variants: Vec::new() });
         self.unions.insert(ty);
     }
 
@@ -1107,16 +786,61 @@ impl RecordedTypes {
         fields.get(index as usize).copied()
     }
 
+    // Layouts for synthetic types on the x86-64 target. Keep front-end supplied
+    // layouts, unsized pointees and layout-free shapes on their explicit paths.
+    fn intern_scalar(&mut self, shape: TypeShape, size: u64) -> TyId {
+        self.intern(shape, Some(SizeAlign { size, align: size }))
+    }
+
+    pub fn intern_int(&mut self, width: IntegerWidth, signed: bool) -> TyId {
+        self.intern_scalar(TypeShape::Int { width, signed }, u64::from(width.bits(64)) / 8)
+    }
+
+    /// A natural integer type for one scalar memory operation.
+    pub fn intern_word(&mut self, bytes: u32, signed: bool) -> TyId {
+        let width = match bytes {
+            1 => IntegerWidth::W8,
+            2 => IntegerWidth::W16,
+            4 => IntegerWidth::W32,
+            8 => IntegerWidth::W64,
+            _ => unreachable!("unsupported scalar word size {bytes}"),
+        };
+        self.intern_int(width, signed)
+    }
+
+    pub fn intern_float(&mut self, bits: u8) -> TyId {
+        assert!(matches!(bits, 32 | 64));
+        self.intern_scalar(TypeShape::Float { bits }, u64::from(bits) / 8)
+    }
+
+    pub fn intern_bool(&mut self) -> TyId {
+        self.intern_scalar(TypeShape::Bool, 1)
+    }
+
+    pub fn intern_unit(&mut self) -> TyId {
+        self.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }))
+    }
+
+    pub fn intern_thin_ptr(&mut self, pointee: TyId, mutability: Mutability) -> TyId {
+        self.intern_scalar(TypeShape::RawPointer { pointee, mutability }, 8)
+    }
+
+    pub fn intern_thin_ref(&mut self, pointee: TyId, mutability: Mutability) -> TyId {
+        self.intern_scalar(TypeShape::Reference { pointee, mutability }, 8)
+    }
+
+    pub fn intern_adt(&mut self, name: &str, size: u64, align: u64) -> TyId {
+        self.intern(TypeShape::Adt { name: name.into() }, Some(SizeAlign { size, align }))
+    }
+
     pub fn intern(&mut self, shape: TypeShape, layout: Option<SizeAlign>) -> TyId {
         if let Some(base) = &self.base
             && let Some(id) = base.table.lookup(&shape)
         {
             return id;
         }
-        let layout = layout.or_else(|| {
-            matches!(shape, TypeShape::PlaceAddress { .. })
-                .then_some(SizeAlign { size: 8, align: 8 })
-        });
+        let layout = layout
+            .or_else(|| matches!(shape, TypeShape::PlaceAddress { .. }).then_some(SizeAlign { size: 8, align: 8 }));
         let local = self.table.intern(shape);
         let index = local.0 as usize;
         if self.layouts.len() <= index {
@@ -1132,7 +856,7 @@ impl RecordedTypes {
     #[inline]
     pub fn ref_deref_bytes(&self, ty: TyId) -> u32 {
         if let TypeShape::Reference { pointee, .. } = self.shape(ty)
-            && self.size_align(ty).is_some_and(|sa| sa.size == 8)
+            && self.size_of(ty) == Some(8)
             && let Some(sa) = self.size_align(*pointee)
         {
             u32::try_from(sa.size).unwrap_or(u32::MAX)
@@ -1153,20 +877,14 @@ impl RecordedTypes {
             TypeShape::Str => 1,
             _ => self.size_align(*pointee).map_or(1, |sa| sa.align),
         };
-        if align >= 2 && align.is_power_of_two() {
-            align
-        } else {
-            1
-        }
+        if align >= 2 && align.is_power_of_two() { align } else { 1 }
     }
 
     /// True if `ty` is a thin (`<= 8` byte) Rust type statically guaranteed non-null
     /// (`&T`, `&mut T`, `NonNull<T>`, `Box<T>`, `NonZero*`).
     #[inline]
     pub fn is_thin_non_null(&self, ty: TyId) -> bool {
-        if !self.size_align(ty).is_some_and(|sa| sa.size <= 8) {
-            return false;
-        }
+        if !self.size_of(ty).is_some_and(|size| size <= 8) { return false; }
         match self.shape(ty) {
             TypeShape::Reference { .. } => true,
             TypeShape::Adt { name } => {
@@ -1182,12 +900,8 @@ impl RecordedTypes {
     /// True if `ty` is statically proven `Freeze` (no interior mutability) or a pure primitive
     /// scalar/pointer/reference/array/slice thereof, strictly excluding `UnsafeCell` and `union`.
     pub fn is_freeze_or_primitive(&self, ty: TyId) -> bool {
-        if self.is_unsafe_cell(ty) || self.is_union(ty) {
-            return false;
-        }
-        if self.is_freeze(ty) {
-            return true;
-        }
+        if self.is_unsafe_cell(ty) || self.is_union(ty) { return false; }
+        if self.is_freeze(ty) { return true; }
         match self.shape(ty) {
             TypeShape::Unit
             | TypeShape::Never
@@ -1198,9 +912,7 @@ impl RecordedTypes {
             | TypeShape::RawPointer { .. }
             | TypeShape::Reference { .. }
             | TypeShape::Str => true,
-            TypeShape::Array { element, .. } | TypeShape::Slice { element } => {
-                self.is_freeze_or_primitive(*element)
-            }
+            TypeShape::Array { element, .. } | TypeShape::Slice { element } => self.is_freeze_or_primitive(*element),
             _ => false,
         }
     }
@@ -1213,12 +925,7 @@ impl RecordedTypes {
     ///   `maybe_uninit`, `unsized_types`, `thin_unsized`, `static_slice_tails`, `ordering`,
     ///   `semantic_aggregates`, `semantic_discriminants`, `semantic_inhabited_variants`,
     ///   `scalar_validity`).
-    pub fn import_ty(
-        &mut self,
-        src: &RecordedTypes,
-        ty: TyId,
-        cache: &mut HashMap<TyId, TyId>,
-    ) -> TyId {
+    pub fn import_ty(&mut self, src: &RecordedTypes, ty: TyId, cache: &mut HashMap<TyId, TyId>) -> TyId {
         if let Some(&mapped) = cache.get(&ty) {
             return mapped;
         }
@@ -1228,45 +935,25 @@ impl RecordedTypes {
         } else {
             let new_shape = match src.shape(ty).clone() {
                 TypeShape::Tuple(elems) => {
-                    let mapped = elems
-                        .into_iter()
-                        .map(|e| self.import_ty(src, e, cache))
-                        .collect();
+                    let mapped = elems.into_iter().map(|e| self.import_ty(src, e, cache)).collect();
                     TypeShape::Tuple(mapped)
                 }
-                TypeShape::Array { element, length } => TypeShape::Array {
-                    element: self.import_ty(src, element, cache),
-                    length,
-                },
-                TypeShape::Slice { element } => TypeShape::Slice {
-                    element: self.import_ty(src, element, cache),
-                },
-                TypeShape::Reference {
-                    mutability,
-                    pointee,
-                } => TypeShape::Reference {
-                    mutability,
-                    pointee: self.import_ty(src, pointee, cache),
-                },
-                TypeShape::RawPointer {
-                    mutability,
-                    pointee,
-                } => TypeShape::RawPointer {
-                    mutability,
-                    pointee: self.import_ty(src, pointee, cache),
-                },
-                TypeShape::PlaceAddress { pointee } => TypeShape::PlaceAddress {
-                    pointee: self.import_ty(src, pointee, cache),
-                },
-                TypeShape::Simd {
-                    element,
-                    lanes,
-                    nominal,
-                } => TypeShape::Simd {
-                    element: self.import_ty(src, element, cache),
-                    lanes,
-                    nominal,
-                },
+                TypeShape::Array { element, length } => {
+                    TypeShape::Array { element: self.import_ty(src, element, cache), length }
+                }
+                TypeShape::Slice { element } => TypeShape::Slice { element: self.import_ty(src, element, cache) },
+                TypeShape::Reference { mutability, pointee } => {
+                    TypeShape::Reference { mutability, pointee: self.import_ty(src, pointee, cache) }
+                }
+                TypeShape::RawPointer { mutability, pointee } => {
+                    TypeShape::RawPointer { mutability, pointee: self.import_ty(src, pointee, cache) }
+                }
+                TypeShape::PlaceAddress { pointee } => {
+                    TypeShape::PlaceAddress { pointee: self.import_ty(src, pointee, cache) }
+                }
+                TypeShape::Simd { element, lanes, nominal } => {
+                    TypeShape::Simd { element: self.import_ty(src, element, cache), lanes, nominal }
+                }
                 other => other,
             };
             let sa = src.size_align(ty);
@@ -1350,13 +1037,7 @@ impl RecordedTypes {
             && self.vector_layout(dst_ty).is_none()
         {
             let m_elem = self.import_ty(src, vec_l.element, cache);
-            self.record_vector(
-                dst_ty,
-                VectorLayout {
-                    element: m_elem,
-                    lanes: vec_l.lanes,
-                },
-            );
+            self.record_vector(dst_ty, VectorLayout { element: m_elem, lanes: vec_l.lanes });
         }
         if let Some(agg) = src.aggregate(ty).cloned()
             && self.aggregate(dst_ty).is_none()
@@ -1364,20 +1045,14 @@ impl RecordedTypes {
             let fields = agg
                 .fields
                 .into_iter()
-                .map(|fl| FieldLayout {
-                    ty: self.import_ty(src, fl.ty, cache),
-                    offset: fl.offset,
-                })
+                .map(|fl| FieldLayout { ty: self.import_ty(src, fl.ty, cache), offset: fl.offset })
                 .collect();
             let variants = agg
                 .variants
                 .into_iter()
                 .map(|v| {
                     v.into_iter()
-                        .map(|fl| FieldLayout {
-                            ty: self.import_ty(src, fl.ty, cache),
-                            offset: fl.offset,
-                        })
+                        .map(|fl| FieldLayout { ty: self.import_ty(src, fl.ty, cache), offset: fl.offset })
                         .collect()
                 })
                 .collect();
@@ -1385,49 +1060,26 @@ impl RecordedTypes {
         } else if let Some(sagg) = src.semantic_aggregate(ty).cloned()
             && self.semantic_aggregate(dst_ty).is_none()
         {
-            let fields = sagg
-                .fields
-                .into_iter()
-                .map(|ft| self.import_ty(src, ft, cache))
-                .collect();
+            let fields = sagg.fields.into_iter().map(|ft| self.import_ty(src, ft, cache)).collect();
             let variants = sagg
                 .variants
                 .into_iter()
-                .map(|v| {
-                    v.into_iter()
-                        .map(|ft| self.import_ty(src, ft, cache))
-                        .collect()
-                })
+                .map(|v| v.into_iter().map(|ft| self.import_ty(src, ft, cache)).collect())
                 .collect();
             self.record_semantic_aggregate(dst_ty, SemanticAggregate { fields, variants });
         }
         if let Some(pair) = src.abi_pair(ty)
             && self.abi_pair(dst_ty).is_none()
         {
-            let p0 = FieldLayout {
-                ty: self.import_ty(src, pair[0].ty, cache),
-                offset: pair[0].offset,
-            };
-            let p1 = FieldLayout {
-                ty: self.import_ty(src, pair[1].ty, cache),
-                offset: pair[1].offset,
-            };
+            let p0 = FieldLayout { ty: self.import_ty(src, pair[0].ty, cache), offset: pair[0].offset };
+            let p1 = FieldLayout { ty: self.import_ty(src, pair[1].ty, cache), offset: pair[1].offset };
             self.record_abi_pair(dst_ty, [p0, p1]);
         }
         if let Some(el) = src.enum_layout(ty).cloned()
             && self.enum_layout(dst_ty).is_none()
         {
-            let tag = el.tag.map(|t| FieldLayout {
-                ty: self.import_ty(src, t.ty, cache),
-                offset: t.offset,
-            });
-            self.enums.insert(
-                dst_ty,
-                EnumLayout {
-                    tag,
-                    encoding: el.encoding,
-                },
-            );
+            let tag = el.tag.map(|t| FieldLayout { ty: self.import_ty(src, t.ty, cache), offset: t.offset });
+            self.enums.insert(dst_ty, EnumLayout { tag, encoding: el.encoding });
         }
         if let Some(discs) = src.semantic_discriminants(ty).map(|d| d.to_vec())
             && self.semantic_discriminants(dst_ty).is_none()
@@ -1475,17 +1127,11 @@ impl TypeOracle for RecordedTypes {
             TypeShape::Char => Some(SizeAlign { size: 4, align: 4 }),
             TypeShape::Int { width, .. } => {
                 let bytes = u64::from(width.bits(64) / 8);
-                Some(SizeAlign {
-                    size: bytes,
-                    align: bytes,
-                })
+                Some(SizeAlign { size: bytes, align: bytes })
             }
             TypeShape::Float { bits } => {
                 let bytes = u64::from(*bits / 8);
-                Some(SizeAlign {
-                    size: bytes,
-                    align: bytes,
-                })
+                Some(SizeAlign { size: bytes, align: bytes })
             }
             TypeShape::Simd { element, lanes, .. } => {
                 let elem_sa = self.size_align(*element)?;
@@ -1503,11 +1149,7 @@ impl TypeOracle for RecordedTypes {
             return base.describe(ty);
         }
         match self.shape(ty) {
-            TypeShape::Simd {
-                element,
-                lanes,
-                nominal,
-            } => {
+            TypeShape::Simd { element, lanes, nominal } => {
                 if let Some(name) = nominal {
                     name.clone()
                 } else {
@@ -1515,37 +1157,19 @@ impl TypeOracle for RecordedTypes {
                 }
             }
             TypeShape::PlaceAddress { pointee } => format!("addr({})", self.describe(*pointee)),
-            TypeShape::Reference {
-                mutability,
-                pointee,
-            } => {
-                let m = if *mutability == crate::Mutability::Mut {
-                    "mut "
-                } else {
-                    ""
-                };
+            TypeShape::Reference { mutability, pointee } => {
+                let m = if *mutability == crate::Mutability::Mut { "mut " } else { "" };
                 format!("&{m}{}", self.describe(*pointee))
             }
-            TypeShape::RawPointer {
-                mutability,
-                pointee,
-            } => {
-                let m = if *mutability == crate::Mutability::Mut {
-                    "mut"
-                } else {
-                    "const"
-                };
+            TypeShape::RawPointer { mutability, pointee } => {
+                let m = if *mutability == crate::Mutability::Mut { "mut" } else { "const" };
                 format!("*{m} {}", self.describe(*pointee))
             }
             TypeShape::Slice { element } => format!("[{}]", self.describe(*element)),
             TypeShape::Array { element, length } => format!("[{}; {length}]", self.describe(*element)),
             TypeShape::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|&e| self.describe(e)).collect();
-                if parts.len() == 1 {
-                    format!("({},)", parts[0])
-                } else {
-                    format!("({})", parts.join(", "))
-                }
+                if parts.len() == 1 { format!("({},)", parts[0]) } else { format!("({})", parts.join(", ")) }
             }
             _ => self.table.display(TyId(ty.0 - self.base_len)).to_string(),
         }

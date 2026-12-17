@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{StackSlotDecl, inst_flags};
 
@@ -12,13 +12,7 @@ fn only_forward_fields_unchanged_since_the_preheader_read() {
         (8, false, true),
     ] {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W64, false);
         let pair = types.intern(
             TypeShape::Array {
                 element: word,
@@ -31,11 +25,7 @@ fn only_forward_fields_unchanged_since_the_preheader_read() {
         let unit = types.intern_shape(TypeShape::Unit);
         let mut f = Function::new(
             "read_unchanged",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 2],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(2),
             word,
             types,
         );
@@ -43,40 +33,14 @@ fn only_forward_fields_unchanged_since_the_preheader_read() {
         let k = f.add_param(word, ValueFact::Unknown, 0);
         let [pre, header, body, tail, exit] = std::array::from_fn(|_| f.new_block());
         let dom = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: pair,
-            size: 16,
-            align: 8,
-            is_indirect_ret: false,
-            alias: dom,
-        });
-        let ptr = f.append_inst(
-            pre,
-            InstRec::new(Opcode::SlotAddr, dom, slot.0, 0, 0),
-            addr,
-            ValueFact::NonNull,
-        );
-        let other = f.append_inst(
-            pre,
-            InstRec::new(Opcode::FieldAddr, dom, off, ptr.0, 0),
-            word_ptr,
-            ValueFact::NonNull,
-        );
+        let slot = f.add_slot(StackSlotDecl::new(pair, 16, 8, dom));
+        let ptr = f.emit_slot_addr(pre, slot, dom, addr);
+        let other = f.append_inst(pre, InstRec::field_addr(dom, ptr, off), word_ptr, ValueFact::NonNull);
         let store = |f: &mut Function, bb, v: ValueId, value: ValueId| {
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, dom, 0, v.0, value.0),
-                unit,
-                ValueFact::Unknown,
-            )
+            f.emit_store(bb, dom, v, 0, value, unit)
         };
         let load = |f: &mut Function, bb, v: ValueId| {
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Load, dom, 0, v.0, 0),
-                word,
-                ValueFact::Unknown,
-            )
+            f.emit_load(bb, dom, v, 0, word)
         };
         let one = crate::reducers::emit_scalar_const(&mut f, pre, 1, word);
         store(&mut f, pre, other, k);
@@ -91,41 +55,17 @@ fn only_forward_fields_unchanged_since_the_preheader_read() {
         let edge = crate::reducers::plain_target;
         let result = f.add_block_param(header, word);
         let args = f.push_edge_args(&[initial]);
-        f.set_term(
-            pre,
-            Terminator::Goto(JumpTarget {
-                block: header,
-                args,
-            }),
-        );
+        f.set_term(pre, Terminator::Goto(JumpTarget::new(header, args)));
         let count = load(&mut f, header, ptr);
-        f.set_term(
-            header,
-            Terminator::Branch {
-                cond: count,
-                then_target: edge(body),
-                else_target: edge(exit),
-            },
-        );
-        let next = f.append_inst(
-            body,
-            InstRec::binop(BinaryOp::Sub, false, count.0, one.0),
-            word,
-            ValueFact::Unknown,
-        );
+        f.set_term(header, Terminator::branch(count, edge(body), edge(exit)));
+        let next = f.emit_binop(body, BinaryOp::Sub, count, one, word);
         store(&mut f, body, ptr, next);
         f.set_term(body, Terminator::Goto(edge(tail)));
         let updated = load(&mut f, tail, ptr);
         store(&mut f, tail, ptr, updated);
         let seen = load(&mut f, tail, other);
         let args = f.push_edge_args(&[seen]);
-        f.set_term(
-            tail,
-            Terminator::Goto(JumpTarget {
-                block: header,
-                args,
-            }),
-        );
+        f.set_term(tail, Terminator::Goto(JumpTarget::new(header, args)));
         f.set_term(exit, Terminator::Return(Some(result)));
         f.analyze_cfg_and_uses();
         let original = f.clone();

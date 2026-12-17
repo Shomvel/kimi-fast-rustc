@@ -6,41 +6,26 @@ use rustc_middle::mir;
 use rustc_middle::ty::{self, TypingEnv};
 
 impl<'tcx> Converter<'tcx> {
-    pub(super) fn statement(
-        &mut self,
-        statement: &mir::Statement<'tcx>,
-    ) -> Result<Option<StatementKind>, String> {
+    pub(super) fn statement(&mut self, statement: &mir::Statement<'tcx>) -> Result<Option<StatementKind>, String> {
         Ok(Some(match &statement.kind {
             mir::StatementKind::Assign(assignment) => {
                 let (place, rvalue) = &**assignment;
                 StatementKind::Assign(self.place(*place)?, self.rvalue(rvalue)?)
             }
-            mir::StatementKind::StorageLive(local) => {
-                StatementKind::StorageLive(self.local_id(*local))
+            mir::StatementKind::StorageLive(local) => StatementKind::StorageLive(self.local_id(*local)),
+            mir::StatementKind::StorageDead(local) => StatementKind::StorageDead(self.local_id(*local)),
+            mir::StatementKind::SetDiscriminant { place, variant_index } => {
+                StatementKind::SetDiscriminant(self.place(**place)?, VariantIndex(variant_index.as_u32()))
             }
-            mir::StatementKind::StorageDead(local) => {
-                StatementKind::StorageDead(self.local_id(*local))
-            }
-            mir::StatementKind::SetDiscriminant {
-                place,
-                variant_index,
-            } => StatementKind::SetDiscriminant(
-                self.place(**place)?,
-                VariantIndex(variant_index.as_u32()),
-            ),
             mir::StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
-                mir::NonDivergingIntrinsic::Assume(predicate) => {
-                    StatementKind::Assume(self.operand(predicate)?)
-                }
+                mir::NonDivergingIntrinsic::Assume(predicate) => StatementKind::Assume(self.operand(predicate)?),
                 mir::NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
                     let body = self.tcx.instance_mir(self.instance.def);
                     let pointer_ty = self.monomorphize(copy.src.ty(&body.local_decls, self.tcx));
                     let element_ty = match *pointer_ty.kind() {
                         ty::RawPtr(pointee, _) | ty::Ref(_, pointee, _) => pointee,
                         _ => {
-                            return Err(format!(
-                                "copy_nonoverlapping source has non-pointer type `{pointer_ty}`"
-                            ));
+                            return Err(format!("copy_nonoverlapping source has non-pointer type `{pointer_ty}`"));
                         }
                     };
                     let element_size = self

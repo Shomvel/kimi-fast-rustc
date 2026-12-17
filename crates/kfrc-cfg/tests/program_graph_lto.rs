@@ -40,23 +40,19 @@ fn test_shape_polymorphism_dedup_dual_channel_abi_and_f14_cache_key() {
     let (types, u64_ty, _, res_ty) = make_result_u64_types();
     let mut rb = BodyBuilder::new(
         "internal_res",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Pair,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Pair),
         types,
     );
-    rb.add_local(LocalDecl { ty: res_ty, mutability: Mutability::Mut, name: None });
-    rb.add_local(LocalDecl { ty: u64_ty, mutability: Mutability::Not, name: None });
+    rb.add_unnamed(res_ty, Mutability::Mut);
+    rb.add_unnamed(u64_ty, Mutability::Not);
     rb.set_arg_count(1);
-    rb.push_statement(StatementKind::Assign(
+    rb.assign(
         Place::local(LocalId(0)),
         Rvalue::Aggregate(
             AggregateKind::Adt { ty: res_ty, variant: VariantIndex(0) },
             vec![Operand::Copy(Place::local(LocalId(1)))],
         ),
-    ));
+    );
     rb.finish_block(BodyTerm::Return, false);
     let rbody = rb.finish();
 
@@ -101,11 +97,7 @@ fn test_p1_atomic_identity_and_acquire_load_barrier() {
     // 1. User function whose name contains `__kfrc_atomic_fence_` (atomic_kind: None) MUST remain a real CallDirect!
     // 2. Two loads of `x` separated by `AtomicCallKind::Load` MUST NOT be merged into one load!
     let (types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("atomic_probe", abi.clone(), u64_ty, types);
     let px = f.alloc_inst(
         InstRec::new(Opcode::Param, AliasDomain::SHARED_UNKNOWN, 0, 0, 0),
@@ -122,30 +114,28 @@ fn test_p1_atomic_identity_and_acquire_load_barrier() {
     let bb0 = f.new_block();
 
     // Ordinary user call whose symbol happens to contain `__kfrc_atomic_fence_`!
-    let user_cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-        symbol: "user__kfrc_atomic_fence_probe".to_owned(),
-        abi: FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Ignore, c_variadic: false },
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let user_cid = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv(
+        "user__kfrc_atomic_fence_probe".to_owned(),
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+    ));
     let (cs, cl) = f.push_extra(&[px.0]);
-    f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, user_cid.0, cs, cl), unit_ty, ValueFact::Unknown);
+    f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, user_cid.0, cs, cl), unit_ty);
 
     // Real atomic load (x -> ready_acquire -> x): both loads of x must survive post-RA peepholes!
     let atomic_cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
         symbol: "__kfrc_atomic_load_u64".to_owned(),
-        abi: FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false },
+        abi: FunctionAbi::direct(1),
         calling_conv: CallingConv::SysV,
         atomic_kind: Some(kfrc_cfg::ir::AtomicCallKind::Load { bytes: 8, signed: false }),
     });
     let (as1, al1) = f.push_extra(&[px.0]);
-    let x1 = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as1, al1), u64_ty, ValueFact::Unknown);
+    let x1 = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as1, al1), u64_ty);
     let (as2, al2) = f.push_extra(&[pready.0]);
-    let r = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as2, al2), u64_ty, ValueFact::Unknown);
+    let r = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as2, al2), u64_ty);
     let (as3, al3) = f.push_extra(&[px.0]);
-    let x2 = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as3, al3), u64_ty, ValueFact::Unknown);
-    let s1 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), x1.0, r.0), u64_ty, ValueFact::Unknown);
-    let s2 = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), s1.0, x2.0), u64_ty, ValueFact::Unknown);
+    let x2 = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, atomic_cid.0, as3, al3), u64_ty);
+    let s1 = f.emit_binop(bb0, BinaryOp::Add, x1, r, u64_ty);
+    let s2 = f.emit_binop(bb0, BinaryOp::Add, s1, x2, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(s2));
 
     let lowered = lower_to_x86_64(&kfrc_cfg::opt::lowering::lower_sir_to_lir(kfrc_cfg::SirFunction::new(f.clone())).unwrap());
@@ -177,27 +167,18 @@ fn test_p1_shape_key_call_arg_order_and_mem_width_distinct() {
     // 1. `ShapeKey` distinguishes `diff(x, y)` from `diff(y, x)`!
     // 2. `merge_parameterized_functions` does NOT merge 1-byte vs 4-byte non-int aggregate Load/Store!
     let (types, u64_ty, _bool_ty, unit_ty) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let make_call_fn = |name: &str, swap: bool| {
         let mut f = Function::new(name, abi.clone(), u64_ty, types.clone());
-        let p0 = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty, ValueFact::Unknown);
-        let p1 = f.alloc_inst(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty, ValueFact::Unknown);
+        let p0 = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 0, 0, 0), u64_ty);
+        let p1 = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, 1, 0, 0), u64_ty);
         f.param_values = vec![p0, p1];
         f.param_tys = vec![u64_ty, u64_ty];
         let bb0 = f.new_block();
-        let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl {
-            symbol: "ext_diff".to_owned(),
-            abi: abi.clone(),
-            calling_conv: CallingConv::SysV,
-            atomic_kind: None,
-        });
+        let cid = f.add_callee(kfrc_cfg::ir::CalleeDecl::sysv("ext_diff".to_owned(), abi.clone()));
         let args = if swap { [p1.0, p0.0] } else { [p0.0, p1.0] };
         let (s, l) = f.push_extra(&args);
-        let res = f.append_inst(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s, l), u64_ty, ValueFact::Unknown);
+        let res = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s, l), u64_ty);
         f.blocks[bb0.index()].term = Terminator::Return(Some(res));
         f
     };
@@ -208,18 +189,15 @@ fn test_p1_shape_key_call_arg_order_and_mem_width_distinct() {
     // Non-int 1B vs 4B aggregate copy functions must NOT merge into one parameterized helper!
     let make_copy_fn = |name: &str, bytes: u64| {
         let mut t = RecordedTypes::new();
-        let ptr_ty = t.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let ptr_ty = t.intern_int(IntegerWidth::W64, false);
         let agg_ty = t.intern(
             TypeShape::Adt { name: format!("Bytes{bytes}") },
             Some(SizeAlign { size: bytes, align: bytes }),
         );
-        let u_ty = t.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let u_ty = t.intern_unit();
         let mut f = Function::new(
             name,
-            FunctionAbi { args: vec![PassMode::Direct, PassMode::Direct], ret: PassMode::Ignore, c_variadic: false },
+            FunctionAbi::fixed(vec![PassMode::Direct, PassMode::Direct], PassMode::Ignore),
             u_ty,
             t,
         );
@@ -228,8 +206,8 @@ fn test_p1_shape_key_call_arg_order_and_mem_width_distinct() {
         f.param_values = vec![p_dst, p_src];
         f.param_tys = vec![ptr_ty, ptr_ty];
         let bb0 = f.new_block();
-        let v = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, p_src.0, 0), agg_ty, ValueFact::Unknown);
-        f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, p_dst.0, v.0), u_ty, ValueFact::Unknown);
+        let v = f.emit_load(bb0, AliasDomain::SHARED_UNKNOWN, p_src, 0, agg_ty);
+        f.emit_store(bb0, AliasDomain::SHARED_UNKNOWN, p_dst, 0, v, u_ty);
         f.blocks[bb0.index()].term = Terminator::Return(None);
         f
     };
@@ -253,13 +231,10 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
     // 1. ShapeKey::compute must distinguish ConstData::SymbolAddress with different symbol names or addends.
     let build_sym_const_fn = |fn_name: &str, target_sym: &str, addend: i64| -> Function {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             fn_name,
-            FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false },
+            FunctionAbi::direct(0),
             u64_ty,
             types,
         );
@@ -280,13 +255,10 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
     //    (e.g. ByteSwap vs BitReverse) and MUST keep `deref_args` in sync when merging valid groups.
     let build_intr_fn = |fn_name: &str, intr: kfrc_body::IntegerIntrinsic| -> Function {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             fn_name,
-            FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false },
+            FunctionAbi::direct(1),
             u64_ty,
             types,
         );
@@ -296,7 +268,7 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
         for _ in 0..12 {
             let iid = f.add_intrinsic(intr.clone());
             let (s, l) = f.push_extra(&[cur.0]);
-            cur = f.append_inst(bb0, InstRec::new(Opcode::IntIntrinsic, AliasDomain::NONE, iid, s, l), u64_ty, ValueFact::Unknown);
+            cur = f.emit(bb0, InstRec::new(Opcode::IntIntrinsic, AliasDomain::NONE, iid, s, l), u64_ty);
         }
         f.blocks[bb0.index()].term = Terminator::Return(Some(cur));
         f
@@ -313,13 +285,10 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
     // Verify valid parameterized merge with non-empty `deref_args` passes `verify_function_strict`!
     let build_mergeable_fn = |fn_name: &str, k: u128| -> Function {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             fn_name,
-            FunctionAbi { args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false },
+            FunctionAbi::direct(1),
             u64_ty,
             types,
         );
@@ -329,12 +298,7 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
         let ck = f.append_inst(bb0, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u64_ty, ValueFact::Const(k as u64));
         let mut cur = p0;
         for _ in 0..28 {
-            cur = f.append_inst(
-                bb0,
-                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), cur.0, ck.0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            cur = f.emit_binop(bb0, BinaryOp::Add, cur, ck, u64_ty);
         }
         f.blocks[bb0.index()].term = Terminator::Return(Some(cur));
         f
@@ -353,23 +317,17 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
 
     // 4. `build_function` assigns distinct `AliasDomain::unique(...)` IDs to distinct `HeapAlloc`s.
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int { width: IntegerWidth::W64, signed: false },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_u8_ty = types.intern(
-        TypeShape::RawPointer { pointee: u64_ty, mutability: Mutability::Mut },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_u8_ty = types.intern_thin_ptr(u64_ty, Mutability::Mut);
     let fn_ty = types.intern(TypeShape::Other { name: "__rust_alloc".into() }, Some(SizeAlign { size: 0, align: 1 }));
-    let abi = FunctionAbi { args: vec![], ret: PassMode::Direct, c_variadic: false };
+    let abi = FunctionAbi::direct(0);
     let mut bb = BodyBuilder::new("two_allocs", abi, types);
-    bb.add_local(LocalDecl { ty: u64_ty, mutability: Mutability::Mut, name: None });
-    bb.add_local(LocalDecl { ty: ptr_u8_ty, mutability: Mutability::Mut, name: None });
-    bb.add_local(LocalDecl { ty: ptr_u8_ty, mutability: Mutability::Mut, name: None });
+    bb.add_unnamed(u64_ty, Mutability::Mut);
+    bb.add_unnamed(ptr_u8_ty, Mutability::Mut);
+    bb.add_unnamed(ptr_u8_ty, Mutability::Mut);
     bb.set_arg_count(0);
-    let c_sz = bb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(16) });
-    let c_al = bb.add_constant(Constant { ty: u64_ty, kind: ConstantKind::Scalar(8) });
+    let c_sz = bb.add_scalar(u64_ty, 16);
+    let c_al = bb.add_scalar(u64_ty, 8);
     let c_alloc = bb.add_constant(Constant {
         ty: fn_ty,
         kind: ConstantKind::Function(Callee::Intrinsic {
@@ -396,14 +354,10 @@ fn test_p0_soundness_regressions_shape_key_canon_view_heap_and_eval() {
         },
         false,
     );
-    bb.push_statement(StatementKind::Assign(
+    bb.assign(
         Place::local(LocalId(0)),
-        Rvalue::Cast(
-            kfrc_body::CastKind::PtrToPtr,
-            Operand::Copy(Place::local(LocalId(1))),
-            u64_ty,
-        ),
-    ));
+        Rvalue::Cast(kfrc_body::CastKind::PtrToPtr, Operand::Copy(Place::local(LocalId(1))), u64_ty),
+    );
     bb.finish_block(BodyTerm::Return, false);
     let body = bb.finish();
     let built = kfrc_cfg::build::build_function(&body).unwrap();

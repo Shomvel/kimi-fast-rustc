@@ -6,9 +6,9 @@
 //! sweeps and whole-function rollback, incompatible with linear `ColdTrapSpine`.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueId};
+use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueId};
 
-use super::clone_inst_into_block;
+use super::clone_insts;
 
 /// Traps belong to the original spine; a shared exit retains its original CFG and edge arguments.
 pub(super) enum Exit {
@@ -85,21 +85,11 @@ impl LoopSpineCloner {
         parent: BlockId,
     ) -> bool {
         let blk = &func.blocks[bb.index()];
-        if !blk.is_cold
-            || !blk.params.is_empty()
-            || preds[bb.index()].len() != 1
-            || preds[bb.index()][0] != parent
-        {
+        if !blk.is_cold || !blk.params.is_empty() || preds[bb.index()].len() != 1 || preds[bb.index()][0] != parent {
             return false;
         }
-        if !matches!(blk.term, Terminator::Trap { .. } | Terminator::Unreachable) {
-            return false;
-        }
-        let live_cnt = blk
-            .insts
-            .iter()
-            .filter(|&&v| !func.inst(v).is_dead())
-            .count();
+        if !matches!(blk.term, Terminator::Trap { .. } | Terminator::Unreachable) { return false; }
+        let live_cnt = blk.insts.iter().filter(|&&v| !func.inst(v).is_dead()).count();
         live_cnt <= 8
     }
 
@@ -130,22 +120,14 @@ impl LoopSpineCloner {
             {
                 return None;
             }
-            if cur != first_bb {
-                let rpreds: Vec<BlockId> = preds[cur.index()]
-                    .iter()
-                    .copied()
-                    .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-                    .collect();
-                if rpreds.len() != 1 || !func.blocks[cur.index()].params.is_empty() {
-                    return None;
-                }
+            if cur != first_bb
+                && (dom.unique_reachable_pred(&preds[cur.index()]).is_none()
+                    || !func.blocks[cur.index()].params.is_empty())
+            {
+                return None;
             }
-            let live: Vec<ValueId> = func.blocks[cur.index()]
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
+            let live: Vec<ValueId> =
+                func.blocks[cur.index()].insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
             for &v in &live {
                 let op = func.inst(v).op;
                 if op == Opcode::BoundsCheck {
@@ -169,52 +151,33 @@ impl LoopSpineCloner {
 
             match func.blocks[cur.index()].term {
                 Terminator::Goto(t) if t.block == header => break,
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => {
-                    if then_target.block == header || else_target.block == header {
-                        break;
-                    }
-                    if then_target.args.is_empty()
-                        && else_target.args.is_empty()
-                        && Self::is_diverging_cold_trap_block(func, preds, else_target.block, cur)
-                    {
-                        let clive: Vec<ValueId> = func.blocks[else_target.block.index()]
+                Terminator::Branch { cond, then_target, else_target } => {
+                    if then_target.block == header || else_target.block == header { break; }
+                    let trap = [(then_target, else_target, true), (else_target, then_target, false)].into_iter().find(
+                        |(next, side, _)| {
+                            next.args.is_empty()
+                                && side.args.is_empty()
+                                && Self::is_diverging_cold_trap_block(func, preds, side.block, cur)
+                        },
+                    );
+                    if let Some((next, side, next_is_then)) = trap {
+                        let live = func.blocks[side.block.index()]
                             .insts
                             .iter()
                             .copied()
                             .filter(|&v| !func.inst(v).is_dead())
                             .collect();
-                        side_exits.push((cond, Exit::CloneTrap(else_target.block, clive), true));
+                        side_exits.push((cond, Exit::CloneTrap(side.block, live), next_is_then));
                         has_bounds_guard = true;
-                        cur = then_target.block;
-                    } else if then_target.args.is_empty()
-                        && else_target.args.is_empty()
-                        && Self::is_diverging_cold_trap_block(func, preds, then_target.block, cur)
-                    {
-                        let clive: Vec<ValueId> = func.blocks[then_target.block.index()]
-                            .insts
-                            .iter()
-                            .copied()
-                            .filter(|&v| !func.inst(v).is_dead())
-                            .collect();
-                        side_exits.push((cond, Exit::CloneTrap(then_target.block, clive), false));
-                        has_bounds_guard = true;
-                        cur = else_target.block;
+                        cur = next.block;
                     } else if let Some(latch) = early_exit_latch {
-                        let (next, side, next_is_then) = match (
-                            dom.dominates(then_target.block, latch),
-                            dom.dominates(else_target.block, latch),
-                        ) {
-                            (true, false) => (then_target, else_target, true),
-                            (false, true) => (else_target, then_target, false),
-                            _ => return None,
-                        };
-                        if !next.args.is_empty() || seen.contains(&side.block) {
-                            return None;
-                        }
+                        let (next, side, next_is_then) =
+                            match (dom.dominates(then_target.block, latch), dom.dominates(else_target.block, latch)) {
+                                (true, false) => (then_target, else_target, true),
+                                (false, true) => (else_target, then_target, false),
+                                _ => return None,
+                            };
+                        if !next.args.is_empty() || seen.contains(&side.block) { return None; }
                         side_exits.push((cond, Exit::Shared(side), next_is_then));
                         cur = next.block;
                     } else {
@@ -225,13 +188,7 @@ impl LoopSpineCloner {
             }
         }
 
-        Some(ColdTrapSpine {
-            spine,
-            side_exits,
-            spine_insts,
-            total_spine_insts,
-            has_bounds_guard,
-        })
+        Some(ColdTrapSpine { spine, side_exits, spine_insts, total_spine_insts, has_bounds_guard })
     }
 
     /// Clone one iteration of a `ColdTrapSpine` starting in `entry_bb`, chaining through fresh
@@ -241,7 +198,6 @@ impl LoopSpineCloner {
         func: &mut Function,
         cs: &ColdTrapSpine,
         entry_bb: BlockId,
-        skip_latch_inst: Option<ValueId>,
         mut map: HashMap<ValueId, ValueId>,
     ) -> (BlockId, HashMap<ValueId, ValueId>) {
         let mut cur_bb = entry_bb;
@@ -249,13 +205,7 @@ impl LoopSpineCloner {
         for si in 0..cs.spine.len() {
             let orig_bb = cs.spine[si];
             let depth = func.blocks[orig_bb.index()].loop_depth.saturating_sub(1);
-            for &iv in &cs.spine_insts[si] {
-                if si == last_idx && skip_latch_inst == Some(iv) {
-                    continue;
-                }
-                let cloned = clone_inst_into_block(func, cur_bb, iv, &map);
-                map.insert(iv, cloned);
-            }
+            clone_insts(func, cur_bb, &cs.spine_insts[si], &mut map);
             if si < last_idx {
                 let (side_cond, side, next_is_then) = &cs.side_exits[si];
                 let next_bb = func.new_block();
@@ -266,40 +216,28 @@ impl LoopSpineCloner {
                         let bb = func.new_block();
                         func.blocks[bb.index()].is_cold = true;
                         let mut local_map = map.clone();
-                        for &v in insts {
-                            let nv = clone_inst_into_block(func, bb, v, &local_map);
-                            local_map.insert(v, nv);
-                        }
+                        clone_insts(func, bb, insts, &mut local_map);
                         func.blocks[bb.index()].term = func.blocks[orig.index()].term.clone();
-                        JumpTarget { block: bb, args: RangeU32::EMPTY }
+                        JumpTarget::empty(bb)
                     }
-                    Exit::Shared(target) => {
-                        let args = func.edge_arg_slice(target.args).iter()
-                            .map(|a| *map.get(a).unwrap_or(a)).collect::<Vec<_>>();
-                        JumpTarget { block: target.block, args: func.push_edge_args(&args) }
-                    }
+                    Exit::Shared(target) => mapped_target(func, *target, &map),
                 };
                 let mapped_cond = *map.get(side_cond).unwrap_or(side_cond);
-                let next_t = JumpTarget {
-                    block: next_bb,
-                    args: RangeU32::EMPTY,
-                };
-                func.blocks[cur_bb.index()].term = if *next_is_then {
-                    Terminator::Branch {
-                        cond: mapped_cond,
-                        then_target: next_t,
-                        else_target: side_target,
-                    }
-                } else {
-                    Terminator::Branch {
-                        cond: mapped_cond,
-                        then_target: side_target,
-                        else_target: next_t,
-                    }
-                };
+                let next_t = JumpTarget::empty(next_bb);
+                func.blocks[cur_bb.index()].term =
+                    Terminator::branch_on(mapped_cond, *next_is_then, next_t, side_target);
                 cur_bb = next_bb;
             }
         }
         (cur_bb, map)
     }
+}
+
+pub(super) fn mapped_target(
+    func: &mut Function,
+    mut target: JumpTarget,
+    map: &HashMap<ValueId, ValueId>,
+) -> JumpTarget {
+    target.args = func.clone_edge_args(target.args, |v| map.get(&v).copied().unwrap_or(v));
+    target
 }

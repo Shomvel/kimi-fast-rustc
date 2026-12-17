@@ -8,30 +8,16 @@ fn adjacent_scaled_indices_preserve_wrapping_distance() {
     use BinaryOp::*;
     for (scale, stride, delta) in [(24, 24, 1), (3, 3, u64::MAX), (24, 12, 1)] {
         let (types, word, _, _) = make_u64_types();
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::direct(1);
         let mut f = Function::new("distance", abi, word, types);
         let x = f.add_param(word, ValueFact::Unknown, 0);
         let bb = f.new_block();
         let [k, step, d] = [scale, stride, delta].map(|n| {
             let id = f.add_const(ConstData::Scalar(n.into()));
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-                word,
-                ValueFact::Unknown,
-            )
+            f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), word)
         });
         let mut bin = |op, a: ValueId, b: ValueId| {
-            f.append_inst(
-                bb,
-                InstRec::binop(op, false, a.0, b.0),
-                word,
-                ValueFact::Unknown,
-            )
+            f.emit_binop(bb, op, a, b, word)
         };
         let start = bin(Mul, x, k);
         let next = bin(Add, x, d);
@@ -66,62 +52,27 @@ fn guarded_difference(
     join: bool,
 ) -> Function {
     let (types, word, boolean, _) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("guarded_diff", abi, boolean, types);
     let [lo, hi] = std::array::from_fn(|i| {
-        let v = f.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, i as u32, 0, 0),
-            word,
-            ValueFact::Unknown,
-        );
+        let v = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, i as u32, 0, 0), word);
         f.param_values.push(v);
         f.param_tys.push(word);
         v
     });
     let [entry, yes, no] = std::array::from_fn(|_| f.new_block());
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::default(),
-    };
-    let cmp = f.append_inst(
-        entry,
-        InstRec::binop(guard, false, lo.0, hi.0),
-        boolean,
-        ValueFact::Unknown,
-    );
+    let edge = |block| JumpTarget::new(block, RangeU32::default());
+    let cmp = f.emit_binop(entry, guard, lo, hi, boolean);
     let rhs = f.add_const(ConstData::Scalar(k.into()));
-    let rhs = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, rhs.0, 0, 0),
-        word,
-        ValueFact::Unknown,
-    );
-    f.blocks[entry.index()].term = Terminator::Branch {
-        cond: cmp,
-        then_target: edge(yes),
-        else_target: edge(no),
-    };
+    let rhs = f.emit(entry, InstRec::new(Opcode::Const, AliasDomain::NONE, rhs.0, 0, 0), word);
+    f.blocks[entry.index()].term = Terminator::branch(cmp, edge(yes), edge(no));
     f.blocks[no.index()].term = if join {
         Terminator::Goto(edge(yes))
     } else {
         Terminator::Return(Some(cmp))
     };
-    let diff = f.append_inst(
-        yes,
-        InstRec::binop(BinaryOp::Sub, false, hi.0, lo.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let result = f.append_inst(
-        yes,
-        InstRec::binop(check, signed, diff.0, rhs.0),
-        boolean,
-        ValueFact::Unknown,
-    );
+    let diff = f.emit_binop(yes, BinaryOp::Sub, hi, lo, word);
+    let result = f.emit(yes, InstRec::binop(check, signed, diff.0, rhs.0), boolean);
     f.blocks[yes.index()].term = Terminator::Return(Some(result));
     f.analyze_cfg_and_escapes();
     f

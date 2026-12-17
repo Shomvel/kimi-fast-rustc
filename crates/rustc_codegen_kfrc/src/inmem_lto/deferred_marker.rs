@@ -28,46 +28,29 @@ fn scan(mut reader: impl Read + Seek) -> Option<Marker> {
 fn read_index<'a>(reader: &mut impl Read, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     let mut header = [0; 8 + 60];
     reader.read_exact(&mut header).ok()?;
-    if &header[..8] != b"!<arch>\n" || &header[66..] != b"`\n" {
-        return None;
-    }
+    if &header[..8] != b"!<arch>\n" || &header[66..] != b"`\n" { return None; }
     let width: usize = match &header[8..24] {
         b"/               " => 4,
         b"/SYM64/         " => 8,
         _ => return None,
     };
-    let len = std::str::from_utf8(&header[56..66])
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    if reader.take(len).read_to_end(buf).ok()? as u64 != len {
-        return None;
-    }
+    let len = std::str::from_utf8(&header[56..66]).ok()?.trim().parse::<u64>().ok()?;
+    if reader.take(len).read_to_end(buf).ok()? as u64 != len { return None; }
     // Big-endian count, one member offset per symbol, then NUL-terminated names.
     let mut count = [0; 8];
     count[8 - width..].copy_from_slice(buf.get(..width)?);
     let count = usize::try_from(u64::from_be_bytes(count)).ok()?;
     let names = buf.get(count.checked_add(1)?.checked_mul(width)?..)?;
-    if count == 0 || names.len() < count || !names.ends_with(&[0]) {
-        return None;
-    }
+    if count == 0 || names.len() < count || !names.ends_with(&[0]) { return None; }
     Some(names)
 }
 
 fn find_marker(bytes: &[u8], indexed: bool) -> Option<Marker> {
     memchr::memmem::find_iter(bytes, PREFIX).find_map(|start| {
-        if indexed && start != 0 && bytes[start - 1] != 0 {
-            return None;
-        }
+        if indexed && start != 0 && bytes[start - 1] != 0 { return None; }
         let tail = &bytes[start + PREFIX.len()..];
-        let end = tail
-            .iter()
-            .position(|&b| !(b.is_ascii_hexdigit() || b == b'_'))
-            .unwrap_or(tail.len());
-        if indexed && tail.get(end) != Some(&0) {
-            return None;
-        }
+        let end = tail.iter().position(|&b| !(b.is_ascii_hexdigit() || b == b'_')).unwrap_or(tail.len());
+        if indexed && tail.get(end) != Some(&0) { return None; }
         let text = std::str::from_utf8(&tail[..end]).ok()?;
         let (cid, nonce) = match text.split_once('_') {
             Some((cid, nonce)) => (cid, Some(u64::from_str_radix(nonce, 16).ok()?)),

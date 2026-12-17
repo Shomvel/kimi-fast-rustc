@@ -1,5 +1,5 @@
 use kfrc_body::{
-    FunctionAbi, IntegerWidth, PassMode, RecordedTypes, Simd128Op, SizeAlign, TypeShape,
+    FunctionAbi, IntegerWidth, RecordedTypes, Simd128Op, SizeAlign, TypeShape,
 };
 use kfrc_cfg::codegen::encode::encode_x86_64;
 use kfrc_cfg_ir::SirFunction;
@@ -46,7 +46,7 @@ fn packed_word_and_saturating_ops_require_avx2_for_wide_vectors() {
 fn fixture(op: Simd128Op, bytes: u16) -> Function {
     let mut types = RecordedTypes::new();
     let layout = |size| Some(SizeAlign { size, align: size });
-    let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let unit = types.intern_unit();
     let u64_ty = types.intern(
         TypeShape::Int { width: IntegerWidth::W64, signed: false },
         layout(8),
@@ -62,7 +62,7 @@ fn fixture(op: Simd128Op, bytes: u16) -> Function {
     let ptr = types.intern(TypeShape::PlaceAddress { pointee: u64_ty }, layout(8));
     let mut f = Function::new(
         "packed_arithmetic",
-        FunctionAbi { args: vec![PassMode::Direct; 3], ret: PassMode::Direct, c_variadic: false },
+        FunctionAbi::direct(3),
         u64_ty,
         types,
     );
@@ -74,11 +74,9 @@ fn fixture(op: Simd128Op, bytes: u16) -> Function {
     let idx = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb = f.new_block();
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: vec_ty, size: bytes.into(), align: bytes.into(), alias, is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(vec_ty, bytes.into(), bytes.into(), alias));
     let mut emit = |opcode, domain, aux, x, y, ty| {
-        f.append_inst(bb, InstRec::new(opcode, domain, aux, x, y), ty, ValueFact::Unknown)
+        f.emit(bb, InstRec::new(opcode, domain, aux, x, y), ty)
     };
     let base = emit(Opcode::SlotAddr, alias, slot.0, 0, 0, ptr);
     let [lhs, rhs] = [[a, b, b, a], [b, a, a, b]].map(|words| {

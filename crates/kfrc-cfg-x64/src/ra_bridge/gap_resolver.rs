@@ -46,67 +46,45 @@ pub(super) fn emit_gap_edits(
                     let dx = from_wxmm(d);
                     match remat_info[v as usize] {
                         RematKind::VecZero(RegClass::Vec256) => {
-                            out.push(MInst::ZeroVecWide {
-                                dst: XmmOperand::Phys(XmmReg(dx)),
-                                is_512: false,
-                            });
+                            out.push(MInst::ZeroVecWide { dst: XmmOperand::Phys(XmmReg(dx)), is_512: false });
                         }
                         RematKind::VecZero(RegClass::Vec512) => {
-                            out.push(MInst::ZeroVecWide {
-                                dst: XmmOperand::Phys(XmmReg(dx)),
-                                is_512: true,
-                            });
+                            out.push(MInst::ZeroVecWide { dst: XmmOperand::Phys(XmmReg(dx)), is_512: true });
                         }
                         RematKind::VecZero(_) => {
-                            out.push(MInst::ZeroXmm {
-                                dst: XmmOperand::Phys(XmmReg(dx)),
+                            out.push(MInst::ZeroXmm { dst: XmmOperand::Phys(XmmReg(dx)) });
+                        }
+                        _ => unreachable!("unexpected Bank-1 RematKind for Remat({v})"),
+                    }
+                }
+                (Loc::Remat(v), Loc::Stack(d)) => match remat_info[v as usize] {
+                    RematKind::VecZero(cls) => {
+                        let units = cls.slot_units();
+                        let d_base = spill_disp(d, cls);
+                        for u in 0..units {
+                            out.push(MInst::StoreImm {
+                                mem: MemOp::base_disp(Reg::Phys(frame_reg), d_base + (u * 8) as i32),
+                                imm: 0,
+                                bytes: 8,
                             });
                         }
-                        _ => unreachable!("unexpected Bank-1 RematKind for Remat({v})"),
                     }
-                }
-                (Loc::Remat(v), Loc::Stack(d)) => {
-                    match remat_info[v as usize] {
-                        RematKind::VecZero(cls) => {
-                            let units = cls.slot_units();
-                            let d_base = spill_disp(d, cls);
-                            for u in 0..units {
-                                out.push(MInst::StoreImm {
-                                    mem: MemOp::base_disp(
-                                        Reg::Phys(frame_reg),
-                                        d_base + (u * 8) as i32,
-                                    ),
-                                    imm: 0,
-                                    bytes: 8,
-                                });
-                            }
-                        }
-                        _ => unreachable!("unexpected Bank-1 RematKind for Remat({v})"),
-                    }
-                }
+                    _ => unreachable!("unexpected Bank-1 RematKind for Remat({v})"),
+                },
                 (Loc::Stack(s), Loc::Reg(d)) => {
                     let dx = from_wxmm(d);
                     let mem = MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(s, class));
                     match class {
-                        RegClass::Float => out.push(MInst::LoadFloat {
-                            dst: XmmOperand::Phys(XmmReg(dx)),
-                            mem,
-                            is_f32: false,
-                        }),
-                        RegClass::Vec128 => out.push(MInst::LoadXmm128 {
-                            xmm: XmmOperand::Phys(XmmReg(dx)),
-                            mem,
-                        }),
-                        RegClass::Vec256 => out.push(MInst::LoadVecWide {
-                            reg: XmmOperand::Phys(XmmReg(dx)),
-                            mem,
-                            is_512: false,
-                        }),
-                        RegClass::Vec512 => out.push(MInst::LoadVecWide {
-                            reg: XmmOperand::Phys(XmmReg(dx)),
-                            mem,
-                            is_512: true,
-                        }),
+                        RegClass::Float => {
+                            out.push(MInst::LoadFloat { dst: XmmOperand::Phys(XmmReg(dx)), mem, is_f32: false })
+                        }
+                        RegClass::Vec128 => out.push(MInst::LoadXmm128 { xmm: XmmOperand::Phys(XmmReg(dx)), mem }),
+                        RegClass::Vec256 => {
+                            out.push(MInst::LoadVecWide { reg: XmmOperand::Phys(XmmReg(dx)), mem, is_512: false })
+                        }
+                        RegClass::Vec512 => {
+                            out.push(MInst::LoadVecWide { reg: XmmOperand::Phys(XmmReg(dx)), mem, is_512: true })
+                        }
                         RegClass::Int => unreachable!(),
                     }
                 }
@@ -114,25 +92,16 @@ pub(super) fn emit_gap_edits(
                     let sx = from_wxmm(s);
                     let mem = MemOp::base_disp(Reg::Phys(frame_reg), spill_disp(d, class));
                     match class {
-                        RegClass::Float => out.push(MInst::StoreFloat {
-                            src: XmmOperand::Phys(XmmReg(sx)),
-                            mem,
-                            is_f32: false,
-                        }),
-                        RegClass::Vec128 => out.push(MInst::StoreXmm128 {
-                            xmm: XmmOperand::Phys(XmmReg(sx)),
-                            mem,
-                        }),
-                        RegClass::Vec256 => out.push(MInst::StoreVecWide {
-                            reg: XmmOperand::Phys(XmmReg(sx)),
-                            mem,
-                            is_512: false,
-                        }),
-                        RegClass::Vec512 => out.push(MInst::StoreVecWide {
-                            reg: XmmOperand::Phys(XmmReg(sx)),
-                            mem,
-                            is_512: true,
-                        }),
+                        RegClass::Float => {
+                            out.push(MInst::StoreFloat { src: XmmOperand::Phys(XmmReg(sx)), mem, is_f32: false })
+                        }
+                        RegClass::Vec128 => out.push(MInst::StoreXmm128 { xmm: XmmOperand::Phys(XmmReg(sx)), mem }),
+                        RegClass::Vec256 => {
+                            out.push(MInst::StoreVecWide { reg: XmmOperand::Phys(XmmReg(sx)), mem, is_512: false })
+                        }
+                        RegClass::Vec512 => {
+                            out.push(MInst::StoreVecWide { reg: XmmOperand::Phys(XmmReg(sx)), mem, is_512: true })
+                        }
                         RegClass::Int => unreachable!(),
                     }
                 }
@@ -184,20 +153,16 @@ pub(super) fn emit_gap_edits(
         };
         let emit_remat_to = |dst: PReg, from: Loc, out: &mut Vec<MInst>| match from {
             Loc::Remat(v) => match &remat_info[v as usize] {
-                RematKind::Imm(imm) => out.push(MInst::MovImm {
-                    dst: Reg::Phys(dst),
-                    imm: *imm,
-                }),
+                RematKind::Imm(imm) => out.push(MInst::mov_imm(dst, *imm)),
                 RematKind::Sym { symbol, addend } => out.push(MInst::LeaSymbol {
                     dst: Reg::Phys(dst),
                     symbol: symbol.clone(),
                     addend: *addend,
                     is_tls: false,
                 }),
-                RematKind::Slot(off) => out.push(MInst::Lea {
-                    dst: Reg::Phys(dst),
-                    mem: MemOp::base_disp(Reg::Phys(frame_reg), *off),
-                }),
+                RematKind::Slot(off) => {
+                    out.push(MInst::Lea { dst: Reg::Phys(dst), mem: MemOp::base_disp(Reg::Phys(frame_reg), *off) })
+                }
                 _ => unreachable!("invalid RematKind for Remat({v})"),
             },
             Loc::RematBase(v, base_opt) => {
@@ -206,10 +171,7 @@ pub(super) fn emit_gap_edits(
                     RematKind::AddBase(d) => d,
                     _ => unreachable!("invalid RematKind for RematBase({v})"),
                 };
-                out.push(MInst::Lea {
-                    dst: Reg::Phys(dst),
-                    mem: MemOp::base_disp(Reg::Phys(base), disp),
-                });
+                out.push(MInst::lea(dst, MemOp::base_disp(Reg::Phys(base), disp)));
             }
             _ => unreachable!(),
         };
@@ -218,23 +180,14 @@ pub(super) fn emit_gap_edits(
             (Loc::Reg(s), Loc::Reg(d)) => {
                 let (sp, dp) = (from_wpreg(s), from_wpreg(d));
                 if sp != dp {
-                    out.push(MInst::Mov {
-                        dst: Reg::Phys(dp),
-                        src: Reg::Phys(sp),
-                    });
+                    out.push(MInst::mov(dp, sp));
                 }
             }
             (Loc::Reg(s), Loc::Scratch) => {
-                out.push(MInst::Mov {
-                    dst: Reg::Phys(PReg::R11),
-                    src: Reg::Phys(from_wpreg(s)),
-                });
+                out.push(MInst::mov(PReg::R11, from_wpreg(s)));
             }
             (Loc::Scratch, Loc::Reg(d)) => {
-                out.push(MInst::Mov {
-                    dst: Reg::Phys(from_wpreg(d)),
-                    src: Reg::Phys(PReg::R11),
-                });
+                out.push(MInst::mov(from_wpreg(d), PReg::R11));
             }
             (Loc::Stack(s), to) if dst_phys(to).is_some() => {
                 reloads.push(out.len());

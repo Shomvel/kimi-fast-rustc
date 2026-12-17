@@ -7,16 +7,10 @@ use super::*;
 /// intra-block spill reloads to registers, many spill stores become completely dead (0 remaining
 /// reads on any reachable path, or overwritten before any read). Removing them directly eliminates
 /// Store-Queue saturation in high-pressure loops (e.g. `base64`, `semver`, `ryu`).
-pub(crate) fn eliminate_dead_spill_stores(
-    mfunc: &mut MFunc,
-    frame_reg: PReg,
-    spill_offsets: &[i32],
-) {
+pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, frame_reg: PReg, spill_offsets: &[i32]) {
     let n_blocks = mfunc.blocks.len();
     let n_spills = spill_offsets.len();
-    if n_blocks == 0 || n_spills == 0 {
-        return;
-    }
+    if n_blocks == 0 || n_spills == 0 { return; }
     let words = n_spills.div_ceil(64);
     let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
     for (bi, b) in mfunc.blocks.iter().enumerate() {
@@ -67,9 +61,7 @@ pub(crate) fn eliminate_dead_spill_stores(
 
     let spill_index = |disp: i32| -> Option<usize> { spill_offsets.binary_search(&disp).ok() };
     let mark_overlapping_reads = |mem: MemOp, access_bytes: i64, f: &mut dyn FnMut(usize)| {
-        if mem.base != Reg::Phys(frame_reg) || mem.index.is_some() {
-            return;
-        }
+        if mem.base != Reg::Phys(frame_reg) || mem.index.is_some() { return; }
         let lo = i64::from(mem.disp);
         let hi = lo + access_bytes;
         // Fast exact check (99.9% of cases: 8-byte aligned spill reload).
@@ -82,18 +74,14 @@ pub(crate) fn eliminate_dead_spill_stores(
         // Conservative range check for any partial or wide `[rbp + disp]` access.
         let start = spill_offsets.partition_point(|&off| i64::from(off) + 8 <= lo);
         for (si, &off) in spill_offsets.iter().enumerate().skip(start) {
-            if i64::from(off) >= hi {
-                break;
-            }
+            if i64::from(off) >= hi { break; }
             f(si);
         }
     };
 
     let visit_inst_mem = |inst: &MInst, on_access: &mut dyn FnMut(usize, bool)| {
         match inst {
-            MInst::Store { mem, bytes: 8, .. }
-                if mem.base == Reg::Phys(frame_reg) && mem.index.is_none() =>
-            {
+            MInst::Store { mem, bytes: 8, .. } if mem.base == Reg::Phys(frame_reg) && mem.index.is_none() => {
                 if let Some(si) = spill_index(mem.disp) {
                     on_access(si, true);
                 }
@@ -109,27 +97,21 @@ pub(crate) fn eliminate_dead_spill_stores(
             MInst::Load { mem, bytes, .. } | MInst::AtomicLoad { mem, bytes, .. } => {
                 mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
             }
-            MInst::LoadSx {
-                mem, src_bytes, ..
-            } => {
-                mark_overlapping_reads(*mem, i64::from(*src_bytes), &mut |si| {
-                    on_access(si, false)
-                });
+            MInst::LoadSx { mem, src_bytes, .. } => {
+                mark_overlapping_reads(*mem, i64::from(*src_bytes), &mut |si| on_access(si, false));
             }
-            MInst::CmpRM { mem, bytes, .. } | MInst::TestRM { mem, bytes, .. }
-            | MInst::CmpMI { mem, bytes, .. } | MInst::TestMI { mem, bytes, .. }
+            MInst::CmpRM { mem, bytes, .. }
+            | MInst::TestRM { mem, bytes, .. }
+            | MInst::CmpMI { mem, bytes, .. }
+            | MInst::TestMI { mem, bytes, .. }
             | MInst::AluRM { mem, bytes, .. } => {
-                mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| {
-                    on_access(si, false)
-                });
+                mark_overlapping_reads(*mem, i64::from(*bytes), &mut |si| on_access(si, false));
             }
             MInst::Lea { mem, .. } => {
                 mark_overlapping_reads(*mem, 8, &mut |si| on_access(si, false));
             }
             MInst::LoadFloat { mem, is_f32, .. } | MInst::StoreFloat { mem, is_f32, .. } => {
-                mark_overlapping_reads(*mem, if *is_f32 { 4 } else { 8 }, &mut |si| {
-                    on_access(si, false)
-                });
+                mark_overlapping_reads(*mem, if *is_f32 { 4 } else { 8 }, &mut |si| on_access(si, false));
             }
             MInst::LoadXmmInt { mem, kind, .. } => {
                 mark_overlapping_reads(*mem, i64::from(kind.bytes()), &mut |si| on_access(si, false));
@@ -138,23 +120,12 @@ pub(crate) fn eliminate_dead_spill_stores(
                 mark_overlapping_reads(*mem, 16, &mut |si| on_access(si, false));
             }
             MInst::LoadVecWide { mem, is_512, .. } | MInst::StoreVecWide { mem, is_512, .. } => {
-                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| {
-                    on_access(si, false)
-                });
+                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| on_access(si, false));
             }
-            MInst::SimdWideXmm {
-                rhs_mem: Some(mem),
-                is_512,
-                ..
-            } => {
-                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| {
-                    on_access(si, false)
-                });
+            MInst::SimdWideXmm { rhs_mem: Some(mem), is_512, .. } => {
+                mark_overlapping_reads(*mem, if *is_512 { 64 } else { 32 }, &mut |si| on_access(si, false));
             }
-            MInst::Vpternlogq512 {
-                src3_mem: Some(mem),
-                ..
-            } => {
+            MInst::Vpternlogq512 { src3_mem: Some(mem), .. } => {
                 mark_overlapping_reads(*mem, 64, &mut |si| on_access(si, false));
             }
             MInst::MovImm { .. }
@@ -186,7 +157,8 @@ pub(crate) fn eliminate_dead_spill_stores(
             | MInst::TestRI { .. }
             | MInst::SetCc { .. }
             | MInst::CMov { .. }
-            | MInst::LeaSymbol { .. } | MInst::LeaTable { .. }
+            | MInst::LeaSymbol { .. }
+            | MInst::LeaTable { .. }
             | MInst::SlotAddr { .. }
             | MInst::CallDirect { .. }
             | MInst::TailCallDirect { .. }
@@ -272,9 +244,7 @@ pub(crate) fn eliminate_dead_spill_stores(
             break;
         }
     }
-    if !converged {
-        return;
-    }
+    if !converged { return; }
 
     // 3. Backward sweep per block: delete any spill store to a dead spill slot.
     let mut live = vec![0u64; words];
@@ -318,27 +288,7 @@ pub(crate) fn eliminate_dead_spill_stores(
 ///    replace `Jmp { target: ret_blk }` where `ret_blk` is `[Ret]` (1B) directly with `Ret`!
 /// 2. Merge byte-identical physical tail blocks (`Trap`, `Ret`, `TailCallDirect`, `Jmp` up to 10 insts).
 pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
-    let needs_ret_vzeroupper = mfunc.func_allows_avx
-        && !mfunc.ret_is_wide_vec
-        && (mfunc.vreg_classes.iter().any(|c| {
-            matches!(
-                c,
-                kfrc_cfg_regalloc::RegClass::Vec256 | kfrc_cfg_regalloc::RegClass::Vec512
-            )
-        }) || mfunc.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    MInst::ZeroVecWide { .. }
-                        | MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVecWide { .. }
-                        | MInst::StoreVecWide { .. }
-                        | MInst::MovVecWide { .. }
-                        | MInst::SimdWideXmm { .. }
-                        | MInst::Vpternlogq512 { .. }
-                )
-            })
-        }));
+    let needs_ret_vzeroupper = mfunc.needs_return_vzeroupper();
     let zero_epilogue = mfunc.total_frame_bytes == 0
         && mfunc.used_callee_saved.is_empty()
         && !mfunc.has_calls
@@ -365,36 +315,25 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     }
 
     // Merge identical physical tail blocks across the function!
-    if mfunc.blocks.len() < 2 {
-        return;
-    }
+    if mfunc.blocks.len() < 2 { return; }
     let mut remap: HashMap<u32, u32> = HashMap::default();
     let mut seen: Vec<(u32, usize)> = Vec::new();
     for (bi, blk) in mfunc.blocks.iter().enumerate() {
-        if bi == 0 {
-            continue;
-        }
+        if bi == 0 { continue; }
         // Never remove a block that the preceding block falls through into!
         let prev_falls_through = !mfunc.blocks[bi - 1].is_diverging
             && !matches!(
                 mfunc.blocks[bi - 1].insts.last(),
                 Some(MInst::Jmp { .. } | MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. })
             );
-        if prev_falls_through {
-            continue;
-        }
+        if prev_falls_through { continue; }
         let is_tail = blk.is_diverging
             || matches!(
                 blk.insts.last(),
                 Some(MInst::Trap | MInst::Ret { .. } | MInst::TailCallDirect { .. } | MInst::Jmp { .. })
             );
-        if !is_tail || blk.insts.is_empty() || blk.insts.len() > 10 {
-            continue;
-        }
-        if let Some(&(canon, _)) = seen
-            .iter()
-            .find(|&&(_, prev_bi)| mfunc.blocks[prev_bi].insts == blk.insts)
-        {
+        if !is_tail || blk.insts.is_empty() || blk.insts.len() > 10 { continue; }
+        if let Some(&(canon, _)) = seen.iter().find(|&&(_, prev_bi)| mfunc.blocks[prev_bi].insts == blk.insts) {
             if blk.label != canon {
                 remap.insert(blk.label, canon);
             }
@@ -433,7 +372,8 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     // Strip trampoline `[Jmp t]` redirects and redundant fallthrough `Jmp next_block` (`jmp +0`)!
     let mut tramp: HashMap<u32, u32> = HashMap::default();
     for (bi, blk) in mfunc.blocks.iter().enumerate() {
-        if bi != 0 && blk.insts.len() == 1
+        if bi != 0
+            && blk.insts.len() == 1
             && let MInst::Jmp { target } = blk.insts[0]
             && target != blk.label
         {
@@ -480,17 +420,18 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     // Leave the trampoline itself intact for any other incoming edges.
     if !tramp.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("split_fallthrough") {
         for i in 0..mfunc.blocks.len().saturating_sub(2) {
-            let [MInst::Jmp { target: exit }] = mfunc.blocks[i + 1].insts[..] else {
-                continue;
-            };
+            let [MInst::Jmp { target: exit }] = mfunc.blocks[i + 1].insts[..] else { continue; };
             let cont = mfunc.blocks[i + 2].label;
             // A loop branching on the low word of a wide product can
             // have a rare retry path (e.g. rejection sampling). Preserve
             // its existing placement instead of favoring the retry.
             if mfunc.blocks[i].loop_depth != 0
-                && let [.., MInst::MulWide { dst_lo, .. },
+                && let [
+                    ..,
+                    MInst::MulWide { dst_lo, .. },
                     MInst::CmpRI { lhs, .. } | MInst::CmpRR { lhs, .. },
-                    MInst::Jcc { .. }] = mfunc.blocks[i].insts.as_slice()
+                    MInst::Jcc { .. },
+                ] = mfunc.blocks[i].insts.as_slice()
                 && lhs == dst_lo
             {
                 continue;
@@ -498,7 +439,8 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
             let b = &mut mfunc.blocks[i];
             if !b.is_diverging
                 && let Some(MInst::Jcc { cc, target }) = b.insts.last_mut()
-                && *target == cont && exit != cont
+                && *target == cont
+                && exit != cont
             {
                 *cc = cc.invert();
                 *target = exit;
@@ -515,9 +457,7 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     }
     let mut stack = vec![0usize];
     while let Some(bi) = stack.pop() {
-        if referenced[bi] {
-            continue;
-        }
+        if referenced[bi] { continue; }
         referenced[bi] = true;
         let mut falls_through = !mfunc.blocks[bi].is_diverging;
         for inst in &mfunc.blocks[bi].insts {
@@ -566,9 +506,7 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
     // residual split-critical-edge trampolines and 5B `jmp rel32` hops.
     for _ in 0..3 {
         let nb = mfunc.blocks.len();
-        if nb < 2 {
-            break;
-        }
+        if nb < 2 { break; }
         let mut lbl_to_idx: HashMap<u32, usize> = HashMap::default();
         for (bi, blk) in mfunc.blocks.iter().enumerate() {
             lbl_to_idx.insert(blk.label, bi);
@@ -610,18 +548,10 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
         let mut fused = vec![false; nb];
         let mut any_fused = false;
         for pi in 0..nb {
-            if fused[pi] {
-                continue;
-            }
-            let Some(&MInst::Jmp { target }) = mfunc.blocks[pi].insts.last() else {
-                continue;
-            };
-            let Some(&ei) = lbl_to_idx.get(&target) else {
-                continue;
-            };
-            if ei == 0 || ei == pi || fused[ei] || pred_cnt[ei] != 1 {
-                continue;
-            }
+            if fused[pi] { continue; }
+            let Some(&MInst::Jmp { target }) = mfunc.blocks[pi].insts.last() else { continue; };
+            let Some(&ei) = lbl_to_idx.get(&target) else { continue; };
+            if ei == 0 || ei == pi || fused[ei] || pred_cnt[ei] != 1 { continue; }
             let e_ends_cleanly = mfunc.blocks[ei].is_diverging
                 || matches!(
                     mfunc.blocks[ei].insts.last(),
@@ -633,9 +563,7 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
                             | MInst::JumpTable { .. }
                     )
                 );
-            if !e_ends_cleanly || mfunc.blocks[ei].insts.len() > 24 {
-                continue;
-            }
+            if !e_ends_cleanly || mfunc.blocks[ei].insts.len() > 24 { continue; }
             let e_insts = std::mem::take(&mut mfunc.blocks[ei].insts);
             let e_div = mfunc.blocks[ei].is_diverging;
             mfunc.blocks[pi].insts.pop(); // remove `Jmp { target }`
@@ -644,9 +572,7 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
             fused[ei] = true;
             any_fused = true;
         }
-        if !any_fused {
-            break;
-        }
+        if !any_fused { break; }
         let mut keep = Vec::with_capacity(nb);
         for (bi, blk) in mfunc.blocks.drain(..).enumerate() {
             if !fused[bi] {
@@ -671,10 +597,7 @@ pub(crate) fn post_alloc_cfg_cleanup(mfunc: &mut MFunc) {
             && other != next_lbl
         {
             insts.pop();
-            *insts.last_mut().unwrap() = MInst::Jcc {
-                cc: cc.invert(),
-                target: other,
-            };
+            *insts.last_mut().unwrap() = MInst::Jcc { cc: cc.invert(), target: other };
         }
     }
 
@@ -710,11 +633,7 @@ fn bypass_return_copy(blocks: &mut [MBlock]) {
     for i in 1..blocks.len() {
         let (before, tail) = blocks.split_at_mut(i);
         let prev = &mut before[i - 1];
-        let [
-            MInst::Mov { dst, src },
-            ret @ MInst::Ret { ret_regs, ret_xmms },
-        ] = tail[0].insts.as_slice()
-        else {
+        let [MInst::Mov { dst, src }, ret @ MInst::Ret { ret_regs, ret_xmms }] = tail[0].insts.as_slice() else {
             continue;
         };
         if *dst != rax
@@ -722,27 +641,14 @@ fn bypass_return_copy(blocks: &mut [MBlock]) {
             || !ret_xmms.is_empty()
             || !matches!(
                 src,
-                Reg::Phys(
-                    PReg::Rcx
-                        | PReg::Rdx
-                        | PReg::Rsi
-                        | PReg::Rdi
-                        | PReg::R8
-                        | PReg::R9
-                        | PReg::R10
-                        | PReg::R11
-                )
+                Reg::Phys(PReg::Rcx | PReg::Rdx | PReg::Rsi | PReg::Rdi | PReg::R8 | PReg::R9 | PReg::R10 | PReg::R11)
             )
             || prev.is_diverging
         {
             continue;
         }
         if let Some(last @ MInst::Mov { .. }) = prev.insts.last_mut()
-            && *last
-                == (MInst::Mov {
-                    dst: *src,
-                    src: rax,
-                })
+            && *last == (MInst::mov(*src, rax))
         {
             *last = ret.clone();
         }
@@ -771,7 +677,8 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
         MInst::Load { .. }
         | MInst::LoadSx { .. }
         | MInst::AtomicLoad { .. }
-        | MInst::LoadXmm128 { .. } | MInst::LoadXmmInt { .. }
+        | MInst::LoadXmm128 { .. }
+        | MInst::LoadXmmInt { .. }
         | MInst::LoadVecWide { .. }
         | MInst::Store { .. }
         | MInst::AtomicStore { .. }
@@ -779,8 +686,10 @@ fn est_phys_inst_bytes(inst: &MInst, epilogue_bytes: usize) -> usize {
         | MInst::StoreXmm128 { .. }
         | MInst::StoreVecWide { .. }
         | MInst::Lea { .. }
-        | MInst::CmpRM { .. } | MInst::TestRM { .. }
-        | MInst::CmpMI { .. } | MInst::TestMI { .. }
+        | MInst::CmpRM { .. }
+        | MInst::TestRM { .. }
+        | MInst::CmpMI { .. }
+        | MInst::TestMI { .. }
         | MInst::AluRM { .. } => 4,
         MInst::Jmp { .. } | MInst::Mov32 { .. } => 2,
         _ => 3,
@@ -804,31 +713,9 @@ fn is_non_branch_phys_inst(inst: &MInst) -> bool {
 /// physical instructions (panic calls, `Err`/`None` returns, shared epilogues), splits the
 /// canonical block with zero fallthrough overhead, and replaces duplicate suffixes with `Jmp`.
 pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
-    if mfunc.blocks.len() < 2 {
-        return;
-    }
+    if mfunc.blocks.len() < 2 { return; }
     let has_frame = mfunc.total_frame_bytes > 0 || mfunc.max_local_slot_align > 16;
-    let needs_ret_vzeroupper = mfunc.func_allows_avx
-        && !mfunc.ret_is_wide_vec
-        && (mfunc.vreg_classes.iter().any(|c| {
-            matches!(
-                c,
-                kfrc_cfg_regalloc::RegClass::Vec256 | kfrc_cfg_regalloc::RegClass::Vec512
-            )
-        }) || mfunc.blocks.iter().any(|b| {
-            b.insts.iter().any(|i| {
-                matches!(
-                    i,
-                    MInst::ZeroVecWide { .. }
-                        | MInst::LoadVecWide { .. }
-                        | MInst::BroadcastVecWide { .. }
-                        | MInst::StoreVecWide { .. }
-                        | MInst::MovVecWide { .. }
-                        | MInst::SimdWideXmm { .. }
-                        | MInst::Vpternlogq512 { .. }
-                )
-            })
-        }));
+    let needs_ret_vzeroupper = mfunc.needs_return_vzeroupper();
     let epilogue_bytes = 1
         + mfunc.used_callee_saved.len() * 2
         + usize::from(needs_ret_vzeroupper) * 3
@@ -850,20 +737,13 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
                     && (b.is_diverging
                         || matches!(
                             b.insts.last(),
-                            Some(
-                                MInst::Ret { .. }
-                                    | MInst::Trap
-                                    | MInst::TailCallDirect { .. }
-                                    | MInst::Jmp { .. }
-                            )
+                            Some(MInst::Ret { .. } | MInst::Trap | MInst::TailCallDirect { .. } | MInst::Jmp { .. })
                         ))
                     && !matches!(b.insts.last(), Some(MInst::Jcc { .. }))
             })
             .map(|(i, _)| i)
             .collect();
-        if eligible.len() < 2 || eligible.len() > 1024 {
-            break;
-        }
+        if eligible.len() < 2 || eligible.len() > 1024 { break; }
 
         // Bucket eligible blocks by their trailing instruction discriminant so we never scan
         // unrelated pairs (`Ret` vs `Jmp` vs `CallDirect` vs `Trap`).
@@ -881,9 +761,7 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
         let mut best: Option<(usize, usize, usize, Vec<usize>)> = None; // (savings, canon, k, others)
 
         for (_, bucket) in &buckets {
-            if bucket.len() < 2 {
-                continue;
-            }
+            if bucket.len() < 2 { continue; }
             for idx_a in 0..bucket.len() {
                 let bi = bucket[idx_a];
                 let a_insts = &mfunc.blocks[bi].insts;
@@ -893,9 +771,7 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
                 let mut max_k = 0usize;
                 for &bj in &bucket[idx_a + 1..] {
                     let b_insts = &mfunc.blocks[bj].insts;
-                    if b_insts.last() != Some(a_last) {
-                        continue;
-                    }
+                    if b_insts.last() != Some(a_last) { continue; }
                     let mut k = 1usize;
                     let limit = a_insts.len().min(b_insts.len());
                     while k < limit {
@@ -911,50 +787,32 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
                         max_k = k;
                     }
                 }
-                if max_k == 0 {
-                    continue;
-                }
+                if max_k == 0 { continue; }
                 // Test longest match, 2-inst panic/return tail, and 1-inst `ret`/tailcall/diverging call.
                 let tried_ks = [max_k, max_k.min(2), 1];
                 for k in tried_ks {
-                    if k == 0 || k > a_insts.len() {
-                        continue;
-                    }
+                    if k == 0 || k > a_insts.len() { continue; }
                     if k == 1
-                        && !matches!(
-                            a_last,
-                            MInst::Ret { .. } | MInst::TailCallDirect { .. }
-                        )
+                        && !matches!(a_last, MInst::Ret { .. } | MInst::TailCallDirect { .. })
                         && !(a_is_cold_or_div && matches!(a_last, MInst::CallDirect { .. }))
                     {
                         continue;
                     }
                     let suffix = &a_insts[a_insts.len() - k..];
-                    let suffix_bytes: usize = suffix
-                        .iter()
-                        .map(|inst| est_phys_inst_bytes(inst, epilogue_bytes))
-                        .sum();
+                    let suffix_bytes: usize = suffix.iter().map(|inst| est_phys_inst_bytes(inst, epilogue_bytes)).sum();
                     let min_bytes = if a_is_cold_or_div { 5 } else { 6 };
-                    if suffix_bytes < min_bytes {
-                        continue;
-                    }
+                    if suffix_bytes < min_bytes { continue; }
                     let mut group = Vec::new();
                     for &bj in bucket {
-                        if bj == bi {
-                            continue;
-                        }
+                        if bj == bi { continue; }
                         let b_insts = &mfunc.blocks[bj].insts;
                         if b_insts.len() >= k && &b_insts[b_insts.len() - k..] == suffix {
                             group.push(bj);
                         }
                     }
-                    if group.is_empty() || (suffix_bytes == 5 && group.len() < 2) {
-                        continue;
-                    }
+                    if group.is_empty() || (suffix_bytes == 5 && group.len() < 2) { continue; }
                     let savings = group.len() * suffix_bytes.saturating_sub(3);
-                    if savings == 0 {
-                        continue;
-                    }
+                    if savings == 0 { continue; }
                     if best.as_ref().is_none_or(|b| savings > b.0) {
                         best = Some((savings, bi, k, group));
                     }
@@ -962,9 +820,7 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
             }
         }
 
-        let Some((_, canon_bi, k, others)) = best else {
-            break;
-        };
+        let Some((_, canon_bi, k, others)) = best else { break; };
 
         // Check if any non-entry block in the group IS already the exact suffix!
         // Never reuse block 0 as a jump target (encode.rs prepends the prologue at block 0!).
@@ -975,9 +831,7 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
         if let Some(target_bi) = existing_full {
             let target_lbl = mfunc.blocks[target_bi].label;
             for bi in std::iter::once(canon_bi).chain(others.into_iter()) {
-                if bi == target_bi {
-                    continue;
-                }
+                if bi == target_bi { continue; }
                 let new_len = mfunc.blocks[bi].insts.len() - k;
                 mfunc.blocks[bi].insts.truncate(new_len);
                 mfunc.blocks[bi].insts.push(MInst::Jmp { target: target_lbl });
@@ -1007,4 +861,3 @@ pub(super) fn tail_merge_phys_blocks(mfunc: &mut MFunc) {
         }
     }
 }
-

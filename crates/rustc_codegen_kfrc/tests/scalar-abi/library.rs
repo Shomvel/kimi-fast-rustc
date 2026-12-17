@@ -154,6 +154,18 @@ pub fn call_boundary(f: foreign::BoundaryFn, value: foreign::Pair, tail: u64) ->
     f(1, 2, 4, 8, 16, value, tail)
 }
 
+// Six GPRs, one stack word, then a hole before the aligned i128. Keep the
+// leading parameters dead: their locations still affect every following one.
+#[inline(never)]
+pub fn padded_wide(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, y: i128, _: u64) -> u64 {
+    (y >> 64) as u64
+}
+
+#[inline(never)]
+pub fn call_padded_wide(f: fn(u64, u64, u64, u64, u64, u64, u64, i128, u64) -> u64, y: i128) -> u64 {
+    f(1, 2, 3, 4, 5, 6, 7, y, 9)
+}
+
 // Keep a value live across differently-targeted calls using the same outgoing slots.
 #[inline(never)]
 pub fn outgoing_calls(f: foreign::StackFn, v: u64) -> u64 {

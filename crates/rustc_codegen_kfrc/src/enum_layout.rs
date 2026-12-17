@@ -18,15 +18,9 @@ pub struct TagDescription<'tcx> {
 
 pub enum EnumEncoding {
     Empty,
-    Single {
-        variant: u32,
-    },
+    Single { variant: u32 },
     Direct,
-    Niche {
-        untagged_variant: u32,
-        niche_variants: RangeInclusive<u32>,
-        niche_start: u128,
-    },
+    Niche { untagged_variant: u32, niche_variants: RangeInclusive<u32>, niche_start: u128 },
 }
 
 pub struct EnumDescription<'tcx> {
@@ -38,10 +32,7 @@ pub struct EnumDescription<'tcx> {
     pub discriminants: Vec<u128>,
 }
 
-pub fn enum_description<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-) -> Result<Option<EnumDescription<'tcx>>, String> {
+pub fn enum_description<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Option<EnumDescription<'tcx>>, String> {
     let ty::Adt(adt, _) = ty.kind() else {
         return Ok(None);
     };
@@ -54,18 +45,8 @@ pub fn enum_description<'tcx>(
     let discriminants = adt.discriminants(tcx).map(|(_, discr)| discr.val).collect();
     let (tag, encoding) = match &layout.variants {
         Variants::Empty => (None, EnumEncoding::Empty),
-        Variants::Single { index } => (
-            None,
-            EnumEncoding::Single {
-                variant: index.as_u32(),
-            },
-        ),
-        Variants::Multiple {
-            tag,
-            tag_encoding,
-            tag_field,
-            ..
-        } => {
+        Variants::Single { index } => (None, EnumEncoding::Single { variant: index.as_u32() }),
+        Variants::Multiple { tag, tag_encoding, tag_field, .. } => {
             let tag_ty = match tag.primitive() {
                 Primitive::Int(integer, signed) => integer_type(tcx, integer, signed),
                 Primitive::Pointer(_) => tcx.types.usize,
@@ -73,17 +54,10 @@ pub fn enum_description<'tcx>(
                     return Err(format!("floating point enum tag in `{ty}`"));
                 }
             };
-            let tag = Some(TagDescription {
-                ty: tag_ty,
-                offset: layout.fields.offset(tag_field.as_usize()).bytes(),
-            });
+            let tag = Some(TagDescription { ty: tag_ty, offset: layout.fields.offset(tag_field.as_usize()).bytes() });
             let encoding = match tag_encoding {
                 TagEncoding::Direct => EnumEncoding::Direct,
-                TagEncoding::Niche {
-                    untagged_variant,
-                    niche_variants,
-                    niche_start,
-                } => EnumEncoding::Niche {
+                TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => EnumEncoding::Niche {
                     untagged_variant: untagged_variant.as_u32(),
                     niche_variants: niche_variants.start().as_u32()..=niche_variants.end().as_u32(),
                     niche_start: *niche_start,
@@ -92,11 +66,7 @@ pub fn enum_description<'tcx>(
             (tag, encoding)
         }
     };
-    Ok(Some(EnumDescription {
-        tag,
-        encoding,
-        discriminants,
-    }))
+    Ok(Some(EnumDescription { tag, encoding, discriminants }))
 }
 
 fn integer_type<'tcx>(tcx: TyCtxt<'tcx>, integer: Integer, signed: bool) -> Ty<'tcx> {

@@ -9,22 +9,12 @@ pub(super) fn direct(bytes: u64) -> Result<PassMode, String> {
         16 => Ok(PassMode::Vector { bytes: 16 }),
         32 => Ok(PassMode::Vector { bytes: 32 }),
         64 => Ok(PassMode::Vector { bytes: 64 }),
-        _ => Err(format!(
-            "direct SIMD ABI has {bytes} bytes (supported: 16, 32, 64)"
-        )),
+        _ => Err(format!("direct SIMD ABI has {bytes} bytes (supported: 16, 32, 64)")),
     }
 }
 
-pub(super) fn cast(
-    size: u64,
-    pad_i32: bool,
-    cast: &CastTarget,
-) -> Result<Option<PassMode>, String> {
-    let has_vector = cast
-        .prefix
-        .iter()
-        .flatten()
-        .any(|reg| reg.kind == RegKind::Vector)
+pub(super) fn cast(size: u64, pad_i32: bool, cast: &CastTarget) -> Result<Option<PassMode>, String> {
+    let has_vector = cast.prefix.iter().flatten().any(|reg| reg.kind == RegKind::Vector)
         || (cast.rest.total != Size::ZERO && cast.rest.unit.kind == RegKind::Vector);
     if !has_vector {
         return Ok(None);
@@ -52,9 +42,6 @@ pub(super) fn cast(
         (16, 16) => Ok(Some(PassMode::Vector { bytes: 16 })),
         (32, 32) => Ok(Some(PassMode::Vector { bytes: 32 })),
         (64, 64) => Ok(Some(PassMode::Vector { bytes: 64 })),
-        _ => Err(format!(
-            "SIMD Cast ABI has unsupported size {size} / register width {}",
-            registers[0].size.bytes()
-        )),
+        _ => Err(format!("SIMD Cast ABI has unsupported size {size} / register width {}", registers[0].size.bytes())),
     }
 }

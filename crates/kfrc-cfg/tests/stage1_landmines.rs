@@ -13,8 +13,8 @@ use kfrc_body::{
 use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    StackSlotDecl, Terminator, ValueFact, ValueId, encode_binop, encode_cast,
+    CalleeDecl, Function, InstRec, JumpTarget, Opcode,
+    StackSlotDecl, Terminator, ValueFact, ValueId,
 };
 use kfrc_cfg::opt::forward::CalleeProvider;
 use kfrc_cfg::opt::{OptConfig, optimize_function};
@@ -60,22 +60,12 @@ fn test_stage1_l41_scalar_ssa_value_replacement_contract() {
         );
         let mut f = Function::new(
             "l41_ret",
-            FunctionAbi {
-                args: vec![],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(0),
             rty,
             types,
         );
         let bb0 = f.new_block();
-        let cid = f.add_const(ConstData::Scalar(u128::from(val)));
-        let c = f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            vty,
-            ValueFact::Const(val),
-        );
+        let c = f.emit_scalar(bb0, u128::from(val), vty);
         f.blocks[bb0.index()].term = Terminator::Return(Some(c));
         f
     };
@@ -89,39 +79,18 @@ fn test_stage1_l41_scalar_ssa_value_replacement_contract() {
 
     // Cross-bank Copy (f64 -> u64) and mismatched edge arg (u64 -> u8 BlockParam) must fail.
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let f64_ty = types.intern(TypeShape::Float { bits: 64 }, Some(SizeAlign { size: 8, align: 8 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let f64_ty = types.intern_float(64);
     let mut f_copy = Function::new(
         "l41_bad_copy",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types.clone(),
     );
     let p = add_param(&mut f_copy, f64_ty);
     let bb0 = f_copy.new_block();
-    let bad = f_copy.append_inst(
-        bb0,
-        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, p.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let bad = f_copy.emit(bb0, InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, p.0, 0), u64_ty);
     f_copy.blocks[bb0.index()].term = Terminator::Return(Some(bad));
     assert!(
         verify_function(&f_copy).is_err(),
@@ -130,11 +99,7 @@ fn test_stage1_l41_scalar_ssa_value_replacement_contract() {
 
     let mut f_edge = Function::new(
         "l41_bad_edge",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u8_ty,
         types,
     );
@@ -143,10 +108,7 @@ fn test_stage1_l41_scalar_ssa_value_replacement_contract() {
     let b1 = f_edge.new_block();
     let bp = f_edge.add_block_param(b1, u8_ty);
     let eargs = f_edge.push_edge_args(&[p0]);
-    f_edge.blocks[b0.index()].term = Terminator::Goto(JumpTarget {
-        block: b1,
-        args: eargs,
-    });
+    f_edge.blocks[b0.index()].term = Terminator::Goto(JumpTarget::new(b1, eargs));
     f_edge.blocks[b1.index()].term = Terminator::Return(Some(bp));
     assert!(
         verify_function(&f_edge).is_err(),
@@ -168,11 +130,7 @@ fn test_stage1_l20_reject_f16_and_f128() {
         );
         let mut f = Function::new(
             "l20_bad_float",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             fty,
             types,
         );
@@ -219,49 +177,22 @@ fn test_stage1_l47_recorded_types_overlay_isolation() {
 #[test]
 fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inlined() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let mut_ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let container_ref_ty = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Not,
-            pointee: mut_ptr_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let mut_ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Mut);
+    let container_ref_ty = types.intern_thin_ref(mut_ptr_ty, Mutability::Not);
+    let unit_ty = types.intern_unit();
 
     // Helper: fn read_ptr(p: &u64) -> u64  (with Frozen(0) parameter domain!)
     let mut helper = Function::new(
         "l42_read_helper",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types.clone(),
     );
     let hp = add_param(&mut helper, mut_ptr_ty);
     helper.insts_mut()[hp.index()].alias = AliasDomain::frozen(0);
     let hb0 = helper.new_block();
-    let hv = helper.append_inst(
-        hb0,
-        InstRec::new(Opcode::Load, AliasDomain::frozen(0), 0, hp.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let hv = helper.emit_load(hb0, AliasDomain::frozen(0), hp, 0, u64_ty);
     helper.blocks[hb0.index()].term = Terminator::Return(Some(hv));
 
     struct OneCallee {
@@ -288,49 +219,20 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
     // Caller: `p = *container (Frozen(0))`; `a = helper(p)`; `*p = 99`; `b = helper(p)`; `return a + b`
     let mut caller = Function::new(
         "l42_caller",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
     let p_cont = add_param(&mut caller, container_ref_ty);
     caller.insts_mut()[p_cont.index()].alias = AliasDomain::frozen(0);
     let bb0 = caller.new_block();
-    let loaded_ptr = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::frozen(0), 0, p_cont.0, 0),
-        mut_ptr_ty,
-        ValueFact::Unknown,
-    );
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "l42_read_helper".into(),
-        abi: helper.abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let loaded_ptr = caller.emit_load(bb0, AliasDomain::frozen(0), p_cont, 0, mut_ptr_ty);
+    let cid = caller.add_callee(CalleeDecl::sysv("l42_read_helper".into(), helper.abi.clone()));
     let (s1, l1) = caller.push_extra(&[loaded_ptr.0]);
-    let v_before = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s1, l1),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c99_id = caller.add_const(ConstData::Scalar(99));
-    let c99 = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c99_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(99),
-    );
-    let through_ptr = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, loaded_ptr.0, c99.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let v_before =
+        caller.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s1, l1), u64_ty);
+    let c99 = caller.emit_scalar(bb0, 99, u64_ty);
+    let through_ptr = caller.emit_store(bb0, AliasDomain::SHARED_UNKNOWN, loaded_ptr, 0, c99, unit_ty);
     for container in [AliasDomain::local(0), AliasDomain::unique(0)] {
         let mut variant = caller.clone();
         variant.inst_mut(loaded_ptr).alias = container;
@@ -340,7 +242,7 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
             let (a, b) = variant.push_extra(&[loaded_ptr.0, p_cont.0, c99.0]);
             for access in [
                 store,
-                InstRec::new(Opcode::Load, old, 0, loaded_ptr.0, 0),
+                InstRec::load(old, loaded_ptr, 0),
                 InstRec::new(Opcode::CopyBytes, old, 1, a, b),
             ] {
                 assert_eq!(variant.memory_access_alias(access), AliasDomain::SHARED_UNKNOWN);
@@ -353,18 +255,8 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
         }
     }
     let (s2, l2) = caller.push_extra(&[loaded_ptr.0]);
-    let v_after = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s2, l2),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let sum = caller.append_inst(
-        bb0,
-        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), v_before.0, v_after.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let v_after = caller.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s2, l2), u64_ty);
+    let sum = caller.emit_binop(bb0, BinaryOp::Add, v_before, v_after, u64_ty);
     caller.blocks[bb0.index()].term = Terminator::Return(Some(sum));
 
     let helper_summary = FunctionSummary::compute(&helper);
@@ -404,50 +296,18 @@ fn test_stage1_l22_l42_container_alias_does_not_taint_loaded_ptr_direct_and_inli
 #[test]
 fn test_stage1_l23_opaque_escapes_local_slot() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Mut);
     let mut f = Function::new(
         "l23_opaque_escape",
-        FunctionAbi {
-            args: vec![],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(0),
         ptr_ty,
         types,
     );
-    let sid = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let sid = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
-    let addr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), sid.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
-    let opq = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, addr.0, 0),
-        ptr_ty,
-        ValueFact::Unknown,
-    );
+    let addr = f.emit_slot_addr(bb0, sid, AliasDomain::local(0), ptr_ty);
+    let opq = f.emit(bb0, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, addr.0, 0), ptr_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(opq));
     f.analyze_cfg_and_escapes();
     assert!(
@@ -461,41 +321,20 @@ fn test_stage1_l23_opaque_escapes_local_slot() {
 #[test]
 fn test_stage1_l24_l43_param_capture_same_block_and_diamond() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Not);
+    let bool_ty = types.intern_bool();
 
     // 1. Same-block `q = FieldAddr(p, 8); return q`
     let mut f_same = Function::new(
         "l43_same_block",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         ptr_ty,
         types.clone(),
     );
     let p = add_param(&mut f_same, ptr_ty);
     let bb0 = f_same.new_block();
-    let q = f_same.append_inst(
-        bb0,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, 8, p.0, 0),
-        ptr_ty,
-        ValueFact::Unknown,
-    );
+    let q = f_same.emit(bb0, InstRec::field_addr(AliasDomain::NONE, p, 8), ptr_ty);
     f_same.blocks[bb0.index()].term = Terminator::Return(Some(q));
     let sum_same = FunctionSummary::compute(&f_same);
     assert_eq!(
@@ -507,11 +346,7 @@ fn test_stage1_l24_l43_param_capture_same_block_and_diamond() {
     // 2. Diamond `BlockParam` carrying derived pointer to Return
     let mut f_diam = Function::new(
         "l43_diamond",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         ptr_ty,
         types.clone(),
     );
@@ -522,29 +357,13 @@ fn test_stage1_l24_l43_param_capture_same_block_and_diamond() {
     let b_then = f_diam.new_block(); // deliberately placed AFTER b_join to test non-RPO order!
     let bp = f_diam.add_block_param(b_join, ptr_ty);
     f_diam.blocks[b_join.index()].term = Terminator::Return(Some(bp));
-    let q_then = f_diam.append_inst(
-        b_then,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, 8, p0.0, 0),
-        ptr_ty,
-        ValueFact::Unknown,
-    );
+    let q_then =
+        f_diam.emit(b_then, InstRec::field_addr(AliasDomain::NONE, p0, 8), ptr_ty);
     let e_then = f_diam.push_edge_args(&[q_then]);
-    f_diam.blocks[b_then.index()].term = Terminator::Goto(JumpTarget {
-        block: b_join,
-        args: e_then,
-    });
+    f_diam.blocks[b_then.index()].term = Terminator::Goto(JumpTarget::new(b_join, e_then));
     let e_else = f_diam.push_edge_args(&[p0]);
-    f_diam.blocks[b0.index()].term = Terminator::Branch {
-        cond,
-        then_target: JumpTarget {
-            block: b_then,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: b_join,
-            args: e_else,
-        },
-    };
+    f_diam.blocks[b0.index()].term =
+        Terminator::branch(cond, JumpTarget::empty(b_then), JumpTarget::new(b_join, e_else));
     let sum_diam = FunctionSummary::compute(&f_diam);
     assert_eq!(
         sum_diam.nocapture_mask & 1,
@@ -555,28 +374,14 @@ fn test_stage1_l24_l43_param_capture_same_block_and_diamond() {
     // 3. Control: reading scalar through `FieldAddr(p, 8)` does NOT capture `p`
     let mut f_read = Function::new(
         "l43_scalar_read_only",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
     let pr = add_param(&mut f_read, ptr_ty);
     let rb0 = f_read.new_block();
-    let qa = f_read.append_inst(
-        rb0,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, 8, pr.0, 0),
-        ptr_ty,
-        ValueFact::Unknown,
-    );
-    let val = f_read.append_inst(
-        rb0,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, qa.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let qa = f_read.emit(rb0, InstRec::field_addr(AliasDomain::NONE, pr, 8), ptr_ty);
+    let val = f_read.emit_load(rb0, AliasDomain::SHARED_UNKNOWN, qa, 0, u64_ty);
     f_read.blocks[rb0.index()].term = Terminator::Return(Some(val));
     let sum_read = FunctionSummary::compute(&f_read);
     assert_ne!(
@@ -591,19 +396,8 @@ fn test_stage1_l24_l43_param_capture_same_block_and_diamond() {
 #[test]
 fn test_stage1_l19_nonzero_i32_signed_validity_does_not_fold_negative_false() {
     let mut types = RecordedTypes::new();
-    let i32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: true,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let nz_ty = types.intern(
-        TypeShape::Adt {
-            name: "core::num::NonZero<i32>".into(),
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
+    let i32_ty = types.intern_int(IntegerWidth::W32, true);
+    let nz_ty = types.intern_adt("core::num::NonZero<i32>", 4, 4);
     types.record_aggregate(
         nz_ty,
         AggregateLayout {
@@ -618,42 +412,21 @@ fn test_stage1_l19_nonzero_i32_signed_validity_does_not_fold_negative_false() {
         nz_ty,
         ScalarValidity::Scalar(ScalarValidRange::new(32, 1, u32::MAX as u128).unwrap()),
     );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let bool_ty = types.intern_bool();
 
     let mut f = Function::new(
         "l19_nz_i32_is_neg",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         bool_ty,
         types,
     );
     let p = add_param(&mut f, nz_ty);
     let bb0 = f.new_block();
-    let cast_i32 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::Transmute), p.0, 0),
-        i32_ty,
-        ValueFact::Unknown,
-    );
-    let c0_id = f.add_const(ConstData::Scalar(0));
-    let c0 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_id.0, 0, 0),
-        i32_ty,
-        ValueFact::Const(0),
-    );
-    let mut cmp_rec = InstRec::new(
-        Opcode::BinOp,
-        AliasDomain::NONE,
-        encode_binop(BinaryOp::Lt),
-        cast_i32.0,
-        c0.0,
-    );
+    let cast_i32 = f.emit_cast(bb0, CastKind::Transmute, p, i32_ty);
+    let c0 = f.emit_scalar(bb0, 0, i32_ty);
+    let mut cmp_rec = InstRec::binop(BinaryOp::Lt, false, cast_i32.0, c0.0);
     cmp_rec.flags |= kfrc_cfg::ir::inst_flags::SIGNED;
-    let is_neg = f.append_inst(bb0, cmp_rec, bool_ty, ValueFact::Unknown);
+    let is_neg = f.emit(bb0, cmp_rec, bool_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(is_neg));
 
     let (opt_f, _) = optimize_function(f, &NoCallees, OptConfig::default());
@@ -843,13 +616,7 @@ fn test_stage1_l32_l45_cross_block_eflags_preserves_cf() {
 #[test]
 fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
     let fn_abi = FunctionAbi {
         args: vec![PassMode::Direct, PassMode::Direct],
         ret: PassMode::Direct,
@@ -859,30 +626,16 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     // 1. Direct variadic call (also eligible for tail call when followed by Return!)
     let mut f_tail = Function::new(
         "l44_varargs_tail",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         u64_ty,
         types.clone(),
     );
     let p0 = add_param(&mut f_tail, u64_ty);
     let p1 = add_param(&mut f_tail, u64_ty);
     let bb0 = f_tail.new_block();
-    let cid = f_tail.add_callee(CalleeDecl {
-        symbol: "capture_varargs".into(),
-        abi: fn_abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f_tail.add_callee(CalleeDecl::sysv("capture_varargs".into(), fn_abi.clone()));
     let (s, l) = f_tail.push_extra(&[p0.0, p1.0]);
-    let call_v = f_tail.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s, l),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let call_v = f_tail.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid.0, s, l), u64_ty);
     f_tail.blocks[bb0.index()].term = Terminator::Return(Some(call_v));
     f_tail.recompute_uses();
     let mut mf_tail = select_instructions(&kfrc_cfg::LirFunction::try_seal(f_tail.clone()).unwrap());
@@ -913,43 +666,19 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     // 2. Non-tail direct variadic call (`call` followed by `+ 1`)
     let mut f_direct = Function::new(
         "l44_varargs_direct",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         u64_ty,
         types.clone(),
     );
     let dp0 = add_param(&mut f_direct, u64_ty);
     let dp1 = add_param(&mut f_direct, u64_ty);
     let dbb0 = f_direct.new_block();
-    let dcid = f_direct.add_callee(CalleeDecl {
-        symbol: "capture_varargs".into(),
-        abi: fn_abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let dcid = f_direct.add_callee(CalleeDecl::sysv("capture_varargs".into(), fn_abi.clone()));
     let (ds, dl) = f_direct.push_extra(&[dp0.0, dp1.0]);
-    let dcall = f_direct.append_inst(
-        dbb0,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, dcid.0, ds, dl),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c1_id = f_direct.add_const(ConstData::Scalar(1));
-    let c1 = f_direct.append_inst(
-        dbb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
-    let dres = f_direct.append_inst(
-        dbb0,
-        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), dcall.0, c1.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let dcall =
+        f_direct.emit(dbb0, InstRec::new(Opcode::Call, AliasDomain::NONE, dcid.0, ds, dl), u64_ty);
+    let c1 = f_direct.emit_scalar(dbb0, 1, u64_ty);
+    let dres = f_direct.emit_binop(dbb0, BinaryOp::Add, dcall, c1, u64_ty);
     f_direct.blocks[dbb0.index()].term = Terminator::Return(Some(dres));
     f_direct.recompute_uses();
     let mut mf_direct = select_instructions(&kfrc_cfg::LirFunction::try_seal(f_direct.clone()).unwrap());
@@ -980,11 +709,7 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     // 3. Indirect variadic call: target moved to R10 BEFORE Rax = 0, then CallIndirect(R10)
     let mut f_ind = Function::new(
         "l44_varargs_indirect",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         u64_ty,
         types,
     );
@@ -995,12 +720,8 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
     let abi_idx = f_ind.indirect_abis.len() as u32;
     f_ind.indirect_abis.push(fn_abi);
     let (is, il) = f_ind.push_extra(&[ip_fn.0, ip0.0, ip1.0]);
-    let icall = f_ind.append_inst(
-        ibb0,
-        InstRec::new(Opcode::CallIndirect, AliasDomain::NONE, abi_idx, is, il),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let icall =
+        f_ind.emit(ibb0, InstRec::new(Opcode::CallIndirect, AliasDomain::NONE, abi_idx, is, il), u64_ty);
     f_ind.blocks[ibb0.index()].term = Terminator::Return(Some(icall));
     f_ind.recompute_uses();
     let mut mf_ind = select_instructions(&kfrc_cfg::LirFunction::try_seal(f_ind.clone()).unwrap());
@@ -1035,32 +756,17 @@ fn test_stage1_l44_sysv_integer_varargs_sets_al_zero() {
 #[test]
 fn test_stage1_l52_reg_hints_are_purely_advisory() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
     let mut f = Function::new(
         "l52_hint_independence",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         u64_ty,
         types,
     );
     let p0 = add_param(&mut f, u64_ty);
     let p1 = add_param(&mut f, u64_ty);
     let bb0 = f.new_block();
-    let diff = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Sub), p0.0, p1.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let diff = f.emit_binop(bb0, BinaryOp::Sub, p0, p1, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(diff));
     // Intentionally omit `recompute_uses()` so SSA entry_bindings path is exercised too!
     let mut mf_orig = select_instructions(&kfrc_cfg::LirFunction::try_seal(f.clone()).unwrap());
@@ -1091,13 +797,7 @@ fn test_stage1_l52_reg_hints_are_purely_advisory() {
 #[test]
 fn test_stage1_dynamic_realign_64_prologue_epilogue_and_eval() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
     let arr64_ty = types.intern(
         TypeShape::Array {
             element: u64_ty,
@@ -1112,44 +812,19 @@ fn test_stage1_dynamic_realign_64_prologue_epilogue_and_eval() {
         TypeShape::PlaceAddress { pointee: arr64_ty },
         Some(SizeAlign { size: 8, align: 8 }),
     );
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let unit_ty = types.intern_unit();
     let mut f = Function::new(
         "realign_64_slot",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
     let p0 = add_param(&mut f, u64_ty);
-    let sid = f.add_slot(StackSlotDecl {
-        ty: arr64_ty,
-        size: 64,
-        align: 64,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let sid = f.add_slot(StackSlotDecl::new(arr64_ty, 64, 64, AliasDomain::local(0)));
     let bb0 = f.new_block();
-    let saddr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), sid.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, saddr.0, p0.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let loaded = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, saddr.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let saddr = f.emit_slot_addr(bb0, sid, AliasDomain::local(0), ptr_ty);
+    f.emit_store(bb0, AliasDomain::local(0), saddr, 0, p0, unit_ty);
+    let loaded = f.emit_load(bb0, AliasDomain::local(0), saddr, 0, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(loaded));
     f.recompute_uses();
 

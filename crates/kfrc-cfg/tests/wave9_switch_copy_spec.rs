@@ -9,7 +9,7 @@ use kfrc_body::{
 use kfrc_cfg_ir::LirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    CalleeDecl, Function, InstRec, JumpTarget, Opcode,
     StackSlotDecl, Terminator, ValueFact, ValueId,
 };
 use kfrc_cfg_opt::forward::NoCallees;
@@ -21,28 +21,10 @@ use kfrc_cfg_x64::regalloc::allocate_registers_with_ipra;
 #[test]
 fn wave9b_alloc_inplace_subcopy_merges_two_subcopies_across_rust_alloc() {
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_u8 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u8_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
     let arr64 = types.intern(
         TypeShape::Array {
             element: u8_ty,
@@ -51,11 +33,7 @@ fn wave9b_alloc_inplace_subcopy_merges_two_subcopies_across_rust_alloc() {
         Some(SizeAlign { size: 64, align: 8 }),
     );
 
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
 
     let mut func = Function::new("wave9b_box_two_subcopies", abi, ptr_u8, types);
     let bb0 = func.new_block();
@@ -63,115 +41,48 @@ fn wave9b_alloc_inplace_subcopy_merges_two_subcopies_across_rust_alloc() {
     let p_b = func.add_param(ptr_u8, ValueFact::NonNull, 0);
     func.insts_mut()[p_a.index()].alias = AliasDomain::SHARED_UNKNOWN;
     func.insts_mut()[p_b.index()].alias = AliasDomain::SHARED_UNKNOWN;
-    let tmp_slot = func.add_slot(StackSlotDecl {
-        ty: arr64,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let alloc_callee = func.add_callee(CalleeDecl {
-        symbol: "__rust_alloc".to_string(),
-        abi: FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let tmp_slot = func.add_slot(StackSlotDecl::new(arr64, 64, 8, AliasDomain::local(0)));
+    let alloc_callee = func.add_callee(CalleeDecl::sysv(
+        "__rust_alloc".to_string(),
+        FunctionAbi::direct(2),
+    ));
 
-    let tmp_addr = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), tmp_slot.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
-    let c_tag = func.add_const(ConstData::Scalar(3));
-    let tag_v = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c_tag.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(3),
-    );
-    let c24 = func.add_const(ConstData::Scalar(24));
-    let len24 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c24.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(24),
-    );
-    let c64 = func.add_const(ConstData::Scalar(64));
-    let len64 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c64.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(64),
-    );
-    let c8 = func.add_const(ConstData::Scalar(8));
-    let align8 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c8.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(8),
-    );
+    let tmp_addr = func.emit_slot_addr(bb0, tmp_slot, AliasDomain::local(0), ptr_u8);
+    let tag_v = func.emit_scalar(bb0, 3, u64_ty);
+    let len24 = func.emit_scalar(bb0, 24, u64_ty);
+    let len64 = func.emit_scalar(bb0, 64, u64_ty);
+    let align8 = func.emit_scalar(bb0, 8, u64_ty);
 
     // Initialize `tmp`: tag at +0, subcopy 1 at +8 (24B), subcopy 2 at +32 (24B)
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, tmp_addr.0, tag_v.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit_store(bb0, AliasDomain::local(0), tmp_addr, 0, tag_v, unit_ty);
     let tmp_8 = func.append_inst(
         bb0,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 8, tmp_addr.0, 0),
+        InstRec::field_addr(AliasDomain::local(0), tmp_addr, 8),
         ptr_u8,
         ValueFact::NonNull,
     );
     let (ea1, eb1) = func.push_extra(&[tmp_8.0, p_a.0, len24.0]);
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ea1, eb1),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ea1, eb1), unit_ty);
     let tmp_32 = func.append_inst(
         bb0,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 32, tmp_addr.0, 0),
+        InstRec::field_addr(AliasDomain::local(0), tmp_addr, 32),
         ptr_u8,
         ValueFact::NonNull,
     );
     let (ea2, eb2) = func.push_extra(&[tmp_32.0, p_b.0, len24.0]);
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ea2, eb2),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ea2, eb2), unit_ty);
 
     // Allocate fresh heap memory AFTER both sub-copies!
     let (ca, cb) = func.push_extra(&[len64.0, align8.0]);
     let heap_ptr = func.append_inst(
         bb0,
-        InstRec::new(
-            Opcode::Call,
-            AliasDomain::SHARED_UNKNOWN,
-            alloc_callee.0,
-            ca,
-            cb,
-        ),
+        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, alloc_callee.0, ca, cb),
         ptr_u8,
         ValueFact::NonNull,
     );
     // Copy entire 64B `tmp` into `heap_ptr`
     let (ea3, eb3) = func.push_extra(&[heap_ptr.0, tmp_addr.0, len64.0]);
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, ea3, eb3),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, ea3, eb3), unit_ty);
     func.set_term(bb0, Terminator::Return(Some(heap_ptr)));
 
     let (opt, _stats) = optimize_function(func, &NoCallees, OptConfig::default());
@@ -203,28 +114,10 @@ fn wave9b_alloc_inplace_subcopy_merges_two_subcopies_across_rust_alloc() {
 #[test]
 fn wave9b_non_alloc_clobber_blocks_inplace_subcopy() {
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_u8 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u8_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
     let arr64 = types.intern(
         TypeShape::Array {
             element: u8_ty,
@@ -233,11 +126,7 @@ fn wave9b_non_alloc_clobber_blocks_inplace_subcopy() {
         Some(SizeAlign { size: 64, align: 8 }),
     );
 
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Ignore,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::fixed(vec![PassMode::Direct, PassMode::Direct], PassMode::Ignore);
 
     let mut func = Function::new("wave9b_clobber_guard", abi, unit_ty, types);
     let bb0 = func.new_block();
@@ -245,71 +134,21 @@ fn wave9b_non_alloc_clobber_blocks_inplace_subcopy() {
     let src = func.add_param(ptr_u8, ValueFact::NonNull, 0);
     func.insts_mut()[dst.index()].alias = AliasDomain::unique(0);
     func.insts_mut()[src.index()].alias = AliasDomain::SHARED_UNKNOWN;
-    let tmp_slot = func.add_slot(StackSlotDecl {
-        ty: arr64,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let clobber_fn = func.add_callee(CalleeDecl {
-        symbol: "external_mutate_src".to_string(),
-        abi: FunctionAbi {
-            args: vec![],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let tmp_slot = func.add_slot(StackSlotDecl::new(arr64, 64, 8, AliasDomain::local(0)));
+    let clobber_fn = func.add_callee(CalleeDecl::sysv(
+        "external_mutate_src".to_string(),
+        FunctionAbi::fixed(vec![], PassMode::Ignore),
+    ));
 
-    let tmp_addr = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), tmp_slot.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
-    let c24 = func.add_const(ConstData::Scalar(24));
-    let len24 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c24.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(24),
-    );
-    let c64 = func.add_const(ConstData::Scalar(64));
-    let len64 = func.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c64.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(64),
-    );
+    let tmp_addr = func.emit_slot_addr(bb0, tmp_slot, AliasDomain::local(0), ptr_u8);
+    let len24 = func.emit_scalar(bb0, 24, u64_ty);
+    let len64 = func.emit_scalar(bb0, 64, u64_ty);
     let (ea1, eb1) = func.push_extra(&[tmp_addr.0, src.0, len24.0]);
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ea1, eb1),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, ea1, eb1), unit_ty);
     let (ca, cb) = func.push_extra(&[]);
-    func.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Call,
-            AliasDomain::SHARED_UNKNOWN,
-            clobber_fn.0,
-            ca,
-            cb,
-        ),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, clobber_fn.0, ca, cb), unit_ty);
     let (ea2, eb2) = func.push_extra(&[dst.0, tmp_addr.0, len64.0]);
-    func.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, ea2, eb2),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    func.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::unique(0), 1, ea2, eb2), unit_ty);
     func.set_term(bb0, Terminator::Return(None));
 
     let (opt, _stats) = optimize_function(func, &NoCallees, OptConfig::default());
@@ -338,26 +177,10 @@ fn build_diamond_load_fn(
     protected_unique: bool,
 ) -> Function {
     let mut types = RecordedTypes::new();
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_u64 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u64_ty,
-            mutability: Mutability::Not,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let bool_ty = types.intern_bool();
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr_u64 = types.intern_thin_ptr(u64_ty, Mutability::Not);
+    let abi = FunctionAbi::direct(2);
     let mut func = Function::new(name, abi, u64_ty, types);
     let bb0 = func.new_block();
     let cond = func.add_param(bool_ty, ValueFact::Unknown, 0);
@@ -374,47 +197,14 @@ fn build_diamond_load_fn(
 
     func.set_term(
         bb0,
-        Terminator::Branch {
-            cond,
-            then_target: JumpTarget {
-                block: bb_then,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb_else,
-                args: RangeU32::EMPTY,
-            },
-        },
+        Terminator::branch(cond, JumpTarget::empty(bb_then), JumpTarget::empty(bb_else)),
     );
-    let loaded = func.append_inst(
-        bb_then,
-        InstRec::new(Opcode::Load, load_alias, load_off, ptr.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let loaded = func.emit_load(bb_then, load_alias, ptr, load_off, u64_ty);
     let t_args = func.push_edge_args(&[loaded]);
-    func.set_term(
-        bb_then,
-        Terminator::Goto(JumpTarget {
-            block: bb_join,
-            args: t_args,
-        }),
-    );
-    let c0 = func.add_const(ConstData::Scalar(0));
-    let zero = func.append_inst(
-        bb_else,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
+    func.set_term(bb_then, Terminator::Goto(JumpTarget::new(bb_join, t_args)));
+    let zero = func.emit_scalar(bb_else, 0, u64_ty);
     let e_args = func.push_edge_args(&[zero]);
-    func.set_term(
-        bb_else,
-        Terminator::Goto(JumpTarget {
-            block: bb_join,
-            args: e_args,
-        }),
-    );
+    func.set_term(bb_else, Terminator::Goto(JumpTarget::new(bb_join, e_args)));
     func.set_term(bb_join, Terminator::Return(Some(join_p)));
     func
 }
@@ -464,33 +254,14 @@ fn wave9d_deref_speculative_load_folds_frozen_and_unique_blocks_unsafe() {
 #[test]
 fn wave9c_x64_switch_cluster_emits_jump_table_and_bitset_despite_outliers() {
     let mut types = RecordedTypes::new();
-    let u32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let u32_ty = types.intern_int(IntegerWidth::W32, false);
+    let abi = FunctionAbi::direct(1);
 
     let make_ret = |f: &mut Function, val: u64| {
         let b = f.new_block();
-        let cid = f.add_const(ConstData::Scalar(u128::from(val)));
-        let cv = f.append_inst(
-            b,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            u32_ty,
-            ValueFact::Const(val),
-        );
+        let cv = f.emit_scalar(b, u128::from(val), u32_ty);
         f.set_term(b, Terminator::Return(Some(cv)));
-        JumpTarget {
-            block: b,
-            args: RangeU32::EMPTY,
-        }
+        JumpTarget::empty(b)
     };
 
     // Case 1: Dense ASCII cluster [45, 48..=57, 65..=70, 95, 97..=102] + far outlier 0xFFFF!

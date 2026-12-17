@@ -10,15 +10,9 @@ pub(super) fn redundant(
     join: BlockId,
 ) -> Option<(ValueId, JumpTarget)> {
     let g = guard(f, join)?;
-    let Source::Argument(lane) = g.tag else {
-        return None;
-    };
-    let [reload] = preds[join.index()][..] else {
-        return None;
-    };
-    if reload == BlockId(0) || reload == p || preds[reload.index()] != [p] {
-        return None;
-    }
+    let Source::Argument(lane) = g.tag else { return None; };
+    let [reload] = preds[join.index()][..] else { return None; };
+    if reload == BlockId(0) || reload == p || preds[reload.index()] != [p] { return None; }
     let start = &f.blocks[p.index()];
     let mid = &f.blocks[reload.index()];
     let end = &f.blocks[join.index()];
@@ -29,43 +23,19 @@ pub(super) fn redundant(
     {
         return None;
     }
-    let Terminator::Branch {
-        cond: test,
-        then_target,
-        else_target,
-    } = start.term
-    else {
-        return None;
-    };
-    let cmp = f.inst(test);
-    if cmp.op != Opcode::BinOp {
-        return None;
-    }
-    let (eq, ne) = match decode_binop(cmp.aux) {
-        BinaryOp::Eq => (then_target, else_target),
-        BinaryOp::Ne => (else_target, then_target),
-        _ => return None,
-    };
-    if ne.block != reload || eq.block != g.equal.block {
-        return None;
-    }
-    let lhs = if ValueId(cmp.b) == g.literal {
-        ValueId(cmp.a)
-    } else if ValueId(cmp.a) == g.literal {
-        ValueId(cmp.b)
+    let branch = crate::util::EqualityBranch::read(f, p)?;
+    if branch.other.block != reload || branch.equal.block != g.equal.block { return None; }
+    let lhs = if branch.rhs == g.literal {
+        branch.lhs
+    } else if branch.lhs == g.literal {
+        branch.rhs
     } else {
         return None;
     };
-    let Terminator::Goto(to) = mid.term else {
-        return None;
-    };
-    if to.block != join {
-        return None;
-    }
+    let Terminator::Goto(to) = mid.term else { return None; };
+    if to.block != join { return None; }
     let rhs = *f.edge_arg_slice(to.args).get(lane)?;
-    let Terminator::Branch { cond, .. } = end.term else {
-        return None;
-    };
+    let Terminator::Branch { cond, .. } = end.term else { return None; };
     if f.inst(cond).uses != 1
         || f.ty(rhs) != f.ty(end.params[lane])
         || !matches!(f.types.shape(f.ty(lhs)), TypeShape::Int { .. })
@@ -73,9 +43,7 @@ pub(super) fn redundant(
     {
         return None;
     }
-    if lhs != rhs && !same_read(f, p, reload, lhs, rhs) {
-        return None;
-    }
+    if lhs != rhs && !same_read(f, p, reload, lhs, rhs) { return None; }
     Some((cond, g.other))
 }
 
@@ -96,10 +64,7 @@ fn same_read(f: &Function, p: BlockId, reload: BlockId, lhs: ValueId, rhs: Value
     }
     let first = &f.blocks[p.index()].insts;
     let next = &f.blocks[reload.index()].insts;
-    let (Some(i), Some(j)) = (
-        first.iter().rposition(|&v| v == lhs),
-        next.iter().position(|&v| v == rhs),
-    ) else {
+    let (Some(i), Some(j)) = (first.iter().rposition(|&v| v == lhs), next.iter().position(|&v| v == rhs)) else {
         return false;
     };
     first[i + 1..].iter().chain(&next[..j]).all(|&v| {

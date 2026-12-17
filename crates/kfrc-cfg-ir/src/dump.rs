@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use kfrc_body::TypeOracle as _;
 
 use crate::ir::{
-    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast,
-    decode_simd_op, decode_unop,
+    ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, decode_binop, decode_cast, decode_simd_op,
+    decode_unop,
 };
 
 pub fn dump_function(func: &Function) -> String {
@@ -22,13 +22,7 @@ pub fn dump_function(func: &Function) -> String {
     if !func.param_values.is_empty() {
         let _ = write!(out, "  params:");
         for &p in &func.param_values {
-            let _ = write!(
-                out,
-                " {}: {} [{}]",
-                p,
-                func.types.describe(func.ty(p)),
-                func.inst(p).alias
-            );
+            let _ = write!(out, " {}: {} [{}]", p, func.types.describe(func.ty(p)), func.inst(p).alias);
         }
         out.push('\n');
     }
@@ -56,16 +50,8 @@ pub fn dump_function(func: &Function) -> String {
             "): ; depth={} cold={} esc_in={:#x}/{:#x}",
             block.loop_depth, block.is_cold, block.escape_in.locals, block.escape_in.uniques
         );
-        for &v in &block.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            let _ = write!(
-                out,
-                "    {v}: {} = ",
-                func.types.describe(func.ty(v))
-            );
+        for (v, rec) in func.live_insts(&block.insts) {
+            let _ = write!(out, "    {v}: {} = ", func.types.describe(func.ty(v)));
             match rec.op {
                 Opcode::Const => match &func.consts[rec.aux as usize] {
                     ConstData::Scalar(c) => {
@@ -82,22 +68,10 @@ pub fn dump_function(func: &Function) -> String {
                     }
                 },
                 Opcode::BinOp => {
-                    let _ = write!(
-                        out,
-                        "binop.{:?} v{}, v{}",
-                        decode_binop(rec.aux),
-                        rec.a,
-                        rec.b
-                    );
+                    let _ = write!(out, "binop.{:?} v{}, v{}", decode_binop(rec.aux), rec.a, rec.b);
                 }
                 Opcode::CheckedBinOp => {
-                    let _ = write!(
-                        out,
-                        "checked.{:?} v{}, v{}",
-                        decode_binop(rec.aux),
-                        rec.a,
-                        rec.b
-                    );
+                    let _ = write!(out, "checked.{:?} v{}, v{}", decode_binop(rec.aux), rec.a, rec.b);
                 }
                 Opcode::UnaryOp => {
                     let _ = write!(out, "unop.{:?} v{}", decode_unop(rec.aux), rec.a);
@@ -112,13 +86,7 @@ pub fn dump_function(func: &Function) -> String {
                     let _ = write!(out, "vec_unary.{:?} v{}", decode_simd_op(rec.aux), rec.a);
                 }
                 Opcode::VecBinOp => {
-                    let _ = write!(
-                        out,
-                        "vec_binop.{:?} v{}, v{}",
-                        decode_simd_op(rec.aux),
-                        rec.a,
-                        rec.b
-                    );
+                    let _ = write!(out, "vec_binop.{:?} v{}, v{}", decode_simd_op(rec.aux), rec.a, rec.b);
                 }
                 Opcode::VecOp3 => {
                     let ops = func.extra_slice(rec.a, rec.b);
@@ -185,36 +153,21 @@ pub fn dump_function(func: &Function) -> String {
                     let _ = write!(out, "load.+{} v{} [{}]", rec.aux, rec.a, rec.alias);
                 }
                 Opcode::Store => {
-                    let _ = write!(
-                        out,
-                        "store.+{} v{}, v{} [{}]",
-                        rec.aux, rec.a, rec.b, rec.alias
-                    );
+                    let _ = write!(out, "store.+{} v{}, v{} [{}]", rec.aux, rec.a, rec.b, rec.alias);
                 }
                 Opcode::BoundsCheck => {
                     let _ = write!(out, "bounds_check v{} < v{}", rec.a, rec.b);
                 }
                 Opcode::HeapAlloc => {
                     let decl = func.heap_alloc_decl(rec.aux);
-                    let kind = if decl.zeroed {
-                        "heap_alloc_zeroed"
-                    } else {
-                        "heap_alloc"
-                    };
-                    let _ = write!(
-                        out,
-                        "{kind}<{:?}>(size=v{}, align=v{}) [{}]",
-                        decl.kind, rec.a, rec.b, rec.alias
-                    );
+                    let kind = if decl.zeroed { "heap_alloc_zeroed" } else { "heap_alloc" };
+                    let _ = write!(out, "{kind}<{:?}>(size=v{}, align=v{}) [{}]", decl.kind, rec.a, rec.b, rec.alias);
                 }
                 Opcode::HeapFree => {
                     let ops = func.extra_slice(rec.a, rec.b);
                     if ops.len() >= 3 {
-                        let _ = write!(
-                            out,
-                            "heap_free(v{}, size=v{}, align=v{}) [{}]",
-                            ops[0], ops[1], ops[2], rec.alias
-                        );
+                        let _ =
+                            write!(out, "heap_free(v{}, size=v{}, align=v{}) [{}]", ops[0], ops[1], ops[2], rec.alias);
                     } else {
                         let _ = write!(out, "heap_free({ops:?}) [{}]", rec.alias);
                     }
@@ -279,21 +232,13 @@ fn format_term(out: &mut String, func: &Function, term: &Terminator) {
             out.push_str("goto ");
             format_target(out, func, *t);
         }
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
+        Terminator::Branch { cond, then_target, else_target } => {
             let _ = write!(out, "br {cond} ? ");
             format_target(out, func, *then_target);
             out.push_str(" : ");
             format_target(out, func, *else_target);
         }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
+        Terminator::Switch { discriminant, cases, otherwise } => {
             let _ = write!(out, "switch {discriminant} [");
             for (val, t) in cases {
                 let _ = write!(out, "{val} => ");

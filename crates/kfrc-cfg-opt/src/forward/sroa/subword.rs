@@ -1,7 +1,6 @@
 //! Normalize overlapping, integer-only accesses to one initialized word. The
 //! next mem2reg round then builds ordinary SSA, including joins between stores.
 use super::*;
-use kfrc_body::{IntegerWidth, SizeAlign};
 
 type Store = (BlockId, ValueId, ValueId, usize, u32, u32);
 type Load = (BlockId, ValueId, usize, u32, u32);
@@ -20,14 +19,11 @@ pub(super) struct Access {
 
 fn integer_bits(f: &Function, ty: TyId, bytes: u32) -> bool {
     matches!(f.types.shape(ty), TypeShape::Int { .. })
-        && f.scalar_int_info(ty)
-            .is_some_and(|(bits, _)| u32::from(bits) == bytes * 8)
+        && f.scalar_int_info(ty).is_some_and(|(bits, _)| u32::from(bits) == bytes * 8)
 }
 
 fn bytes_only(f: &Function, ty: TyId, bytes: u32) -> bool {
-    if !matches!(bytes, 1 | 2 | 4 | 8) {
-        return false;
-    }
+    if !matches!(bytes, 1 | 2 | 4 | 8) { return false; }
     integer_bits(f, ty, bytes)
         || matches!(f.types.shape(ty),
         TypeShape::Array { element, length } if *length == u64::from(bytes) && integer_bits(f, *element, 1))
@@ -46,9 +42,7 @@ pub(super) fn plan(
 ) {
     // At most eight bytes per component. Limit candidate analysis independently
     // of total function size.
-    if fields.len() > 32 || stores.len() + loads.len() > 128 {
-        return;
-    }
+    if fields.len() > 32 || stores.len() + loads.len() > 128 { return; }
     fields.sort_unstable_by_key(|&(off, n)| (off, std::cmp::Reverse(n)));
     let mut fields = &*fields;
     while let Some(&(base, bytes)) = fields.first() {
@@ -70,32 +64,19 @@ pub(super) fn plan(
 
         let in_word = |off| (base..end).contains(&off);
         let mut ws = stores.iter().copied().filter(|s| in_word(s.4));
-        let Some(init) = ws.clone().find(|s| s.4 == base && s.5 == bytes) else {
-            continue;
-        };
+        let Some(init) = ws.clone().find(|s| s.4 == base && s.5 == bytes) else { continue; };
         let (sb, st, value, sp, _, _) = init;
         let after = |bb, pos| {
-            if bb == sb {
-                pos >= sp
-            } else {
-                dom.dominates(sb, bb)
-            }
+            if bb == sb { pos >= sp } else { dom.dominates(sb, bb) }
         };
         let mut rs = loads.iter().copied().filter(|r| in_word(r.3));
         // Never introduce a wide read of uninitialized bytes, padding, or a
         // pointer representation. Require each lifetime reset to precede init.
-        if !lifetimes.iter().all(|&(bb, pos)| {
-            if bb == sb {
-                pos < sp
-            } else {
-                dom.dominates(bb, sb)
-            }
-        }) || !ws
-            .clone()
-            .all(|(bb, _, v, pos, _, w)| after(bb, pos) && bytes_only(f, f.ty(v), w))
-            || !rs.clone().all(|(bb, v, pos, _, w)| {
-                after(bb, pos) && !f.inst(v).is_pinned() && bytes_only(f, f.ty(v), w)
-            })
+        if !lifetimes.iter().all(|&(bb, pos)| if bb == sb { pos < sp } else { dom.dominates(bb, sb) })
+            || !ws.clone().all(|(bb, _, v, pos, _, w)| after(bb, pos) && bytes_only(f, f.ty(v), w))
+            || !rs
+                .clone()
+                .all(|(bb, v, pos, _, w)| after(bb, pos) && !f.inst(v).is_pinned() && bytes_only(f, f.ty(v), w))
         {
             continue;
         }
@@ -106,9 +87,7 @@ pub(super) fn plan(
             && bytes == 8
             && ws.clone().all(|s| s.5 == bytes)
             && rs.clone().all(|r| r.4 == 4 && (r.3 - base) % 4 == 0)
-            && [base, base + 4]
-                .iter()
-                .all(|off| rs.clone().any(|r| r.3 == *off))
+            && [base, base + 4].iter().all(|off| rs.clone().any(|r| r.3 == *off))
         {
             continue;
         }
@@ -138,70 +117,13 @@ pub(super) fn plan(
 }
 
 fn unsigned(f: &mut Function, bytes: u32) -> TyId {
-    let width = match bytes {
-        1 => IntegerWidth::W8,
-        2 => IntegerWidth::W16,
-        4 => IntegerWidth::W32,
-        8 => IntegerWidth::W64,
-        _ => unreachable!(),
-    };
-    f.types.intern(
-        TypeShape::Int {
-            width,
-            signed: false,
-        },
-        Some(SizeAlign {
-            size: bytes.into(),
-            align: u64::from(bytes),
-        }),
-    )
-}
-
-struct Builder<'a> {
-    f: &'a mut Function,
-    insts: &'a mut Vec<ValueId>,
+    f.types.intern_word(bytes, false)
 }
 
 impl Builder<'_> {
-    fn emit(&mut self, rec: InstRec, ty: TyId) -> ValueId {
-        let v = self.f.alloc_inst(rec, ty, ValueFact::Unknown);
-        self.insts.push(v);
-        v
-    }
     fn literal(&mut self, n: u64, ty: TyId) -> ValueId {
         let c = self.f.add_const(ConstData::Scalar(n.into()));
-        self.emit(
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-            ty,
-        )
-    }
-    fn cast(&mut self, v: ValueId, kind: CastKind, ty: TyId) -> ValueId {
-        if self.f.ty(v) == ty {
-            return v;
-        }
-        self.emit(
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                kfrc_cfg_ir::ir::encode_cast(kind),
-                v.0,
-                0,
-            ),
-            ty,
-        )
-    }
-    fn reinterpret(&mut self, v: ValueId, ty: TyId) -> ValueId {
-        let kind = if self.f.scalar_int_info(self.f.ty(v)).is_some()
-            && self.f.scalar_int_info(ty).is_some()
-        {
-            CastKind::IntToInt
-        } else {
-            CastKind::Transmute
-        };
-        self.cast(v, kind, ty)
-    }
-    fn bin(&mut self, op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TyId) -> ValueId {
-        self.emit(InstRec::binop(op, false, lhs.0, rhs.0), ty)
+        self.emit(InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty)
     }
     fn apply(&mut self, v: ValueId, a: Access) {
         let rec = self.f.inst(v);
@@ -215,10 +137,7 @@ impl Builder<'_> {
             if let Some(value) = a.single_value {
                 this.reinterpret(value, word)
             } else {
-                this.emit(
-                    InstRec::new(Opcode::Load, rec.alias, a.disp, a.addr.0, 0),
-                    word,
-                )
+                this.emit(InstRec::load(rec.alias, a.addr, a.disp), word)
             }
         };
         if rec.op == Opcode::Load {
@@ -247,29 +166,19 @@ impl Builder<'_> {
                 let kept = self.bin(BinaryOp::BitAnd, original, mask, word);
                 val = self.bin(BinaryOp::BitOr, kept, val, word);
             }
-            *self.f.inst_mut(v) = InstRec::new(Opcode::Store, rec.alias, a.disp, a.addr.0, val.0);
+            *self.f.inst_mut(v) = InstRec::store(rec.alias, a.addr, a.disp, val);
         }
     }
 }
 
 pub(super) fn rewrite(f: &mut Function, rpo: &[BlockId], plans: &HashMap<ValueId, Access>) {
     for &bb in rpo {
-        if !f.blocks[bb.index()]
-            .insts
-            .iter()
-            .any(|v| plans.contains_key(v))
-        {
-            continue;
-        }
+        if !f.blocks[bb.index()].insts.iter().any(|v| plans.contains_key(v)) { continue; }
         let old = std::mem::take(&mut f.blocks[bb.index()].insts);
         let mut insts = Vec::with_capacity(old.len());
         for v in old {
             if let Some(&access) = plans.get(&v) {
-                Builder {
-                    f,
-                    insts: &mut insts,
-                }
-                .apply(v, access);
+                Builder { f, insts: &mut insts }.apply(v, access);
             }
             insts.push(v);
         }
@@ -280,27 +189,17 @@ pub(super) fn rewrite(f: &mut Function, rpo: &[BlockId], plans: &HashMap<ValueId
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes};
+    use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-    use kfrc_cfg_ir::ir::{BlockId, JumpTarget, RangeU32, StackSlotDecl};
+    use kfrc_cfg_ir::ir::{BlockId, JumpTarget, StackSlotDecl};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn fixture(width: u32, off: u32, read_field: bool, overwrite: bool, reset: bool) -> Function {
         let mut types = RecordedTypes::new();
-        let u64ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64ty = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             "packed_field",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 3],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(3),
             u64ty,
             types,
         );
@@ -319,75 +218,28 @@ mod tests {
                 align: width.into(),
             }),
         );
-        let pty = f.types.intern(
-            TypeShape::RawPointer {
-                mutability: Mutability::Mut,
-                pointee: ty,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let bool_ty = f
-            .types
-            .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let pty = f.types.intern_thin_ptr(ty, Mutability::Mut);
+        let bool_ty = f.types.intern_bool();
         let word = f.add_param(u64ty, ValueFact::Unknown, 0);
         let replacement = f.add_param(signed, ValueFact::Unknown, 1);
         let cond = f.add_param(bool_ty, ValueFact::Unknown, 2);
         let [entry, patch, read] = std::array::from_fn(|_| f.new_block());
         let alias = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: u64ty,
-            size: 8,
-            align: 8,
-            alias,
-            is_indirect_ret: false,
-        });
-        let addr = f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            pty,
-            ValueFact::Unknown,
-        );
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::Store, alias, 0, addr.0, word.0),
-            u64ty,
-            ValueFact::Unknown,
-        );
-        let jt = |block: BlockId| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.blocks[entry.index()].term = Terminator::Branch {
-            cond,
-            then_target: jt(patch),
-            else_target: jt(read),
-        };
+        let slot = f.add_slot(StackSlotDecl::new(u64ty, 8, 8, alias));
+        let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), pty);
+        f.emit_store(entry, alias, addr, 0, word, u64ty);
+        let jt = |block: BlockId| JumpTarget::empty(block);
+        f.blocks[entry.index()].term = Terminator::branch(cond, jt(patch), jt(read));
         if reset {
-            f.append_inst(
-                patch,
-                InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0),
-                u64ty,
-                ValueFact::Unknown,
-            );
+            f.emit(patch, InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0), u64ty);
         }
         if overwrite {
-            f.append_inst(
-                patch,
-                InstRec::new(Opcode::Store, alias, off, addr.0, replacement.0),
-                signed,
-                ValueFact::Unknown,
-            );
+            f.emit_store(patch, alias, addr, off, replacement, signed);
         }
         f.blocks[patch.index()].term = Terminator::Goto(jt(read));
         let value = f.append_inst(
             read,
-            InstRec::new(
-                Opcode::Load,
-                alias,
-                if read_field { off } else { 0 },
-                addr.0,
-                0,
-            ),
+            InstRec::load(alias, addr, if read_field { off } else { 0 }),
             if read_field { signed } else { u64ty },
             ValueFact::Unknown,
         );
@@ -433,13 +285,8 @@ mod tests {
         let first = *f.blocks[bb.index()].insts.last().unwrap();
         let mut rec = f.inst(first);
         rec.aux = 4;
-        let second = f.append_inst(bb, rec, f.ty(first), ValueFact::Unknown);
-        let sum = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Add, false, first.0, second.0),
-            f.ty(first),
-            ValueFact::Unknown,
-        );
+        let second = f.emit(bb, rec, f.ty(first));
+        let sum = f.emit_binop(bb, BinaryOp::Add, first, second, f.ty(first));
         f.blocks[bb.index()].term = Terminator::Return(Some(sum));
         let graph = SlotGraph::new(&f);
         assert!(!promote_local_slots_once(

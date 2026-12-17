@@ -16,12 +16,8 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     {
         return None;
     }
-    let &[advance, item] = f.edge_arg_slice(target.args) else {
-        return None;
-    };
-    let &[next, decoded] = b.params.as_slice() else {
-        return None;
-    };
+    let &[advance, item] = f.edge_arg_slice(target.args) else { return None; };
+    let &[next, decoded] = b.params.as_slice() else { return None; };
     let (index, one) = op(f, advance, BinaryOp::Add)?;
     if literal(f, one) != Some(1)
         || !word(f, index)
@@ -40,14 +36,7 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     {
         return None;
     }
-    let Terminator::Branch {
-        cond,
-        then_target: yes,
-        else_target: no,
-    } = b.term
-    else {
-        return None;
-    };
+    let (cond, yes, no) = b.term.as_branch()?;
 
     let (needle, key) = op(f, cond, BinaryOp::Eq)?;
     let cast = f.inst(key);
@@ -70,49 +59,29 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     }
     // Count the exact uses in the join and in its backedge. All other
     // values (including a mismatch argument) must come from outside it.
-    if ![advance, next, decoded, key, cond]
-        .into_iter()
-        .all(|v| f.inst(v).uses == 1)
+    if ![advance, next, decoded, key, cond].into_iter().all(|v| f.inst(v).uses == 1)
         || !b.insts.contains(&key)
         || !b.insts.contains(&cond)
-        || b.insts
-            .iter()
-            .any(|&v| v != key && v != cond && !f.inst(v).is_dead())
+        || b.insts.iter().any(|&v| v != key && v != cond && !f.inst(v).is_dead())
     {
         return None;
     }
     let required = b.required_features;
     let mut convert = cast;
     convert.a = item.0;
-    let local = f.append_inst(pred, convert, f.ty(key), ValueFact::Unknown);
+    let local = f.emit(pred, convert, f.ty(key));
     let mut cmp = f.inst(cond);
     cmp.b = local.0;
-    let match_item = f.append_inst(pred, cmp, f.ty(cond), ValueFact::Unknown);
+    let match_item = f.emit(pred, cmp, f.ty(cond));
     let step = f.new_block();
     f.blocks[step.index()].required_features = required;
     f.blocks[pred.index()].insts.retain(|&v| v != advance);
     f.blocks[step.index()].insts.push(advance);
     let args = f.push_edge_args(&[advance]);
-    f.set_term(
-        step,
-        Terminator::Goto(JumpTarget {
-            block: yes.block,
-            args,
-        }),
-    );
+    f.set_term(step, Terminator::Goto(JumpTarget::new(yes.block, args)));
     let args = f.edge_arg_slice(no.args).to_vec();
-    let mismatch = JumpTarget {
-        block: no.block,
-        args: f.push_edge_args(&args),
-    };
-    f.set_term(
-        pred,
-        Terminator::Branch {
-            cond: match_item,
-            then_target: plain_target(step),
-            else_target: mismatch,
-        },
-    );
+    let mismatch = f.edge(no.block, &args);
+    f.set_term(pred, Terminator::branch(match_item, plain_target(step), mismatch));
     f.recompute_uses();
     Some(())
 }

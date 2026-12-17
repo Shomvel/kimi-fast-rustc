@@ -1,64 +1,35 @@
 //! A low-frequency preheader can dominate a hot use of a virtual pair.
 use kfrc_body::{
-    BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::{
     LirFunction,
-    alias::AliasDomain,
-    ir::{Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator, ValueFact},
+    ir::{Function, InstRec, JumpTarget, Terminator, ValueFact},
 };
 use kfrc_cfg_x64::{encode::eval_machine, isel::select_instructions, regalloc::allocate_registers};
 
 #[test]
 fn pair_bindings_survive_every_cold_partition() {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let word = types.intern_int(IntegerWidth::W64, false);
     let pair = types.intern(
         TypeShape::Tuple(vec![word, word]),
         Some(SizeAlign { size: 16, align: 8 }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("cold_alias", abi, word, types);
     let [a, b] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
     let [entry, consumer, producer] = [(); 3].map(|_| f.new_block());
     let goto = |block| {
-        Terminator::Goto(JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        })
+        Terminator::Goto(JumpTarget::empty(block))
     };
     f.set_term(entry, goto(producer));
-    let words = f.append_inst(
-        producer,
-        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, b.0, a.0),
-        pair,
-        ValueFact::Unknown,
-    );
+    let words = f.emit(producer, InstRec::pack_words(b, a), pair);
     f.set_term(producer, goto(consumer));
     let [lo, hi] = [0, 1].map(|lane| {
-        f.append_inst(
-            consumer,
-            InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, lane, words.0, 0),
-            word,
-            ValueFact::Unknown,
-        )
+        f.emit(consumer, InstRec::extract_word(words, lane), word)
     });
-    let diff = f.append_inst(
-        consumer,
-        InstRec::binop(BinaryOp::Sub, false, lo.0, hi.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let diff = f.emit_binop(consumer, BinaryOp::Sub, lo, hi, word);
     f.set_term(consumer, Terminator::Return(Some(diff)));
     f.analyze_cfg_and_escapes();
     f.recompute_uses();

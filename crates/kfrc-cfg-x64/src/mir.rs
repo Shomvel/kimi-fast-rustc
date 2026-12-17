@@ -32,26 +32,11 @@ pub enum PReg {
 
 impl PReg {
     /// SysV AMD64 caller-saved GPRs (clobbered across calls).
-    pub const CALLER_SAVED: &'static [Self] = &[
-        Self::Rax,
-        Self::Rcx,
-        Self::Rdx,
-        Self::Rsi,
-        Self::Rdi,
-        Self::R8,
-        Self::R9,
-        Self::R10,
-        Self::R11,
-    ];
+    pub const CALLER_SAVED: &'static [Self] =
+        &[Self::Rax, Self::Rcx, Self::Rdx, Self::Rsi, Self::Rdi, Self::R8, Self::R9, Self::R10, Self::R11];
 
     /// SysV AMD64 callee-saved GPRs (excluding `Rsp`/`Rbp`).
-    pub const CALLEE_SAVED: &'static [Self] = &[
-        Self::Rbx,
-        Self::R12,
-        Self::R13,
-        Self::R14,
-        Self::R15,
-    ];
+    pub const CALLEE_SAVED: &'static [Self] = &[Self::Rbx, Self::R12, Self::R13, Self::R14, Self::R15];
 
     /// Bitmask of `CALLER_SAVED` GPRs (`1 << (reg as u8)`).
     pub const CALLER_SAVED_MASK: u16 = (1 << Self::Rax as u8)
@@ -86,10 +71,7 @@ impl PReg {
     }
 
     pub const fn is_callee_saved(self) -> bool {
-        matches!(
-            self,
-            Self::Rbx | Self::Rbp | Self::R12 | Self::R13 | Self::R14 | Self::R15
-        )
+        matches!(self, Self::Rbx | Self::Rbp | Self::R12 | Self::R13 | Self::R14 | Self::R15)
     }
 }
 
@@ -177,11 +159,7 @@ pub struct MemOp {
 
 impl MemOp {
     pub const fn base_disp(base: Reg, disp: i32) -> Self {
-        Self {
-            base,
-            index: None,
-            disp,
-        }
+        Self { base, index: None, disp }
     }
 }
 
@@ -215,17 +193,9 @@ pub enum CallStackArg {
     /// 8-byte scalar/GPR stack argument at `[rsp + offset]`.
     Gpr { val: Reg, offset: u32 },
     /// 16/32/64-byte naturally aligned Bank-1 vector stack argument at `[rsp + offset]`.
-    Vec {
-        val: XmmOperand,
-        offset: u32,
-        bytes: u8,
-    },
+    Vec { val: XmmOperand, offset: u32, bytes: u8 },
     /// `PassMode::IndirectOnStack` aggregate copied from `src_ptr` into `[rsp + offset]`.
-    ByVal {
-        src_ptr: Reg,
-        offset: u32,
-        bytes: u32,
-    },
+    ByVal { src_ptr: Reg, offset: u32, bytes: u32 },
 }
 
 /// XMM/YMM output target for `MInst::InlineAsm`.
@@ -269,44 +239,147 @@ impl XmmIntLoad {
 /// Compact x86-64 virtual/physical machine instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MInst {
-    MovImm { dst: Reg, imm: i64 },
-    Mov { dst: Reg, src: Reg },
+    MovImm {
+        dst: Reg,
+        imm: i64,
+    },
+    Mov {
+        dst: Reg,
+        src: Reg,
+    },
     /// Compact 32-bit zero-extending register move (`movl r32, r32`, 2B vs 3B `movq`).
-    Mov32 { dst: Reg, src: Reg },
+    Mov32 {
+        dst: Reg,
+        src: Reg,
+    },
     /// Hardware sign-extending register move (`movsbq`/`movswq`/`movslq` for `src_bits` in `8|16|32`).
-    Movsx { dst: Reg, src: Reg, src_bits: u8 },
-    AluRR { op: AluOp, dst: Reg, lhs: Reg, rhs: Reg, is_32: bool },
-    AluRI { op: AluOp, dst: Reg, lhs: Reg, imm: i32, is_32: bool },
-    UnaryNeg { dst: Reg, src: Reg, is_32: bool },
-    UnaryNot { dst: Reg, src: Reg, is_32: bool },
-    Div { dst: Reg, lhs: Reg, rhs: Reg, signed: bool, is_rem: bool, is_32: bool },
+    Movsx {
+        dst: Reg,
+        src: Reg,
+        src_bits: u8,
+    },
+    AluRR {
+        op: AluOp,
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+        is_32: bool,
+    },
+    AluRI {
+        op: AluOp,
+        dst: Reg,
+        lhs: Reg,
+        imm: i32,
+        is_32: bool,
+    },
+    UnaryNeg {
+        dst: Reg,
+        src: Reg,
+        is_32: bool,
+    },
+    UnaryNot {
+        dst: Reg,
+        src: Reg,
+        is_32: bool,
+    },
+    Div {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+        signed: bool,
+        is_rem: bool,
+        is_32: bool,
+    },
     /// Combined division + remainder in ONE hardware `div`/`idiv` (`rax` -> `dst_q`, `rdx` -> `dst_r`).
-    DivRem { dst_q: Reg, dst_r: Reg, lhs: Reg, rhs: Reg, signed: bool, is_32: bool },
+    DivRem {
+        dst_q: Reg,
+        dst_r: Reg,
+        lhs: Reg,
+        rhs: Reg,
+        signed: bool,
+        is_32: bool,
+    },
     /// High 64 bits of 64×64→128 multiplication (`mul`/`imul`, clobbers `rax`/`rdx` like `Div`).
-    MulHi { dst: Reg, lhs: Reg, rhs: Reg, signed: bool },
+    MulHi {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+        signed: bool,
+    },
     /// Full 64×64→128 multiplication in ONE hardware `mul`/`imul` (`rax` -> `dst_lo`, `rdx` -> `dst_hi`).
-    MulWide { dst_lo: Reg, dst_hi: Reg, lhs: Reg, rhs: Reg, signed: bool },
+    MulWide {
+        dst_lo: Reg,
+        dst_hi: Reg,
+        lhs: Reg,
+        rhs: Reg,
+        signed: bool,
+    },
     /// Hardware bit-count (`popcnt` / `bsr` / `bsf`) for `u8/u16/u32/u64`.
-    BitOp { kind: BitCountKind, bits: u8, dst: Reg, src: Reg, nonzero: bool },
+    BitOp {
+        kind: BitCountKind,
+        bits: u8,
+        dst: Reg,
+        src: Reg,
+        nonzero: bool,
+    },
     /// Double-precision right shift immediate (`shrdq $imm, hi, dst`):
     /// computes `(lo >> imm) | (hi << (64 - imm))` for `1 <= imm <= 63`.
-    ShrdImm { dst: Reg, lo: Reg, hi: Reg, imm: u8 },
+    ShrdImm {
+        dst: Reg,
+        lo: Reg,
+        hi: Reg,
+        imm: u8,
+    },
     /// Double-precision right shift by `%cl` (`shrdq %cl, hi, dst`):
     /// computes `(lo >> (cnt & 63)) | (hi << (64 - (cnt & 63)))` (or `lo` when `cnt & 63 == 0`).
-    ShrdCl { dst: Reg, lo: Reg, hi: Reg, cnt: Reg },
+    ShrdCl {
+        dst: Reg,
+        lo: Reg,
+        hi: Reg,
+        cnt: Reg,
+    },
     /// 64-bit add capturing unsigned carry (`addq`, never `leaq`):
     /// `dst_lo = lhs + rhs`; if `carry` is `Some(c)`, `c = CF (0/1)`; always sets `CF`.
-    AddCarry { dst_lo: Reg, carry: Option<Reg>, lhs: Reg, rhs: Reg },
+    AddCarry {
+        dst_lo: Reg,
+        carry: Option<Reg>,
+        lhs: Reg,
+        rhs: Reg,
+    },
     /// Add a sign-extended immediate and set CF, even for +/-1 or an untied dst.
-    AddCarryImm { dst: Reg, lhs: Reg, imm: i32 },
+    AddCarryImm {
+        dst: Reg,
+        lhs: Reg,
+        imm: i32,
+    },
     /// 64-bit add-with-carry register (`adcq rhs, dst`), consuming `CF` from preceding `AddCarry`.
-    AdcRR { dst: Reg, lhs: Reg, rhs: Reg },
+    AdcRR {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
     /// 64-bit add-with-carry immediate (`adcq $imm, dst`), consuming `CF` from preceding `AddCarry`.
-    AdcRI { dst: Reg, lhs: Reg, imm: i32 },
+    AdcRI {
+        dst: Reg,
+        lhs: Reg,
+        imm: i32,
+    },
     /// Hardware bit-rotation immediate (`rol`/`ror $imm, dst`) for `8/16/32/64`-bit integers.
-    RotateImm { dst: Reg, src: Reg, imm: u8, left: bool, bits: u8 },
+    RotateImm {
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+        left: bool,
+        bits: u8,
+    },
     /// Hardware bit-rotation by `%cl` (`rol`/`ror %cl, dst`) for `8/16/32/64`-bit integers.
-    RotateCl { dst: Reg, src: Reg, cnt: Reg, left: bool, bits: u8 },
+    RotateCl {
+        dst: Reg,
+        src: Reg,
+        cnt: Reg,
+        left: bool,
+        bits: u8,
+    },
     /// Hardware add/sub capturing `CF` (unsigned) or `OF` (signed) atomically (`add`/`sub` + `setc`/`seto`).
     AluOverflow {
         is_sub: bool,
@@ -318,44 +391,146 @@ pub enum MInst {
         rhs: Reg,
     },
     /// Hardware byte-swap (`rol16` / `bswap32` / `bswap64`).
-    Bswap { bits: u8, dst: Reg, src: Reg },
+    Bswap {
+        bits: u8,
+        dst: Reg,
+        src: Reg,
+    },
     /// Register BT: CF = lhs[rhs % (is_32 ? 32 : 64)]. Never a memory bit string.
-    Bt { lhs: Reg, rhs: Reg, is_32: bool },
-    CmpRR { lhs: Reg, rhs: Reg, is_32: bool },
-    CmpRI { lhs: Reg, imm: i32, is_32: bool },
+    Bt {
+        lhs: Reg,
+        rhs: Reg,
+        is_32: bool,
+    },
+    CmpRR {
+        lhs: Reg,
+        rhs: Reg,
+        is_32: bool,
+    },
+    CmpRI {
+        lhs: Reg,
+        imm: i32,
+        is_32: bool,
+    },
     /// Bit-test immediate (`test reg, imm`), fusing `(x & imm) == 0 / != 0` without scratch regs!
-    TestRI { lhs: Reg, imm: i32, is_32: bool },
+    TestRI {
+        lhs: Reg,
+        imm: i32,
+        is_32: bool,
+    },
     /// Memory-operand comparison (`cmp [mem], reg` if `mem_is_lhs`, else `cmp reg, [mem]`).
-    CmpRM { reg: Reg, mem: MemOp, mem_is_lhs: bool, bytes: u8 },
+    CmpRM {
+        reg: Reg,
+        mem: MemOp,
+        mem_is_lhs: bool,
+        bytes: u8,
+    },
     /// Direct memory-immediate comparison (`cmp [mem], imm`).
-    CmpMI { mem: MemOp, imm: i32, bytes: u8 },
-    TestMI { mem: MemOp, imm: i32, bytes: u8 },
-    TestRM { reg: Reg, mem: MemOp, bytes: u8 },
+    CmpMI {
+        mem: MemOp,
+        imm: i32,
+        bytes: u8,
+    },
+    TestMI {
+        mem: MemOp,
+        imm: i32,
+        bytes: u8,
+    },
+    TestRM {
+        reg: Reg,
+        mem: MemOp,
+        bytes: u8,
+    },
     /// Memory-operand ALU (`dst = lhs op [mem]`, for Add/Sub/And/Or/Xor, `TiedDef(1)`).
-    AluRM { op: AluOp, dst: Reg, lhs: Reg, mem: MemOp, bytes: u8 },
+    AluRM {
+        op: AluOp,
+        dst: Reg,
+        lhs: Reg,
+        mem: MemOp,
+        bytes: u8,
+    },
     /// In-place memory-immediate RMW ALU (`op [mem], imm`, for Add/Sub/And/Or/Xor, `bytes` in `1|2|4|8`).
-    AluMI { op: AluOp, mem: MemOp, imm: i32, bytes: u8 },
+    AluMI {
+        op: AluOp,
+        mem: MemOp,
+        imm: i32,
+        bytes: u8,
+    },
     /// In-place memory-register RMW ALU (`op [mem], src`, for Add/Sub/And/Or/Xor, `bytes` in `1|2|4|8`).
-    AluMR { op: AluOp, mem: MemOp, src: Reg, bytes: u8 },
-    SetCc { dst: Reg, cc: CondCode },
-    CMov { dst: Reg, cc: CondCode, src: Reg, fallback: Reg, is_32: bool },
-    Load { dst: Reg, mem: MemOp, bytes: u8 },
+    AluMR {
+        op: AluOp,
+        mem: MemOp,
+        src: Reg,
+        bytes: u8,
+    },
+    SetCc {
+        dst: Reg,
+        cc: CondCode,
+    },
+    CMov {
+        dst: Reg,
+        cc: CondCode,
+        src: Reg,
+        fallback: Reg,
+        is_32: bool,
+    },
+    Load {
+        dst: Reg,
+        mem: MemOp,
+        bytes: u8,
+    },
     /// Hardware sign-extending memory load (`movsbq`/`movswq`/`movslq`, `src_bytes` in `1|2|4`).
-    LoadSx { dst: Reg, mem: MemOp, src_bytes: u8 },
+    LoadSx {
+        dst: Reg,
+        mem: MemOp,
+        src_bytes: u8,
+    },
     /// Atomic TSO load: encodes identically to `Load`, but acts as a hard memory barrier
     /// in post-RA peepholes (never forwarded, cached, merged, or eliminated).
-    AtomicLoad { dst: Reg, mem: MemOp, bytes: u8 },
+    AtomicLoad {
+        dst: Reg,
+        mem: MemOp,
+        bytes: u8,
+    },
     /// Atomic TSO store: emits `mov` (+ `mfence` when `seq_cst`), acts as a hard memory
     /// barrier in post-RA peepholes (never forwarded, cached, merged, or eliminated).
-    AtomicStore { mem: MemOp, src: Reg, bytes: u8, seq_cst: bool },
-    Store { mem: MemOp, src: Reg, bytes: u8 },
+    AtomicStore {
+        mem: MemOp,
+        src: Reg,
+        bytes: u8,
+        seq_cst: bool,
+    },
+    Store {
+        mem: MemOp,
+        src: Reg,
+        bytes: u8,
+    },
     /// Direct immediate-to-memory store (`mov [mem], imm32/imm16/imm8`), avoiding scratch regs!
-    StoreImm { mem: MemOp, imm: i32, bytes: u8 },
-    Lea { dst: Reg, mem: MemOp },
-    LeaTable { dst: Reg, align: u8, data: std::sync::Arc<[u8]> },
-    LeaSymbol { dst: Reg, symbol: String, addend: i64, is_tls: bool },
+    StoreImm {
+        mem: MemOp,
+        imm: i32,
+        bytes: u8,
+    },
+    Lea {
+        dst: Reg,
+        mem: MemOp,
+    },
+    LeaTable {
+        dst: Reg,
+        align: u8,
+        data: std::sync::Arc<[u8]>,
+    },
+    LeaSymbol {
+        dst: Reg,
+        symbol: String,
+        addend: i64,
+        is_tls: bool,
+    },
     /// Load/store to an explicitly allocated local frame slot offset (`[rbp - offset]`).
-    SlotAddr { dst: Reg, slot_offset: i32 },
+    SlotAddr {
+        dst: Reg,
+        slot_offset: i32,
+    },
     CallDirect {
         symbol: String,
         args: Vec<Reg>,
@@ -405,10 +580,19 @@ pub enum MInst {
     ParallelCopy(Vec<(Reg, Reg)>),
     /// Parallel copy emitted for Bank-1 XMM CFG block-argument edges / ABI moves.
     ParallelCopyXmm(Vec<(XmmOperand, XmmOperand)>),
-    Jmp { target: u32 },
-    Jcc { cc: CondCode, target: u32 },
+    Jmp {
+        target: u32,
+    },
+    Jcc {
+        cc: CondCode,
+        target: u32,
+    },
     /// Dense RIP-relative 32-bit offset jump table (`0 <= idx < targets.len()`, clobbers `tmp` & `R11`).
-    JumpTable { idx: Reg, tmp: Reg, targets: Vec<u32> },
+    JumpTable {
+        idx: Reg,
+        tmp: Reg,
+        targets: Vec<u32>,
+    },
     Ret {
         ret_regs: Vec<PReg>,
         ret_xmms: Vec<XmmReg>,
@@ -419,9 +603,15 @@ pub enum MInst {
     /// AVX2 block returning to baseline x86-64 code (Backend v3 M5 S6).
     VZeroUpper,
     /// Zero a 128-bit XMM register (`pxor dst, dst` / `vpxor dst, dst, dst`).
-    ZeroXmm { dst: XmmOperand },
+    ZeroXmm {
+        dst: XmmOperand,
+    },
     /// Move 32/64-bit GPR bits into `xmm` (low lane) for float/SIMD/SysV ABI.
-    MovToXmm { xmm: XmmOperand, src: Reg, is_f32: bool },
+    MovToXmm {
+        xmm: XmmOperand,
+        src: Reg,
+        is_f32: bool,
+    },
     /// Insert 64-bit GPR bits into high 64-bit lane of `lo`, writing `dst` (`punpcklqdq`).
     /// Uses explicit `EarlyDef` `tmp` (zero implicit `xmm2`/`xmm15` clobber).
     MovHiToXmm {
@@ -431,7 +621,11 @@ pub enum MInst {
         tmp: XmmOperand,
     },
     /// Extract 32/64-bit low lane of `xmm` into GPR.
-    MovFromXmm { dst: Reg, xmm: XmmOperand, is_f32: bool },
+    MovFromXmm {
+        dst: Reg,
+        xmm: XmmOperand,
+        is_f32: bool,
+    },
     /// Extract high 64-bit lane of `xmm` into GPR (`pshufd tmp, xmm, 0xEE` + `movq dst, tmp`).
     /// Uses explicit `EarlyDef` `tmp` (zero implicit `xmm2`/`xmm15` clobber).
     MovHiFromXmm {
@@ -440,17 +634,38 @@ pub enum MInst {
         tmp: XmmOperand,
     },
     /// Register-to-register 128-bit XMM move (`movdqa dst, src` / `vmovdqa`).
-    MovXmm { dst: XmmOperand, src: XmmOperand },
+    MovXmm {
+        dst: XmmOperand,
+        src: XmmOperand,
+    },
     /// Scalar 32-bit (`movss`/`vmovss`) or 64-bit (`movsd`/`vmovsd`) float memory load into XMM.
     /// Bank-1 `Float` spill slots always use `is_f32: false` (8B `movsd`/`vmovsd`).
-    LoadFloat { dst: XmmOperand, mem: MemOp, is_f32: bool },
+    LoadFloat {
+        dst: XmmOperand,
+        mem: MemOp,
+        is_f32: bool,
+    },
     /// Scalar 32-bit (`movss`/`vmovss`) or 64-bit (`movsd`/`vmovsd`) float memory store from XMM.
-    StoreFloat { src: XmmOperand, mem: MemOp, is_f32: bool },
+    StoreFloat {
+        src: XmmOperand,
+        mem: MemOp,
+        is_f32: bool,
+    },
     /// Direct 128-bit unaligned memory load into XMM (`movdqu xmm, [mem]` / `vmovdqu`).
-    LoadXmm128 { xmm: XmmOperand, mem: MemOp },
-    LoadXmmInt { xmm: XmmOperand, mem: MemOp, kind: XmmIntLoad },
+    LoadXmm128 {
+        xmm: XmmOperand,
+        mem: MemOp,
+    },
+    LoadXmmInt {
+        xmm: XmmOperand,
+        mem: MemOp,
+        kind: XmmIntLoad,
+    },
     /// Direct 128-bit unaligned store from XMM to memory (`movdqu [mem], xmm` / `vmovdqu`).
-    StoreXmm128 { mem: MemOp, xmm: XmmOperand },
+    StoreXmm128 {
+        mem: MemOp,
+        xmm: XmmOperand,
+    },
     /// Scalar SSE2/VEX float binary op `dst = lhs op rhs` (`Add`/`Sub`/`Mul`/`Div`).
     FloatBinOpXmm {
         op: BinaryOp,
@@ -520,7 +735,10 @@ pub enum MInst {
         aux_xmm0: Option<XmmOperand>,
     },
     /// Zero a 256-bit (`ymm`) / 512-bit (`zmm`) vector register (`vpxor xmm_dst, xmm_dst, xmm_dst`).
-    ZeroVecWide { dst: XmmOperand, is_512: bool },
+    ZeroVecWide {
+        dst: XmmOperand,
+        is_512: bool,
+    },
     /// Native 256-bit (AVX2 `ymm`) / 512-bit (AVX-512 `zmm`) unaligned memory load.
     LoadVecWide {
         reg: XmmOperand,
@@ -642,6 +860,40 @@ impl CondCode {
     }
 }
 
+// The same patterns bind &MemOp or &mut MemOp, depending on the borrow.
+// A machine instruction has at most one explicit memory operand. SlotAddr
+// and rendered asm carry abstract stack offsets, not MemOps.
+macro_rules! memory_operand {
+    ($inst:expr) => {
+        match $inst {
+            Self::Load { mem, .. }
+            | Self::LoadSx { mem, .. }
+            | Self::AtomicLoad { mem, .. }
+            | Self::LoadFloat { mem, .. }
+            | Self::StoreFloat { mem, .. }
+            | Self::LoadXmm128 { mem, .. }
+            | Self::LoadXmmInt { mem, .. }
+            | Self::StoreXmm128 { mem, .. }
+            | Self::LoadVecWide { mem, .. }
+            | Self::StoreVecWide { mem, .. }
+            | Self::Store { mem, .. }
+            | Self::AtomicStore { mem, .. }
+            | Self::StoreImm { mem, .. }
+            | Self::Lea { mem, .. }
+            | Self::CmpRM { mem, .. }
+            | Self::TestRM { mem, .. }
+            | Self::CmpMI { mem, .. }
+            | Self::TestMI { mem, .. }
+            | Self::AluRM { mem, .. }
+            | Self::AluMI { mem, .. }
+            | Self::AluMR { mem, .. }
+            | Self::SimdWideXmm { rhs_mem: Some(mem), .. }
+            | Self::Vpternlogq512 { src3_mem: Some(mem), .. } => Some(mem),
+            _ => None,
+        }
+    };
+}
+
 impl MInst {
     /// Backward EFLAGS transfer shared by peepholes and the encoder.
     pub(crate) fn flags_before(&self, mut live_f: FlagDemand) -> FlagDemand {
@@ -658,8 +910,10 @@ impl MInst {
             MInst::CmpRR { .. }
             | MInst::CmpRI { .. }
             | MInst::TestRI { .. }
-            | MInst::CmpRM { .. } | MInst::TestRM { .. }
-            | MInst::CmpMI { .. } | MInst::TestMI { .. }
+            | MInst::CmpRM { .. }
+            | MInst::TestRM { .. }
+            | MInst::CmpMI { .. }
+            | MInst::TestMI { .. }
             | MInst::AluRM { .. }
             | MInst::AluMI { .. }
             | MInst::AluMR { .. }
@@ -672,36 +926,23 @@ impl MInst {
             | MInst::CallIndirect { .. } => {
                 live_f = FlagDemand::Dead;
             }
-            MInst::AluRR {
-                op, dst, lhs, rhs, ..
-            } => {
+            MInst::AluRR { op, dst, lhs, rhs, .. } => {
                 let uses_lea = op == AluOp::Add
                     && dst != lhs
                     && dst != rhs
                     && lhs != Reg::Phys(PReg::Rsp)
                     && rhs != Reg::Phys(PReg::Rsp);
-                if !uses_lea
-                    && matches!(
-                        op,
-                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                    )
-                {
+                if !uses_lea && matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor) {
                     live_f = FlagDemand::Dead;
                 }
             }
-            MInst::AluRI {
-                op, dst, lhs, imm, ..
-            } => {
+            MInst::AluRI { op, dst, lhs, imm, .. } => {
                 let uses_lea = (op == AluOp::Add && dst != lhs && imm != 0)
                     || (op == AluOp::Sub && dst != lhs && imm != i32::MIN && imm != 0);
-                let uses_inc_dec =
-                    matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
+                let uses_inc_dec = matches!(op, AluOp::Add | AluOp::Sub) && (imm == 1 || imm == -1);
                 if !uses_lea
                     && !uses_inc_dec
-                    && matches!(
-                        op,
-                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-                    )
+                    && matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
                 {
                     live_f = FlagDemand::Dead;
                 }
@@ -717,533 +958,46 @@ impl MInst {
         self.flags_before(after) != FlagDemand::Dead
     }
 
-    /// Visit every `MemOp` operand referenced by this instruction (single source of truth).
+    #[inline]
+    pub(crate) fn mem_op(&self) -> Option<&MemOp> {
+        memory_operand!(self)
+    }
+
+    #[inline]
+    pub(crate) fn mem_op_mut(&mut self) -> Option<&mut MemOp> {
+        memory_operand!(self)
+    }
+
     pub fn for_each_mem_op(&self, mut f: impl FnMut(&MemOp)) {
-        match self {
-            Self::Load { mem, .. }
-            | Self::LoadSx { mem, .. }
-            | Self::AtomicLoad { mem, .. }
-            | Self::LoadFloat { mem, .. }
-            | Self::StoreFloat { mem, .. }
-            | Self::LoadXmm128 { mem, .. } | Self::LoadXmmInt { mem, .. }
-            | Self::StoreXmm128 { mem, .. }
-            | Self::LoadVecWide { mem, .. }
-            | Self::StoreVecWide { mem, .. }
-            | Self::Store { mem, .. }
-            | Self::AtomicStore { mem, .. }
-            | Self::StoreImm { mem, .. }
-            | Self::Lea { mem, .. }
-            | Self::CmpRM { mem, .. } | Self::TestRM { mem, .. }
-            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
-            | Self::AluRM { mem, .. }
-            | Self::AluMI { mem, .. }
-            | Self::AluMR { mem, .. }
-            | Self::SimdWideXmm {
-                rhs_mem: Some(mem), ..
-            }
-            | Self::Vpternlogq512 {
-                src3_mem: Some(mem),
-                ..
-            } => f(mem),
-            _ => {}
+        if let Some(mem) = self.mem_op() {
+            f(mem);
         }
     }
+}
 
-    /// Visit every GPR `Reg` read by this instruction (single source of truth).
-    pub fn for_each_use_reg(&self, mut f: impl FnMut(Reg)) {
-        #[inline]
-        fn visit_mem(mem: &MemOp, f: &mut impl FnMut(Reg)) {
-            f(mem.base);
-            if let Some((ir, _)) = mem.index {
-                f(ir);
-            }
-        }
-        match self {
-            Self::MovImm { .. }
-            | Self::SetCc { .. }
-            | Self::LeaSymbol { .. } | Self::LeaTable { .. }
-            | Self::SlotAddr { .. }
-            | Self::ZeroXmm { .. }
-            | Self::MovFromXmm { .. }
-            | Self::MovHiFromXmm { .. }
-            | Self::MovXmm { .. }
-            | Self::FloatBinOpXmm { .. }
-            | Self::FloatCmpXmm { .. }
-            | Self::FloatToFloatXmm { .. }
-            | Self::FloatToIntXmm { .. }
-            | Self::FloatUnaryXmm { .. }
-            | Self::Simd128Xmm { .. }
-            | Self::ZeroVecWide { .. }
-            | Self::MovVecWide { .. }
-            | Self::ParallelCopyXmm(_)
-            | Self::Jmp { .. }
-            | Self::Jcc { .. }
-            | Self::Ret { .. }
-            | Self::MFence
-            | Self::VZeroUpper
-            | Self::Trap => {}
-            Self::Mov { src, .. }
-            | Self::Mov32 { src, .. }
-            | Self::Movsx { src, .. }
-            | Self::UnaryNeg { src, .. }
-            | Self::UnaryNot { src, .. }
-            | Self::MovToXmm { src, .. }
-            | Self::MovHiToXmm { src, .. }
-            | Self::IntToFloatXmm { src, .. }
-            | Self::BitOp { src, .. }
-            | Self::Bswap { src, .. }
-            | Self::RotateImm { src, .. }
-            | Self::BroadcastVecWide { src, .. } => f(*src),
-            Self::RotateCl { src, cnt, .. } => {
-                f(*src);
-                f(*cnt);
-            }
-            Self::AluRR { lhs, rhs, .. }
-            | Self::Div { lhs, rhs, .. }
-            | Self::MulHi { lhs, rhs, .. }
-            | Self::DivRem { lhs, rhs, .. }
-            | Self::MulWide { lhs, rhs, .. }
-            | Self::AddCarry { lhs, rhs, .. }
-            | Self::AluOverflow { lhs, rhs, .. }
-            | Self::AdcRR { lhs, rhs, .. }
-            | Self::CmpRR { lhs, rhs, .. } | Self::Bt { lhs, rhs, .. } => {
-                f(*lhs);
-                f(*rhs);
-            }
-            Self::ShrdImm { lo, hi, .. } => {
-                f(*lo);
-                f(*hi);
-            }
-            Self::ShrdCl { lo, hi, cnt, .. } => {
-                f(*lo);
-                f(*hi);
-                f(*cnt);
-            }
-            Self::AluRI { lhs, .. }
-            | Self::AddCarryImm { lhs, .. }
-            | Self::AdcRI { lhs, .. }
-            | Self::CmpRI { lhs, .. }
-            | Self::TestRI { lhs, .. } => f(*lhs),
-            Self::JumpTable { idx, .. } => f(*idx),
-            Self::CMov { src, fallback, .. } => {
-                f(*src);
-                f(*fallback);
-            }
-            Self::Load { mem, .. }
-            | Self::LoadSx { mem, .. }
-            | Self::AtomicLoad { mem, .. }
-            | Self::LoadFloat { mem, .. }
-            | Self::StoreFloat { mem, .. }
-            | Self::LoadXmm128 { mem, .. } | Self::LoadXmmInt { mem, .. }
-            | Self::StoreXmm128 { mem, .. }
-            | Self::LoadVecWide { mem, .. }
-            | Self::StoreVecWide { mem, .. }
-            | Self::Lea { mem, .. }
-            | Self::StoreImm { mem, .. }
-            | Self::CmpMI { mem, .. } | Self::TestMI { mem, .. }
-            | Self::AluMI { mem, .. } => visit_mem(mem, &mut f),
-            Self::CmpRM { reg, mem, .. } | Self::TestRM { reg, mem, .. } => {
-                f(*reg);
-                visit_mem(mem, &mut f);
-            }
-            Self::AluRM { lhs, mem, .. } => {
-                f(*lhs);
-                visit_mem(mem, &mut f);
-            }
-            Self::Store { mem, src, .. }
-            | Self::AtomicStore { mem, src, .. }
-            | Self::AluMR { mem, src, .. } => {
-                visit_mem(mem, &mut f);
-                f(*src);
-            }
-            Self::CallDirect {
-                args, stack_args, ..
-            } => {
-                for &a in args {
-                    f(a);
-                }
-                for sa in stack_args {
-                    match *sa {
-                        CallStackArg::Gpr { val, .. } => f(val),
-                        CallStackArg::ByVal { src_ptr, .. } => f(src_ptr),
-                        CallStackArg::Vec { .. } => {}
-                    }
-                }
-            }
-            Self::TailCallDirect { args, .. } => {
-                for &a in args {
-                    f(a);
-                }
-            }
-            Self::CallIndirect {
-                target,
-                args,
-                stack_args,
-                ..
-            } => {
-                f(*target);
-                for &a in args {
-                    f(a);
-                }
-                for sa in stack_args {
-                    match *sa {
-                        CallStackArg::Gpr { val, .. } => f(val),
-                        CallStackArg::ByVal { src_ptr, .. } => f(src_ptr),
-                        CallStackArg::Vec { .. } => {}
-                    }
-                }
-            }
-            Self::InlineAsm { inputs, .. } => {
-                for &(_, s) in inputs {
-                    f(s);
-                }
-            }
-            Self::ParallelCopy(pairs) => {
-                for &(_, s) in pairs {
-                    f(s);
-                }
-            }
-            Self::SimdWideXmm { rhs_mem, .. } => {
-                if let Some(mem) = rhs_mem {
-                    visit_mem(mem, &mut f);
-                }
-            }
-            Self::Vpternlogq512 { src3_mem, .. } => {
-                if let Some(mem) = src3_mem {
-                    visit_mem(mem, &mut f);
-                }
-            }
-            Self::InlineAsmRendered(asm) => {
-                for &(_, src) in &asm.in_gprs {
-                    f(src);
-                }
-                for xmm_in in &asm.in_xmms {
-                    if let MAsmXmmIn::FromGpr { src, .. } = *xmm_in {
-                        f(src);
-                    }
-                }
-            }
-        }
+mod registers;
+
+/// Destructive SSE may swap arguments only for single-step, commutative
+/// operations. Wide load folding can additionally swap native signed min/max.
+pub(crate) fn simd_commutes(op: Simd128Op, wide: bool) -> bool {
+    use Simd128Op::*;
+    match op {
+        BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | MulLo16 | MulHiU16 | CmpEq8 | CmpEq16 | CmpEq32
+        | CmpEq64 | MinU8 | MaxU8 => true,
+        MinS8 | MaxS8 => wide,
+        PsadBw | PmaddWd => !wide,
+        _ => false,
     }
+}
 
-    /// Visit every GPR `Reg` explicitly written by this instruction (single source of truth).
-    pub fn for_each_def_reg(&self, mut f: impl FnMut(Reg)) {
-        match self {
-            Self::MovImm { dst, .. }
-            | Self::SetCc { dst, .. }
-            | Self::LeaSymbol { dst, .. } | Self::LeaTable { dst, .. }
-            | Self::SlotAddr { dst, .. }
-            | Self::Mov { dst, .. }
-            | Self::Mov32 { dst, .. }
-            | Self::Movsx { dst, .. }
-            | Self::UnaryNeg { dst, .. }
-            | Self::UnaryNot { dst, .. }
-            | Self::AluRR { dst, .. }
-            | Self::AluRM { dst, .. }
-            | Self::Div { dst, .. }
-            | Self::MulHi { dst, .. }
-            | Self::BitOp { dst, .. }
-            | Self::Bswap { dst, .. }
-            | Self::RotateImm { dst, .. }
-            | Self::RotateCl { dst, .. }
-            | Self::ShrdImm { dst, .. }
-            | Self::ShrdCl { dst, .. }
-            | Self::AdcRR { dst, .. }
-            | Self::AddCarryImm { dst, .. }
-            | Self::AdcRI { dst, .. }
-            | Self::AluRI { dst, .. }
-            | Self::CMov { dst, .. }
-            | Self::Load { dst, .. }
-            | Self::LoadSx { dst, .. }
-            | Self::AtomicLoad { dst, .. }
-            | Self::Lea { dst, .. }
-            | Self::MovFromXmm { dst, .. }
-            | Self::MovHiFromXmm { dst, .. }
-            | Self::FloatCmpXmm { dst, .. }
-            | Self::FloatToIntXmm { dst, .. } => f(*dst),
-            Self::IntToFloatXmm { tmp_gpr, .. } => {
-                if let Some(t) = tmp_gpr {
-                    f(*t);
-                }
-            }
-            Self::JumpTable { tmp, .. } => f(*tmp),
-            Self::DivRem { dst_q, dst_r, .. } => {
-                f(*dst_q);
-                f(*dst_r);
-            }
-            Self::MulWide { dst_lo, dst_hi, .. } => {
-                f(*dst_lo);
-                f(*dst_hi);
-            }
-            Self::AddCarry { dst_lo, carry, .. } => {
-                f(*dst_lo);
-                if let Some(c) = carry {
-                    f(*c);
-                }
-            }
-            Self::AluOverflow { dst, ovf, .. } => {
-                f(*dst);
-                f(*ovf);
-            }
-            Self::Simd128Xmm { bitmask_dst, .. } | Self::SimdWideXmm { bitmask_dst, .. } => {
-                if let Some(d) = bitmask_dst {
-                    f(*d);
-                }
-            }
-            Self::CallDirect {
-                ret,
-                ret2,
-                extra_rets,
-                ..
-            } => {
-                if let Some(r) = ret {
-                    f(*r);
-                }
-                if let Some(r2) = ret2 {
-                    f(*r2);
-                }
-                for &(_, r) in extra_rets {
-                    f(r);
-                }
-            }
-            Self::CallIndirect { ret, ret2, .. } => {
-                if let Some(r) = ret {
-                    f(*r);
-                }
-                if let Some(r2) = ret2 {
-                    f(*r2);
-                }
-            }
-            Self::InlineAsm { outputs, .. } => {
-                for &(d, _) in outputs {
-                    f(d);
-                }
-            }
-            Self::ParallelCopy(pairs) => {
-                for &(d, _) in pairs {
-                    f(d);
-                }
-            }
-            Self::Bt { .. }
-            | Self::CmpRR { .. }
-            | Self::CmpRI { .. }
-            | Self::TestRI { .. }
-            | Self::CmpRM { .. } | Self::TestRM { .. }
-            | Self::CmpMI { .. } | Self::TestMI { .. }
-            | Self::Store { .. }
-            | Self::AtomicStore { .. }
-            | Self::StoreImm { .. }
-            | Self::AluMI { .. }
-            | Self::AluMR { .. }
-            | Self::TailCallDirect { .. }
-            | Self::Jmp { .. }
-            | Self::Jcc { .. }
-            | Self::Ret { .. }
-            | Self::MFence
-            | Self::VZeroUpper
-            | Self::ZeroXmm { .. }
-            | Self::MovToXmm { .. }
-            | Self::MovHiToXmm { .. }
-            | Self::MovXmm { .. }
-            | Self::LoadFloat { .. }
-            | Self::StoreFloat { .. }
-            | Self::LoadXmm128 { .. } | Self::LoadXmmInt { .. }
-            | Self::StoreXmm128 { .. }
-            | Self::ZeroVecWide { .. }
-            | Self::LoadVecWide { .. }
-            | Self::BroadcastVecWide { .. }
-            | Self::StoreVecWide { .. }
-            | Self::MovVecWide { .. }
-            | Self::Vpternlogq512 { .. }
-            | Self::FloatBinOpXmm { .. }
-            | Self::FloatToFloatXmm { .. }
-            | Self::FloatUnaryXmm { .. }
-            | Self::ParallelCopyXmm(_)
-            | Self::InlineAsmRendered(_)
-            | Self::Trap => {}
-        }
-    }
-
-    /// Visit every Bank-1 `XmmOperand` read by this instruction (single source of truth).
-    pub fn for_each_use_xmm(&self, mut f: impl FnMut(XmmOperand)) {
-        match self {
-            Self::MovHiToXmm { lo, .. } => f(*lo),
-            Self::MovFromXmm { xmm, .. }
-            | Self::MovHiFromXmm { xmm, .. }
-            | Self::StoreXmm128 { xmm, .. } => f(*xmm),
-            Self::MovXmm { src, .. }
-            | Self::StoreFloat { src, .. }
-            | Self::FloatToFloatXmm { src, .. }
-            | Self::FloatToIntXmm { src, .. } => f(*src),
-            Self::FloatBinOpXmm { lhs, rhs, .. } | Self::FloatCmpXmm { lhs, rhs, .. } => {
-                f(*lhs);
-                f(*rhs);
-            }
-            Self::FloatUnaryXmm { lhs, rhs, .. } => {
-                f(*lhs);
-                if let Some(r) = rhs {
-                    f(*r);
-                }
-            }
-            Self::Simd128Xmm {
-                op,
-                lhs,
-                rhs,
-                aux_xmm0,
-                ..
-            } => {
-                f(*lhs);
-                if !op.is_unary() && !op.is_bitmask() {
-                    f(*rhs);
-                }
-                if let Some(a0) = aux_xmm0 {
-                    f(*a0);
-                }
-            }
-            Self::StoreVecWide { reg, .. } => f(*reg),
-            Self::MovVecWide { src, .. } => f(*src),
-            Self::SimdWideXmm {
-                op,
-                lhs,
-                rhs,
-                rhs_mem,
-                ..
-            } => {
-                f(*lhs);
-                if !op.is_unary() && !op.is_bitmask() && rhs_mem.is_none() {
-                    f(*rhs);
-                }
-            }
-            Self::Vpternlogq512 {
-                src1,
-                src2,
-                src3,
-                src3_mem,
-                ..
-            } => {
-                f(*src1);
-                f(*src2);
-                if src3_mem.is_none() {
-                    f(*src3);
-                }
-            }
-            Self::CallDirect {
-                xmm_args,
-                stack_args,
-                ..
-            }
-            | Self::CallIndirect {
-                xmm_args,
-                stack_args,
-                ..
-            } => {
-                for &(_, x) in xmm_args {
-                    f(x);
-                }
-                for sa in stack_args {
-                    if let CallStackArg::Vec { val, .. } = *sa {
-                        f(val);
-                    }
-                }
-            }
-            Self::TailCallDirect { xmm_args, .. } => {
-                for &(_, x) in xmm_args {
-                    f(x);
-                }
-            }
-            Self::Ret { ret_xmms, .. } => {
-                for &x in ret_xmms {
-                    f(XmmOperand::Phys(x));
-                }
-            }
-            Self::ParallelCopyXmm(pairs) => {
-                for &(_, s) in pairs {
-                    f(s);
-                }
-            }
-            Self::InlineAsmRendered(asm) => {
-                for xmm_in in &asm.in_xmms {
-                    if let MAsmXmmIn::FromXmm { src, .. } = *xmm_in {
-                        f(src);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Visit every Bank-1 `XmmOperand` written by this instruction (single source of truth).
-    pub fn for_each_def_xmm(&self, mut f: impl FnMut(XmmOperand)) {
-        match self {
-            Self::ZeroXmm { dst }
-            | Self::ZeroVecWide { dst, .. }
-            | Self::MovXmm { dst, .. }
-            | Self::MovVecWide { dst, .. }
-            | Self::BroadcastVecWide { dst, .. }
-            | Self::LoadFloat { dst, .. }
-            | Self::FloatBinOpXmm { dst, .. }
-            | Self::FloatToFloatXmm { dst, .. }
-            | Self::IntToFloatXmm { dst, .. }
-            | Self::FloatUnaryXmm { dst, .. } => f(*dst),
-            Self::MovToXmm { xmm, .. } | Self::LoadXmm128 { xmm, .. } | Self::LoadXmmInt { xmm, .. } => f(*xmm),
-            Self::LoadVecWide { reg, .. } => f(*reg),
-            Self::MovHiToXmm { dst, tmp, .. } => {
-                f(*dst);
-                f(*tmp);
-            }
-            Self::MovHiFromXmm { tmp, .. } => f(*tmp),
-            Self::FloatToIntXmm {
-                tmp_xmm1,
-                tmp_xmm2,
-                ..
-            } => {
-                if let Some(t1) = tmp_xmm1 {
-                    f(*t1);
-                }
-                if let Some(t2) = tmp_xmm2 {
-                    f(*t2);
-                }
-            }
-            Self::Simd128Xmm {
-                op,
-                dst,
-                tmp1,
-                tmp2,
-                ..
-            } => {
-                if !op.is_bitmask() {
-                    f(*dst);
-                }
-                if let Some(t1) = tmp1 {
-                    f(*t1);
-                }
-                if let Some(t2) = tmp2 {
-                    f(*t2);
-                }
-            }
-            Self::SimdWideXmm {
-                op, dst, tmp, ..
-            } => {
-                if !op.is_bitmask() {
-                    f(*dst);
-                }
-                if let Some(t) = tmp {
-                    f(*t);
-                }
-            }
-            Self::Vpternlogq512 { dst, .. } => f(*dst),
-            Self::CallDirect { xmm_rets, .. } | Self::CallIndirect { xmm_rets, .. } => {
-                for &(_, x) in xmm_rets {
-                    f(x);
-                }
-            }
-            Self::ParallelCopyXmm(pairs) => {
-                for &(d, _) in pairs {
-                    f(d);
-                }
-            }
-            _ => {}
-        }
+/// Scratch registers for SSE2 expansions, also reserved on VEX-128 paths
+/// so the allocator can keep intermediates disjoint from both sources.
+pub(crate) fn simd128_scratch(op: Simd128Op) -> u8 {
+    use Simd128Op::*;
+    match op {
+        CmpEq64 | CmpLtS8 | CmpLtS16 | CmpLtS32 | Bitmask16 => 1,
+        CmpGtU8 | CmpGtU16 | CmpGtU32 | CmpLtU8 | CmpLtU16 | CmpLtU32 | MinS8 | MaxS8 => 2,
+        _ => 0,
     }
 }
 
@@ -1317,4 +1071,32 @@ pub struct MFunc {
     pub is_nounwind: bool,
     /// ELF text section placement tier (`.text.hot.<sym>` / `.text.<sym>` / `.text.cold.<sym>`).
     pub section_tier: kfrc_body::CodeSectionTier,
+}
+
+impl MFunc {
+    /// Allocation and encoding must agree on when 128-bit ops may use VEX.
+    pub(crate) fn uses_wide_vectors(&self) -> bool {
+        self.ret_is_wide_vec || self.has_wide_ops(true)
+    }
+
+    // The physical CFG cost model only accounts for machine operations.
+    pub(crate) fn needs_return_vzeroupper(&self) -> bool {
+        self.func_allows_avx && !self.ret_is_wide_vec && self.has_wide_ops(false)
+    }
+
+    fn has_wide_ops(&self, include_asm: bool) -> bool {
+        use kfrc_cfg_regalloc::RegClass;
+        self.vreg_classes.iter().any(|c| matches!(c, RegClass::Vec256 | RegClass::Vec512))
+            || self.blocks.iter().flat_map(|b| &b.insts).any(|inst| match inst {
+                MInst::ZeroVecWide { .. }
+                | MInst::LoadVecWide { .. }
+                | MInst::StoreVecWide { .. }
+                | MInst::MovVecWide { .. }
+                | MInst::BroadcastVecWide { .. }
+                | MInst::SimdWideXmm { .. }
+                | MInst::Vpternlogq512 { .. } => true,
+                MInst::InlineAsmRendered(asm) if include_asm => asm.rendered.contains("ymm") || asm.rendered.contains("zmm"),
+                _ => false,
+            })
+    }
 }

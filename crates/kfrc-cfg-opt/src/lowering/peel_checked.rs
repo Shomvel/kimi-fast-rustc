@@ -4,36 +4,18 @@
 use super::matchers::{literal, op};
 use crate::reducers::plain_target;
 use kfrc_body::{BinaryOp, CastKind, TypeShape};
-use kfrc_cfg_ir::ir::{
-    BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-    decode_cast,
-};
+use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, Terminator, ValueId, decode_binop, decode_cast};
 
 fn branch(f: &Function, bb: BlockId) -> Option<(ValueId, BlockId, BlockId)> {
     let b = &f.blocks[bb.index()];
-    let Terminator::Branch {
-        cond,
-        then_target: t,
-        else_target: e,
-    } = b.term
-    else {
-        return None;
-    };
-    (t.block != e.block
-        && t.args.is_empty()
-        && e.args.is_empty()
-        && !b.is_feature_guard
-        && b.required_features == 0)
+    let (cond, t, e) = b.term.as_branch()?;
+    (t.block != e.block && t.args.is_empty() && e.args.is_empty() && !b.is_feature_guard && b.required_features == 0)
         .then_some((cond, t.block, e.block))
 }
 
 fn checked(f: &Function, v: ValueId, kind: BinaryOp) -> Option<(ValueId, ValueId)> {
     let r = f.inst(v);
-    (r.op == Opcode::CheckedBinOp
-        && !r.is_dead()
-        && !r.is_signed()
-        && !r.is_pinned()
-        && decode_binop(r.aux) == kind)
+    (r.op == Opcode::CheckedBinOp && !r.is_dead() && !r.is_signed() && !r.is_pinned() && decode_binop(r.aux) == kind)
         .then_some((ValueId(r.a), ValueId(r.b)))
 }
 
@@ -67,12 +49,8 @@ fn empty_region(
     let mut seen = vec![false; f.blocks.len()];
     let mut rewrite = Vec::new();
     while let Some(bb) = work.pop() {
-        if bb == head || bb == BlockId(0) {
-            return None;
-        }
-        if std::mem::replace(&mut seen[bb.index()], true) {
-            continue;
-        }
+        if bb == head || bb == BlockId(0) { return None; }
+        if std::mem::replace(&mut seen[bb.index()], true) { continue; }
         let b = &f.blocks[bb.index()];
         let mut uses = false;
         let mut check = |v| uses |= v == i || v == acc;
@@ -81,11 +59,9 @@ fn empty_region(
                 f.for_each_operand(v, &mut check);
             }
         }
-        crate::module_opt::for_each_term_operand(f, &b.term, &mut check);
+        f.for_each_term_operand(&b.term, &mut check);
         if uses {
-            if !dom.dominates(empty, bb) {
-                return None;
-            }
+            if !dom.dominates(empty, bb) { return None; }
             rewrite.push(bb);
         }
         b.term.for_each_target(|t| work.push(t.block));
@@ -100,9 +76,7 @@ fn rewrite_empty(f: &mut Function, blocks: &[BlockId], map: impl Fn(ValueId) -> 
         for j in 0..f.blocks[bb.index()].insts.len() {
             let v = f.blocks[bb.index()].insts[j];
             let rec = f.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             if rec.op.uses_extra_slice() && rec.b != 0 {
                 let args = f.extra_slice(rec.a, rec.b).to_vec();
                 f.inst_mut(v).a = f.push_extra(&args).0;
@@ -124,20 +98,12 @@ fn rewrite_empty(f: &mut Function, blocks: &[BlockId], map: impl Fn(ValueId) -> 
 fn peel(f: &mut Function) -> Option<()> {
     let entry = BlockId(0);
     let pre = &f.blocks[0];
-    let Terminator::Goto(init) = pre.term else {
-        return None;
-    };
-    if init.args.len != 2 || pre.is_feature_guard || pre.required_features != 0 {
-        return None;
-    }
+    let Terminator::Goto(init) = pre.term else { return None; };
+    if init.args.len != 2 || pre.is_feature_guard || pre.required_features != 0 { return None; }
     let head = init.block;
     let h = &f.blocks[head.index()];
-    let &[i, acc] = h.params.as_slice() else {
-        return None;
-    };
-    let &[z, zero] = f.edge_arg_slice(init.args) else {
-        return None;
-    };
+    let &[i, acc] = h.params.as_slice() else { return None; };
+    let &[z, zero] = f.edge_arg_slice(init.args) else { return None; };
     let (bound, read, exit) = branch(f, head)?;
     if h.insts != [bound]
         || !unsigned(f, i, 64)
@@ -150,13 +116,9 @@ fn peel(f: &mut Function) -> Option<()> {
         return None;
     }
     let (idx, len) = op(f, bound, BinaryOp::Lt)?;
-    if idx != i || f.ty(len) != f.ty(i) {
-        return None;
-    }
+    if idx != i || f.ty(len) != f.ty(i) { return None; }
     let (ok, guard, stop) = branch(f, read)?;
-    let &[at, load, digit, test] = f.blocks[read.index()].insts.as_slice() else {
-        return None;
-    };
+    let &[at, load, digit, test] = f.blocks[read.index()].insts.as_slice() else { return None; };
     let ptr = f.inst(at);
     let byte = f.inst(load);
     let (src, offset) = op(f, digit, BinaryOp::Sub)?;
@@ -171,9 +133,7 @@ fn peel(f: &mut Function) -> Option<()> {
         || byte.op != Opcode::Load
         || byte.aux != 0
         || byte.a != at.0
-        || ![load, digit, max, offset]
-            .into_iter()
-            .all(|v| unsigned(f, v, 8))
+        || ![load, digit, max, offset].into_iter().all(|v| unsigned(f, v, 8))
     {
         return None;
     }
@@ -194,12 +154,8 @@ fn peel(f: &mut Function) -> Option<()> {
 
     let (of1, overflow, add) = branch(f, mul)?;
     let (of2, overflow2, latch) = branch(f, add)?;
-    let &[m, lo, flag1] = f.blocks[mul.index()].insts.as_slice() else {
-        return None;
-    };
-    let &[wide, a, flag2] = f.blocks[add.index()].insts.as_slice() else {
-        return None;
-    };
+    let &[m, lo, flag1] = f.blocks[mul.index()].insts.as_slice() else { return None; };
+    let &[wide, a, flag2] = f.blocks[add.index()].insts.as_slice() else { return None; };
     let (left, factor) = checked(f, m, BinaryOp::MulWithOverflow)?;
     let cast = f.inst(wide);
     if of1 != flag1
@@ -217,9 +173,7 @@ fn peel(f: &mut Function) -> Option<()> {
         return None;
     }
     let tail = &f.blocks[latch.index()];
-    let &[sum, step] = tail.insts.as_slice() else {
-        return None;
-    };
+    let &[sum, step] = tail.insts.as_slice() else { return None; };
     let (index, one) = op(f, step, BinaryOp::Add)?;
     if !matches!(tail.term,Terminator::Goto(t) if t.block==head && f.edge_arg_slice(t.args)==[step,sum])
         || tail.is_feature_guard
@@ -229,12 +183,8 @@ fn peel(f: &mut Function) -> Option<()> {
         || f.ty(step) != f.ty(i)
         || f.ty(one) != f.ty(i)
         || (op(f, sum, BinaryOp::AddUnchecked) != Some((lo, wide)) && !extract(f, sum, a, 0))
-        || ![wide, factor, lo, sum]
-            .into_iter()
-            .all(|v| f.ty(v) == f.ty(acc))
-        || ![z, zero, one, len, ValueId(ptr.a), offset, max, factor]
-            .into_iter()
-            .all(|v| initial(f, v))
+        || ![wide, factor, lo, sum].into_iter().all(|v| f.ty(v) == f.ty(acc))
+        || ![z, zero, one, len, ValueId(ptr.a), offset, max, factor].into_iter().all(|v| initial(f, v))
     {
         return None;
     }
@@ -268,9 +218,7 @@ fn peel(f: &mut Function) -> Option<()> {
     }
     let rewrite = empty_region(f, &dom, empty, head, i, acc)?;
     f.recompute_uses_in(&dom.rpo);
-    if f.inst(bound).uses != 1 || f.inst(nonempty).uses != 1 {
-        return None;
-    }
+    if f.inst(bound).uses != 1 || f.inst(nonempty).uses != 1 { return None; }
 
     rewrite_empty(f, &rewrite, |v| {
         if v == i {
@@ -285,33 +233,19 @@ fn peel(f: &mut Function) -> Option<()> {
     // Keep the length test ahead of the only new memory access. The
     // element is read exactly once even when it fails the range check.
     let first = f.new_block();
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: len,
-            then_target: plain_target(first),
-            else_target: plain_target(empty),
-        },
-    );
+    f.set_term(entry, Terminator::branch(len, plain_target(first), plain_target(empty)));
     let clone = |f: &mut Function, old, a: ValueId| {
         let mut r = f.inst(old);
         r.a = a.0;
         r.uses = 0;
-        f.append_inst(first, r, f.ty(old), ValueFact::Unknown)
+        f.emit(first, r, f.ty(old))
     };
     let byte = clone(f, load, ValueId(ptr.a));
     let item = clone(f, digit, byte);
     let valid = clone(f, ok, item);
     let widened = clone(f, wide, item);
     let args = f.push_edge_args(&[one, widened]);
-    f.set_term(
-        first,
-        Terminator::Branch {
-            cond: valid,
-            then_target: JumpTarget { block: head, args },
-            else_target: plain_target(empty),
-        },
-    );
+    f.set_term(first, Terminator::branch(valid, JumpTarget::new(head, args), plain_target(empty)));
 
     // Every remaining index is positive: the original unsigned i<len
     // dominates each unit increment, so even len=MAX cannot wrap it.
@@ -327,10 +261,7 @@ fn peel(f: &mut Function) -> Option<()> {
         // may reach the boundary test we redirect.
         if from(yes) == [positive]
             && !kfrc_cfg_ir::PassEnv::get().is_disabled("ascii_boundary")
-            && f.blocks[positive.index()]
-                .insts
-                .iter()
-                .all(|&v| f.inst(v).op == Opcode::Const)
+            && f.blocks[positive.index()].insts.iter().all(|&v| f.inst(v).op == Opcode::Const)
             && let Some(ok) = str_boundary::successor(f, yes, i, len, ValueId(ptr.a), offset, max)
         {
             f.set_term(yes, Terminator::Goto(plain_target(ok)));

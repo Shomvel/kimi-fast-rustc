@@ -23,28 +23,22 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
         let file = File::options().write(true).create_new(true).open(&path)?;
         Ok((path, BufWriter::new(file)))
     })();
-    let (path, mut report) = report.unwrap_or_else(|error| {
-        tcx.dcx()
-            .fatal(format!("kfrc survey: creating report: {error}"))
-    });
-    let mut record =
-        |kind: &str, symbol: &str, item: &str, status: &str, message: &str| {
-            writeln!(
-                report,
-                "{{\"kind\":{},\"crate\":{},\"symbol\":{},\"item\":{},\"status\":{},\"message\":{}}}",
-                json(kind),
-                json(name.as_str()),
-                json(symbol),
-                json(item),
-                json(status),
-                json(message)
-            )
-            .and_then(|()| report.flush())
-            .unwrap_or_else(|error| {
-                tcx.dcx()
-                    .fatal(format!("kfrc survey: writing report: {error}"))
-            });
-        };
+    let (path, mut report) =
+        report.unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc survey: creating report: {error}")));
+    let mut record = |kind: &str, symbol: &str, item: &str, status: &str, message: &str| {
+        writeln!(
+            report,
+            "{{\"kind\":{},\"crate\":{},\"symbol\":{},\"item\":{},\"status\":{},\"message\":{}}}",
+            json(kind),
+            json(name.as_str()),
+            json(symbol),
+            json(item),
+            json(status),
+            json(message)
+        )
+        .and_then(|()| report.flush())
+        .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc survey: writing report: {error}")));
+    };
     record(
         "begin",
         "",
@@ -53,8 +47,7 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
         "one first failure per mono item; isolated function lowering; no crate-wide transforms or linking",
     );
     let partition = tcx.collect_and_partition_mono_items(());
-    let entry_result =
-        rustc_middle::ty::print::with_no_trimmed_paths!(shell_entry::UnitEntryPlan::try_new(tcx));
+    let entry_result = rustc_middle::ty::print::with_no_trimmed_paths!(shell_entry::UnitEntryPlan::try_new(tcx));
     let entry_failed = entry_result.is_err();
     let entry = match entry_result {
         Ok(entry) => entry,
@@ -71,20 +64,13 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
             let (kind, symbol, label, result) = match item {
                 MonoItem::Fn(instance) => {
                     let symbol = tcx.symbol_name(instance).name.to_owned();
-                    if !seen.insert(symbol.clone()) {
-                        continue;
-                    }
-                    let label =
-                        rustc_middle::ty::print::with_no_trimmed_paths!(format!("{instance}"));
+                    if !seen.insert(symbol.clone()) { continue; }
+                    let label = rustc_middle::ty::print::with_no_trimmed_paths!(format!("{instance}"));
                     record("function_begin", &symbol, &label, "started", "");
                     // Runtime entry adapters have no ordinary MIR conversion.
                     let result = if entry
                         .as_ref()
-                        .and_then(|plan| {
-                            rustc_middle::ty::print::with_no_trimmed_paths!(
-                                plan.compile(tcx, instance)
-                            )
-                        })
+                        .and_then(|plan| rustc_middle::ty::print::with_no_trimmed_paths!(plan.compile(tcx, instance)))
                         .is_some()
                     {
                         Ok(())
@@ -98,48 +84,34 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
                                 && let ty::FnDef(def_id, _) = *func.ty(&mir.local_decls, tcx).kind()
                                 && tcx.intrinsic(def_id).is_some()
                             {
-                                record(
-                                    "intrinsic",
-                                    &symbol,
-                                    &label,
-                                    "observed",
-                                    tcx.item_name(def_id).as_str(),
-                                );
+                                record("intrinsic", &symbol, &label, "observed", tcx.item_name(def_id).as_str());
                             }
                         }
-                        rustc_middle::ty::print::with_no_trimmed_paths!(convert::convert_instance(
-                            tcx, instance
-                        ))
-                        .and_then(|body| {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                kfrc_cfg::compile_body(&body, OptConfig::default())
-                                    .map(|_| ())
-                                    .map_err(|error| error.to_string())
-                            }))
-                            .unwrap_or_else(|payload| {
-                                let message = payload
-                                    .downcast_ref::<String>()
-                                    .map(String::as_str)
-                                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                                    .unwrap_or("non-string panic payload");
-                                Err(format!("compiler panic in kfrc-cfg pipeline: {message}"))
+                        rustc_middle::ty::print::with_no_trimmed_paths!(convert::convert_instance(tcx, instance))
+                            .and_then(|body| {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    kfrc_cfg::compile_body(&body, OptConfig::default())
+                                        .map(|_| ())
+                                        .map_err(|error| error.to_string())
+                                }))
+                                .unwrap_or_else(|payload| {
+                                    let message = payload
+                                        .downcast_ref::<String>()
+                                        .map(String::as_str)
+                                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                                        .unwrap_or("non-string panic payload");
+                                    Err(format!("compiler panic in kfrc-cfg pipeline: {message}"))
+                                })
                             })
-                        })
                     };
                     ("function", symbol, label, result)
                 }
                 MonoItem::Static(def_id) => {
                     let symbol = tcx.symbol_name(Instance::mono(tcx, def_id)).name.to_owned();
-                    if !seen.insert(symbol.clone()) {
-                        continue;
-                    }
+                    if !seen.insert(symbol.clone()) { continue; }
                     let mut builder = kfrc_body::BodyBuilder::new(
                         &symbol,
-                        kfrc_body::FunctionAbi {
-                            args: Vec::new(),
-                            ret: kfrc_body::PassMode::Ignore,
-                            c_variadic: false,
-                        },
+                        kfrc_body::FunctionAbi::fixed(Vec::new(), kfrc_body::PassMode::Ignore),
                         kfrc_body::RecordedTypes::new(),
                     );
                     let result = constants::ConstantCx::new(tcx, &symbol)
@@ -149,15 +121,8 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
                 }
                 MonoItem::GlobalAsm(item_id) => {
                     let label = format!("{item_id:?}");
-                    if !seen.insert(label.clone()) {
-                        continue;
-                    }
-                    (
-                        "global_asm",
-                        label.clone(),
-                        label,
-                        Err("global_asm! is not supported".into()),
-                    )
+                    if !seen.insert(label.clone()) { continue; }
+                    ("global_asm", label.clone(), label, Err("global_asm! is not supported".into()))
                 }
             };
             total += 1;
@@ -171,13 +136,7 @@ pub(crate) fn run(tcx: TyCtxt<'_>, directory: &Path) -> ! {
             record(kind, &symbol, &label, status, message);
         }
     }
-    record(
-        "summary",
-        "",
-        "",
-        "complete",
-        &format!("items={total} failed={failures}"),
-    );
+    record("summary", "", "", "complete", &format!("items={total} failed={failures}"));
     tcx.dcx().fatal(format!(
         "kfrc survey complete: {failures}/{total} items failed; report {}; diagnostic run emits no artifacts",
         path.display()

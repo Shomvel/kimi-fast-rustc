@@ -6,151 +6,54 @@
 
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 use kfrc_cfg_ir::PassEnv;
+use kfrc_cfg_ir::eval::{eval_binop, low_mask as bit_mask, mask_or_sext};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     ConstData, Function, InstRec, JumpTarget, Opcode, SymbolId, Terminator, ValueFact, ValueId, decode_binop,
-    decode_cast, decode_unop, encode_binop, encode_unop,
+    decode_cast, decode_unop, encode_binop,
 };
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
-#[inline]
-fn bit_mask(bits: u8) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else if bits == 0 {
-        0
-    } else {
-        (1u64 << bits) - 1
+fn inverted_scalar(f: &Function, rec: InstRec, aliases: &[ValueId]) -> Option<InstRec> {
+    if rec.is_dead() { return None; }
+    let op = rec.binary_op()?.inverted_predicate()?;
+    let lhs = aliases[rec.a as usize];
+    let rhs = aliases[rec.b as usize];
+    let ty = f.ty(lhs);
+    if f.types.shape(ty).is_float() || f.vec_width_bits(ty).is_some() { return None; }
+    let mut inverse = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), lhs.0, rhs.0);
+    if rec.is_signed() {
+        inverse.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
     }
+    Some(inverse)
 }
 
 #[inline]
 fn sign_extend(val: u64, bits: u8) -> i64 {
-    if bits >= 64 {
-        val as i64
-    } else if bits == 0 {
-        0
-    } else {
-        let shift = 64 - u32::from(bits);
-        ((val << shift) as i64) >> shift
-    }
+    mask_or_sext(val, bits, true) as i64
 }
 
-/// Evaluate a scalar integer `BinOp` on two 64-bit constants without ever folding a trap.
-fn eval_const_scalar_binop(
-    bop: BinaryOp,
-    signed: bool,
-    op_bits: u8,
-    dst_bits: u8,
-    ca: u64,
-    cb: u64,
-) -> Option<u64> {
-    if op_bits == 0 || op_bits > 64 || dst_bits == 0 || dst_bits > 64 {
-        return None;
+/// Match scalar IR arithmetic while declining operations that can trap.
+/// Normalize the shift count as an unsigned operand of its original width.
+fn eval_const_scalar_binop(op: BinaryOp, signed: bool, op_bits: u8, dst_bits: u8, ca: u64, cb: u64) -> Option<u64> {
+    if !(1..=64).contains(&op_bits) || !(1..=64).contains(&dst_bits) { return None; }
+    let a = mask_or_sext(ca, op_bits, signed);
+    let shift = matches!(op, BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked);
+    let b = mask_or_sext(cb, op_bits, signed && !shift);
+    if !op.is_predicate() {
+        if op_bits != dst_bits
+            || op == BinaryOp::Cmp
+            || op == BinaryOp::Offset
+            || op.checked_value_op().is_some()
+            || (shift && b >= u64::from(op_bits))
+        {
+            return None;
+        }
+        // Shift MIN to avoid negating i64::MIN when folding a 64-bit division.
+        if op.may_trap() && signed && a as i64 == i64::MIN >> (64 - op_bits) && b == u64::MAX { return None; }
     }
-    let op_m = bit_mask(op_bits);
-    let ua = ca & op_m;
-    let ub = cb & op_m;
-    match bop {
-        BinaryOp::Eq => return Some(u64::from(ua == ub)),
-        BinaryOp::Ne => return Some(u64::from(ua != ub)),
-        BinaryOp::Lt => {
-            let r = if signed {
-                sign_extend(ua, op_bits) < sign_extend(ub, op_bits)
-            } else {
-                ua < ub
-            };
-            return Some(u64::from(r));
-        }
-        BinaryOp::Le => {
-            let r = if signed {
-                sign_extend(ua, op_bits) <= sign_extend(ub, op_bits)
-            } else {
-                ua <= ub
-            };
-            return Some(u64::from(r));
-        }
-        BinaryOp::Gt => {
-            let r = if signed {
-                sign_extend(ua, op_bits) > sign_extend(ub, op_bits)
-            } else {
-                ua > ub
-            };
-            return Some(u64::from(r));
-        }
-        BinaryOp::Ge => {
-            let r = if signed {
-                sign_extend(ua, op_bits) >= sign_extend(ub, op_bits)
-            } else {
-                ua >= ub
-            };
-            return Some(u64::from(r));
-        }
-        _ => {}
-    }
-
-    if op_bits != dst_bits {
-        return None;
-    }
-    let dst_m = bit_mask(dst_bits);
-    let raw = match bop {
-        BinaryOp::Add | BinaryOp::AddUnchecked => ua.wrapping_add(ub),
-        BinaryOp::Sub | BinaryOp::SubUnchecked => ua.wrapping_sub(ub),
-        BinaryOp::Mul | BinaryOp::MulUnchecked => ua.wrapping_mul(ub),
-        BinaryOp::BitAnd => ua & ub,
-        BinaryOp::BitOr | BinaryOp::BitOrDisjoint => ua | ub,
-        BinaryOp::BitXor => ua ^ ub,
-        BinaryOp::Shl | BinaryOp::ShlUnchecked => {
-            if ub >= u64::from(dst_bits) {
-                return None;
-            }
-            ua.wrapping_shl(ub as u32)
-        }
-        BinaryOp::Shr | BinaryOp::ShrUnchecked => {
-            if ub >= u64::from(dst_bits) {
-                return None;
-            }
-            if signed {
-                (sign_extend(ua, dst_bits) >> (ub as u32)) as u64
-            } else {
-                ua >> (ub as u32)
-            }
-        }
-        BinaryOp::Div | BinaryOp::DivExact => {
-            if ub == 0 {
-                return None;
-            }
-            if signed {
-                let sa = sign_extend(ua, dst_bits);
-                let sb = sign_extend(ub, dst_bits);
-                let min_s = -(1i64 << (dst_bits - 1));
-                if sa == min_s && sb == -1 {
-                    return None;
-                }
-                sa.wrapping_div(sb) as u64
-            } else {
-                ua / ub
-            }
-        }
-        BinaryOp::Rem => {
-            if ub == 0 {
-                return None;
-            }
-            if signed {
-                let sa = sign_extend(ua, dst_bits);
-                let sb = sign_extend(ub, dst_bits);
-                let min_s = -(1i64 << (dst_bits - 1));
-                if sa == min_s && sb == -1 {
-                    return None;
-                }
-                sa.wrapping_rem(sb) as u64
-            } else {
-                ua % ub
-            }
-        }
-        _ => return None,
-    };
-    Some(raw & dst_m)
+    // Division by zero yields a trap in the interpreter, so leave it alone.
+    eval_binop(op, a, b, signed).ok().map(|v| v & bit_mask(dst_bits))
 }
 
 #[inline]
@@ -165,9 +68,7 @@ fn scalar_storage_bits(func: &Function, ty: kfrc_body::TyId) -> Option<u8> {
     if let Some((bits, _)) = func.scalar_int_info(ty) {
         return (bits > 0 && bits <= 64).then_some(bits);
     }
-    if matches!(func.types.shape(ty), TypeShape::Float { .. }) || func.vec_width_bits(ty).is_some() {
-        return None;
-    }
+    if func.types.shape(ty).is_float() || func.vec_width_bits(ty).is_some() { return None; }
     let sa = func.types.size_align(ty)?;
     match sa.size {
         1 | 2 | 4 | 8 => Some((sa.size * 8) as u8),
@@ -180,22 +81,14 @@ fn scalar_storage_bits(func: &Function, ty: kfrc_body::TyId) -> Option<u8> {
 /// Leave the select alive if another use needs its actual bits.
 fn select_branch(f: &Function, v: ValueId, yes: JumpTarget, no: JumpTarget) -> Option<Terminator> {
     let s = f.inst(v);
-    if s.op != Opcode::Select || s.is_pinned() || s.is_dead() {
-        return None;
-    }
+    if s.op != Opcode::Select || s.is_pinned() || s.is_dead() { return None; }
     let guard = ValueId(s.aux);
-    if !matches!(f.types.shape(f.ty(guard)), TypeShape::Bool) {
-        return None;
-    }
+    if !matches!(f.types.shape(f.ty(guard)), TypeShape::Bool) { return None; }
     let bits = f.scalar_int_info(f.ty(v))?.0;
-    if bits == 0 || bits > 64 {
-        return None;
-    }
+    if bits == 0 || bits > 64 { return None; }
     let mask = bit_mask(bits);
     let truth = |arm: ValueId, taken: bool| {
-        if f.scalar_int_info(f.ty(arm))?.0 != bits {
-            return None;
-        }
+        if f.scalar_int_info(f.ty(arm))?.0 != bits { return None; }
         if let Some(c) = scalar_const_u64(f, arm) {
             return Some(c & mask != 0);
         }
@@ -209,65 +102,30 @@ fn select_branch(f: &Function, v: ValueId, yes: JumpTarget, no: JumpTarget) -> O
         // If substituting zero would force the opposite branch, this
         // arm cannot be zero. No nonnull assumption about raw pointers.
         let cmp = f.inst(guard);
-        if cmp.op != Opcode::BinOp || !matches!(f.types.shape(f.ty(arm)), TypeShape::Int { .. }) {
-            return None;
-        }
+        if cmp.op != Opcode::BinOp || !matches!(f.types.shape(f.ty(arm)), TypeShape::Int { .. }) { return None; }
         let op = decode_binop(cmp.aux);
-        if !matches!(
-            op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        ) {
-            return None;
-        }
+        if !op.is_predicate() { return None; }
         let at_zero = |x| {
             let id = ValueId(x);
-            if f.ty(id) != f.ty(arm) {
-                return None;
-            }
-            if id == arm {
-                Some(0)
-            } else {
-                scalar_const_u64(f, id)
-            }
+            if f.ty(id) != f.ty(arm) { return None; }
+            if id == arm { Some(0) } else { scalar_const_u64(f, id) }
         };
         let signed = cmp.is_signed();
-        if signed != f.scalar_int_info(f.ty(arm))?.1 && !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-            return None;
-        }
-        let result =
-            eval_const_scalar_binop(op, signed, bits, 1, at_zero(cmp.a)?, at_zero(cmp.b)?)?;
+        if signed != f.scalar_int_info(f.ty(arm))?.1 && !matches!(op, BinaryOp::Eq | BinaryOp::Ne) { return None; }
+        let result = eval_const_scalar_binop(op, signed, bits, 1, at_zero(cmp.a)?, at_zero(cmp.b)?)?;
         ((result != 0) != taken).then_some(true)
     };
     match (truth(ValueId(s.a), true)?, truth(ValueId(s.b), false)?) {
         (true, true) => Some(Terminator::Goto(yes)),
         (false, false) => Some(Terminator::Goto(no)),
-        (t, _) => Some(Terminator::Branch {
-            cond: guard,
-            then_target: if t { yes } else { no },
-            else_target: if t { no } else { yes },
-        }),
-    }
-}
-
-#[inline]
-fn invert_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
-    match op {
-        BinaryOp::Eq => Some(BinaryOp::Ne),
-        BinaryOp::Ne => Some(BinaryOp::Eq),
-        BinaryOp::Lt => Some(BinaryOp::Ge),
-        BinaryOp::Le => Some(BinaryOp::Gt),
-        BinaryOp::Gt => Some(BinaryOp::Le),
-        BinaryOp::Ge => Some(BinaryOp::Lt),
-        _ => None,
+        (t, _) => Some(Terminator::branch_on(guard, t, yes, no)),
     }
 }
 
 fn is_non_null_symbol_value(func: &Function, mut v: ValueId) -> bool {
     for _ in 0..4 {
         let rec = func.inst(v);
-        if rec.is_dead() {
-            return false;
-        }
+        if rec.is_dead() { return false; }
         match rec.op {
             Opcode::SymbolAddr => {
                 return !func.is_weak_extern_symbol(SymbolId(rec.aux));
@@ -283,14 +141,11 @@ fn is_non_null_symbol_value(func: &Function, mut v: ValueId) -> bool {
                 v = ValueId(rec.a);
             }
             Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt
-                ) =>
+                if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt) =>
             {
-                let dst_sz = func.types.size_align(func.ty(v)).map(|s| s.size);
+                let dst_sz = func.types.size_of(func.ty(v));
                 let src = ValueId(rec.a);
-                let src_sz = func.types.size_align(func.ty(src)).map(|s| s.size);
+                let src_sz = func.types.size_of(func.ty(src));
                 if dst_sz == Some(8) && src_sz == Some(8) {
                     v = src;
                 } else {
@@ -311,10 +166,7 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
     if sub.op != Opcode::BinOp
         || sub.is_dead()
         || sub.is_pinned()
-        || !matches!(
-            decode_binop(sub.aux),
-            BinaryOp::Sub | BinaryOp::SubUnchecked
-        )
+        || !matches!(decode_binop(sub.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
     {
         return None;
     }
@@ -327,13 +179,9 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
     }
     let mut cursor = base;
     for _ in 0..6 {
-        if f.scalar_int_info(f.ty(cursor))?.0 != 64 {
-            return None;
-        }
+        if f.scalar_int_info(f.ty(cursor))?.0 != 64 { return None; }
         let r = f.inst(cursor);
-        if r.is_pinned() || r.is_dead() {
-            return None;
-        }
+        if r.is_pinned() || r.is_dead() { return None; }
         match r.op {
             Opcode::Copy => cursor = ValueId(r.a),
             Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => cursor = ValueId(r.a),
@@ -344,7 +192,7 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
                     && !cast.is_pinned()
                     && !cast.is_dead()
                     && decode_cast(cast.aux) == CastKind::Transmute
-                    && f.types.size_align(f.ty(pair))?.size == 16
+                    && f.types.size_of(f.ty(pair))? == 16
                 {
                     pair = ValueId(cast.a);
                 }
@@ -353,18 +201,14 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
                     || pack.aux != 0
                     || pack.is_dead()
                     || pack.is_pinned()
-                    || f.types.size_align(f.ty(pair))?.size != 16
+                    || f.types.size_of(f.ty(pair))? != 16
                     || pack.b != count.0
                 {
                     return None;
                 }
                 cursor = ValueId(pack.a);
             }
-            Opcode::IndexAddr
-                if r.aux == 1
-                    && r.b == offset.0
-                    && f.scalar_int_info(f.ty(ValueId(r.a)))?.0 == 64 =>
-            {
+            Opcode::IndexAddr if r.aux == 1 && r.b == offset.0 && f.scalar_int_info(f.ty(ValueId(r.a)))?.0 == 64 => {
                 return Some((ValueId(r.a), len));
             }
             _ => return None,
@@ -379,26 +223,19 @@ fn slice_end(f: &Function, base: ValueId, count: ValueId) -> Option<(ValueId, Va
 // any intervening operation ends the proof.
 fn stored_word(f: &Function, v: ValueId, prefix: &[ValueId]) -> Option<ValueId> {
     let load = f.inst(v);
-    let is_word = |x: ValueId| matches!(f.types.shape(f.ty(x)),TypeShape::Int{width,signed:false} if width.bits(64)==64);
+    let is_word =
+        |x: ValueId| matches!(f.types.shape(f.ty(x)),TypeShape::Int{width,signed:false} if width.bits(64)==64);
     for &prev in prefix.iter().rev().take(8) {
         let s = f.inst(prev);
-        if s.is_dead() {
-            continue;
-        }
-        if s.op != Opcode::Store || load.a != s.a || load.alias != s.alias {
-            return None;
-        }
+        if s.is_dead() { continue; }
+        if s.op != Opcode::Store || load.a != s.a || load.alias != s.alias { return None; }
         let val = ValueId(s.b);
-        if !is_word(val) {
-            return None;
-        }
+        if !is_word(val) { return None; }
         if load.aux == s.aux {
             return is_word(v).then_some(val);
         }
         // Offsets are encoded as signed x64 displacements.
-        if load.aux.abs_diff(s.aux) < 8 || (load.aux as i32).abs_diff(s.aux as i32) < 8 {
-            return None;
-        }
+        if load.aux.abs_diff(s.aux) < 8 || (load.aux as i32).abs_diff(s.aux as i32) < 8 { return None; }
     }
     None
 }
@@ -449,9 +286,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
             for pos in 0..func.blocks[bb.index()].insts.len() {
                 let v = func.blocks[bb.index()].insts[pos];
                 let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+                if rec.is_dead() { continue; }
                 match rec.op {
                     Opcode::Copy => {
                         let src = alias_map[rec.a as usize];
@@ -466,13 +301,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         let src_ty = func.ty(src);
                         if kind == CastKind::IntToInt && dst_ty == src_ty {
                             // Fold identity `Cast(IntToInt)` (e.g. `u64 -> u64` emitted by `legalize_i128`).
-                            *func.inst_mut(v) = InstRec::new(
-                                Opcode::Copy,
-                                func.value_ptr_alias(src),
-                                0,
-                                src.0,
-                                0,
-                            );
+                            *func.inst_mut(v) = InstRec::new(Opcode::Copy, func.value_ptr_alias(src), 0, src.0, 0);
                             alias_map[v.index()] = src;
                             folded_any = true;
                         } else if kind == CastKind::IntToInt
@@ -495,11 +324,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     }
                     Opcode::UnaryOp if !rec.is_pinned() => {
                         let dst_ty = func.ty(v);
-                        if matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
-                            || func.vec_width_bits(dst_ty).is_some()
-                        {
-                            continue;
-                        }
+                        if func.types.shape(dst_ty).is_float() || func.vec_width_bits(dst_ty).is_some() { continue; }
                         let a = alias_map[rec.a as usize];
                         if let Some(ca) = scalar_const_u64(func, a)
                             && let Some((dst_bits, _)) = func.scalar_int_info(dst_ty)
@@ -528,10 +353,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                             && matches!(func.types.shape(func.ty(a)), TypeShape::Bool)
                         {
                             let arec = func.inst(a);
-                            if !arec.is_dead()
-                                && arec.op == Opcode::UnaryOp
-                                && decode_unop(arec.aux) == UnaryOp::Not
-                            {
+                            if !arec.is_dead() && arec.op == Opcode::UnaryOp && decode_unop(arec.aux) == UnaryOp::Not {
                                 let inner = alias_map[arec.a as usize];
                                 if func.same_bank_and_scalar_width(dst_ty, func.ty(inner))
                                     && matches!(func.types.shape(func.ty(inner)), TypeShape::Bool)
@@ -544,7 +366,8 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                             // Enum discriminants often encode a comparison
                             // as isize before casting the 0/1 result to bool.
                             let arec = if arec.op == Opcode::Cast
-                                && !arec.is_dead() && !arec.is_pinned()
+                                && !arec.is_dead()
+                                && !arec.is_pinned()
                                 && decode_cast(arec.aux) == CastKind::IntToInt
                             {
                                 let inner = alias_map[arec.a as usize];
@@ -558,30 +381,10 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                             } else {
                                 arec
                             };
-                            if !arec.is_dead()
-                                && !arec.is_pinned()
-                                && arec.op == Opcode::BinOp
-                                && let Some(inv_op) = invert_cmp_op(decode_binop(arec.aux))
-                            {
-                                let ca_v = alias_map[arec.a as usize];
-                                let cb_v = alias_map[arec.b as usize];
-                                if !matches!(func.types.shape(func.ty(ca_v)), TypeShape::Float { .. })
-                                    && func.vec_width_bits(func.ty(ca_v)).is_none()
-                                {
-                                    let mut nrec = InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(inv_op),
-                                        ca_v.0,
-                                        cb_v.0,
-                                    );
-                                    if arec.is_signed() {
-                                        nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                                    }
-                                    *func.inst_mut(v) = nrec;
-                                    folded_any = true;
-                                    continue;
-                                }
+                            if !arec.is_pinned() && let Some(inverse) = inverted_scalar(func, arec, &alias_map) {
+                                *func.inst_mut(v) = inverse;
+                                folded_any = true;
+                                continue;
                             }
                         }
                     }
@@ -607,11 +410,8 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         let src = alias_map[rec.a as usize];
                         let srec = func.inst(src);
                         if !srec.is_dead() && srec.op == Opcode::PackWords {
-                            let cand = if rec.aux == 0 {
-                                alias_map[srec.a as usize]
-                            } else {
-                                alias_map[srec.b as usize]
-                            };
+                            let cand =
+                                if rec.aux == 0 { alias_map[srec.a as usize] } else { alias_map[srec.b as usize] };
                             if func.same_bank_and_scalar_width(func.ty(v), func.ty(cand)) {
                                 alias_map[v.index()] = cand;
                             }
@@ -630,10 +430,9 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         }
                         if t == e && func.same_bank_and_scalar_width(func.ty(v), func.ty(t)) {
                             alias_map[v.index()] = t;
-                        } else if let (Some(ct), Some(ce)) =
-                            (scalar_const_u64(func, t), scalar_const_u64(func, e))
+                        } else if let (Some(ct), Some(ce)) = (scalar_const_u64(func, t), scalar_const_u64(func, e))
                             && ct == ce
-                            && !matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
+                            && !func.types.shape(func.ty(v)).is_float()
                             && func.vec_width_bits(func.ty(v)).is_none()
                         {
                             fold_to_scalar_const(func, v, ct);
@@ -643,19 +442,13 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     Opcode::BinOp if !rec.is_pinned() => {
                         // Lightweight constant & algebraic identity folding for post-`legalize_i128` half-words.
                         let dst_ty = func.ty(v);
-                        if matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
-                            || func.vec_width_bits(dst_ty).is_some()
-                        {
-                            continue;
-                        }
+                        if func.types.shape(dst_ty).is_float() || func.vec_width_bits(dst_ty).is_some() { continue; }
                         let a = alias_map[rec.a as usize];
                         let b = alias_map[rec.b as usize];
                         let ca = scalar_const_u64(func, a);
                         let cb = scalar_const_u64(func, b);
                         let bop = decode_binop(rec.aux);
-                        if let Some(answer) =
-                            crate::wide_int::compare(func, bop, rec.is_signed(), a, b)
-                        {
+                        if let Some(answer) = crate::wide_int::compare(func, bop, rec.is_signed(), a, b) {
                             fold_to_scalar_const(func, v, u64::from(answer));
                             folded_any = true;
                             continue;
@@ -665,25 +458,17 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                 scalar_storage_bits(func, func.ty(a))
                                     .zip(scalar_storage_bits(func, func.ty(b)))
                                     .filter(|(ba, bb)| ba == bb)
-                                    .and_then(|(ba, _)| {
-                                        scalar_storage_bits(func, dst_ty).map(|db| (ba, db))
-                                    })
+                                    .and_then(|(ba, _)| scalar_storage_bits(func, dst_ty).map(|db| (ba, db)))
                             } else {
                                 func.scalar_int_info(func.ty(a))
                                     .zip(func.scalar_int_info(func.ty(b)))
                                     .filter(|((ba, _), (bb, _))| ba == bb)
-                                    .and_then(|((ba, _), _)| {
-                                        func.scalar_int_info(dst_ty).map(|(db, _)| (ba, db))
-                                    })
+                                    .and_then(|((ba, _), _)| func.scalar_int_info(dst_ty).map(|(db, _)| (ba, db)))
                             };
                             let signed = rec.is_signed()
-                                || (post_lir_fold
-                                    && func
-                                        .scalar_int_info(func.ty(a))
-                                        .is_some_and(|(_, s)| s));
+                                || (post_lir_fold && func.scalar_int_info(func.ty(a)).is_some_and(|(_, s)| s));
                             if let Some((op_bits, dst_bits)) = bits_opt
-                                && let Some(res) =
-                                    eval_const_scalar_binop(bop, signed, op_bits, dst_bits, va, vb)
+                                && let Some(res) = eval_const_scalar_binop(bop, signed, op_bits, dst_bits, va, vb)
                             {
                                 fold_to_scalar_const(func, v, res);
                                 folded_any = true;
@@ -706,18 +491,10 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                 for (sel_v, k_opt) in [(a, cb), (b, ca)] {
                                     let Some(kv) = k_opt else { continue };
                                     let srec = func.inst(sel_v);
-                                    if srec.is_dead() || srec.op != Opcode::Select {
-                                        continue;
-                                    }
+                                    if srec.is_dead() || srec.op != Opcode::Select { continue; }
                                     let c = alias_map[srec.aux as usize];
-                                    if !matches!(func.types.shape(func.ty(c)), TypeShape::Bool) {
-                                        continue;
-                                    }
-                                    let Some(op_bits) =
-                                        scalar_storage_bits(func, func.ty(sel_v))
-                                    else {
-                                        continue;
-                                    };
+                                    if !matches!(func.types.shape(func.ty(c)), TypeShape::Bool) { continue; }
+                                    let Some(op_bits) = scalar_storage_bits(func, func.ty(sel_v)) else { continue; };
                                     let mask = bit_mask(op_bits);
                                     let km = kv & mask;
                                     let t = alias_map[srec.a as usize];
@@ -732,21 +509,15 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                         {
                                             return Some(false);
                                         }
-                                        if func
-                                            .scalar_int_info(func.ty(arm))
-                                            .is_some_and(|(_, s)| !s)
-                                        {
-                                            if let ValueFact::UnsignedRange { min, max } =
-                                                func.fact(arm)
+                                        if func.scalar_int_info(func.ty(arm)).is_some_and(|(_, s)| !s) {
+                                            if let ValueFact::UnsignedRange { min, max } = func.fact(arm)
                                                 && max <= mask
                                                 && (km < min || km > max)
                                             {
                                                 return Some(false);
                                             }
-                                            if matches!(
-                                                func.types.shape(func.ty(arm)),
-                                                TypeShape::Char
-                                            ) && km > 0x0010_FFFF
+                                            if matches!(func.types.shape(func.ty(arm)), TypeShape::Char)
+                                                && km > 0x0010_FFFF
                                             {
                                                 return Some(false);
                                             }
@@ -756,32 +527,19 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                     if let (Some(t_eq), Some(e_eq)) = (arm_eq(t), arm_eq(e)) {
                                         let want_eq = bop == BinaryOp::Eq;
                                         if t_eq == e_eq {
-                                            fold_to_scalar_const(
-                                                func,
-                                                v,
-                                                u64::from(t_eq == want_eq),
-                                            );
-                                        } else if t_eq == want_eq
-                                            && func.same_bank_and_scalar_width(dst_ty, func.ty(c))
+                                            fold_to_scalar_const(func, v, u64::from(t_eq == want_eq));
+                                        } else if t_eq == want_eq && func.same_bank_and_scalar_width(dst_ty, func.ty(c))
                                         {
                                             alias_map[v.index()] = c;
                                         } else if t_eq != want_eq {
-                                            *func.inst_mut(v) = InstRec::new(
-                                                Opcode::UnaryOp,
-                                                AliasDomain::NONE,
-                                                encode_unop(UnaryOp::Not),
-                                                c.0,
-                                                0,
-                                            );
+                                            *func.inst_mut(v) = InstRec::unary(UnaryOp::Not, c);
                                         }
                                         folded_any = true;
                                         select_folded = true;
                                         break;
                                     }
                                 }
-                                if select_folded {
-                                    continue;
-                                }
+                                if select_folded { continue; }
                             }
                         }
                         if post_lir_fold && matches!(func.types.shape(dst_ty), TypeShape::Bool) {
@@ -805,49 +563,18 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                         folded_any = true;
                                         continue;
                                     }
-                                } else {
-                                    let orec = func.inst(other);
-                                    if !orec.is_dead()
-                                        && orec.op == Opcode::BinOp
-                                        && let Some(inv_op) = invert_cmp_op(decode_binop(orec.aux))
-                                    {
-                                        let oa = alias_map[orec.a as usize];
-                                        let ob = alias_map[orec.b as usize];
-                                        if !matches!(
-                                            func.types.shape(func.ty(oa)),
-                                            TypeShape::Float { .. }
-                                        ) && func.vec_width_bits(func.ty(oa)).is_none()
-                                        {
-                                            let mut nrec = InstRec::new(
-                                                Opcode::BinOp,
-                                                AliasDomain::NONE,
-                                                encode_binop(inv_op),
-                                                oa.0,
-                                                ob.0,
-                                            );
-                                            if orec.is_signed() {
-                                                nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-                                            }
-                                            *func.inst_mut(v) = nrec;
-                                            folded_any = true;
-                                            continue;
-                                        }
-                                    }
+                                } else if let Some(inverse) = inverted_scalar(func, func.inst(other), &alias_map) {
+                                    *func.inst_mut(v) = inverse;
+                                    folded_any = true;
+                                    continue;
                                 }
                             }
                         }
                         match bop {
-                            BinaryOp::BitXor
-                            | BinaryOp::BitOr
-                            | BinaryOp::BitOrDisjoint
-                            | BinaryOp::Add => {
-                                if cb == Some(0)
-                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(a))
-                                {
+                            BinaryOp::BitXor | BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::Add => {
+                                if cb == Some(0) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
                                     alias_map[v.index()] = a;
-                                } else if ca == Some(0)
-                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(b))
-                                {
+                                } else if ca == Some(0) && func.same_bank_and_scalar_width(dst_ty, func.ty(b)) {
                                     alias_map[v.index()] = b;
                                 } else if matches!(bop, BinaryOp::BitOr | BinaryOp::BitOrDisjoint)
                                     && let Some((dst_bits, _)) = func.scalar_int_info(dst_ty)
@@ -861,15 +588,9 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                 }
                             }
                             BinaryOp::Sub => {
-                                if cb == Some(0)
-                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(a))
-                                {
+                                if cb == Some(0) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
                                     alias_map[v.index()] = a;
-                                } else if a == b
-                                    && func
-                                        .scalar_int_info(dst_ty)
-                                        .is_some_and(|(bits, _)| bits <= 64)
-                                {
+                                } else if a == b && func.scalar_int_info(dst_ty).is_some_and(|(bits, _)| bits <= 64) {
                                     fold_to_scalar_const(func, v, 0);
                                     folded_any = true;
                                 }
@@ -882,9 +603,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                     && dst_bits <= 64
                                 {
                                     let all_ones = bit_mask(dst_bits);
-                                    if cb == Some(all_ones)
-                                        && func.same_bank_and_scalar_width(dst_ty, func.ty(a))
-                                    {
+                                    if cb == Some(all_ones) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
                                         alias_map[v.index()] = a;
                                     } else if ca == Some(all_ones)
                                         && func.same_bank_and_scalar_width(dst_ty, func.ty(b))
@@ -897,23 +616,14 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                 if ca == Some(0) || cb == Some(0) {
                                     fold_to_scalar_const(func, v, 0);
                                     folded_any = true;
-                                } else if cb == Some(1)
-                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(a))
-                                {
+                                } else if cb == Some(1) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
                                     alias_map[v.index()] = a;
-                                } else if ca == Some(1)
-                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(b))
-                                {
+                                } else if ca == Some(1) && func.same_bank_and_scalar_width(dst_ty, func.ty(b)) {
                                     alias_map[v.index()] = b;
                                 }
                             }
-                            BinaryOp::Shl
-                            | BinaryOp::Shr
-                            | BinaryOp::ShlUnchecked
-                            | BinaryOp::ShrUnchecked => {
-                                if cb == Some(0)
-                                    && func.same_bank_and_scalar_width(dst_ty, func.ty(a))
-                                {
+                            BinaryOp::Shl | BinaryOp::Shr | BinaryOp::ShlUnchecked | BinaryOp::ShrUnchecked => {
+                                if cb == Some(0) && func.same_bank_and_scalar_width(dst_ty, func.ty(a)) {
                                     alias_map[v.index()] = a;
                                 }
                             }
@@ -925,10 +635,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
             }
         }
 
-        let any_remapped = alias_map
-            .iter()
-            .enumerate()
-            .any(|(i, &m)| m.index() != i);
+        let any_remapped = alias_map.iter().enumerate().any(|(i, &m)| m.index() != i);
         let mut replaced = false;
         if any_remapped {
             func.remap_all_operands(|v| {
@@ -943,9 +650,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
         }
         // An alias whose last use was rewritten in a previous round
         // does not change the IR and cannot expose further folds.
-        if !replaced && !folded_any {
-            break;
-        }
+        if !replaced && !folded_any { break; }
     }
 
     // Fold constant `Branch`/`Switch` terminators and 2-way Switches (`[0 => a, 1 => b] -> Branch`).
@@ -956,43 +661,24 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
         let block = &func.blocks[bb.index()];
         let replacement = match &block.term {
             Terminator::Switch { cases, otherwise, .. }
-                if fold_edges && !block.is_feature_guard
+                if fold_edges
+                    && !block.is_feature_guard
                     && cases.iter().all(|&(_, t)| same_edge(func, t, *otherwise)) =>
-            {
-                Some(Terminator::Goto(*otherwise))
-            }
+            Some(Terminator::Goto(*otherwise)),
             Terminator::Branch { then_target, else_target, .. }
-                if fold_edges && !block.is_feature_guard
+                if fold_edges
+                    && !block.is_feature_guard
                     && (same_edge(func, *then_target, *else_target)
-                        || (cfg_changed && same_edge(func, empty_edge(func, *then_target),
-                            empty_edge(func, *else_target)))) =>
-            {
-                Some(Terminator::Goto(*then_target))
-            }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => scalar_const_u64(func, *cond).map(|c| {
-                Terminator::Goto(if c != 0 { *then_target } else { *else_target })
-            }).or_else(|| {
-                if select_truth {
-                    select_branch(func, *cond, *then_target, *else_target)
-                } else {
-                    None
-                }
-            }),
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
+                        || (cfg_changed
+                            && same_edge(func, empty_edge(func, *then_target), empty_edge(func, *else_target)))) =>
+            Some(Terminator::Goto(*then_target)),
+            Terminator::Branch { cond, then_target, else_target } => scalar_const_u64(func, *cond)
+                .map(|c| Terminator::Goto(if c != 0 { *then_target } else { *else_target }))
+                .or_else(|| if select_truth { select_branch(func, *cond, *then_target, *else_target) } else { None }),
+            Terminator::Switch { discriminant, cases, otherwise } => {
                 let d = *discriminant;
                 if let Some(dv) = scalar_const_u64(func, d) {
-                    let chosen = cases
-                        .iter()
-                        .find(|&&(k, _)| k == dv)
-                        .map_or(*otherwise, |&(_, t)| t);
+                    let chosen = cases.iter().find(|&&(k, _)| k == dv).map_or(*otherwise, |&(_, t)| t);
                     Some(Terminator::Goto(chosen))
                 } else if select_truth
                     && let [(0, zero)] = cases.as_slice()
@@ -1003,18 +689,13 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                     && matches!(func.types.shape(func.ty(d)), TypeShape::Bool | TypeShape::Int { .. })
                     && func.scalar_int_info(func.ty(d)).is_some_and(|(bits, _)| bits <= 64)
                     && func.inst(d).op == Opcode::BinOp
-                    && matches!(decode_binop(func.inst(d).aux),
-                        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
-                        | BinaryOp::Gt | BinaryOp::Ge)
+                    && decode_binop(func.inst(d).aux).is_predicate()
                 {
                     // Layout lowering can represent a comparison as a pointer-sized
                     // discriminant. Its value is still exactly 0 or 1.
-                    let (then_target, else_target) = if *key == 1 {
-                        (*target, *otherwise)
-                    } else {
-                        (*otherwise, *target)
-                    };
-                    Some(Terminator::Branch { cond: d, then_target, else_target })
+                    let (then_target, else_target) =
+                        if *key == 1 { (*target, *otherwise) } else { (*otherwise, *target) };
+                    Some(Terminator::branch(d, then_target, else_target))
                 } else {
                     let other_blk = &func.blocks[otherwise.block.index()];
                     let other_is_unreach = other_blk.insts.iter().all(|&v| func.inst(v).is_dead())
@@ -1024,11 +705,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                         let (k1, t1) = cases[1];
                         if (k0 == 0 && k1 == 1) || (k0 == 1 && k1 == 0) {
                             let (else_t, then_t) = if k0 == 0 { (t0, t1) } else { (t1, t0) };
-                            Some(Terminator::Branch {
-                                cond: d,
-                                then_target: then_t,
-                                else_target: else_t,
-                            })
+                            Some(Terminator::branch(d, then_t, else_t))
                         } else {
                             None
                         }
@@ -1066,11 +743,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
     let n_now = func.num_insts();
     while let Some(v) = worklist.pop() {
         let rec = func.inst(v);
-        if rec.is_dead()
-            || rec.is_pinned()
-            || matches!(rec.op, Opcode::Param | Opcode::BlockParam)
-            || rec.uses != 0
-        {
+        if rec.is_dead() || rec.is_pinned() || matches!(rec.op, Opcode::Param | Opcode::BlockParam) || rec.uses != 0 {
             continue;
         }
         func.inst_mut(v).mark_dead();
@@ -1090,10 +763,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                 let r = func.inst_mut(op);
                 if !r.is_dead() && r.uses < u8::MAX {
                     r.uses = r.uses.saturating_sub(1);
-                    if r.uses == 0
-                        && !r.is_pinned()
-                        && !matches!(r.op, Opcode::Param | Opcode::BlockParam)
-                    {
+                    if r.uses == 0 && !r.is_pinned() && !matches!(r.op, Opcode::Param | Opcode::BlockParam) {
                         worklist.push(op);
                     }
                 }
@@ -1109,9 +779,7 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
 fn distribute_loop_selects(func: &mut Function) -> bool {
     let mut changed = false;
     for bi in 0..func.blocks.len() {
-        if func.blocks[bi].loop_depth == 0 || func.blocks[bi].is_cold {
-            continue;
-        }
+        if func.blocks[bi].loop_depth == 0 || func.blocks[bi].is_cold { continue; }
         let mut pos = 0;
         while pos < func.blocks[bi].insts.len() {
             let v = func.blocks[bi].insts[pos];
@@ -1120,18 +788,14 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
             if sel.op != Opcode::Select
                 || sel.is_dead()
                 || sel.is_pinned()
-                || !func
-                    .scalar_int_info(func.ty(v))
-                    .is_some_and(|(w, _)| (16..=64).contains(&w))
+                || !func.scalar_int_info(func.ty(v)).is_some_and(|(w, _)| (16..=64).contains(&w))
             {
                 continue;
             }
             let mut pred = ValueId(sel.aux);
             // Block merging can leave a short chain of phi copies.
             for _ in 0..4 {
-                if func.inst(pred).op != Opcode::Copy || func.inst(pred).uses > 1 {
-                    break;
-                }
+                if func.inst(pred).op != Opcode::Copy || func.inst(pred).uses > 1 { break; }
                 pred = ValueId(func.inst(pred).a);
             }
             let nested = func.inst(pred);
@@ -1141,44 +805,28 @@ fn distribute_loop_selects(func: &mut Function) -> bool {
             {
                 continue;
             }
-            let (guard_true, constant, condition) =
-                if let Some(c) = scalar_const_u64(func, ValueId(nested.a)) {
-                    (true, c, ValueId(nested.b))
-                } else if let Some(c) = scalar_const_u64(func, ValueId(nested.b)) {
-                    (false, c, ValueId(nested.a))
-                } else {
-                    continue;
-                };
+            let (guard_true, constant, condition) = if let Some(c) = scalar_const_u64(func, ValueId(nested.a)) {
+                (true, c, ValueId(nested.b))
+            } else if let Some(c) = scalar_const_u64(func, ValueId(nested.b)) {
+                (false, c, ValueId(nested.a))
+            } else {
+                continue;
+            };
             let is_compare = |v| {
                 let r = func.inst(v);
                 r.op == Opcode::BinOp
-                    && matches!(
-                        decode_binop(r.aux),
-                        BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge
-                    )
-                    && func
-                        .scalar_int_info(func.ty(ValueId(r.a)))
-                        .is_some_and(|(w, _)| w <= 64)
+                    && decode_binop(r.aux).is_predicate()
+                    && func.scalar_int_info(func.ty(ValueId(r.a))).is_some_and(|(w, _)| w <= 64)
             };
-            if constant > 1 || !is_compare(ValueId(nested.aux)) {
-                continue;
-            }
+            if constant > 1 || !is_compare(ValueId(nested.aux)) { continue; }
             // A folded diamond often leaves select(c, false, true). Route
             // the two words directly, without materializing and testing !c.
             let arm = |bit| if bit == 0 { sel.b } else { sel.a };
             let other = if let Some(bit @ 0..=1) = scalar_const_u64(func, condition) {
                 arm(bit)
             } else if is_compare(condition) {
-                let conditional = func.alloc_inst(
-                    InstRec::new(Opcode::Select, AliasDomain::NONE, condition.0, sel.a, sel.b),
-                    func.ty(v),
-                    ValueFact::Unknown,
-                );
+                let conditional =
+                    func.alloc_value(InstRec::select(condition, ValueId(sel.a), ValueId(sel.b)), func.ty(v));
                 func.blocks[bi].insts.insert(pos - 1, conditional);
                 pos += 1;
                 conditional.0
@@ -1217,22 +865,17 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
             crate::memcpyopt::sink_discarded_copies(func);
         }
     }
-    let peeled = optimize && func.has_loops && !env.is_disabled("peel_checked")
-        && super::peel_checked::fold(func);
+    let peeled = optimize && func.has_loops && !env.is_disabled("peel_checked") && super::peel_checked::fold(func);
     let mut term_folded = lir_cleanup(func) || peeled;
-    let ordered = optimize && !env.is_disabled("ordering_join")
-        && super::ordering_join::fold(func);
-    let stepped = optimize && func.has_loops && !env.is_disabled("step_join")
-        && super::step_join::fold(func);
-    let projected = optimize && !env.is_disabled("stored_select")
-        && super::stored_select::fold(func);
-    let niche = optimize && !env.is_disabled("niche_guard")
-        && super::select_guard::niche::fold(func);
-    let cached = optimize && !env.is_disabled("cached_field")
-        && super::cached_field::fold(func);
-    let pair = optimize && !env.is_disabled("pair_guard")
-        && super::pair_guard::fold(func);
-    if optimize && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected || stepped || ordered) {
+    let ordered = optimize && !env.is_disabled("ordering_join") && super::ordering_join::fold(func);
+    let stepped = optimize && func.has_loops && !env.is_disabled("step_join") && super::step_join::fold(func);
+    let projected = optimize && !env.is_disabled("stored_select") && super::stored_select::fold(func);
+    let niche = optimize && !env.is_disabled("niche_guard") && super::select_guard::niche::fold(func);
+    let cached = optimize && !env.is_disabled("cached_field") && super::cached_field::fold(func);
+    let pair = optimize && !env.is_disabled("pair_guard") && super::pair_guard::fold(func);
+    if optimize
+        && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected || stepped || ordered)
+    {
         lir_cleanup(func);
         if stepped && !env.is_disabled("step_compare") {
             super::step_join::compare::fold(func);
@@ -1244,16 +887,16 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     // while cross-block markers are intact, then ALWAYS erase non-single-block markers before
     // `cleanup_layout_cfg` and `forward_final_return` so `StorageDead`-only blocks never block
     // return-edge threading. (`fsched` strictly serializes all memory/call effects in order.)
-    super::abi_lower::extract_cross_block_slot_conflicts(func);
-    super::abi_lower::erase_non_single_block_storage_markers(func);
+    super::storage::prepare_storage(func);
 
     // Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
     let before_blocks = func.blocks.len();
     crate::forward::cleanup_layout_cfg(func);
-    let exposed = optimize && !env.is_disabled("wide_ret_join")
-        && !env.is_disabled("wide_edges_general") && super::wide_return::expose_returns(func);
-    let threaded = optimize && !env.is_disabled("stored_guard")
-        && super::stored_guard::thread(func);
+    let exposed = optimize
+        && !env.is_disabled("wide_ret_join")
+        && !env.is_disabled("wide_edges_general")
+        && super::wide_return::expose_returns(func);
+    let threaded = optimize && !env.is_disabled("stored_guard") && super::stored_guard::thread(func);
     if exposed || threaded || term_folded || func.blocks.len() != before_blocks || func.has_loops {
         func.analyze_cfg_and_escapes();
     }
@@ -1287,9 +930,7 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && !env.is_disabled("scaled_iv") && crate::loops::scaled_iv::reduce(func) {
         lir_cleanup(func);
     }
-    if optimize && !env.is_disabled("slp") && !env.is_disabled("slp_lookup")
-        && crate::slp::lookup::run(func)
-    {
+    if optimize && !env.is_disabled("slp") && !env.is_disabled("slp_lookup") && crate::slp::lookup::run(func) {
         lir_cleanup(func);
     }
     // Widen related loop-carried lanes exposed by ABI lowering and CFG cleanup.
@@ -1322,5 +963,21 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
 
     // Extract exact post-`fsched` single-block slot lifetimes, then erase every
     // remaining `StorageLive`/`StorageDead` marker before `LirFunction::try_seal`.
-    super::abi_lower::extract_and_erase_storage_lifetimes(func);
+    super::storage::finish_storage(func);
+}
+
+#[test]
+fn signed_division_folding_rejects_only_the_trapping_pairs() {
+    use BinaryOp::*;
+    for bits in [8, 16, 32, 64] {
+        let min = 1u64 << (bits - 1);
+        let minus_one = bit_mask(bits);
+        for op in [Div, DivExact, Rem] {
+            let fold = |a, b| eval_const_scalar_binop(op, true, bits, bits, a, b);
+            assert_eq!(fold(min, minus_one), None);
+            assert_eq!(fold(1, 0), None);
+            assert_eq!(fold(min, 2), Some(if op == Rem { 0 } else { min | (min >> 1) }));
+            assert_eq!(fold(min + 1, minus_one), Some(if op == Rem { 0 } else { min - 1 }));
+        }
+    }
 }

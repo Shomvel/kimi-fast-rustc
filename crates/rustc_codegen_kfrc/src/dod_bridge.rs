@@ -67,9 +67,7 @@ pub(crate) fn is_crate_nounwind(tcx: TyCtxt<'_>) -> bool {
     let abort_panic = tcx.sess.panic_strategy() == rustc_target::spec::PanicStrategy::Abort;
     #[cfg(feature = "kfrc-dod-fork")]
     {
-        abort_panic
-            || (tcx.sess.opts.unstable_opts.kfrc_dod
-                && tcx.sess.opts.unstable_opts.kfrc_no_unwind_mir)
+        abort_panic || (tcx.sess.opts.unstable_opts.kfrc_dod && tcx.sess.opts.unstable_opts.kfrc_no_unwind_mir)
     }
     #[cfg(not(feature = "kfrc-dod-fork"))]
     {
@@ -82,21 +80,15 @@ pub(crate) fn is_crate_nounwind(tcx: TyCtxt<'_>) -> bool {
 #[cfg(feature = "kfrc-dod-fork")]
 pub(crate) fn probe_shape_alias(tcx: TyCtxt<'_>, symbol: &str) -> Option<ShapeAliasHint> {
     if !tcx.sess.opts.unstable_opts.kfrc_dod
-        || !(tcx.sess.opts.unstable_opts.kfrc_shape_erasure
-            || tcx.sess.opts.unstable_opts.kfrc_codesign)
+        || !(tcx.sess.opts.unstable_opts.kfrc_shape_erasure || tcx.sess.opts.unstable_opts.kfrc_codesign)
     {
         return None;
     }
     let sym = rustc_span::Symbol::intern(symbol);
     let exp = tcx.kfrc_dod.shape_erasure.alias_export_for(sym)?;
     let canonical = exp.canonical_symbol.as_str().to_owned();
-    if canonical == symbol {
-        return None;
-    }
-    Some(ShapeAliasHint {
-        canonical_symbol: canonical,
-        needs_thunk: exp.needs_thunk,
-    })
+    if canonical == symbol { return None; }
+    Some(ShapeAliasHint { canonical_symbol: canonical, needs_thunk: exp.needs_thunk })
 }
 
 #[cfg(not(feature = "kfrc-dod-fork"))]
@@ -108,30 +100,20 @@ pub(crate) fn probe_shape_alias(_tcx: TyCtxt<'_>, _symbol: &str) -> Option<Shape
 /// Extract Pillar 3 borrow/ownership/freeze facts directly from monomorphized MIR + `tcx`.
 /// Runs on BOTH stock `rustc 1.94.1` AND cross-crate monomorphizations under `Shomvel/rustc`
 /// (where `def_id.as_local()` is `None` so `borrowck_facts` is not populated).
-fn populate_mir_borrow_facts<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    instance: Instance<'tcx>,
-    hints: &mut DodFunctionHints,
-) {
+fn populate_mir_borrow_facts<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>, hints: &mut DodFunctionHints) {
     let mir = tcx.instance_mir(instance.def);
     let typing_env = TypingEnv::fully_monomorphized();
 
     if !hints.has_loops_hint {
         for (bb_idx, bb_data) in mir.basic_blocks.iter_enumerated() {
-            if bb_data
-                .terminator()
-                .successors()
-                .any(|succ| succ.as_usize() <= bb_idx.as_usize())
-            {
+            if bb_data.terminator().successors().any(|succ| succ.as_usize() <= bb_idx.as_usize()) {
                 hints.has_loops_hint = true;
                 break;
             }
         }
     }
 
-    let Ok(def_args) = crate::abi::definition_args(tcx, instance, mir) else {
-        return;
-    };
+    let Ok(def_args) = crate::abi::definition_args(tcx, instance, mir) else { return; };
     if hints.deref_arg_bytes.len() < def_args.parts.len() {
         hints.deref_arg_bytes.resize(def_args.parts.len(), 0);
     }
@@ -179,8 +161,7 @@ fn populate_mir_borrow_facts<'tcx>(
                     let is_global_alloc = match ty.kind() {
                         ty::Adt(_, fargs) => {
                             fargs.len() < 2
-                                || crate::type_identity::name(tcx, fargs.type_at(1))
-                                    == "alloc::alloc::Global"
+                                || crate::type_identity::name(tcx, fargs.type_at(1)) == "alloc::alloc::Global"
                         }
                         _ => true,
                     };
@@ -202,11 +183,7 @@ pub(crate) fn extract_dod_hints<'tcx>(
 ) -> DodFunctionHints {
     use rustc_middle::rustc_kfrc_dod::{FuncFlags, InternalCallingConv, ValueFactCompact};
 
-    let mut hints = DodFunctionHints {
-        is_nounwind: is_crate_nounwind(tcx),
-        has_sret,
-        ..DodFunctionHints::default()
-    };
+    let mut hints = DodFunctionHints { is_nounwind: is_crate_nounwind(tcx), has_sret, ..DodFunctionHints::default() };
 
     // Respect `-Z kfrc-dod=no` for clean A/B ablation (Backend v3 S9).
     if !tcx.sess.opts.unstable_opts.kfrc_dod {
@@ -255,10 +232,8 @@ pub(crate) fn extract_dod_hints<'tcx>(
                 hints.is_lazy_cold_only = true;
             }
             InternalCallingConv::WideMultiRegReturn => {
-                hints.internal_cc = InternalCcHint::WideMultiRegReturn {
-                    gprs: plan.wide_return_gprs,
-                    xmms: plan.wide_return_xmms,
-                };
+                hints.internal_cc =
+                    InternalCcHint::WideMultiRegReturn { gprs: plan.wide_return_gprs, xmms: plan.wide_return_xmms };
             }
             InternalCallingConv::StandardSysV => {}
         }
@@ -274,11 +249,7 @@ pub(crate) fn extract_dod_hints<'tcx>(
     _symbol: &str,
     has_sret: bool,
 ) -> DodFunctionHints {
-    let mut hints = DodFunctionHints {
-        is_nounwind: is_crate_nounwind(tcx),
-        has_sret,
-        ..DodFunctionHints::default()
-    };
+    let mut hints = DodFunctionHints { is_nounwind: is_crate_nounwind(tcx), has_sret, ..DodFunctionHints::default() };
     populate_mir_borrow_facts(tcx, instance, &mut hints);
     hints
 }
@@ -329,16 +300,9 @@ pub(crate) fn apply_dod_hints(func: &mut Function, hints: &DodFunctionHints) {
                 && matches!(func.inst_table.fact(pv), kfrc_cfg::ir::ValueFact::Unknown)
             {
                 if (non_null_mask & (1u64 << pi)) != 0 {
-                    func.inst_table
-                        .set_fact(pv, kfrc_cfg::ir::ValueFact::NonNull);
+                    func.inst_table.set_fact(pv, kfrc_cfg::ir::ValueFact::NonNull);
                 } else if (non_zero_mask & (1u64 << pi)) != 0 {
-                    func.inst_table.set_fact(
-                        pv,
-                        kfrc_cfg::ir::ValueFact::UnsignedRange {
-                            min: 1,
-                            max: u64::MAX,
-                        },
-                    );
+                    func.inst_table.set_fact(pv, kfrc_cfg::ir::ValueFact::UnsignedRange { min: 1, max: u64::MAX });
                 }
             }
         }
@@ -356,12 +320,7 @@ pub(crate) struct IpraSink {
 impl IpraSink {
     #[inline]
     pub(crate) fn from_tcx(tcx: TyCtxt<'_>) -> Self {
-        let dod = tcx
-            .sess
-            .opts
-            .unstable_opts
-            .kfrc_dod
-            .then(|| std::sync::Arc::clone(&tcx.kfrc_dod));
+        let dod = tcx.sess.opts.unstable_opts.kfrc_dod.then(|| std::sync::Arc::clone(&tcx.kfrc_dod));
         Self { dod }
     }
 
@@ -379,13 +338,7 @@ impl IpraSink {
             let sym = rustc_span::Symbol::intern(symbol);
             dod.internal_abi.record_ipra_clobber(
                 sym,
-                IpraClobberMask {
-                    gpr_mask,
-                    xmm_mask,
-                    clobbers_flags: true,
-                    is_leaf,
-                    stack_frame_bytes,
-                },
+                IpraClobberMask { gpr_mask, xmm_mask, clobbers_flags: true, is_leaf, stack_frame_bytes },
             );
         }
     }
@@ -425,20 +378,12 @@ pub(crate) fn record_ipra_clobber(
     is_leaf: bool,
     stack_frame_bytes: u32,
 ) {
-    if !tcx.sess.opts.unstable_opts.kfrc_dod {
-        return;
-    }
+    if !tcx.sess.opts.unstable_opts.kfrc_dod { return; }
     use rustc_middle::rustc_kfrc_dod::IpraClobberMask;
     let sym = rustc_span::Symbol::intern(symbol);
     tcx.kfrc_dod.internal_abi.record_ipra_clobber(
         sym,
-        IpraClobberMask {
-            gpr_mask,
-            xmm_mask,
-            clobbers_flags: true,
-            is_leaf,
-            stack_frame_bytes,
-        },
+        IpraClobberMask { gpr_mask, xmm_mask, clobbers_flags: true, is_leaf, stack_frame_bytes },
     );
 }
 
@@ -459,10 +404,7 @@ pub(crate) fn record_ipra_clobber(
 /// honoring the Fat / Thin / SingleCrate 3-state LTO degradation contract (`Backend v3` M3).
 /// Compiles to an empty scoped table on Stock `rustc`.
 #[cfg(feature = "kfrc-dod-fork")]
-pub(crate) fn extract_closed_cha_table(
-    tcx: TyCtxt<'_>,
-    scope: kfrc_cfg::LtoScope,
-) -> kfrc_cfg::ClosedChaTable {
+pub(crate) fn extract_closed_cha_table(tcx: TyCtxt<'_>, scope: kfrc_cfg::LtoScope) -> kfrc_cfg::ClosedChaTable {
     let mut table = kfrc_cfg::ClosedChaTable::with_scope(scope);
     if !tcx.sess.opts.unstable_opts.kfrc_dod {
         return table;
@@ -474,9 +416,6 @@ pub(crate) fn extract_closed_cha_table(
 
 #[cfg(not(feature = "kfrc-dod-fork"))]
 #[inline]
-pub(crate) fn extract_closed_cha_table(
-    _tcx: TyCtxt<'_>,
-    scope: kfrc_cfg::LtoScope,
-) -> kfrc_cfg::ClosedChaTable {
+pub(crate) fn extract_closed_cha_table(_tcx: TyCtxt<'_>, scope: kfrc_cfg::LtoScope) -> kfrc_cfg::ClosedChaTable {
     kfrc_cfg::ClosedChaTable::with_scope(scope)
 }

@@ -52,9 +52,7 @@ pub struct EncodedFunction {
 impl EncodedFunction {
     /// Every symbol this code names, in relocation order with repetitions.
     pub fn references(&self) -> impl Iterator<Item = &str> {
-        self.relocations
-            .iter()
-            .map(|relocation| relocation.target.as_str())
+        self.relocations.iter().map(|relocation| relocation.target.as_str())
     }
 }
 

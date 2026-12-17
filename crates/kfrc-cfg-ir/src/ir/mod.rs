@@ -14,9 +14,11 @@
 
 use std::fmt;
 
+mod builder;
 mod function;
 mod inst_table;
 mod opcode;
+mod wire;
 
 pub use function::*;
 pub use inst_table::*;
@@ -44,7 +46,6 @@ macro_rules! id_type {
 }
 
 id_type!(ValueId, BlockId, SlotId, CalleeId, SymbolId, ConstId);
-
 
 impl fmt::Display for ValueId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

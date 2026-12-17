@@ -1,8 +1,5 @@
 use super::{Converter, intrinsic_arity};
-use kfrc_body::{
-    BlockId, Callee, Constant, ConstantKind, FunctionAbi, Operand, PassMode, Place, Terminator,
-    UnwindAction,
-};
+use kfrc_body::{BlockId, Callee, Constant, ConstantKind, FunctionAbi, Operand, PassMode, Place, Terminator, UnwindAction};
 use kfrc_cfg::runtime::AtomicOperation;
 use rustc_middle::ty::{self, Instance};
 
@@ -39,8 +36,8 @@ impl<'tcx> Converter<'tcx> {
         target: Option<BlockId>,
         unwind: UnwindAction,
     ) -> Result<Terminator, String> {
-        let operation = atomic_operation_of_name(name)
-            .ok_or_else(|| format!("unsupported atomic intrinsic `{name}`"))?;
+        let operation =
+            atomic_operation_of_name(name).ok_or_else(|| format!("unsupported atomic intrinsic `{name}`"))?;
         let arity = match operation {
             AtomicOperation::Load => 1,
             AtomicOperation::Store
@@ -66,9 +63,7 @@ impl<'tcx> Converter<'tcx> {
             match operation {
                 AtomicOperation::Smax | AtomicOperation::Smin => {
                     if !matches!(ty.kind(), ty::Int(_)) {
-                        return Err(format!(
-                            "signed atomic intrinsic `{name}` requires signed integer, got `{ty}`"
-                        ));
+                        return Err(format!("signed atomic intrinsic `{name}` requires signed integer, got `{ty}`"));
                     }
                 }
                 AtomicOperation::Umax | AtomicOperation::Umin => {
@@ -80,17 +75,13 @@ impl<'tcx> Converter<'tcx> {
                 }
                 _ => {
                     if !matches!(ty.kind(), ty::Int(_) | ty::Uint(_) | ty::RawPtr(..)) {
-                        return Err(format!(
-                            "atomic intrinsic `{name}` requires integer or thin pointer, got `{ty}`"
-                        ));
+                        return Err(format!("atomic intrinsic `{name}` requires integer or thin pointer, got `{ty}`"));
                     }
                 }
             }
             let bits = self.intrinsic_layout(ty)?.0 * 8;
             if !matches!(bits, 8 | 16 | 32 | 64) {
-                return Err(format!(
-                    "{bits}-bit atomic intrinsic `{name}` is not implemented"
-                ));
+                return Err(format!("{bits}-bit atomic intrinsic `{name}` is not implemented"));
             }
             (bits as u8, matches!(ty.kind(), ty::Int(_)))
         };
@@ -104,15 +95,9 @@ impl<'tcx> Converter<'tcx> {
                 .get(1)
                 .and_then(|a| a.as_const())
                 .and_then(|c| {
-                    let c = self.tcx.normalize_erasing_regions(
-                        ty::TypingEnv::fully_monomorphized(),
-                        self.monomorphize(c),
-                    );
-                    c.try_to_leaf().or_else(|| {
-                        c.try_to_branch()
-                            .and_then(|b| b.first())
-                            .and_then(|f| f.try_to_leaf())
-                    })
+                    let c =
+                        self.tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), self.monomorphize(c));
+                    c.try_to_leaf().or_else(|| c.try_to_branch().and_then(|b| b.first()).and_then(|f| f.try_to_leaf()))
                 })
                 .is_none_or(|s| s.to_bits_unchecked() == 4);
             if is_seq_cst {
@@ -138,13 +123,7 @@ impl<'tcx> Converter<'tcx> {
                 },
             }),
         });
-        Ok(Terminator::Call {
-            callee: Operand::Constant(callee),
-            args,
-            destination,
-            target,
-            unwind,
-        })
+        Ok(Terminator::Call { callee: Operand::Constant(callee), args, destination, target, unwind })
     }
 }
 

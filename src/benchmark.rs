@@ -1,3 +1,4 @@
+use crate::json::push_json_string;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Write as _;
@@ -56,13 +57,14 @@ pub struct BenchmarkResult {
 impl BenchmarkResult {
     pub fn to_json(&self) -> String {
         let mut json = String::from("{");
-        write!(json, "\"command\":{}", json_string(&self.command)).unwrap();
+        json.push_str("\"command\":");
+        push_json_string(&mut json, &self.command);
         json.push_str(",\"args\":[");
         for (index, arg) in self.args.iter().enumerate() {
             if index != 0 {
                 json.push(',');
             }
-            json.push_str(&json_string(arg));
+            push_json_string(&mut json, arg);
         }
         write!(
             json,
@@ -261,28 +263,6 @@ fn json_number(value: f64) -> String {
     value.to_string()
 }
 
-fn json_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\u{08}' => escaped.push_str("\\b"),
-            '\u{0c}' => escaped.push_str("\\f"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
-                write!(escaped, "\\u{:04x}", character as u32).unwrap();
-            }
-            _ => escaped.push(character),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,7 +438,8 @@ mod tests {
 
     #[test]
     fn escapes_every_json_control_character() {
-        let escaped = json_string("\u{0}\u{8}\u{c}\u{b}\u{1f}");
+        let mut escaped = String::new();
+        push_json_string(&mut escaped, "\u{0}\u{8}\u{c}\u{b}\u{1f}");
         assert_eq!(escaped, "\"\\u0000\\b\\f\\u000b\\u001f\"");
     }
 }

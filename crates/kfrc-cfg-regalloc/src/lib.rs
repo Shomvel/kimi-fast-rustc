@@ -21,9 +21,8 @@ mod tests;
 
 pub use allocator::RegAllocator;
 pub use ir::{
-    Edit, INST_IS_MOVE, INST_REUSE_COMMUTES, INST_REUSE_HINT, INST_UNWINDS,
-    MAX_PGO_BLOCK_WEIGHT, NO_CLOBBER, RaBlock, RaFunc, RaInst, RaOutput, RegEnv,
-    scale_pgo_weight,
+    Edit, INST_IS_MOVE, INST_REUSE_COMMUTES, INST_REUSE_HINT, INST_UNWINDS, MAX_PGO_BLOCK_WEIGHT, NO_CLOBBER, RaBlock,
+    RaFunc, RaInst, RaOutput, RegEnv, scale_pgo_weight,
 };
 pub use moves::Loc;
 pub use reg::{Operand, OperandKind, PReg, PRegSet, Reg, RegClass, VReg};

@@ -35,9 +35,7 @@ fn needs_locals(insts: &[MInst]) -> Option<bool> {
         inst.for_each_use_reg(|r| local |= matches!(r, Reg::Phys(PReg::Rsp | PReg::Rbp)));
         let mut writes_frame = false;
         inst.for_each_def_reg(|r| writes_frame |= matches!(r, Reg::Phys(PReg::Rsp | PReg::Rbp)));
-        if writes_frame {
-            return None;
-        }
+        if writes_frame { return None; }
     }
     Some(local)
 }
@@ -59,12 +57,8 @@ pub(crate) fn detect(f: &MFunc) -> Option<ExitFrames> {
     for (bi, b) in f.blocks.iter().enumerate() {
         if b.is_diverging {
             exits += 1;
-            if exits > 2 {
-                return None;
-            }
-            if needs_locals(&b.insts)? && full.replace(bi).is_some() {
-                return None;
-            }
+            if exits > 2 { return None; }
+            if needs_locals(&b.insts)? && full.replace(bi).is_some() { return None; }
         } else {
             for inst in &b.insts {
                 match inst {

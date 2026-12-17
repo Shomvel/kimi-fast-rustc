@@ -7,13 +7,12 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    AsmOptions, AsmTemplatePiece, BinaryOp, DataBinding, DataObject, FunctionAbi, IntegerWidth,
-    PassMode, RecordedTypes, SizeAlign, TypeShape,
+    AsmOptions, AsmTemplatePiece, BinaryOp, DataBinding, DataObject, FunctionAbi, IntegerWidth, RecordedTypes,
 };
 use kfrc_cfg::alias::AliasDomain;
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InlineAsmDecl, InstRec, Opcode, StackSlotDecl,
-    Terminator, ValueFact, encode_binop,
+    CalleeDecl, Function, InlineAsmDecl, InstRec, Opcode, StackSlotDecl,
+    Terminator, ValueFact,
 };
 use kfrc_cfg::opt::forward::MapCalleeProvider;
 use kfrc_cfg::opt::policy::inline::{
@@ -26,46 +25,19 @@ use kfrc_cfg::TargetFeatureSet;
 
 fn make_u64_types() -> (RecordedTypes, kfrc_body::TyId) {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
     (types, u64_ty)
 }
 
 fn make_chain_fn(name: &str, inst_count: usize) -> Function {
     let (types, u64_ty) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new(name, abi, u64_ty, types);
     let mut cur = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
-    let c1 = f.add_const(ConstData::Scalar(1));
-    let v1 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
+    let v1 = f.emit_scalar(bb0, 1, u64_ty);
     for _ in 0..inst_count {
-        cur = f.append_inst(
-            bb0,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Add),
-                cur.0,
-                v1.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        cur = f.emit_binop(bb0, BinaryOp::Add, cur, v1, u64_ty);
     }
     f.blocks[bb0.index()].term = Terminator::Return(Some(cur));
     f.analyze_cfg_and_escapes();
@@ -74,28 +46,14 @@ fn make_chain_fn(name: &str, inst_count: usize) -> Function {
 
 fn make_caller_calling(caller_name: &str, callee_name: &str) -> Function {
     let (types, u64_ty) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new(caller_name, abi.clone(), u64_ty, types);
     let p0 = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
     let cid = f.callees.len() as u32;
-    f.callees.push(CalleeDecl {
-        symbol: callee_name.to_owned(),
-        abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    f.callees.push(CalleeDecl::sysv(callee_name.to_owned(), abi));
     let (s, l) = f.push_extra(&[p0.0]);
-    let r = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, cid, s, l),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let r = f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::NONE, cid, s, l), u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(r));
     f.analyze_cfg_and_escapes();
     f
@@ -275,25 +233,13 @@ fn test_stage6_frame_slot_guardrail_and_tiny_always_inline_exemption() {
     // Give caller `MAX_INLINED_LIVE_SLOTS - 1` live slots (8B each).
     let base_slots = kfrc_cfg_opt::policy::inline::MAX_INLINED_LIVE_SLOTS - 1;
     for i in 0..base_slots as u32 {
-        caller.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(i),
-            is_indirect_ret: false,
-        });
+        caller.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(i)));
     }
 
     // Callee has 2 live slots (16B total) -> combined exceeds `MAX_INLINED_LIVE_SLOTS`!
     let mut callee = make_chain_fn("tiny_helper", 3);
     for i in 0..2u32 {
-        callee.add_slot(StackSlotDecl {
-            ty: u64_ty,
-            size: 8,
-            align: 8,
-            alias: AliasDomain::local(i),
-            is_indirect_ret: false,
-        });
+        callee.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(i)));
     }
     let sum = FunctionSummary::compute(&callee);
     assert_eq!(sum.slot_count, 2);
@@ -496,12 +442,7 @@ fn wrapper_exposes_leaf_only_in_a_compatible_feature_context() {
     };
     let param = wrapper.param_values[0];
     for _ in 0..24 {
-        result = wrapper.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Add, false, result.0, param.0),
-            wrapper.ty(param),
-            ValueFact::Unknown,
-        );
+        result = wrapper.emit_binop(bb, BinaryOp::Add, result, param, wrapper.ty(param));
     }
     wrapper.set_term(bb, Terminator::Return(Some(result)));
     let leaf = make_chain_fn("leaf", 4);
@@ -603,9 +544,8 @@ fn price_a_shared_loop_in_a_warm_caller_but_bound_the_merged_body() {
     let exit = scan.new_block();
     let ret = scan.blocks[0].term.clone();
     let edge = |block| kfrc_cfg::ir::JumpTarget { block, args: kfrc_cfg::ir::RangeU32::EMPTY };
-    scan.blocks[0].term = Terminator::Branch {
-        cond: scan.param_values[0], then_target: edge(kfrc_cfg::ir::BlockId(0)), else_target: edge(exit),
-    };
+    scan.blocks[0].term =
+        Terminator::branch(scan.param_values[0], edge(kfrc_cfg::ir::BlockId(0)), edge(exit));
     scan.set_term(exit, ret);
     scan.analyze_cfg_and_escapes();
     let sum = FunctionSummary::compute(&scan);
@@ -698,13 +638,7 @@ fn price_a_shared_loop_in_a_warm_caller_but_bound_the_merged_body() {
 fn sole_helper_charges_only_live_frame_growth() {
     let mut caller = make_caller_calling("outer", "parse");
     let mut callee = make_chain_fn("parse", 58);
-    let slot = StackSlotDecl {
-        ty: caller.return_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::NONE,
-        is_indirect_ret: false,
-    };
+    let slot = StackSlotDecl::new(caller.return_ty, 8, 8, AliasDomain::NONE);
     for _ in 0..12 {
         caller.add_slot(slot.clone());
     }
@@ -773,21 +707,10 @@ fn alternate_result_arms_pay_full_clone_budget_in_a_hot_caller() {
         let block = callee.new_block();
         let mut y = x;
         for _ in 0..9 {
-            y = callee.append_inst(
-                block,
-                InstRec::binop(BinaryOp::Add, false, y.0, one.0),
-                callee.ty(x),
-                ValueFact::Unknown,
-            );
+            y = callee.emit_binop(block, BinaryOp::Add, y, one, callee.ty(x));
         }
         callee.set_term(block, Terminator::Return(Some(y)));
-        cases.push((
-            i,
-            JumpTarget {
-                block,
-                args: Default::default(),
-            },
-        ));
+        cases.push((i, JumpTarget::new(block, Default::default())));
     }
     let otherwise = cases.pop().unwrap().1;
     callee.blocks[0].term = Terminator::Switch {

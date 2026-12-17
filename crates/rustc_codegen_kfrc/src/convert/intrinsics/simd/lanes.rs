@@ -9,41 +9,21 @@ impl<'tcx> Converter<'tcx> {
         let array_ty = Ty::new_array(self.tcx, vector.element, vector.lanes);
         let array_pointer_ty = Ty::new_mut_ptr(self.tcx, array_ty);
         let array_pointer_id = self.ty(array_pointer_ty);
-        let pointer = self.intrinsic_temp(
-            array_pointer_ty,
-            Rvalue::Cast(CastKind::PtrToPtr, pointer, array_pointer_id),
-        );
-        let Operand::Copy(pointer) = pointer else {
-            unreachable!()
-        };
-        Place {
-            local: pointer.local,
-            projection: self.builder.add_projection(vec![ProjectionElem::Deref]),
-        }
+        let pointer =
+            self.intrinsic_temp(array_pointer_ty, Rvalue::Cast(CastKind::PtrToPtr, pointer, array_pointer_id));
+        let Operand::Copy(pointer) = pointer else { unreachable!() };
+        Place { local: pointer.local, projection: self.builder.add_projection(vec![ProjectionElem::Deref]) }
     }
 
     pub(in crate::convert::intrinsics) fn simd_lane_place(&mut self, array: Place, lanes: u64, index: u64) -> Place {
         let mut projection = self.builder.projection(array.projection).to_vec();
-        projection.push(ProjectionElem::ConstantIndex {
-            offset: index,
-            min_length: lanes,
-            from_end: false,
-        });
-        Place {
-            local: array.local,
-            projection: self.builder.add_projection(projection),
-        }
+        projection.push(ProjectionElem::ConstantIndex { offset: index, min_length: lanes, from_end: false });
+        Place { local: array.local, projection: self.builder.add_projection(projection) }
     }
 
-    pub(in super::super) fn simd_read_lanes(
-        &mut self,
-        value: Operand,
-        vector: SimdType<'tcx>,
-    ) -> Vec<Operand> {
+    pub(in super::super) fn simd_read_lanes(&mut self, value: Operand, vector: SimdType<'tcx>) -> Vec<Operand> {
         let snapshot = self.intrinsic_temp(vector.ty, Rvalue::Use(value));
-        let Operand::Copy(snapshot) = snapshot else {
-            unreachable!()
-        };
+        let Operand::Copy(snapshot) = snapshot else { unreachable!() };
         let array = self.simd_array_view(snapshot, vector);
         (0..vector.lanes)
             .map(|lane| {
@@ -66,8 +46,7 @@ impl<'tcx> Converter<'tcx> {
         // Every input lane was snapshotted before this first destination write.
         for (lane, value) in values.iter().copied().enumerate() {
             let place = self.simd_lane_place(array, vector.lanes, lane as u64);
-            self.builder
-                .push_statement(StatementKind::Assign(place, Rvalue::Use(value)));
+            self.builder.assign(place, Rvalue::Use(value));
         }
         Ok(())
     }
@@ -84,25 +63,15 @@ impl<'tcx> Converter<'tcx> {
 
     /// Reads a 16-, 32-, or 64-byte SIMD value as 1, 2, or 4 Bank-1 128-bit
     /// `TypeShape::Simd` chunks (no `u128` GPR transmute!).
-    pub(in super::super) fn simd_read_chunks_128(
-        &mut self,
-        value: Operand,
-        _vector: SimdType<'tcx>,
-        chunks: usize,
-    ) -> Vec<Operand> {
+    pub(in super::super) fn simd_read_chunks_128(&mut self, value: Operand, chunks: usize) -> Vec<Operand> {
         let vec128_id = self.simd_vec128_ty_id();
         if chunks == 1 {
-            let v = self.intrinsic_temp_id(
-                vec128_id,
-                Rvalue::Cast(CastKind::Transmute, value, vec128_id),
-            );
+            let v = self.intrinsic_temp_id(vec128_id, Rvalue::Cast(CastKind::Transmute, value, vec128_id));
             return vec![v];
         }
         let arr_id = self.simd_vec128_array_ty_id(chunks);
         let arr = self.intrinsic_temp_id(arr_id, Rvalue::Cast(CastKind::Transmute, value, arr_id));
-        let Operand::Copy(arr_place) = arr else {
-            unreachable!()
-        };
+        let Operand::Copy(arr_place) = arr else { unreachable!() };
         (0..chunks as u64)
             .map(|i| {
                 let place = self.simd_lane_place(arr_place, chunks as u64, i);
@@ -121,31 +90,20 @@ impl<'tcx> Converter<'tcx> {
     ) -> Result<(), String> {
         let vec_id = self.ty(vector.ty);
         if chunks.len() == 1 {
-            self.builder.push_statement(StatementKind::Assign(
-                destination,
-                Rvalue::Cast(CastKind::Transmute, chunks[0], vec_id),
-            ));
+            self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, chunks[0], vec_id));
             return Ok(());
         }
         let vec128_id = self.simd_vec128_ty_id();
         let arr_id = self.simd_vec128_array_ty_id(chunks.len());
-        let arr = self.intrinsic_temp_id(
-            arr_id,
-            Rvalue::Aggregate(kfrc_body::AggregateKind::Array(vec128_id), chunks.to_vec()),
-        );
-        self.builder.push_statement(StatementKind::Assign(
-            destination,
-            Rvalue::Cast(CastKind::Transmute, arr, vec_id),
-        ));
+        let arr = self
+            .intrinsic_temp_id(arr_id, Rvalue::Aggregate(kfrc_body::AggregateKind::Array(vec128_id), chunks.to_vec()));
+        self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, arr, vec_id));
         Ok(())
     }
 
     pub(in super::super) fn simd_nonzero(&mut self, value: Operand, ty: Ty<'tcx>) -> Operand {
         let zero = self.intrinsic_constant(ty, 0);
-        self.intrinsic_temp(
-            self.tcx.types.bool,
-            Rvalue::BinaryOp(BinaryOp::Ne, value, zero),
-        )
+        self.intrinsic_temp(self.tcx.types.bool, Rvalue::BinaryOp(BinaryOp::Ne, value, zero))
     }
 
     pub(super) fn simd_bool_mask(&mut self, value: Operand, ty: Ty<'tcx>) -> Operand {
@@ -162,10 +120,8 @@ impl<'tcx> Converter<'tcx> {
         if_false: Operand,
     ) -> Operand {
         let mask = self.simd_bool_mask(condition, ty);
-        let difference =
-            self.intrinsic_temp(ty, Rvalue::BinaryOp(BinaryOp::BitXor, if_true, if_false));
-        let selected =
-            self.intrinsic_temp(ty, Rvalue::BinaryOp(BinaryOp::BitAnd, difference, mask));
+        let difference = self.intrinsic_temp(ty, Rvalue::BinaryOp(BinaryOp::BitXor, if_true, if_false));
+        let selected = self.intrinsic_temp(ty, Rvalue::BinaryOp(BinaryOp::BitAnd, difference, mask));
         self.intrinsic_temp(ty, Rvalue::BinaryOp(BinaryOp::BitXor, if_false, selected))
     }
 }

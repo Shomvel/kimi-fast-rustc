@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TyId, TypeShape};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, TyId};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{ConstData, InstRec, ValueFact};
@@ -16,10 +16,7 @@ enum Case {
 }
 
 fn edge(f: &mut Function, block: BlockId, args: &[ValueId]) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: f.push_edge_args(args),
-    }
+    f.edge(block, args)
 }
 
 fn literal(f: &mut Function, block: BlockId, ty: TyId, n: u64) -> ValueId {
@@ -36,21 +33,11 @@ fn literal(f: &mut Function, block: BlockId, ty: TyId, n: u64) -> ValueId {
 // One uses EQ, the other NE, and the join reverses the comparison operands.
 fn check(case: Case) {
     let mut types = RecordedTypes::new();
-    let u = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bit = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+    let u = types.intern_int(IntegerWidth::W64, false);
+    let bit = types.intern_bool();
     let mut f = Function::new(
         "guarded_args",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 5],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(5),
         u,
         types,
     );
@@ -67,26 +54,14 @@ fn check(case: Case) {
     let payload = f.add_block_param(join, u);
     let carried = f.add_block_param(unequal, u);
     let [t, e] = [left, right].map(|bb| edge(&mut f, bb, &[]));
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: route,
-            then_target: t,
-            else_target: e,
-        },
-    );
+    f.set_term(entry, Terminator::branch(route, t, e));
     let forwarded_tag = if case == Case::DifferentOperand {
         other_x
     } else {
         x
     };
     for (bb, op, yes, no) in [(left, BinaryOp::Eq, a, b), (right, BinaryOp::Ne, b, a)] {
-        let cond = f.append_inst(
-            bb,
-            InstRec::binop(op, false, x.0, k.0),
-            bit,
-            ValueFact::Unknown,
-        );
+        let cond = f.emit_binop(bb, op, x, k, bit);
         let eq = edge(&mut f, join, &[k, yes]);
         let ne = edge(&mut f, join, &[forwarded_tag, no]);
         let (t, e) = if op == BinaryOp::Eq {
@@ -94,31 +69,12 @@ fn check(case: Case) {
         } else {
             (ne, eq)
         };
-        f.set_term(
-            bb,
-            Terminator::Branch {
-                cond,
-                then_target: t,
-                else_target: e,
-            },
-        );
+        f.set_term(bb, Terminator::branch(cond, t, e));
     }
-    let retest = f.append_inst(
-        join,
-        InstRec::binop(BinaryOp::Ne, false, retest_k.0, tag.0),
-        bit,
-        ValueFact::Unknown,
-    );
+    let retest = f.emit_binop(join, BinaryOp::Ne, retest_k, tag, bit);
     let t = edge(&mut f, unequal, &[payload]);
     let e = edge(&mut f, equal, &[]);
-    f.set_term(
-        join,
-        Terminator::Branch {
-            cond: retest,
-            then_target: t,
-            else_target: e,
-        },
-    );
+    f.set_term(join, Terminator::branch(retest, t, e));
     if case == Case::SharedSuccessor {
         let shared = edge(&mut f, unequal, &[k]);
         f.set_term(equal, Terminator::Goto(shared));
@@ -137,18 +93,8 @@ fn check(case: Case) {
     let mut acc = carried;
     let n = if case == Case::SaturatedUses { 127 } else { 1 };
     for _ in 0..n {
-        let pair = f.append_inst(
-            unequal,
-            InstRec::binop(BinaryOp::Add, false, payload.0, payload.0),
-            u,
-            ValueFact::Unknown,
-        );
-        acc = f.append_inst(
-            unequal,
-            InstRec::binop(BinaryOp::Add, false, pair.0, acc.0),
-            u,
-            ValueFact::Unknown,
-        );
+        let pair = f.emit_binop(unequal, BinaryOp::Add, payload, payload, u);
+        acc = f.emit_binop(unequal, BinaryOp::Add, pair, acc, u);
     }
     f.set_term(unequal, Terminator::Return(Some(acc)));
 

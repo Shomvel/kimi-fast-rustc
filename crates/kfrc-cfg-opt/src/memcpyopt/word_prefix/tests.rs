@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, PassMode, RecordedTypes};
+use kfrc_body::{FunctionAbi, RecordedTypes};
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg_ir::ir::StackSlotDecl;
 use kfrc_cfg_ir::verify::verify_function;
@@ -21,22 +21,12 @@ fn sample(n: u64, gap: Gap) -> (Function, ValueId) {
         },
         layout,
     );
-    let byte = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let byte = types.intern_int(IntegerWidth::W8, false);
     let ptr = types.intern(TypeShape::PlaceAddress { pointee: word }, layout);
     let unit = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "prefix",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         word,
         types,
     );
@@ -44,65 +34,22 @@ fn sample(n: u64, gap: Gap) -> (Function, ValueId) {
     let dst = f.add_param(ptr, ValueFact::NonNull, 0);
     let value = f.add_param(word, ValueFact::Unknown, 0);
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias,
-        is_indirect_ret: false,
-    });
-    let src = f.append_inst(
-        b,
-        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-        ptr,
-        ValueFact::Unknown,
-    );
-    let len = f.add_const(ConstData::Scalar(n.into()));
-    let count = f.append_inst(
-        b,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, len.0, 0, 0),
-        word,
-        ValueFact::Const(n),
-    );
-    f.append_inst(
-        b,
-        InstRec::new(Opcode::Store, alias, 0, src.0, value.0),
-        unit,
-        ValueFact::Unknown,
-    );
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
+    let src = f.emit(b, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
+    let count = f.emit_scalar(b, n.into(), word);
+    f.emit_store(b, alias, src, 0, value, unit);
     match gap {
         Gap::Overwrite => {
-            let zero = f.add_const(ConstData::Scalar(0));
-            let x = f.append_inst(
-                b,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0),
-                byte,
-                ValueFact::Const(0),
-            );
-            f.append_inst(
-                b,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, src.0, x.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            let x = f.emit_scalar(b, 0, byte);
+            f.emit_store(b, AliasDomain::SHARED_UNKNOWN, src, 0, x, unit);
         }
         Gap::Lifetime => {
-            f.append_inst(
-                b,
-                InstRec::new(Opcode::StorageDead, alias, slot.0, 0, 0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit(b, InstRec::new(Opcode::StorageDead, alias, slot.0, 0, 0), unit);
         }
         Gap::None => {}
     }
     let (a, c) = f.push_extra(&[dst.0, src.0, count.0]);
-    let copy = f.append_inst(
-        b,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, a, c),
-        unit,
-        ValueFact::Unknown,
-    );
+    let copy = f.emit(b, InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, a, c), unit);
     f.set_term(b, Terminator::Return(Some(value)));
     (f, copy)
 }

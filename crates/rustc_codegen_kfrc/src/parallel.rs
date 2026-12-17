@@ -21,9 +21,7 @@ impl<Token> Drop for FinishAdmission<Token> {
 }
 
 pub(crate) fn thread_limit() -> Result<usize, String> {
-    let limit = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(16);
+    let limit = std::thread::available_parallelism().map_or(1, usize::from).min(16);
     match &crate::config::get().codegen_threads {
         None => Ok(limit),
         Some(Ok(value)) => value
@@ -105,9 +103,7 @@ impl SharedPool {
             let task = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if state.shutdown {
-                        return;
-                    }
+                    if state.shutdown { return; }
                     if state.epoch > last_epoch
                         && let Some(task) = state.task.clone()
                     {
@@ -115,10 +111,7 @@ impl SharedPool {
                         state.active_workers += 1;
                         break task;
                     }
-                    state = self
-                        .work_ready
-                        .wait(state)
-                        .unwrap_or_else(|e| e.into_inner());
+                    state = self.work_ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task()));
@@ -151,10 +144,7 @@ impl SharedPool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.task = None;
         while state.active_workers > 0 {
-            state = self
-                .epoch_done
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
+            state = self.epoch_done.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.worker_panic.take()
     }
@@ -224,25 +214,16 @@ impl WorkPool {
     fn new(limit: usize) -> Self {
         let limit = limit.max(1);
         if limit <= 1 {
-            return Self {
-                limit: 1,
-                active: None,
-            };
+            return Self { limit: 1, active: None };
         }
         Self::with_client(limit, rustc_data_structures::jobserver::client())
     }
 
-    pub(crate) fn with_client(
-        limit: usize,
-        client: rustc_data_structures::jobserver::Client,
-    ) -> Self {
+    pub(crate) fn with_client(limit: usize, client: rustc_data_structures::jobserver::Client) -> Self {
         let limit = limit.max(1);
         let workers = limit.saturating_sub(1);
         if workers == 0 {
-            return Self {
-                limit: 1,
-                active: None,
-            };
+            return Self { limit: 1, active: None };
         }
         let shared = SharedPool::new();
         let (send, tokens) = mpsc::channel();
@@ -266,12 +247,7 @@ impl WorkPool {
             .spawn(move || {
                 let mut handles = Vec::new();
                 while let Ok(Admission::Token(token)) = tokens.recv() {
-                    if admission_shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .shutdown
-                    {
+                    if admission_shared.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
                         drop(token);
                         break;
                     }
@@ -345,11 +321,7 @@ impl WorkPool {
                 task_results.lock().unwrap().extend(local);
             }
         }));
-        let mut results = Arc::try_unwrap(results)
-            .ok()
-            .expect("all workers finished epoch")
-            .into_inner()
-            .unwrap();
+        let mut results = Arc::try_unwrap(results).ok().expect("all workers finished epoch").into_inner().unwrap();
         results.sort_unstable_by_key(|(index, _)| *index);
         results.into_iter().map(|(_, value)| value).collect()
     }
@@ -362,17 +334,10 @@ impl WorkPool {
         run: impl Fn(T) -> U + Send + Sync + 'static,
     ) -> Stream<'_, T, U> {
         if self.limit <= 1 {
-            return Stream(StreamInner::Serial {
-                run: Box::new(run),
-                results: Vec::new(),
-            });
+            return Stream(StreamInner::Serial { run: Box::new(run), results: Vec::new() });
         }
         let state = Arc::new(StreamState {
-            queue: Mutex::new(StreamQueue {
-                pending: VecDeque::new(),
-                closed: false,
-                aborted: false,
-            }),
+            queue: Mutex::new(StreamQueue { pending: VecDeque::new(), closed: false, aborted: false }),
             ready: Condvar::new(),
             results: Mutex::new(Vec::new()),
             run: Arc::new(run),
@@ -383,12 +348,7 @@ impl WorkPool {
                 worker_state.worker_drain();
             }));
         }
-        Stream(StreamInner::Parallel {
-            pool: self,
-            state,
-            next_index: 0,
-            finished: false,
-        })
+        Stream(StreamInner::Parallel { pool: self, state, next_index: 0, finished: false })
     }
 }
 
@@ -450,9 +410,7 @@ impl<T, U> StreamState<T, U> {
         loop {
             let item = {
                 let mut q = self.queue.lock().unwrap();
-                if q.aborted {
-                    break;
-                }
+                if q.aborted { break; }
                 q.pending.pop_front()
             };
             let Some((index, job)) = item else { break };
@@ -467,25 +425,15 @@ impl<T, U> StreamState<T, U> {
 pub(crate) struct Stream<'a, T: Send + 'static, U: Send + 'static>(StreamInner<'a, T, U>);
 
 enum StreamInner<'a, T: Send + 'static, U: Send + 'static> {
-    Serial {
-        run: Box<dyn Fn(T) -> U>,
-        results: Vec<U>,
-    },
-    Parallel {
-        pool: &'a WorkPool,
-        state: Arc<StreamState<T, U>>,
-        next_index: usize,
-        finished: bool,
-    },
+    Serial { run: Box<dyn Fn(T) -> U>, results: Vec<U> },
+    Parallel { pool: &'a WorkPool, state: Arc<StreamState<T, U>>, next_index: usize, finished: bool },
 }
 
 impl<T: Send + 'static, U: Send + 'static> Stream<'_, T, U> {
     pub(crate) fn push(&mut self, job: T) {
         match &mut self.0 {
             StreamInner::Serial { run, results } => results.push(run(job)),
-            StreamInner::Parallel {
-                state, next_index, ..
-            } => {
+            StreamInner::Parallel { state, next_index, .. } => {
                 let index = *next_index;
                 *next_index += 1;
                 let mut q = state.queue.lock().unwrap();
@@ -498,12 +446,7 @@ impl<T: Send + 'static, U: Send + 'static> Stream<'_, T, U> {
     pub(crate) fn finish(mut self) -> Vec<U> {
         match &mut self.0 {
             StreamInner::Serial { results, .. } => std::mem::take(results),
-            StreamInner::Parallel {
-                pool,
-                state,
-                finished,
-                ..
-            } => {
+            StreamInner::Parallel { pool, state, finished, .. } => {
                 *finished = true;
                 {
                     let mut q = state.queue.lock().unwrap();
@@ -518,10 +461,7 @@ impl<T: Send + 'static, U: Send + 'static> Stream<'_, T, U> {
                     q.aborted = true;
                     state.ready.notify_all();
                 }
-                let worker_panic = pool
-                    .active
-                    .as_ref()
-                    .and_then(|active| active.shared.finish_epoch());
+                let worker_panic = pool.active.as_ref().and_then(|active| active.shared.finish_epoch());
                 if let Err(payload) = caller_outcome {
                     std::panic::resume_unwind(payload);
                 }
@@ -538,12 +478,7 @@ impl<T: Send + 'static, U: Send + 'static> Stream<'_, T, U> {
 
 impl<T: Send + 'static, U: Send + 'static> Drop for Stream<'_, T, U> {
     fn drop(&mut self) {
-        if let StreamInner::Parallel {
-            pool,
-            state,
-            finished,
-            ..
-        } = &mut self.0
+        if let StreamInner::Parallel { pool, state, finished, .. } = &mut self.0
             && !*finished
         {
             {

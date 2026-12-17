@@ -18,12 +18,9 @@ pub(crate) mod recurrence;
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Simd128Op, SizeAlign, TypeOracle, TypeShape};
+use kfrc_body::{CastKind, IntegerWidth, Simd128Op, TypeOracle};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
-use kfrc_cfg_ir::ir::{
-    BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop,
-    encode_simd128,
-};
+use kfrc_cfg_ir::ir::{BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueId, decode_binop};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlpStats {
@@ -33,38 +30,12 @@ pub struct SlpStats {
 const MAX_BLOCK_INSTS: usize = 512;
 const MAX_TREE_DEPTH: u32 = 8;
 
-use crate::util::const_scalar_of as scalar_const_u64;
+use crate::util::{const_scalar_of as scalar_const_u64, map_binop_to_simd, splat_op_for};
 
 /// Decompose a pointer value + static byte offset into `(root_base, byte_offset)`.
 #[inline]
 fn decompose_addr(func: &Function, ptr: ValueId, extra_off: u32) -> (ValueId, i64) {
     kfrc_cfg_ir::pointer::trace_base_offset_signed(func, ptr, extra_off)
-}
-
-fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
-    match (bop, elem_bytes) {
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 1) => Some(Simd128Op::Add8),
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 2) => Some(Simd128Op::Add16),
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 4) => Some(Simd128Op::Add32),
-        (BinaryOp::Add | BinaryOp::AddUnchecked, 8) => Some(Simd128Op::Add64),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 1) => Some(Simd128Op::Sub8),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 2) => Some(Simd128Op::Sub16),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 4) => Some(Simd128Op::Sub32),
-        (BinaryOp::Sub | BinaryOp::SubUnchecked, 8) => Some(Simd128Op::Sub64),
-        (BinaryOp::BitAnd, _) => Some(Simd128Op::BitAnd),
-        (BinaryOp::BitOr | BinaryOp::BitOrDisjoint, _) => Some(Simd128Op::BitOr),
-        (BinaryOp::BitXor, _) => Some(Simd128Op::BitXor),
-        _ => None,
-    }
-}
-
-fn splat_op_for(elem_bytes: u32) -> Simd128Op {
-    match elem_bytes {
-        1 => Simd128Op::Splat8,
-        2 => Simd128Op::Splat16,
-        4 => Simd128Op::Splat32,
-        _ => Simd128Op::Splat64,
-    }
 }
 
 /// Sound memory-range alias check combining O(1) `AliasDomain` with exact same-base
@@ -79,27 +50,19 @@ fn mem_range_may_alias(
     escape: EscapeState,
 ) -> bool {
     let rb = func.inst(inst_b);
-    if !matches!(rb.op, Opcode::Load | Opcode::Store) {
-        return true;
-    }
-    if !may_alias(alias_a, func.memory_access_alias(rb), escape) {
-        return false;
-    }
+    if !matches!(rb.op, Opcode::Load | Opcode::Store) { return true; }
+    if !may_alias(alias_a, func.memory_access_alias(rb), escape) { return false; }
     let size_b = if rb.op == Opcode::Load {
-        func.types.size_align(func.ty(inst_b)).map_or(8, |sa| sa.size) as i64
+        func.types.size_of(func.ty(inst_b)).unwrap_or(8) as i64
     } else {
-        func.types
-            .size_align(func.ty(ValueId(rb.b)))
-            .map_or(8, |sa| sa.size) as i64
+        func.types.size_of(func.ty(ValueId(rb.b))).unwrap_or(8) as i64
     };
     let (base_b, off_b) = decompose_addr(func, ValueId(rb.a), rb.aux);
     if base_a == base_b {
         // Exact non-overlapping byte ranges off the same base pointer never alias!
         let end_a = off_a.saturating_add(size_a);
         let end_b = off_b.saturating_add(size_b);
-        if end_a <= off_b || end_b <= off_a {
-            return false;
-        }
+        if end_a <= off_b || end_b <= off_a { return false; }
     }
     true
 }
@@ -129,16 +92,8 @@ fn is_mem_access_or_barrier(rec: &InstRec) -> bool {
 enum SlpNode {
     Const(u128),
     Splat(ValueId),
-    Load {
-        lane0_addr: ValueId,
-        lane0_off: u32,
-        alias: AliasDomain,
-    },
-    BinOp {
-        simd_op: Simd128Op,
-        lhs: Box<SlpNode>,
-        rhs: Box<SlpNode>,
-    },
+    Load { lane0_addr: ValueId, lane0_off: u32, alias: AliasDomain },
+    BinOp { simd_op: Simd128Op, lhs: Box<SlpNode>, rhs: Box<SlpNode> },
 }
 
 struct TreeMetrics {
@@ -157,9 +112,7 @@ fn build_tree(
     escape: EscapeState,
     depth: u32,
 ) -> Option<(SlpNode, TreeMetrics)> {
-    if depth > MAX_TREE_DEPTH {
-        return None;
-    }
+    if depth > MAX_TREE_DEPTH { return None; }
     let l = lanes.len();
 
     // 1. All lanes identical -> Splat (or packed constant if constant!).
@@ -173,21 +126,10 @@ fn build_tree(
             }
             return Some((
                 SlpNode::Const(u128::from_le_bytes(bytes)),
-                TreeMetrics {
-                    scalar_ops: 1,
-                    vec_ops: 1,
-                    has_compute_or_load: false,
-                },
+                TreeMetrics { scalar_ops: 1, vec_ops: 1, has_compute_or_load: false },
             ));
         }
-        return Some((
-            SlpNode::Splat(lanes[0]),
-            TreeMetrics {
-                scalar_ops: 0,
-                vec_ops: 1,
-                has_compute_or_load: false,
-            },
-        ));
+        return Some((SlpNode::Splat(lanes[0]), TreeMetrics { scalar_ops: 0, vec_ops: 1, has_compute_or_load: false }));
     }
 
     // 2. All lanes scalar constants -> packed 128-bit constant.
@@ -200,11 +142,7 @@ fn build_tree(
         }
         return Some((
             SlpNode::Const(u128::from_le_bytes(bytes)),
-            TreeMetrics {
-                scalar_ops: l as u32,
-                vec_ops: 1,
-                has_compute_or_load: false,
-            },
+            TreeMetrics { scalar_ops: l as u32, vec_ops: 1, has_compute_or_load: false },
         ));
     }
 
@@ -212,9 +150,7 @@ fn build_tree(
     let mut positions = Vec::with_capacity(l);
     for &v in lanes {
         let &p = pos_map.get(&v)?;
-        if p >= store_max_pos || positions.contains(&p) {
-            return None;
-        }
+        if p >= store_max_pos || positions.contains(&p) { return None; }
         positions.push(p);
     }
 
@@ -228,7 +164,7 @@ fn build_tree(
         let combined_alias = func.memory_access_alias(func.inst(lanes[0]));
         for (k, &v) in lanes.iter().enumerate() {
             let r = func.inst(v);
-            let sz = func.types.size_align(func.ty(v)).map_or(0, |sa| sa.size);
+            let sz = func.types.size_of(func.ty(v)).unwrap_or(0);
             if sz != u64::from(elem_bytes) {
                 ok = false;
                 break;
@@ -252,12 +188,8 @@ fn build_tree(
             let safe = (min_pos..store_max_pos).all(|idx| {
                 let u = block_insts[idx];
                 let r = func.inst(u);
-                if r.is_dead() || !is_mem_write_or_barrier(&r) {
-                    return true;
-                }
-                if r.op == Opcode::Store
-                    && !mem_range_may_alias(func, base0, off0, 16, combined_alias, u, escape)
-                {
+                if r.is_dead() || !is_mem_write_or_barrier(&r) { return true; }
+                if r.op == Opcode::Store && !mem_range_may_alias(func, base0, off0, 16, combined_alias, u, escape) {
                     return true;
                 }
                 false
@@ -265,16 +197,8 @@ fn build_tree(
             if safe {
                 let r0 = func.inst(lanes[0]);
                 return Some((
-                    SlpNode::Load {
-                        lane0_addr: ValueId(r0.a),
-                        lane0_off: r0.aux,
-                        alias: combined_alias,
-                    },
-                    TreeMetrics {
-                        scalar_ops: l as u32,
-                        vec_ops: 1,
-                        has_compute_or_load: true,
-                    },
+                    SlpNode::Load { lane0_addr: ValueId(r0.a), lane0_off: r0.aux, alias: combined_alias },
+                    TreeMetrics { scalar_ops: l as u32, vec_ops: 1, has_compute_or_load: true },
                 ));
             }
         }
@@ -289,39 +213,17 @@ fn build_tree(
                 let r = func.inst(v);
                 r.op == Opcode::BinOp
                     && decode_binop(r.aux) == bop
-                    && func.types.size_align(func.ty(v)).map_or(0, |sa| sa.size) == u64::from(elem_bytes)
+                    && func.types.size_of(func.ty(v)).unwrap_or(0) == u64::from(elem_bytes)
             })
         {
             let lhs_lanes: Vec<ValueId> = lanes.iter().map(|&v| ValueId(func.inst(v).a)).collect();
             let rhs_lanes: Vec<ValueId> = lanes.iter().map(|&v| ValueId(func.inst(v).b)).collect();
             if let (Some((ln, lm)), Some((rn, rm))) = (
-                build_tree(
-                    func,
-                    &lhs_lanes,
-                    elem_bytes,
-                    pos_map,
-                    block_insts,
-                    store_max_pos,
-                    escape,
-                    depth + 1,
-                ),
-                build_tree(
-                    func,
-                    &rhs_lanes,
-                    elem_bytes,
-                    pos_map,
-                    block_insts,
-                    store_max_pos,
-                    escape,
-                    depth + 1,
-                ),
+                build_tree(func, &lhs_lanes, elem_bytes, pos_map, block_insts, store_max_pos, escape, depth + 1),
+                build_tree(func, &rhs_lanes, elem_bytes, pos_map, block_insts, store_max_pos, escape, depth + 1),
             ) {
                 return Some((
-                    SlpNode::BinOp {
-                        simd_op,
-                        lhs: Box::new(ln),
-                        rhs: Box::new(rn),
-                    },
+                    SlpNode::BinOp { simd_op, lhs: Box::new(ln), rhs: Box::new(rn) },
                     TreeMetrics {
                         scalar_ops: lm.scalar_ops + rm.scalar_ops + l as u32,
                         vec_ops: lm.vec_ops + rm.vec_ops + 1,
@@ -345,126 +247,49 @@ fn emit_tree(
     match node {
         SlpNode::Const(0) => {
             let cid = func.add_const(ConstData::VecZero);
-            let v = func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let v = func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), vec16_ty);
             emitted.push(v);
             v
         }
         SlpNode::Const(raw) => {
-            let u128_ty = func.types.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W128,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 16, align: 16 }),
-            );
+            let u128_ty = func.types.intern_int(IntegerWidth::W128, false);
             let cid = func.add_const(ConstData::Scalar(*raw));
-            let cv = func.alloc_inst(
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                u128_ty,
-                ValueFact::Unknown,
-            );
-            let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::Cast,
-                    AliasDomain::NONE,
-                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
-                    cv.0,
-                    0,
-                ),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let cv = func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u128_ty);
+            let v = func.alloc_value(InstRec::cast(CastKind::Transmute, cv), vec16_ty);
             emitted.push(cv);
             emitted.push(v);
             v
         }
         SlpNode::Splat(scalar) => {
-            let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::VecUnary,
-                    AliasDomain::NONE,
-                    encode_simd128(splat_op_for(elem_bytes)),
-                    scalar.0,
-                    0,
-                ),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let v = func.alloc_value(InstRec::vec_unary(splat_op_for(elem_bytes), *scalar), vec16_ty);
             emitted.push(v);
             v
         }
-        SlpNode::Load {
-            lane0_addr,
-            lane0_off,
-            alias,
-            ..
-        } => {
-            let v = func.alloc_inst(
-                InstRec::new(Opcode::Load, *alias, *lane0_off, lane0_addr.0, 0),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+        SlpNode::Load { lane0_addr, lane0_off, alias, .. } => {
+            let v = func.alloc_value(InstRec::load(*alias, *lane0_addr, *lane0_off), vec16_ty);
             emitted.push(v);
             v
         }
         SlpNode::BinOp { simd_op, lhs, rhs } => {
             let lv = emit_tree(func, lhs, elem_bytes, vec16_ty, emitted);
             let rv = emit_tree(func, rhs, elem_bytes, vec16_ty, emitted);
-            let v = func.alloc_inst(
-                InstRec::new(
-                    Opcode::VecBinOp,
-                    AliasDomain::NONE,
-                    encode_simd128(*simd_op),
-                    lv.0,
-                    rv.0,
-                ),
-                vec16_ty,
-                ValueFact::Unknown,
-            );
+            let v = func.alloc_value(InstRec::vec_binary(*simd_op, lv, rv), vec16_ty);
             emitted.push(v);
             v
         }
     }
 }
 
-fn simd(
-    f: &mut Function,
-    b: BlockId,
-    ty: kfrc_body::TyId,
-    op: Simd128Op,
-    a: ValueId,
-    rhs: Option<ValueId>,
-) -> ValueId {
-    f.append_inst(
-        b,
-        InstRec::new(
-            if rhs.is_some() {
-                Opcode::VecBinOp
-            } else {
-                Opcode::VecUnary
-            },
-            AliasDomain::NONE,
-            encode_simd128(op),
-            a.0,
-            rhs.map_or(0, |v| v.0),
-        ),
-        ty,
-        ValueFact::Unknown,
-    )
+fn simd(f: &mut Function, b: BlockId, ty: kfrc_body::TyId, op: Simd128Op, a: ValueId, rhs: Option<ValueId>) -> ValueId {
+    let rec = match rhs {
+        Some(rhs) => InstRec::vec_binary(op, a, rhs),
+        None => InstRec::vec_unary(op, a),
+    };
+    f.emit(b, rec, ty)
 }
 
 fn intern_vec16(func: &mut Function) -> kfrc_body::TyId {
-    let u8_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
     func.intern_simd_ty(u8_ty, 16)
 }
 
@@ -493,22 +318,15 @@ fn vectorize_block(
     // Iterate up to 8 packs per block (re-scanning after each pack so indices stay exact).
     for _ in 0..8 {
         let insts = func.blocks[bb.index()].insts.clone();
-        if insts.len() < 4 || insts.len() > MAX_BLOCK_INSTS {
-            break;
-        }
-        let mut pos_map: HashMap<ValueId, usize> =
-            HashMap::with_capacity_and_hasher(insts.len(), Default::default());
+        if insts.len() < 4 || insts.len() > MAX_BLOCK_INSTS { break; }
+        let mut pos_map: HashMap<ValueId, usize> = HashMap::with_capacity_and_hasher(insts.len(), Default::default());
         let mut stores: Vec<StoreCand> = Vec::new();
         for (pos, &v) in insts.iter().enumerate() {
             pos_map.insert(v, pos);
             let rec = func.inst(v);
-            if rec.is_dead() || rec.op != Opcode::Store {
-                continue;
-            }
+            if rec.is_dead() || rec.op != Opcode::Store { continue; }
             let val = ValueId(rec.b);
-            let Some((bits, _)) = func.scalar_int_info(func.ty(val)) else {
-                continue;
-            };
+            let Some((bits, _)) = func.scalar_int_info(func.ty(val)) else { continue; };
             let elem_bytes = match bits {
                 8 => 1,
                 16 => 2,
@@ -529,9 +347,7 @@ fn vectorize_block(
                 alias: func.memory_access_alias(rec),
             });
         }
-        if stores.len() < 2 {
-            break;
-        }
+        if stores.len() < 2 { break; }
 
         // Group by `(base, elem_bytes)`.
         let mut groups: HashMap<(ValueId, u32), Vec<StoreCand>> = HashMap::default();
@@ -542,33 +358,24 @@ fn vectorize_block(
         let mut chosen: Option<(Vec<StoreCand>, SlpNode, usize)> = None;
         for ((base, elem_bytes), mut group) in groups {
             if no_stlf {
-                if Some(base) == wide_sret_param {
-                    continue;
-                }
+                if Some(base) == wide_sret_param { continue; }
                 if elem_bytes == 8 {
                     let brec = func.inst(base);
-                    if !brec.is_dead()
-                        && brec.op == Opcode::SlotAddr
-                        && narrow_loaded_slots.contains(&brec.aux)
-                    {
+                    if !brec.is_dead() && brec.op == Opcode::SlotAddr && narrow_loaded_slots.contains(&brec.aux) {
                         continue;
                     }
                 }
             }
             let lanes = (16 / elem_bytes) as usize;
-            if group.len() < lanes {
-                continue;
-            }
+            if group.len() < lanes { continue; }
             group.sort_by_key(|s| (s.off, s.pos));
             // Deduplicate overwritten offsets: keep the latest store per offset only if no earlier
             // conflicting store sits between. Simply scan contiguous windows of unique offsets.
             let mut start = 0usize;
             while start + lanes <= group.len() {
                 let win = &group[start..start + lanes];
-                let contiguous = win
-                    .iter()
-                    .enumerate()
-                    .all(|(k, s)| s.off == win[0].off + (k as i64) * i64::from(elem_bytes));
+                let contiguous =
+                    win.iter().enumerate().all(|(k, s)| s.off == win[0].off + (k as i64) * i64::from(elem_bytes));
                 if !contiguous {
                     start += 1;
                     continue;
@@ -588,13 +395,9 @@ fn vectorize_block(
                 let win_off = win[0].off;
                 let store_safe = (min_pos..max_pos).all(|idx| {
                     let u = insts[idx];
-                    if win_insts.contains(&u) {
-                        return true;
-                    }
+                    if win_insts.contains(&u) { return true; }
                     let r = func.inst(u);
-                    if r.is_dead() || !is_mem_access_or_barrier(&r) {
-                        return true;
-                    }
+                    if r.is_dead() || !is_mem_access_or_barrier(&r) { return true; }
                     if matches!(r.op, Opcode::Load | Opcode::Store)
                         && !mem_range_may_alias(func, win_base, win_off, 16, combined_alias, u, escape)
                     {
@@ -608,16 +411,9 @@ fn vectorize_block(
                 }
 
                 let val_lanes: Vec<ValueId> = win.iter().map(|s| s.val).collect();
-                if let Some((tree, metrics)) = build_tree(
-                    func,
-                    &val_lanes,
-                    elem_bytes,
-                    &pos_map,
-                    &insts,
-                    max_pos,
-                    escape,
-                    0,
-                ) {
+                if let Some((tree, metrics)) =
+                    build_tree(func, &val_lanes, elem_bytes, &pos_map, &insts, max_pos, escape, 0)
+                {
                     let total_scalar = metrics.scalar_ops + lanes as u32;
                     let total_vec = metrics.vec_ops + 1;
                     // Profitable if we have vectorizable compute/loads AND strictly reduce inst count.
@@ -628,30 +424,16 @@ fn vectorize_block(
                 }
                 start += 1;
             }
-            if chosen.is_some() {
-                break;
-            }
+            if chosen.is_some() { break; }
         }
 
-        let Some((win, tree, max_pos)) = chosen else {
-            break;
-        };
+        let Some((win, tree, max_pos)) = chosen else { break; };
 
         let elem_bytes = win[0].elem_bytes;
         let vec16_ty = intern_vec16(func);
         let mut emitted = Vec::new();
         let vec_val = emit_tree(func, &tree, elem_bytes, vec16_ty, &mut emitted);
-        let vec_store = func.alloc_inst(
-            InstRec::new(
-                Opcode::Store,
-                win[0].alias,
-                win[0].raw_aux,
-                win[0].addr.0,
-                vec_val.0,
-            ),
-            vec16_ty,
-            ValueFact::Unknown,
-        );
+        let vec_store = func.alloc_value(InstRec::store(win[0].alias, win[0].addr, win[0].raw_aux, vec_val), vec16_ty);
         emitted.push(vec_store);
 
         // Insert emitted vector instructions immediately after `max_pos`, then remove the `L` scalar stores.
@@ -663,9 +445,7 @@ fn vectorize_block(
         for &ds in &dead_stores {
             func.insts_mut()[ds.index()].mark_dead();
         }
-        func.blocks[bb.index()]
-            .insts
-            .retain(|v| !dead_stores.contains(v));
+        func.blocks[bb.index()].insts.retain(|v| !dead_stores.contains(v));
 
         packs += 1;
     }
@@ -679,8 +459,7 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
     let no_stlf = !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_ret_no_slp_stlf");
     let wide_sret_param = if no_stlf
         && (matches!(func.calling_conv, CallingConv::WideMultiRegReturn { .. })
-            || kfrc_cfg_ir::abi::sret_return_size(func)
-                .is_some_and(|sz| (24..=48).contains(&sz) && sz % 8 == 0))
+            || kfrc_cfg_ir::abi::sret_return_size(func).is_some_and(|sz| (24..=48).contains(&sz) && sz % 8 == 0))
     {
         func.param_values.first().copied()
     } else {
@@ -689,12 +468,9 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
     let mut narrow_loaded_slots: HashSet<u32> = HashSet::default();
     if no_stlf && !func.slots.is_empty() {
         for bi in 0..func.blocks.len() {
-            for &v in &func.blocks[bi].insts {
-                let rec = func.inst(v);
-                if rec.is_dead() || rec.op != Opcode::Load {
-                    continue;
-                }
-                let load_bytes = func.types.size_align(func.ty(v)).map_or(8, |sa| sa.size);
+            for (v, rec) in func.live_insts(&func.blocks[bi].insts) {
+                if rec.op != Opcode::Load { continue; }
+                let load_bytes = func.types.size_of(func.ty(v)).unwrap_or(8);
                 if load_bytes <= 8 {
                     let (base, _) = decompose_addr(func, ValueId(rec.a), rec.aux);
                     let brec = func.inst(base);
@@ -706,16 +482,9 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
         }
     }
     for bi in 0..func.blocks.len() {
-        if func.blocks[bi].is_cold {
-            continue;
-        }
-        stats.store_packs_vectorized += vectorize_block(
-            func,
-            BlockId(bi as u32),
-            wide_sret_param,
-            &narrow_loaded_slots,
-            no_stlf,
-        );
+        if func.blocks[bi].is_cold { continue; }
+        stats.store_packs_vectorized +=
+            vectorize_block(func, BlockId(bi as u32), wide_sret_param, &narrow_loaded_slots, no_stlf);
     }
     if stats.store_packs_vectorized > 0 {
         func.recompute_uses();
@@ -726,17 +495,16 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, Mutability, PassMode, RecordedTypes};
+    use kfrc_body::{BinaryOp, FunctionAbi, Mutability, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::eval_function;
-    use kfrc_cfg_ir::ir::{StackSlotDecl, Terminator, encode_binop};
+    use kfrc_cfg_ir::ir::{StackSlotDecl, Terminator, ValueFact};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; n_args],
-            ret: if has_ret { PassMode::Direct } else { PassMode::Ignore },
-            c_variadic: false,
-        }
+        FunctionAbi::fixed(
+            vec![PassMode::Direct; n_args],
+            if has_ret { PassMode::Direct } else { PassMode::Ignore },
+        )
     }
 
     fn emit_const(f: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
@@ -752,65 +520,38 @@ mod tests {
     #[test]
     fn slp_vectorizes_4x_u32_add_and_store_and_matches_eval() {
         let mut types = RecordedTypes::new();
-        let u32_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W32, signed: false },
-            Some(SizeAlign { size: 4, align: 4 }),
-        );
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let ptr_ty = types.intern(
-            TypeShape::RawPointer { mutability: Mutability::Mut, pointee: u32_ty },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u32_ty = types.intern_int(IntegerWidth::W32, false);
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let ptr_ty = types.intern_thin_ptr(u32_ty, Mutability::Mut);
 
         let mut f = Function::new("slp_4x32", test_abi(0, true), u64_ty, types);
         let bb0 = f.new_block();
-        let s_a = f.add_slot(StackSlotDecl {
-            ty: u32_ty,
-            size: 16,
-            align: 16,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let s_b = f.add_slot(StackSlotDecl {
-            ty: u32_ty,
-            size: 16,
-            align: 16,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
-        let s_dst = f.add_slot(StackSlotDecl {
-            ty: u32_ty,
-            size: 16,
-            align: 16,
-            alias: AliasDomain::local(2),
-            is_indirect_ret: false,
-        });
-        let pa = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_a.0, 0, 0), ptr_ty, ValueFact::NonNull);
-        let pb = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_b.0, 0, 0), ptr_ty, ValueFact::NonNull);
-        let pd = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(2), s_dst.0, 0, 0), ptr_ty, ValueFact::NonNull);
+        let s_a = f.add_slot(StackSlotDecl::new(u32_ty, 16, 16, AliasDomain::local(0)));
+        let s_b = f.add_slot(StackSlotDecl::new(u32_ty, 16, 16, AliasDomain::local(1)));
+        let s_dst = f.add_slot(StackSlotDecl::new(u32_ty, 16, 16, AliasDomain::local(2)));
+        let pa = f.emit_slot_addr(bb0, s_a, AliasDomain::local(0), ptr_ty);
+        let pb = f.emit_slot_addr(bb0, s_b, AliasDomain::local(1), ptr_ty);
+        let pd = f.emit_slot_addr(bb0, s_dst, AliasDomain::local(2), ptr_ty);
 
         for i in 0..4u32 {
             let ca = emit_const(&mut f, bb0, (i as u64 + 1) * 10, u32_ty);
             let cb = emit_const(&mut f, bb0, (i as u64 + 1) * 3, u32_ty);
-            f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), i * 4, pa.0, ca.0), u32_ty, ValueFact::Unknown);
-            f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(1), i * 4, pb.0, cb.0), u32_ty, ValueFact::Unknown);
+            f.emit_store(bb0, AliasDomain::local(0), pa, i * 4, ca, u32_ty);
+            f.emit_store(bb0, AliasDomain::local(1), pb, i * 4, cb, u32_ty);
         }
 
         // 4 isomorphic lanes: `dst[i] = a[i] + b[i]`
         for i in 0..4u32 {
-            let la = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(0), i * 4, pa.0, 0), u32_ty, ValueFact::Unknown);
-            let lb = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(1), i * 4, pb.0, 0), u32_ty, ValueFact::Unknown);
-            let sum = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), la.0, lb.0), u32_ty, ValueFact::Unknown);
-            f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(2), i * 4, pd.0, sum.0), u32_ty, ValueFact::Unknown);
+            let la = f.emit_load(bb0, AliasDomain::local(0), pa, i * 4, u32_ty);
+            let lb = f.emit_load(bb0, AliasDomain::local(1), pb, i * 4, u32_ty);
+            let sum = f.emit_binop(bb0, BinaryOp::Add, la, lb, u32_ty);
+            f.emit_store(bb0, AliasDomain::local(2), pd, i * 4, sum, u32_ty);
         }
 
         // Read back dst[0..4] as two u64s and add them.
-        let r0 = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(2), 0, pd.0, 0), u64_ty, ValueFact::Unknown);
-        let r1 = f.append_inst(bb0, InstRec::new(Opcode::Load, AliasDomain::local(2), 8, pd.0, 0), u64_ty, ValueFact::Unknown);
-        let out = f.append_inst(bb0, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), r0.0, r1.0), u64_ty, ValueFact::Unknown);
+        let r0 = f.emit_load(bb0, AliasDomain::local(2), pd, 0, u64_ty);
+        let r1 = f.emit_load(bb0, AliasDomain::local(2), pd, 8, u64_ty);
+        let out = f.emit_binop(bb0, BinaryOp::Add, r0, r1, u64_ty);
         f.blocks[bb0.index()].term = Terminator::Return(Some(out));
 
         f.recompute_uses();
@@ -823,7 +564,7 @@ mod tests {
             let pos = hazard.blocks[0].insts.iter().position(|&v| hazard.inst(v).op == Opcode::Load).unwrap();
             let late = emit_const(&mut hazard, bb0, 333, u32_ty);
             hazard.blocks[0].insts.pop();
-            let store = hazard.alloc_inst(InstRec::new(Opcode::Store, raw, 0, pa.0, late.0), u32_ty, ValueFact::Unknown);
+            let store = hazard.alloc_value(InstRec::store(raw, pa, 0, late), u32_ty);
             hazard.blocks[0].insts.splice(pos + 1..pos + 1, [late, store]);
             hazard.analyze_cfg_and_uses();
             let before = eval_function(&hazard, &[], &HashMap::default()).unwrap().value;

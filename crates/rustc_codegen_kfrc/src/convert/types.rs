@@ -1,9 +1,7 @@
 //! Record Rust type shapes and rustc's target layout answers.
 
 use super::{Converter, convert_mutability};
-use kfrc_body::{
-    AggregateLayout, FieldLayout, IntegerWidth, Mutability, SizeAlign, TyId, TypeShape,
-};
+use kfrc_body::{AggregateLayout, FieldLayout, IntegerWidth, Mutability, SizeAlign, TyId, TypeShape};
 use rustc_middle::ty::layout::PrimitiveExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
 
@@ -40,10 +38,8 @@ pub(super) struct CachedTyRecord<'tcx> {
 fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'tcx> {
     let typing_env = TypingEnv::fully_monomorphized();
     let rust_layout = tcx.layout_of(typing_env.as_query_input(ty)).ok();
-    let layout = rust_layout.filter(|l| l.is_sized()).map(|l| SizeAlign {
-        size: l.size.bytes(),
-        align: l.align.abi.bytes(),
-    });
+    let layout =
+        rust_layout.filter(|l| l.is_sized()).map(|l| SizeAlign { size: l.size.bytes(), align: l.align.abi.bytes() });
     let is_freeze = ty.is_freeze(tcx, typing_env);
     let is_unpin = ty.is_unpin(tcx, typing_env);
     let is_unsafe_cell = matches!(
@@ -79,23 +75,16 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
                 .map(|f| {
                     let fty = f.ty(tcx, args);
                     match fty.kind() {
-                        ty::Ref(_, inner, ty::Mutability::Not)
-                            if inner.is_freeze(tcx, typing_env) =>
-                        {
+                        ty::Ref(_, inner, ty::Mutability::Not) if inner.is_freeze(tcx, typing_env) => {
                             kfrc_body::FieldPerm::Frozen
                         }
-                        ty::Ref(_, inner, ty::Mutability::Mut)
-                            if inner.is_unpin(tcx, typing_env) =>
-                        {
+                        ty::Ref(_, inner, ty::Mutability::Mut) if inner.is_unpin(tcx, typing_env) => {
                             kfrc_body::FieldPerm::Unique
                         }
-                        ty::Adt(fdef, fargs)
-                            if tcx.lang_items().owned_box() == Some(fdef.did()) =>
-                        {
+                        ty::Adt(fdef, fargs) if tcx.lang_items().owned_box() == Some(fdef.did()) => {
                             let inner = fargs.type_at(0);
                             let is_global_alloc = fargs.len() < 2
-                                || crate::type_identity::name(tcx, fargs.type_at(1))
-                                    == "alloc::alloc::Global";
+                                || crate::type_identity::name(tcx, fargs.type_at(1)) == "alloc::alloc::Global";
                             if is_global_alloc && inner.is_unpin(tcx, typing_env) {
                                 kfrc_body::FieldPerm::Unique
                             } else {
@@ -106,27 +95,20 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
                     }
                 })
                 .collect();
-            if perms.iter().any(|&p| p != kfrc_body::FieldPerm::None) {
-                Some(perms)
-            } else {
-                None
-            }
+            if perms.iter().any(|&p| p != kfrc_body::FieldPerm::None) { Some(perms) } else { None }
         }
         _ => None,
     };
-    let scalar_validity = if scalar_validity_identity_preserved(ty)
-        && !matches!(ty.kind(), ty::Adt(def, _) if def.is_union())
-    {
-        rust_layout.and_then(|l| scalar_validity(tcx, l.backend_repr))
-    } else {
-        None
-    };
+    let scalar_validity =
+        if scalar_validity_identity_preserved(ty) && !matches!(ty.kind(), ty::Adt(def, _) if def.is_union()) {
+            rust_layout.and_then(|l| scalar_validity(tcx, l.backend_repr))
+        } else {
+            None
+        };
     let result_err = match ty.kind() {
-        ty::Adt(def, _) if def.is_enum()
-            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) =>
-            def.variants().iter_enumerated()
-                .find(|(_, v)| v.name == rustc_span::sym::Err)
-                .map(|(i, _)| i.as_u32()),
+        ty::Adt(def, _) if def.is_enum() && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) => {
+            def.variants().iter_enumerated().find(|(_, v)| v.name == rustc_span::sym::Err).map(|(i, _)| i.as_u32())
+        }
         _ => None,
     };
     let is_ordering = matches!(
@@ -134,9 +116,7 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         ty::Adt(def, _) if tcx.lang_items().ordering_enum() == Some(def.did())
     );
     let maybe_uninit_inner = match ty.kind() {
-        ty::Adt(def, args) if tcx.lang_items().maybe_uninit() == Some(def.did()) => {
-            Some(args.type_at(0))
-        }
+        ty::Adt(def, args) if tcx.lang_items().maybe_uninit() == Some(def.did()) => Some(args.type_at(0)),
         _ => None,
     };
     let semantic_inhabited_variants = match ty.kind() {
@@ -183,8 +163,7 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         }
         if let rustc_abi::BackendRepr::SimdVector { element, count } = rl.backend_repr {
             let elem_ty = element.primitive().to_ty(tcx);
-            let lanes = u32::try_from(count)
-                .unwrap_or_else(|_| tcx.dcx().fatal("kfrc: SIMD lane count exceeds u32"));
+            let lanes = u32::try_from(count).unwrap_or_else(|_| tcx.dcx().fatal("kfrc: SIMD lane count exceeds u32"));
             vector = Some((elem_ty, lanes));
         }
         let cx = rustc_middle::ty::layout::LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
@@ -232,10 +211,7 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
         if let rustc_abi::BackendRepr::ScalarPair(first, second) = rl.backend_repr {
             abi_pair = Some([
                 (first.primitive().to_ty(tcx), 0),
-                (
-                    second.primitive().to_ty(tcx),
-                    first.size(&tcx).align_to(second.align(&tcx).abi).bytes(),
-                ),
+                (second.primitive().to_ty(tcx), first.size(&tcx).align_to(second.align(&tcx).abi).bytes()),
             ]);
         }
         if let Some(description) = crate::enum_layout::enum_description(tcx, ty)
@@ -250,18 +226,10 @@ fn compute_ty_record<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> CachedTyRecord<'t
                     variant,
                     discriminant: description.discriminants[variant as usize],
                 },
-                EnumEncoding::Direct => kfrc_body::TagEncoding::Direct {
-                    discriminants: description.discriminants,
-                },
-                EnumEncoding::Niche {
-                    untagged_variant,
-                    niche_variants,
-                    niche_start,
-                } => kfrc_body::TagEncoding::Niche {
-                    untagged_variant,
-                    niche_variants,
-                    niche_start,
-                },
+                EnumEncoding::Direct => kfrc_body::TagEncoding::Direct { discriminants: description.discriminants },
+                EnumEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
+                    kfrc_body::TagEncoding::Niche { untagged_variant, niche_variants, niche_start }
+                }
             });
         }
     }
@@ -313,64 +281,37 @@ impl<'tcx> Converter<'tcx> {
             && let Ok(lanes16) = u16::try_from(lanes)
         {
             let element = self.ty(elem_ty);
-            TypeShape::Simd {
-                element,
-                lanes: lanes16,
-                nominal: Some(crate::type_identity::name(self.tcx, ty)),
-            }
+            TypeShape::Simd { element, lanes: lanes16, nominal: Some(crate::type_identity::name(self.tcx, ty)) }
         } else {
             match ty.kind() {
                 ty::Bool => TypeShape::Bool,
                 ty::Char => TypeShape::Char,
-                ty::Int(int) => TypeShape::Int {
-                    width: integer_width(int.bit_width()),
-                    signed: true,
-                },
-                ty::Uint(uint) => TypeShape::Int {
-                    width: integer_width(uint.bit_width()),
-                    signed: false,
-                },
-                ty::Float(float) => TypeShape::Float {
-                    bits: float.bit_width() as u8,
-                },
+                ty::Int(int) => TypeShape::Int { width: integer_width(int.bit_width()), signed: true },
+                ty::Uint(uint) => TypeShape::Int { width: integer_width(uint.bit_width()), signed: false },
+                ty::Float(float) => TypeShape::Float { bits: float.bit_width() as u8 },
                 ty::Tuple(elements) if elements.is_empty() => TypeShape::Unit,
-                ty::Tuple(elements) => {
-                    TypeShape::Tuple(elements.iter().map(|element| self.ty(element)).collect())
-                }
+                ty::Tuple(elements) => TypeShape::Tuple(elements.iter().map(|element| self.ty(element)).collect()),
                 ty::Array(element, length) => TypeShape::Array {
                     element: self.ty(*element),
                     length: length.try_to_target_usize(self.tcx).unwrap_or_else(|| {
-                        self.tcx.dcx().fatal(format!(
-                            "kfrc: array type `{ty}` has no monomorphic target length"
-                        ))
+                        self.tcx.dcx().fatal(format!("kfrc: array type `{ty}` has no monomorphic target length"))
                     }),
                 },
-                ty::Slice(element) => TypeShape::Slice {
-                    element: self.ty(*element),
-                },
+                ty::Slice(element) => TypeShape::Slice { element: self.ty(*element) },
                 ty::Str => TypeShape::Str,
                 ty::Never => TypeShape::Never,
-                ty::Ref(_, pointee, mutability) => TypeShape::Reference {
-                    mutability: convert_mutability(*mutability),
-                    pointee: self.ty(*pointee),
-                },
-                ty::RawPtr(pointee, mutability) => TypeShape::RawPointer {
-                    mutability: convert_mutability(*mutability),
-                    pointee: self.ty(*pointee),
-                },
-                ty::Adt(..) | ty::Closure(..) => TypeShape::Adt {
-                    name: crate::type_identity::name(self.tcx, ty),
-                },
-                ty::FnPtr(..) => TypeShape::RawPointer {
-                    mutability: Mutability::Not,
-                    pointee: self.ty(self.tcx.types.unit),
-                },
-                ty::FnDef(..) => TypeShape::FunctionItem {
-                    name: crate::type_identity::name(self.tcx, ty),
-                },
-                _ => TypeShape::Other {
-                    name: crate::type_identity::name(self.tcx, ty),
-                },
+                ty::Ref(_, pointee, mutability) => {
+                    TypeShape::Reference { mutability: convert_mutability(*mutability), pointee: self.ty(*pointee) }
+                }
+                ty::RawPtr(pointee, mutability) => {
+                    TypeShape::RawPointer { mutability: convert_mutability(*mutability), pointee: self.ty(*pointee) }
+                }
+                ty::Adt(..) | ty::Closure(..) => TypeShape::Adt { name: crate::type_identity::name(self.tcx, ty) },
+                ty::FnPtr(..) => {
+                    TypeShape::RawPointer { mutability: Mutability::Not, pointee: self.ty(self.tcx.types.unit) }
+                }
+                ty::FnDef(..) => TypeShape::FunctionItem { name: crate::type_identity::name(self.tcx, ty) },
+                _ => TypeShape::Other { name: crate::type_identity::name(self.tcx, ty) },
             }
         };
         let id = self.builder.types().intern(shape, rec.layout);
@@ -390,9 +331,7 @@ impl<'tcx> Converter<'tcx> {
             self.builder.types().record_unsafe_cell(id);
         }
         if rec.field_freeze_mask != 0 {
-            self.builder
-                .types()
-                .record_field_freeze_mask(id, rec.field_freeze_mask);
+            self.builder.types().record_field_freeze_mask(id, rec.field_freeze_mask);
         }
         if let Some(perms) = rec.field_permissions {
             self.builder.types().record_field_permissions(id, perms);
@@ -408,9 +347,7 @@ impl<'tcx> Converter<'tcx> {
             self.builder.types().record_maybe_uninit(id, inner);
         }
         if let Some(variants) = rec.semantic_inhabited_variants {
-            self.builder
-                .types()
-                .record_semantic_inhabited_variants(id, variants);
+            self.builder.types().record_semantic_inhabited_variants(id, variants);
         }
         if rec.is_unsized {
             self.builder.types().record_unsized(id);
@@ -423,70 +360,32 @@ impl<'tcx> Converter<'tcx> {
         }
         if let Some((elem_ty, lanes)) = rec.vector {
             let element = self.ty(elem_ty);
-            self.builder
-                .types()
-                .record_vector(id, kfrc_body::VectorLayout { element, lanes });
+            self.builder.types().record_vector(id, kfrc_body::VectorLayout { element, lanes });
         }
         if let Some(ufields) = rec.union_fields {
-            let fields = ufields
-                .into_iter()
-                .map(|(fty, offset)| FieldLayout {
-                    ty: self.ty(fty),
-                    offset,
-                })
-                .collect();
+            let fields = ufields.into_iter().map(|(fty, offset)| FieldLayout { ty: self.ty(fty), offset }).collect();
             self.builder.types().record_union(id, fields);
         }
         if rec.record_agg {
-            let fields = rec
-                .agg_fields
-                .into_iter()
-                .map(|(fty, offset)| FieldLayout {
-                    ty: self.ty(fty),
-                    offset,
-                })
-                .collect();
+            let fields =
+                rec.agg_fields.into_iter().map(|(fty, offset)| FieldLayout { ty: self.ty(fty), offset }).collect();
             let variants = rec
                 .agg_variants
                 .into_iter()
-                .map(|vf| {
-                    vf.into_iter()
-                        .map(|(fty, offset)| FieldLayout {
-                            ty: self.ty(fty),
-                            offset,
-                        })
-                        .collect()
-                })
+                .map(|vf| vf.into_iter().map(|(fty, offset)| FieldLayout { ty: self.ty(fty), offset }).collect())
                 .collect();
-            self.builder
-                .types()
-                .record_aggregate(id, AggregateLayout { fields, variants });
+            self.builder.types().record_aggregate(id, AggregateLayout { fields, variants });
         }
         if let Some([(t0, o0), (t1, o1)]) = rec.abi_pair {
-            let fields = [
-                FieldLayout {
-                    ty: self.ty(t0),
-                    offset: o0,
-                },
-                FieldLayout {
-                    ty: self.ty(t1),
-                    offset: o1,
-                },
-            ];
+            let fields = [FieldLayout { ty: self.ty(t0), offset: o0 }, FieldLayout { ty: self.ty(t1), offset: o1 }];
             self.builder.types().record_abi_pair(id, fields);
         }
         if let Some(discs) = rec.semantic_enum_discs {
             self.builder.types().record_semantic_enum(id, discs);
         }
         if let Some(encoding) = rec.enum_encoding {
-            let tag = rec.enum_tag.map(|(tty, offset)| FieldLayout {
-                ty: self.ty(tty),
-                offset,
-            });
-            self.builder
-                .types()
-                .enums
-                .insert(id, kfrc_body::EnumLayout { tag, encoding });
+            let tag = rec.enum_tag.map(|(tty, offset)| FieldLayout { ty: self.ty(tty), offset });
+            self.builder.types().enums.insert(id, kfrc_body::EnumLayout { tag, encoding });
         }
         id
     }
@@ -518,10 +417,7 @@ pub(super) fn scalar_validity_identity_preserved(ty: Ty<'_>) -> bool {
 }
 
 /// Keep lane constraints on the nominal type, never on its primitive ABI TyId.
-pub(super) fn scalar_validity(
-    tcx: ty::TyCtxt<'_>,
-    repr: rustc_abi::BackendRepr,
-) -> Option<kfrc_body::ScalarValidity> {
+pub(super) fn scalar_validity(tcx: ty::TyCtxt<'_>, repr: rustc_abi::BackendRepr) -> Option<kfrc_body::ScalarValidity> {
     use kfrc_body::{ScalarValidRange, ScalarValidity};
     use rustc_abi::{BackendRepr, Scalar};
     let restricted = |scalar: Scalar| {
@@ -558,10 +454,7 @@ pub(super) fn structural_tail<'tcx>(tcx: ty::TyCtxt<'tcx>, mut tail: Ty<'tcx>) -
                 let Some(field) = def.non_enum_variant().fields.iter().last() else {
                     return tail;
                 };
-                tail = tcx.normalize_erasing_regions(
-                    TypingEnv::fully_monomorphized(),
-                    field.ty(tcx, args),
-                );
+                tail = tcx.normalize_erasing_regions(TypingEnv::fully_monomorphized(), field.ty(tcx, args));
             }
             ty::Tuple(fields) => {
                 let Some(last) = fields.last() else {

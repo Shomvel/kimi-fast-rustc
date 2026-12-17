@@ -20,16 +20,12 @@ fn is_tied_non_lhs_use(
     for op in ops {
         if let OperandKind::TiedDef(k) = op.kind {
             let k = k as usize;
-            if j == k || ops[k].reg == uj {
-                continue;
-            }
+            if j == k || ops[k].reg == uj { continue; }
             let d_bank = match op.reg.as_vreg() {
                 Some(v) => vreg_class[v.index()].bank() as u8,
                 None => preg_bank[op.reg.to_preg().index()],
             };
-            if d_bank == uj_bank {
-                return true;
-            }
+            if d_bank == uj_bank { return true; }
         }
     }
     false
@@ -67,30 +63,18 @@ impl RegAllocator {
         let pgo_max = if f.block_pgo.is_empty() {
             0
         } else {
-            f.block_pgo
-                .iter()
-                .enumerate()
-                .filter(|&(b, _)| !f.is_block_cold(b))
-                .map(|(_, &c)| c)
-                .max()
-                .unwrap_or(0)
+            f.block_pgo.iter().enumerate().filter(|&(b, _)| !f.is_block_cold(b)).map(|(_, &c)| c).max().unwrap_or(0)
         };
         if pgo_max > 0 {
             self.block_weight.extend((0..nb).map(|b| {
-                if f.is_block_cold(b) {
-                    0
-                } else {
-                    scale_pgo_weight(f.block_pgo.get(b).copied().unwrap_or(0), pgo_max)
-                }
+                if f.is_block_cold(b) { 0 } else { scale_pgo_weight(f.block_pgo.get(b).copied().unwrap_or(0), pgo_max) }
             }));
         } else if f.block_cold.is_empty() {
             self.block_weight.resize(nb, 1);
         } else {
             self.block_weight.extend((0..nb).map(|b| u32::from(!f.is_block_cold(b))));
         }
-        if !(0..nb).any(|b| f.block_succs(b).iter().any(|&s| s as usize <= b)) {
-            return;
-        }
+        if !(0..nb).any(|b| f.block_succs(b).iter().any(|&s| s as usize <= b)) { return; }
         self.find_loop_edges(f);
         let mut any = false;
         for b in 0..nb {
@@ -103,9 +87,7 @@ impl RegAllocator {
                 }
             }
         }
-        if !any {
-            return;
-        }
+        if !any { return; }
         self.has_loops = true;
         let mut stack = std::mem::take(&mut self.worklist);
         stack.clear();
@@ -223,9 +205,7 @@ impl RegAllocator {
             let mut h = b;
             while latch[h as usize] == NONE {
                 let (ps, pe) = (self.pred_start[h as usize] as usize, self.pred_start[h as usize + 1] as usize);
-                if pe - ps != 1 || self.preds[ps] >= h || b - self.preds[ps] > 4 {
-                    return false;
-                }
+                if pe - ps != 1 || self.preds[ps] >= h || b - self.preds[ps] > 4 { return false; }
                 h = self.preds[ps];
             }
             (s..h).contains(&latch[h as usize])
@@ -234,9 +214,7 @@ impl RegAllocator {
         // rarely run blocks are the last.
         let mut cold = NONE;
         for b in 0..nb as u32 {
-            if f.is_block_cold(b as usize) {
-                continue;
-            }
+            if f.is_block_cold(b as usize) { continue; }
             let bl = &f.blocks[b as usize];
             for k in bl.succ_start..bl.succ_start + bl.succ_len {
                 let s = f.succs[k as usize];
@@ -248,9 +226,7 @@ impl RegAllocator {
                 }
             }
         }
-        if cold == NONE {
-            return;
-        }
+        if cold == NONE { return; }
         for b in cold..nb as u32 {
             let bl = &f.blocks[b as usize];
             for k in bl.succ_start..bl.succ_start + bl.succ_len {
@@ -274,9 +250,7 @@ impl RegAllocator {
         let mut best = (u, 0);
         while h != NONE {
             let hs = self.block_start[h as usize];
-            if hs < lo {
-                break;
-            }
+            if hs < lo { break; }
             if hs < u {
                 let e = self.loop_end[h as usize] as usize + 1;
                 best = (hs, self.block_start.get(e).copied().unwrap_or(u32::MAX));
@@ -313,7 +287,10 @@ impl RegAllocator {
                 }
                 let s = f.succs[bl.succ_start as usize] as usize;
                 if f.blocks[s].param_len != bl.arg_len {
-                    return Err(format!("block {b} passes {} args to block {s} with {} params", bl.arg_len, f.blocks[s].param_len));
+                    return Err(format!(
+                        "block {b} passes {} args to block {s} with {} params",
+                        bl.arg_len, f.blocks[s].param_len
+                    ));
                 }
             }
         }
@@ -420,9 +397,7 @@ impl RegAllocator {
                     if let OperandKind::TiedDef(k) = op.kind {
                         let k = k as usize;
                         if k >= ops.len() || ops[k].kind != OperandKind::Use {
-                            return Err(format!(
-                                "inst {i}: TiedDef({k}) must reference a valid Use operand"
-                            ));
+                            return Err(format!("inst {i}: TiedDef({k}) must reference a valid Use operand"));
                         }
                     }
                     if let Some(v) = op.reg.as_vreg() {
@@ -460,8 +435,7 @@ impl RegAllocator {
                                 None => {
                                     let sp = lhs.to_preg();
                                     if self.allocatable.contains(sp) {
-                                        self.copy_edges
-                                            .push((dv.0, PREG_TAG | sp.0 as u32, b as u32));
+                                        self.copy_edges.push((dv.0, PREG_TAG | sp.0 as u32, b as u32));
                                     }
                                     if self.hint_preg[dv.index()] == NO_REG {
                                         self.hint_preg[dv.index()] = sp.0;
@@ -476,8 +450,7 @@ impl RegAllocator {
                 }
                 let flags = f.insts[i as usize].flags;
                 if !has_tied_def
-                    && (flags & INST_IS_MOVE != 0 && ops.len() == 2
-                        || flags & INST_REUSE_HINT != 0 && ops.len() >= 2)
+                    && (flags & INST_IS_MOVE != 0 && ops.len() == 2 || flags & INST_REUSE_HINT != 0 && ops.len() >= 2)
                     && ops[0].kind == OperandKind::Def
                     && ops[1].kind == OperandKind::Use
                 {
@@ -641,110 +614,41 @@ impl RegAllocator {
         self.livein_start.resize(nv + 1, 0);
         self.livein.clear();
 
-        if nb == 1 && f.succs.is_empty() {
-            for v in 0..nv {
-                let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
-                let dp = self.def_pos[v];
-                if dp == NONE {
-                    if !us.is_empty() {
-                        return Err(format!("vreg %{v} used but never defined"));
-                    }
-                    continue;
-                }
-                if us.is_empty() && dp == 0 && f.block_params(0).iter().any(|p| p.index() == v) {
-                    continue;
-                }
-                let uses_sorted = &self.uses[us.clone()];
-                if uses_sorted.iter().any(|&u| (u >> 1) < dp) {
-                    return Err(format!("vreg %{v} used before its definition"));
-                }
-                let to = uses_sorted.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
-                let mut ranges: Vec<Range> = Vec::new();
-                ranges.push(Range { from: dp, to });
-                let class = f.vreg_class[v];
-                self.has_vectors |= class.is_vector();
-                self.bank_count[class.bank()] += 1;
-                let id = self.intervals.len() as u32;
-                self.vreg_interval[v] = id;
-                self.intervals.push(Interval {
-                    vreg: v as u32,
-                    class,
-                    ranges,
-                    use_range: self.use_start[v]..self.use_start[v + 1],
-                    reg: NO_REG,
-                    spilled: false,
-                    lazy_until: 0,
-                    scan: 0,
-                });
-            }
-        } else {
-            let contiguous_blocks = f.blocks.windows(2).all(|w| w[0].inst_end == w[1].inst_start);
+        let single = nb == 1 && f.succs.is_empty();
+        let contiguous = f.blocks.windows(2).all(|w| w[0].inst_end == w[1].inst_start);
+        if !single {
             self.block_mark.clear();
             self.block_mark.resize(nb, NONE);
-            for v in 0..nv {
-                self.livein_start[v] = self.livein.len() as u32;
-                let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
-                let dp = self.def_pos[v];
-                if dp == NONE {
-                    if !us.is_empty() {
-                        return Err(format!("vreg %{v} used but never defined"));
-                    }
-                    continue;
+        }
+        for v in 0..nv {
+            self.livein_start[v] = self.livein.len() as u32;
+            let us = self.use_start[v] as usize..self.use_start[v + 1] as usize;
+            let dp = self.def_pos[v];
+            if dp == NONE {
+                if !us.is_empty() {
+                    return Err(format!("vreg %{v} used but never defined"));
                 }
-                let db = self.def_block[v];
-                if us.is_empty() && dp == Self::block_start_pos(f, db) && f.block_params(db as usize).iter().any(|p| p.index() == v) {
-                    continue; // dead block parameter: no interval needed
+                continue;
+            }
+            let db = if single { 0 } else { self.def_block[v] };
+            let uses = &self.uses[us.clone()];
+            let start = if single { 0 } else { Self::block_start_pos(f, db) };
+            if uses.is_empty() && dp == start && f.block_params(db as usize).iter().any(|p| p.index() == v) {
+                continue;
+            }
+            let mut ranges = Vec::new();
+            // A single-block function also checks malformed uses outside the definition block.
+            let local = single
+                || (contiguous
+                    && (uses.is_empty()
+                        || (uses[0] >> 1 >= dp && uses[uses.len() - 1] >> 1 < Self::block_end_pos(f, db))));
+            if local {
+                if uses.iter().any(|&u| (u >> 1) < dp) {
+                    return Err(format!("vreg %{v} used before its definition"));
                 }
-                let uses_sorted = &self.uses[us.clone()];
-                let mut ranges: Vec<Range> = Vec::new();
-                // Fast path: when blocks are laid out sequentially, a vreg whose
-                // first and last uses lie in `[dp, db_end)` is strictly local to `db`.
-                if contiguous_blocks {
-                    if uses_sorted.is_empty() {
-                        ranges.push(Range { from: dp, to: dp + 1 });
-                        let class = f.vreg_class[v];
-                        self.has_vectors |= class.is_vector();
-                        self.bank_count[class.bank()] += 1;
-                        let id = self.intervals.len() as u32;
-                        self.vreg_interval[v] = id;
-                        self.intervals.push(Interval {
-                            vreg: v as u32,
-                            class,
-                            ranges,
-                            use_range: self.use_start[v]..self.use_start[v + 1],
-                            reg: NO_REG,
-                            spilled: false,
-                            lazy_until: 0,
-                            scan: 0,
-                        });
-                        continue;
-                    }
-                    let first_pos = uses_sorted[0] >> 1;
-                    let last_pos = uses_sorted[uses_sorted.len() - 1] >> 1;
-                    if first_pos >= dp && last_pos < Self::block_end_pos(f, db) {
-                        // A def can precede a same-instruction use in operand order.
-                        if uses_sorted.iter().any(|&u| (u >> 1) < dp) {
-                            return Err(format!("vreg %{v} used before its definition"));
-                        }
-                        ranges.push(Range { from: dp, to: last_pos + 1 });
-                        let class = f.vreg_class[v];
-                        self.has_vectors |= class.is_vector();
-                        self.bank_count[class.bank()] += 1;
-                        let id = self.intervals.len() as u32;
-                        self.vreg_interval[v] = id;
-                        self.intervals.push(Interval {
-                            vreg: v as u32,
-                            class,
-                            ranges,
-                            use_range: self.use_start[v]..self.use_start[v + 1],
-                            reg: NO_REG,
-                            spilled: false,
-                            lazy_until: 0,
-                            scan: 0,
-                        });
-                        continue;
-                    }
-                }
+                let last = uses.last().map_or(dp, |&u| u >> 1);
+                ranges.push(Range { from: dp, to: last + 1 });
+            } else {
                 let stamp = v as u32;
                 self.tmp_blocks.clear();
                 self.worklist.clear();
@@ -753,9 +657,7 @@ impl RegAllocator {
                     let pos = self.uses[k] >> 1;
                     let ub = self.inst_block[(pos / 2) as usize];
                     if ub == db {
-                        if pos >= dp {
-                            continue;
-                        }
+                        if pos >= dp { continue; }
                         return Err(format!("vreg %{v} used before its definition"));
                     }
                     if ub != last_ub {
@@ -773,9 +675,7 @@ impl RegAllocator {
                     }
                     for pi in self.pred_start[b as usize]..self.pred_start[b as usize + 1] {
                         let p = self.preds[pi as usize];
-                        if p == db {
-                            continue;
-                        }
+                        if p == db { continue; }
                         if self.block_mark[p as usize] != stamp {
                             self.block_mark[p as usize] = stamp;
                             self.tmp_blocks.push(p);
@@ -785,7 +685,7 @@ impl RegAllocator {
                 }
                 // Ranges.
                 if self.tmp_blocks.is_empty() {
-                    let to = uses_sorted.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
+                    let to = uses.last().map_or(dp, |&u| (u >> 1).max(dp)) + 1;
                     ranges.push(Range { from: dp, to });
                 } else {
                     if self.block_mark[db as usize] == stamp {
@@ -804,9 +704,9 @@ impl RegAllocator {
                     }
                     self.livein.extend_from_slice(&self.tmp_blocks);
                     // Visit `db` and `self.tmp_blocks` in block order without shifting
-                    // `tmp_blocks`, advancing a monotonic cursor over `uses_sorted`.
+                    // `tmp_blocks`, advancing a monotonic cursor over `uses`.
                     let mut ui = 0usize;
-                    let ulen = uses_sorted.len();
+                    let ulen = uses.len();
                     let mut emit_block = |b: u32| {
                         let from = if b == db { dp } else { Self::block_start_pos(f, b) };
                         let to = if live_out(b) {
@@ -814,11 +714,11 @@ impl RegAllocator {
                         } else {
                             let bstart = Self::block_start_pos(f, b);
                             let bend = Self::block_end_pos(f, b);
-                            while ui < ulen && (uses_sorted[ui] >> 1) < bend {
+                            while ui < ulen && (uses[ui] >> 1) < bend {
                                 ui += 1;
                             }
                             let last = if ui > 0 {
-                                let p = uses_sorted[ui - 1] >> 1;
+                                let p = uses[ui - 1] >> 1;
                                 if p >= bstart { Some(p) } else { None }
                             } else {
                                 None
@@ -845,33 +745,31 @@ impl RegAllocator {
                         emit_block(db);
                     }
                 }
-                let class = f.vreg_class[v];
-                self.has_vectors |= class.is_vector();
-                self.bank_count[class.bank()] += 1;
-                let id = self.intervals.len() as u32;
-                self.vreg_interval[v] = id;
-                self.intervals.push(Interval {
-                    vreg: v as u32,
-                    class,
-                    ranges,
-                    use_range: self.use_start[v]..self.use_start[v + 1],
-                    reg: NO_REG,
-                    spilled: false,
-                    lazy_until: 0,
-                    scan: 0,
-                });
             }
-            self.livein_start[nv] = self.livein.len() as u32;
+            let class = f.vreg_class[v];
+            self.has_vectors |= class.is_vector();
+            self.bank_count[class.bank()] += 1;
+            let id = self.intervals.len() as u32;
+            self.vreg_interval[v] = id;
+            self.intervals.push(Interval {
+                vreg: v as u32,
+                class,
+                ranges,
+                use_range: self.use_start[v]..self.use_start[v + 1],
+                reg: NO_REG,
+                spilled: false,
+                lazy_until: 0,
+                scan: 0,
+            });
         }
+        self.livein_start[nv] = self.livein.len() as u32;
 
         self.remat_base_covers.clear();
         if self.has_remat_base {
             self.remat_base_covers.resize(nv, false);
             for v in 0..nv {
                 let base = self.remat_base[v];
-                if base == NONE {
-                    continue;
-                }
+                if base == NONE { continue; }
                 let vi = self.vreg_interval[v];
                 let bi = self.vreg_interval[base as usize];
                 if vi == NONE || bi == NONE {
@@ -953,9 +851,7 @@ impl RegAllocator {
                 }
                 for op in ops {
                     let Some(p) = op.reg.as_preg() else { continue };
-                    if !self.allocatable.contains(p) {
-                        continue;
-                    }
+                    if !self.allocatable.contains(p) { continue; }
                     let from = match op.kind {
                         OperandKind::Use => continue,
                         OperandKind::Def | OperandKind::TiedDef(_) => 2 * i + 1,
@@ -983,14 +879,9 @@ impl RegAllocator {
                 }
                 for (j, op) in ops.iter().enumerate() {
                     let Some(p) = op.reg.as_preg() else { continue };
-                    if op.kind != OperandKind::Use || !self.allocatable.contains(p) {
-                        continue;
-                    }
-                    let hold_until = if is_tied_non_lhs_use(ops, j, &f.vreg_class, &preg_bank) {
-                        2 * i + 2
-                    } else {
-                        2 * i + 1
-                    };
+                    if op.kind != OperandKind::Use || !self.allocatable.contains(p) { continue; }
+                    let hold_until =
+                        if is_tied_non_lhs_use(ops, j, &f.vreg_class, &preg_bank) { 2 * i + 2 } else { 2 * i + 1 };
                     if pending[p.index()] == NONE {
                         pending[p.index()] = hold_until;
                         touched.push(p.0);
@@ -1035,5 +926,4 @@ impl RegAllocator {
     }
 
     // --------------------------------------------------------- allocation
-
 }

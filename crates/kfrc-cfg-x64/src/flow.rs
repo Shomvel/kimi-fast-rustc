@@ -5,10 +5,7 @@ use kfrc_body::fx_hash::HashMap;
 
 /// Physical blocks can contain internal conditional jumps, including
 /// comparison chains ending in a jump table.
-pub(crate) fn physical_successors(
-    blocks: &[MBlock],
-    labels: &HashMap<u32, usize>,
-) -> Vec<Vec<usize>> {
+pub(crate) fn physical_successors(blocks: &[MBlock], labels: &HashMap<u32, usize>) -> Vec<Vec<usize>> {
     blocks
         .iter()
         .enumerate()
@@ -40,9 +37,7 @@ pub(crate) struct Dominators {
 
 impl Dominators {
     pub(crate) fn dominates(&self, target: usize, mut block: usize) -> bool {
-        if self.idom[block] == usize::MAX {
-            return false;
-        }
+        if self.idom[block] == usize::MAX { return false; }
         // Every strict dominator precedes its children in reverse postorder.
         while self.rpo_num[block] > self.rpo_num[target] {
             block = self.idom[block];
@@ -57,21 +52,12 @@ impl Dominators {
         let mut seen = vec![usize::MAX; preds.len()];
         let mut stack = Vec::new();
         for (head, incoming) in preds.iter().enumerate() {
-            stack.extend(
-                incoming
-                    .iter()
-                    .copied()
-                    .filter(|&p| self.dominates(head, p)),
-            );
-            if stack.is_empty() {
-                continue;
-            }
+            stack.extend(incoming.iter().copied().filter(|&p| self.dominates(head, p)));
+            if stack.is_empty() { continue; }
             seen[head] = head;
             depth[head] += 1;
             while let Some(b) = stack.pop() {
-                if seen[b] == head || self.idom[b] == usize::MAX {
-                    continue;
-                }
+                if seen[b] == head || self.idom[b] == usize::MAX { continue; }
                 seen[b] = head;
                 depth[b] += 1;
                 stack.extend_from_slice(&preds[b]);
@@ -99,10 +85,7 @@ pub(crate) fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
 pub(crate) fn compute_idom(preds: &[Vec<usize>], succs: &[Vec<usize>]) -> Dominators {
     let n_blocks = succs.len();
     if n_blocks == 0 {
-        return Dominators {
-            idom: vec![],
-            rpo_num: vec![],
-        };
+        return Dominators { idom: vec![], rpo_num: vec![] };
     }
     // Compute RPO order from block 0.
     let mut visited = vec![false; n_blocks];

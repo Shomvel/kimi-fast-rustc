@@ -7,20 +7,46 @@ fn graph() -> Function {
     let (types, word, _, _) = make_u64_types();
     Function::new(
         "graph",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         word,
         types,
     )
 }
 
 fn edge(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
+    JumpTarget::empty(block)
+}
+
+#[test]
+fn cloned_operands_do_not_alias_the_source_or_parallel_edges() {
+    let mut f = graph();
+    let a = f.add_param(f.return_ty, ValueFact::Unknown, 0);
+    let [entry, copy, exit] = [(); 3].map(|_| f.new_block());
+    let word = f.return_ty;
+    let pair = f.types.intern_shape(TypeShape::Tuple(vec![word; 2]));
+    let b = f.emit_scalar(entry, 42, word);
+    let (start, len) = f.push_extra(&[a.0, a.0]);
+    let r = InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len);
+    let src = f.emit(entry, r, pair);
+    f.set_term(entry, Terminator::Goto(edge(copy)));
+    let dst = f.clone_inst(copy, src, |_| b);
+    let args = f.push_edge_args(&[src]);
+    let first = f.clone_edge_args(args, |_| dst);
+    f.set_term(copy, Terminator::Switch {
+        discriminant: a,
+        cases: vec![(3, JumpTarget { block: exit, args: first })],
+        otherwise: JumpTarget::new(exit, args),
+    });
+
+    let p = f.add_block_param(exit, pair);
+    let field = InstRec::new(Opcode::Field, AliasDomain::NONE, 1, p.0, 0);
+    let result = f.emit(exit, field, word);
+    f.set_term(exit, Terminator::Return(Some(result)));
+    f.analyze_cfg_and_uses();
+    verify_function(&f).unwrap();
+    for (input, expected) in [(3, 42), (5, 5)] {
+        let out = eval_function(&f, &[EvalValue::Scalar(input)], &HashMap::default()).unwrap();
+        assert_eq!(out.value, EvalValue::Scalar(expected));
     }
 }
 
@@ -37,12 +63,7 @@ fn escapes_match_path_reachability_including_irreducible_cycles() {
     ];
     for domain in domains {
         let b = f.new_block();
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::Escape, domain, 0, arg.0, 0),
-            f.return_ty,
-            ValueFact::Unknown,
-        );
+        f.emit(b, InstRec::new(Opcode::Escape, domain, 0, arg.0, 0), f.return_ty);
     }
     for graph in 0..512 {
         let mut reach = [[false; 3]; 3];
@@ -108,20 +129,11 @@ fn coalescing_preserves_arguments_on_parallel_edges_and_ignores_dead_predecessor
     let mut f = graph();
     let arg = f.add_param(f.return_ty, ValueFact::Unknown, 0);
     let [start, dead, end, pivot, join] = std::array::from_fn(|_| f.new_block());
-    let c = f.add_const(ConstData::Scalar(42));
-    let other = f.append_inst(
-        start,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-        f.return_ty,
-        ValueFact::Const(42),
-    );
+    let other = f.emit_scalar(start, 42, f.return_ty);
     let forwarded = f.add_block_param(pivot, f.return_ty);
     let result = f.add_block_param(join, f.return_ty);
     let a = f.push_edge_args(&[arg]);
-    f.blocks[start.index()].term = Terminator::Goto(JumpTarget {
-        block: pivot,
-        args: a,
-    });
+    f.blocks[start.index()].term = Terminator::Goto(JumpTarget::new(pivot, a));
     f.blocks[dead.index()].term = Terminator::Goto(edge(end));
     f.blocks[pivot.index()].term = Terminator::Goto(edge(end));
     f.blocks[end.index()].term = Terminator::Switch {
@@ -133,10 +145,7 @@ fn coalescing_preserves_arguments_on_parallel_edges_and_ignores_dead_predecessor
                 args: f.push_edge_args(&[other]),
             },
         )],
-        otherwise: JumpTarget {
-            block: join,
-            args: f.push_edge_args(&[forwarded]),
-        },
+        otherwise: f.edge(join, &[forwarded]),
     };
     f.blocks[join.index()].term = Terminator::Return(Some(result));
     merge_linear_blocks(&mut f);
@@ -166,11 +175,8 @@ fn lattice_follows_newly_reachable_exits_even_with_stale_loop_metadata() {
         )
     });
     let iv = f.add_block_param(header, ty);
-    f.blocks[start.index()].term = Terminator::Goto(JumpTarget {
-        block: header,
-        args: f.push_edge_args(&[zero]),
-    });
-    let go = JumpTarget { block: header, args: f.push_edge_args(&[one]) };
+    f.blocks[start.index()].term = Terminator::Goto(f.edge(header, &[zero]));
+    let go = f.edge(header, &[one]);
     f.blocks[header.index()].term = Terminator::Switch {
         discriminant: iv,
         cases: vec![(0, go)],
@@ -220,11 +226,7 @@ fn traversal_matches_recursive_dfs_with_mixed_terminators() {
                 b.term = match kind {
                     0 => Terminator::Return(Some(arg)),
                     1 => Terminator::Goto(target()),
-                    2 | 3 => Terminator::Branch {
-                        cond: arg,
-                        then_target: target(),
-                        else_target: target(),
-                    },
+                    2 | 3 => Terminator::branch(arg, target(), target()),
                     _ => Terminator::Switch {
                         discriminant: arg,
                         cases: (0..(kind - 4) * 5).map(|i| (i.into(), target())).collect(),

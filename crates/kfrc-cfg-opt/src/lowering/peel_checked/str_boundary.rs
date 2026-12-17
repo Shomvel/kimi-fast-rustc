@@ -10,20 +10,9 @@ use kfrc_cfg_ir::ir::{BlockId, Function, Opcode, ValueId, decode_binop, decode_c
 // str parameter. In particular, never infer UTF-8 from an alias tag.
 fn text(f: &Function, base: ValueId, len: ValueId) -> Option<()> {
     let view = ValueId(f.inst(len).a);
-    if !extract(f, len, view, 1)
-        || !extract(f, base, view, 0)
-        || f.types.size_align(f.ty(view))?.size != 16
-    {
-        return None;
-    }
+    if !extract(f, len, view, 1) || !extract(f, base, view, 0) || f.types.size_of(f.ty(view))? != 16 { return None; }
     let cast = f.inst(view);
-    let TypeShape::Reference {
-        mutability: Mutability::Not,
-        pointee,
-    } = f.types.shape(f.ty(view))
-    else {
-        return None;
-    };
+    let TypeShape::Reference { mutability: Mutability::Not, pointee } = f.types.shape(f.ty(view)) else { return None; };
     if cast.op != Opcode::Cast
         || cast.is_dead()
         || cast.is_pinned()
@@ -33,15 +22,11 @@ fn text(f: &Function, base: ValueId, len: ValueId) -> Option<()> {
         return None;
     }
     let input = ValueId(cast.a);
-    let TypeShape::Reference {
-        mutability: Mutability::Not,
-        pointee,
-    } = f.types.shape(f.ty(input))
-    else {
+    let TypeShape::Reference { mutability: Mutability::Not, pointee } = f.types.shape(f.ty(input)) else {
         return None;
     };
     (f.inst(input).op == Opcode::Param
-        && f.types.size_align(f.ty(input))?.size == 16
+        && f.types.size_of(f.ty(input))? == 16
         && matches!(f.types.shape(*pointee), TypeShape::Str))
     .then_some(())
 }
@@ -57,9 +42,7 @@ pub(super) fn successor(
 ) -> Option<BlockId> {
     // (byte - offset) mod 256 <= max implies ASCII only if the
     // complete accepted interval is below 128 and cannot wrap.
-    if literal(f, offset)?.checked_add(literal(f, max)?)? >= 128 {
-        return None;
-    }
+    if literal(f, offset)?.checked_add(literal(f, max)?)? >= 128 { return None; }
     text(f, base, len)?;
     let (at_end, equal, byte) = branch(f, at)?;
     let (test, ok, fail) = branch(f, equal)?;
@@ -75,22 +58,13 @@ pub(super) fn successor(
         return None;
     }
 
-    let &[ptr, load, narrow, k, cmp] = f.blocks[byte.index()].insts.as_slice() else {
-        return None;
-    };
-    if f.blocks[byte.index()]
-        .insts
-        .iter()
-        .any(|&v| f.inst(v).is_pinned() || f.inst(v).is_dead())
-    {
-        return None;
-    }
+    let &[ptr, load, narrow, k, cmp] = f.blocks[byte.index()].insts.as_slice() else { return None; };
+    if f.blocks[byte.index()].insts.iter().any(|&v| f.inst(v).is_pinned() || f.inst(v).is_dead()) { return None; }
     let p = f.inst(ptr);
     let ld = f.inst(load);
     let cast = f.inst(narrow);
     let c = f.inst(cmp);
-    let signed_byte =
-        |v| matches!(f.types.shape(f.ty(v)),TypeShape::Int{width,signed:true} if width.bits(64)==8);
+    let signed_byte = |v| matches!(f.types.shape(f.ty(v)),TypeShape::Int{width,signed:true} if width.bits(64)==8);
     // This is the signed byte >= -64 check, i.e. outside 0x80..0xbf.
     (p.op == Opcode::IndexAddr
         && p.a == base.0

@@ -10,15 +10,11 @@ use crate::mir::{AluOp, MFunc, MInst, MemOp, PReg, Reg};
 fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
     let reg_ok = |r: Reg| -> bool {
         match r {
-            Reg::Phys(pr) => {
-                pr != PReg::Rbp && pr != PReg::Rsp && !used_cs.contains(&pr)
-            }
+            Reg::Phys(pr) => pr != PReg::Rbp && pr != PReg::Rsp && !used_cs.contains(&pr),
             Reg::Virt(_) => false,
         }
     };
-    let mem_ok = |m: &MemOp| -> bool {
-        reg_ok(m.base) && m.index.is_none_or(|(ix, _)| reg_ok(ix))
-    };
+    let mem_ok = |m: &MemOp| -> bool { reg_ok(m.base) && m.index.is_none_or(|(ix, _)| reg_ok(ix)) };
     match inst {
         MInst::Mov { dst, src }
         | MInst::Mov32 { dst, src }
@@ -34,41 +30,32 @@ fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
         | MInst::MovFromXmm { dst, .. }
         | MInst::MovHiFromXmm { dst, .. } => reg_ok(*dst),
         MInst::MovToXmm { src, .. } | MInst::MovHiToXmm { src, .. } => reg_ok(*src),
-        MInst::AluRI { dst, lhs, .. }
-        | MInst::AddCarryImm { dst, lhs, .. }
-        | MInst::AdcRI { dst, lhs, .. } => {
+        MInst::AluRI { dst, lhs, .. } | MInst::AddCarryImm { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
             reg_ok(*dst) && reg_ok(*lhs)
         }
         MInst::AluRR { dst, lhs, rhs, .. }
         | MInst::AdcRR { dst, lhs, rhs }
         | MInst::MulHi { dst, lhs, rhs, .. }
         | MInst::ShrdImm { dst, lo: lhs, hi: rhs, .. }
-        | MInst::RotateCl { dst, src: lhs, cnt: rhs, .. } => {
-            reg_ok(*dst) && reg_ok(*lhs) && reg_ok(*rhs)
-        }
-        MInst::ShrdCl { dst, lo, hi, cnt } => {
-            reg_ok(*dst) && reg_ok(*lo) && reg_ok(*hi) && reg_ok(*cnt)
-        }
+        | MInst::RotateCl { dst, src: lhs, cnt: rhs, .. } => reg_ok(*dst) && reg_ok(*lhs) && reg_ok(*rhs),
+        MInst::ShrdCl { dst, lo, hi, cnt } => reg_ok(*dst) && reg_ok(*lo) && reg_ok(*hi) && reg_ok(*cnt),
         MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
             reg_ok(*dst_lo) && carry.is_none_or(reg_ok) && reg_ok(*lhs) && reg_ok(*rhs)
         }
-        MInst::AluOverflow { dst, ovf, lhs, rhs, .. } => {
-            reg_ok(*dst) && reg_ok(*ovf) && reg_ok(*lhs) && reg_ok(*rhs)
-        }
+        MInst::AluOverflow { dst, ovf, lhs, rhs, .. } => reg_ok(*dst) && reg_ok(*ovf) && reg_ok(*lhs) && reg_ok(*rhs),
         MInst::CmpRR { lhs, rhs, .. } => reg_ok(*lhs) && reg_ok(*rhs),
         MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => reg_ok(*lhs),
-        MInst::CMov { dst, src, fallback, .. } => {
-            reg_ok(*dst) && reg_ok(*src) && reg_ok(*fallback)
-        }
+        MInst::CMov { dst, src, fallback, .. } => reg_ok(*dst) && reg_ok(*src) && reg_ok(*fallback),
         MInst::Lea { dst, mem }
         | MInst::Load { dst, mem, .. }
         | MInst::LoadSx { dst, mem, .. }
         | MInst::AtomicLoad { dst, mem, .. } => reg_ok(*dst) && mem_ok(mem),
-        MInst::Store { mem, src, .. }
-        | MInst::AtomicStore { mem, src, .. }
-        | MInst::AluMR { mem, src, .. } => mem_ok(mem) && reg_ok(*src),
+        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } | MInst::AluMR { mem, src, .. } => {
+            mem_ok(mem) && reg_ok(*src)
+        }
         MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
+        | MInst::CmpMI { mem, .. }
+        | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. } => mem_ok(mem),
         MInst::CmpRM { reg, mem, .. } | MInst::TestRM { reg, mem, .. } => reg_ok(*reg) && mem_ok(mem),
         MInst::AluRM { dst, lhs, mem, .. } => reg_ok(*dst) && reg_ok(*lhs) && mem_ok(mem),
@@ -96,11 +83,7 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
         r
     };
     let map_m = |m: MemOp| -> MemOp {
-        MemOp {
-            base: map_r(m.base),
-            index: m.index.map(|(ix, sc)| (map_r(ix), sc)),
-            disp: m.disp,
-        }
+        MemOp { base: map_r(m.base), index: m.index.map(|(ix, sc)| (map_r(ix), sc)), disp: m.disp }
     };
     let mut out = inst.clone();
     match &mut out {
@@ -115,9 +98,7 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
             *dst = map_r(*dst);
             *src = map_r(*src);
         }
-        MInst::AluRI { dst, lhs, .. }
-        | MInst::AddCarryImm { dst, lhs, .. }
-        | MInst::AdcRI { dst, lhs, .. } => {
+        MInst::AluRI { dst, lhs, .. } | MInst::AddCarryImm { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
             *dst = map_r(*dst);
             *lhs = map_r(*lhs);
         }
@@ -179,14 +160,13 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
         MInst::MovToXmm { src, .. } | MInst::MovHiToXmm { src, .. } => {
             *src = map_r(*src);
         }
-        MInst::Store { mem, src, .. }
-        | MInst::AtomicStore { mem, src, .. }
-        | MInst::AluMR { mem, src, .. } => {
+        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } | MInst::AluMR { mem, src, .. } => {
             *mem = map_m(*mem);
             *src = map_r(*src);
         }
         MInst::StoreImm { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
+        | MInst::CmpMI { mem, .. }
+        | MInst::TestMI { mem, .. }
         | MInst::AluMI { mem, .. } => {
             *mem = map_m(*mem);
         }
@@ -256,8 +236,10 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
         MInst::CmpRR { .. }
         | MInst::CmpRI { .. }
         | MInst::TestRI { .. }
-        | MInst::CmpRM { .. } | MInst::TestRM { .. }
-        | MInst::CmpMI { .. } | MInst::TestMI { .. }
+        | MInst::CmpRM { .. }
+        | MInst::TestRM { .. }
+        | MInst::CmpMI { .. }
+        | MInst::TestMI { .. }
         | MInst::Store { .. }
         | MInst::StoreImm { .. }
         | MInst::AluMI { .. }
@@ -272,13 +254,9 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
 /// Detect single-branch entry fast-return shrink-wrapping (including sinking entry `mov arg, cs`
 /// copies into the slow-path prologue!).
 pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrapPlan> {
-    if mfunc.max_local_slot_align > 16 {
-        return None;
-    }
+    if mfunc.max_local_slot_align > 16 { return None; }
     let n = mfunc.blocks.len();
-    if n < 2 {
-        return None;
-    }
+    if n < 2 { return None; }
     let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
     for (bi, b) in mfunc.blocks.iter().enumerate() {
         lbl_to_bi.insert(b.label, bi);
@@ -303,27 +281,18 @@ pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrap
             }
         }
     }
-    if in_edges[0] != 0 {
-        return None;
-    }
+    if in_edges[0] != 0 { return None; }
     let b0 = &mfunc.blocks[0];
-    let Some(MInst::Jcc { target: jcc_tgt, .. }) = b0.insts.last() else {
-        return None;
-    };
+    let Some(MInst::Jcc { target: jcc_tgt, .. }) = b0.insts.last() else { return None; };
     let &jcc_bi = lbl_to_bi.get(jcc_tgt)?;
-    if jcc_bi <= 1 || in_edges[1] != 0 {
-        return None;
-    }
+    if jcc_bi <= 1 || in_edges[1] != 0 { return None; }
 
     // Peel leading `mov arg, cs` parameter-save moves at the start of `bb0` so they can be sunk
     // into the slow-path prologue after `push cs`!
     let mut sunk_entry_moves: Vec<(PReg, PReg)> = Vec::new();
     let mut sunk_args: Vec<PReg> = Vec::new();
     for inst in &b0.insts {
-        if let MInst::Mov {
-            dst: Reg::Phys(cs),
-            src: Reg::Phys(arg),
-        } = *inst
+        if let MInst::Mov { dst: Reg::Phys(cs), src: Reg::Phys(arg) } = *inst
             && mfunc.used_callee_saved.contains(&cs)
             && cs != PReg::Rbp
             && cs != PReg::Rsp
@@ -341,9 +310,7 @@ pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrap
         }
     }
     let prefix_len = sunk_entry_moves.len();
-    if prefix_len >= b0.insts.len() {
-        return None;
-    }
+    if prefix_len >= b0.insts.len() { return None; }
     let rem_b0 = &b0.insts[prefix_len..];
     for (i, inst) in rem_b0.iter().enumerate() {
         if i + 1 < rem_b0.len()
@@ -361,31 +328,15 @@ pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrap
         }
         // Any remaining instruction in `bb0` must not overwrite sunk `arg` regs or sunk `cs` regs,
         // and after substituting `cs -> arg`, must be completely shrink-wrap safe!
-        if !sunk_args.is_empty() && inst_writes_any(inst, &sunk_args) {
-            return None;
-        }
-        if !sunk_entry_moves.is_empty()
-            && inst_writes_any(inst, &mfunc.used_callee_saved)
-        {
-            return None;
-        }
-        let check_inst = if sunk_entry_moves.is_empty() {
-            inst.clone()
-        } else {
-            remap_shrinkwrap_inst(inst, &sunk_entry_moves)
-        };
-        if !inst_is_shrinkwrap_safe(&check_inst, &mfunc.used_callee_saved) {
-            return None;
-        }
+        if !sunk_args.is_empty() && inst_writes_any(inst, &sunk_args) { return None; }
+        if !sunk_entry_moves.is_empty() && inst_writes_any(inst, &mfunc.used_callee_saved) { return None; }
+        let check_inst =
+            if sunk_entry_moves.is_empty() { inst.clone() } else { remap_shrinkwrap_inst(inst, &sunk_entry_moves) };
+        if !inst_is_shrinkwrap_safe(&check_inst, &mfunc.used_callee_saved) { return None; }
     }
     let is_fast_exit_block = |bi: usize| -> bool {
         let blk = &mfunc.blocks[bi];
-        if !matches!(
-            blk.insts.last(),
-            Some(MInst::Ret { .. } | MInst::TailCallDirect { .. })
-        ) {
-            return false;
-        }
+        if !matches!(blk.insts.last(), Some(MInst::Ret { .. } | MInst::TailCallDirect { .. })) { return false; }
         for (i, inst) in blk.insts.iter().enumerate() {
             if i + 1 < blk.insts.len()
                 && matches!(
@@ -400,9 +351,7 @@ pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrap
             {
                 return false;
             }
-            if !inst_is_shrinkwrap_safe(inst, &mfunc.used_callee_saved) {
-                return false;
-            }
+            if !inst_is_shrinkwrap_safe(inst, &mfunc.used_callee_saved) { return false; }
         }
         true
     };
@@ -420,19 +369,11 @@ pub(crate) fn detect_lightweight_shrink_wrap(mfunc: &MFunc) -> Option<ShrinkWrap
     };
     // Shape A: `bb0` falls through to slow `bb1`, `Jcc` jumps to sole-entry `fast_bi = jcc_bi`.
     if in_edges[jcc_bi] == 1 && is_fast_exit_block(jcc_bi) && !prev_falls_through(jcc_bi) {
-        return Some(ShrinkWrapPlan {
-            fast_bi: jcc_bi,
-            prologue_bi: 1,
-            sunk_entry_moves,
-        });
+        return Some(ShrinkWrapPlan { fast_bi: jcc_bi, prologue_bi: 1, sunk_entry_moves });
     }
     // Shape B: `bb0` falls through to fast `bb1`, `Jcc` jumps to sole-entry slow `prologue_bi = jcc_bi`.
     if in_edges[jcc_bi] == 1 && is_fast_exit_block(1) && !prev_falls_through(jcc_bi) {
-        return Some(ShrinkWrapPlan {
-            fast_bi: 1,
-            prologue_bi: jcc_bi,
-            sunk_entry_moves,
-        });
+        return Some(ShrinkWrapPlan { fast_bi: 1, prologue_bi: jcc_bi, sunk_entry_moves });
     }
     None
 }
@@ -496,4 +437,3 @@ mod tests {
         );
     }
 }
-

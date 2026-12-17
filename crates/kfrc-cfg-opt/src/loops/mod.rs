@@ -30,6 +30,7 @@ pub mod peel;
 mod promote;
 pub mod scev;
 pub(crate) mod scaled_iv;
+mod single_block;
 mod unroll;
 pub mod vplan;
 
@@ -47,8 +48,8 @@ use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, FuncFlags, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop,
+    BlockId, ConstData, DomTree, FuncFlags, Function, InstRec, JumpTarget, Opcode, RangeU32, StackSlotDecl, Terminator,
+    ValueFact, ValueId, decode_binop,
 };
 use crate::PassEnv;
 use crate::forward::CalleeProvider;
@@ -89,10 +90,7 @@ impl LoopOptStats {
 
 /// Callee-aware hot-loop and heap-elision passes using interprocedural `fnattr`
 /// (`no_write` / `nocapture`) and `PassEnv` per-pass disable/verify hooks.
-pub fn optimize_loops_and_heap_with_callees(
-    func: &mut Function,
-    callees: &dyn CalleeProvider,
-) -> LoopOptStats {
+pub fn optimize_loops_and_heap_with_callees(func: &mut Function, callees: &dyn CalleeProvider) -> LoopOptStats {
     optimize_loops_and_heap_with_semantic(func, callees, None)
 }
 
@@ -132,7 +130,9 @@ pub fn optimize_loops_and_heap_with_semantic(
             let lp = heap_opt::run_loop_carried_perceus(func, callees);
             if lp > 0 {
                 stats.loop_perceus_hoisted += lp;
-                if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(func) {
+                if env.verify
+                    && let Err(e) = kfrc_cfg_ir::verify::verify_function(func)
+                {
                     panic!("verify post-loop_perceus `{}` failed: {e}", func.symbol);
                 }
                 env.post_pass(func, "loop_perceus");
@@ -144,9 +144,7 @@ pub fn optimize_loops_and_heap_with_semantic(
         if flags.has(FuncFlags::HAS_BOUNDS_CHECK) && !env.is_disabled("bce") {
             let dom = DomTree::build(func);
             let sem_snap = if sem_wiring && !env.is_disabled("lattice") {
-                opt_cache
-                    .as_deref_mut()
-                    .map(|c| c.semantic_with_dom(func, true, Some(&dom)))
+                opt_cache.as_deref_mut().map(|c| c.semantic_with_dom(func, true, Some(&dom)))
             } else {
                 None
             };
@@ -158,92 +156,51 @@ pub fn optimize_loops_and_heap_with_semantic(
 
     // Build `DomTree` lazily once and only rebuild when a sub-pass actually mutates the CFG!
     let mut dom = DomTree::build(func);
-    let mut dom_dirty = false;
-
-    // Run SCEV-powered BCE BEFORE loop rotation so affine `i < n` / `i + k < n` / countdown
-    // `i - 1 < n` checks (both `Opcode::BoundsCheck` and real rustc MIR `Branch` checks)
-    // vanish while the header guard is still intact, unlocking cleaner rotation and VPlan!
-    if !env.is_disabled("bce") {
-        let sem_snap = if sem_wiring
-            && !env.is_disabled("lattice")
-            && !env.is_disabled("scev_semantic_bounds")
-        {
-            opt_cache
-                .as_deref_mut()
-                .map(|c| c.semantic_with_dom(func, true, Some(&dom)))
-        } else if sem_wiring && !env.is_disabled("lattice") {
-            opt_cache
-                .as_deref()
-                .and_then(|c| c.semantic_if_fresh(func))
-        } else {
-            None
-        };
-        if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
-            func.analyze_cfg_and_uses();
-            func.bump_cfg_epoch();
-            func.bump_def_epoch();
-            dom_dirty = true;
+    // Before rotation, use the original header guard for affine bounds proofs.
+    // After rotation, run semantic BCE first if explicit checks remain.
+    for before_rotation in [true, false] {
+        if !before_rotation && !env.is_disabled("rotate") {
+            let prev = stats.loops_rotated;
+            run_loop_rotate(func, &dom, &mut stats);
+            let rotated = stats.loops_rotated > prev;
+            if rotated {
+                func.analyze_cfg_and_escapes();
+                func.bump_cfg_epoch();
+                func.bump_def_epoch();
+            }
+            env.post_pass(func, "rotate");
+            if rotated {
+                dom = DomTree::build(func);
+            }
         }
-        env.post_pass(func, "scev_bce");
-    }
-
-    if dom_dirty {
-        dom = DomTree::build(func);
-        dom_dirty = false;
-    }
-
-    if !env.is_disabled("rotate") {
-        let prev_rot = stats.loops_rotated;
-        run_loop_rotate(func, &dom, &mut stats);
-        if stats.loops_rotated > prev_rot {
-            func.analyze_cfg_and_escapes();
-            func.bump_cfg_epoch();
-            func.bump_def_epoch();
-            dom_dirty = true;
-        }
-        env.post_pass(func, "rotate");
-    }
-
-    if dom_dirty {
-        dom = DomTree::build(func);
-        dom_dirty = false;
-    }
-    if !env.is_disabled("bce") {
-        let sem_snap = if flags.has(FuncFlags::HAS_BOUNDS_CHECK)
-            && sem_wiring
-            && !env.is_disabled("lattice")
-        {
-            opt_cache
-                .as_deref_mut()
-                .map(|c| c.semantic_with_dom(func, true, Some(&dom)))
-        } else if sem_wiring && !env.is_disabled("lattice") {
-            opt_cache
-                .as_deref()
-                .and_then(|c| c.semantic_if_fresh(func))
-        } else {
+        if env.is_disabled("bce") { continue; }
+        let semantic_bce = !before_rotation && flags.has(FuncFlags::HAS_BOUNDS_CHECK);
+        let refresh = semantic_bce || (before_rotation && !env.is_disabled("scev_semantic_bounds"));
+        let sem_snap = if !sem_wiring || env.is_disabled("lattice") {
             None
+        } else if refresh {
+            opt_cache.as_deref_mut().map(|c| c.semantic_with_dom(func, true, Some(&dom)))
+        } else {
+            opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func))
         };
-        if flags.has(FuncFlags::HAS_BOUNDS_CHECK) {
+        if semantic_bce {
             run_semantic_bce(func, &dom, sem_snap, &mut stats);
         }
-        if scev::run_scev_bce(func, &dom, sem_snap, &mut stats) {
+        let changed = scev::run_scev_bce(func, &dom, sem_snap, &mut stats);
+        if changed {
             func.analyze_cfg_and_uses();
             func.bump_cfg_epoch();
             func.bump_def_epoch();
-            dom_dirty = true;
         }
-        env.post_pass(func, "bce");
+        env.post_pass(func, if before_rotation { "scev_bce" } else { "bce" });
+        if changed {
+            dom = DomTree::build(func);
+        }
     }
-    if dom_dirty {
-        dom = DomTree::build(func);
-        dom_dirty = false;
-    }
+    let mut dom_dirty = false;
     if !env.is_disabled("licm") {
         let sem_vals = if sem_wiring {
-            opt_cache
-                .as_deref()
-                .and_then(|c| c.semantic_if_fresh(func))
-                .map_or(&[][..], |s| s.vals.as_slice())
+            opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func)).map_or(&[][..], |s| s.vals.as_slice())
         } else {
             &[]
         };
@@ -327,14 +284,7 @@ pub fn optimize_loops_and_heap_with_semantic(
         }
         let prev_r = stats.loops_runrolled;
         let prev_u = stats.loops_unrolled;
-        run_runtime_unroll(
-            func,
-            &dom,
-            do_runroll_4x,
-            do_tiny_unroll,
-            &mut runrolled_headers,
-            &mut stats,
-        );
+        run_runtime_unroll(func, &dom, do_runroll_4x, do_tiny_unroll, &mut runrolled_headers, &mut stats);
         if stats.loops_runrolled > prev_r || stats.loops_unrolled > prev_u {
             func.analyze_cfg_and_escapes();
             dom_dirty = true;
@@ -349,7 +299,6 @@ pub fn optimize_loops_and_heap_with_semantic(
     if !env.is_disabled("loop_exit_sink") {
         if dom_dirty {
             dom = DomTree::build(func);
-            dom_dirty = false;
         }
         let sunk = run_loop_exit_sink(func, &dom);
         if sunk > 0 {
@@ -358,40 +307,23 @@ pub fn optimize_loops_and_heap_with_semantic(
         }
         env.post_pass(func, "loop_exit_sink");
     }
-    let _ = dom_dirty;
     func.recompute_uses();
     stats
 }
 
 /// Check if `ptr` transitively derives from an entry parameter marked in `func.owned_move_params`.
 fn is_owned_move_param_ptr(func: &Function, mut ptr: ValueId) -> bool {
-    if func.owned_move_params == 0 {
-        return false;
-    }
+    if func.owned_move_params == 0 { return false; }
     for _ in 0..8 {
-        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
-            return false;
-        }
-        let rec = func.inst(ptr);
+        let Some(rec) = func.get_inst(ptr) else { return false; };
         match rec.op {
             Opcode::Param => {
                 let pi = rec.aux as usize;
                 return pi < 64 && (func.owned_move_params & (1u64 << pi)) != 0;
             }
-            Opcode::Copy => ptr = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    kfrc_cfg_ir::ir::decode_cast(rec.aux),
-                    kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                ) =>
-            {
-                ptr = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => ptr = ValueId(rec.a),
             Opcode::Field
-                if func
-                    .types
-                    .size_align(func.ty(ptr))
-                    .is_some_and(|sa| sa.size == 8)
+                if func.types.size_of(func.ty(ptr)) == Some(8)
                     && func
                         .types
                         .aggregate(func.ty(ValueId(rec.a)))
@@ -420,9 +352,7 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
 
         for &v in &insts {
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             match rec.op {
                 Opcode::HeapFree => {
                     let args = func.extra_slice(rec.a, rec.b);
@@ -430,9 +360,7 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                         let ptr = ValueId(args[0]);
                         let size_val = ValueId(args[1]);
                         let align_val = ValueId(args[2]);
-                        if let (Some(sz), Some(al)) =
-                            (const_u64(func, size_val), const_u64(func, align_val))
-                        {
+                        if let (Some(sz), Some(al)) = (const_u64(func, size_val), const_u64(func, align_val)) {
                             let is_owned = is_owned_move_param_ptr(func, ptr);
                             available_freed.insert((sz, al), (v, ptr, is_owned));
                         }
@@ -442,13 +370,10 @@ fn run_perceus_heap_reuse(func: &mut Function, stats: &mut LoopOptStats) {
                     // L46 + Backend v3 M4: Never reuse dirty freed memory for zeroed allocations
                     // or non-elidable custom allocators!
                     let decl = func.heap_alloc_decl(rec.aux);
-                    if decl.zeroed || !decl.elidable_std_alloc {
-                        continue;
-                    }
+                    if decl.zeroed || !decl.elidable_std_alloc { continue; }
                     let size_val = ValueId(rec.a);
                     let align_val = ValueId(rec.b);
-                    if let (Some(sz), Some(al)) =
-                        (const_u64(func, size_val), const_u64(func, align_val))
+                    if let (Some(sz), Some(al)) = (const_u64(func, size_val), const_u64(func, align_val))
                         && let Some((free_id, ptr, _)) = available_freed.remove(&(sz, al))
                     {
                         // Reuse `ptr` in place! Zero malloc/free calls!
@@ -501,15 +426,10 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
             // L46 + B2 + Backend v3 M4 S1: Check `HeapAllocDecl` (`elidable_std_alloc && !zeroed`)
             // and cap heap-to-stack promotion to small constant sizes (`<= 256B`) and valid
             // alignments (`<= 64`, power of two) to prevent stack overflow!
-            let decl = if rec.op == Opcode::HeapAlloc {
-                Some(func.heap_alloc_decl(rec.aux))
-            } else {
-                None
-            };
+            let decl = if rec.op == Opcode::HeapAlloc { Some(func.heap_alloc_decl(rec.aux)) } else { None };
             if !rec.is_dead()
                 && decl.is_some_and(|d| d.elidable_std_alloc && !d.zeroed)
-                && let (Some(sz), Some(al)) =
-                    (const_u64(func, ValueId(rec.a)), const_u64(func, ValueId(rec.b)))
+                && let (Some(sz), Some(al)) = (const_u64(func, ValueId(rec.a)), const_u64(func, ValueId(rec.b)))
                 && sz > 0
                 && sz <= 256
                 && al >= 1
@@ -520,9 +440,7 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
             }
         }
     }
-    if allocs.is_empty() {
-        return;
-    }
+    if allocs.is_empty() { return; }
 
     for (_bb, alloc_v, size, align) in allocs {
         // Soundness fix: collect `alloc_v` AND ALL transitive derived pointers
@@ -534,16 +452,9 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
         while grew {
             grew = false;
             for block in &func.blocks {
-                for &v in &block.insts {
-                    let rec = func.inst(v);
-                    if rec.is_dead() {
-                        continue;
-                    }
-                    let derives = matches!(
-                        rec.op,
-                        Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
-                    ) || (rec.op == Opcode::Cast
-                        && kfrc_cfg_ir::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr);
+                for (v, rec) in func.live_insts(&block.insts) {
+                    let derives = matches!(rec.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr)
+                        || rec.cast_kind() == Some(kfrc_body::CastKind::PtrToPtr);
                     if derives && ptr_set.contains(&ValueId(rec.a)) && ptr_set.insert(v) {
                         grew = true;
                     }
@@ -563,25 +474,15 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
                 break;
             }
             block.term.for_each_target(|t| {
-                if func
-                    .edge_arg_slice(t.args)
-                    .iter()
-                    .any(|a| ptr_set.contains(a))
-                {
+                if func.edge_arg_slice(t.args).iter().any(|a| ptr_set.contains(a)) {
                     escapes = true;
                 }
             });
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 match rec.op {
-                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
-                        if ptr_set.contains(&v) => {}
+                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr if ptr_set.contains(&v) => {}
                     Opcode::Cast
-                        if kfrc_cfg_ir::ir::decode_cast(rec.aux)
-                            == kfrc_body::CastKind::PtrToPtr
+                        if kfrc_cfg_ir::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr
                             && ptr_set.contains(&v) => {}
                     Opcode::HeapFree => {
                         let args = func.extra_slice(rec.a, rec.b);
@@ -593,9 +494,7 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
                         }
                     }
                     Opcode::Load if ptr_set.contains(&ValueId(rec.a)) => {}
-                    Opcode::Store
-                        if ptr_set.contains(&ValueId(rec.a))
-                            && !ptr_set.contains(&ValueId(rec.b)) => {}
+                    Opcode::Store if ptr_set.contains(&ValueId(rec.a)) && !ptr_set.contains(&ValueId(rec.b)) => {}
                     _ => {
                         let mut uses_alloc = false;
                         func.for_each_operand(v, |op| {
@@ -610,26 +509,16 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
                     }
                 }
             }
-            if escapes {
-                break;
-            }
+            if escapes { break; }
         }
 
-        if escapes {
-            continue;
-        }
+        if escapes { continue; }
 
         // Safe to promote heap allocation to a local stack slot!
         let ty = func.ty(alloc_v);
         let slot_idx = func.slots.len() as u32;
         let alias = AliasDomain::local(slot_idx);
-        let slot = func.add_slot(StackSlotDecl {
-            ty,
-            size,
-            align,
-            alias,
-            is_indirect_ret: false,
-        });
+        let slot = func.add_slot(StackSlotDecl::new(ty, size, align, alias));
         *func.inst_mut(alloc_v) = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
         func.set_fact(alloc_v, ValueFact::NonNull);
         for f in frees {
@@ -642,13 +531,8 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
             if !rec.is_dead()
                 && (matches!(
                     rec.op,
-                    Opcode::Copy
-                        | Opcode::Load
-                        | Opcode::Store
-                        | Opcode::FieldAddr
-                        | Opcode::IndexAddr
-                ) || (rec.op == Opcode::Cast
-                    && kfrc_cfg_ir::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr))
+                    Opcode::Copy | Opcode::Load | Opcode::Store | Opcode::FieldAddr | Opcode::IndexAddr
+                ) || rec.cast_kind() == Some(kfrc_body::CastKind::PtrToPtr))
                 && ptr_set.contains(&ValueId(rec.a))
             {
                 func.inst_mut(vi).alias = alias;
@@ -658,56 +542,43 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
     }
 }
 
+/// Split reachable incoming edges by RPO, retaining parallel backedges.
+/// Each transform separately checks dominance and its allowed latch count.
+fn loop_predecessors(dom: &DomTree, preds: &[Vec<BlockId>], header: BlockId) -> Option<(BlockId, Vec<BlockId>)> {
+    let mut entry = None;
+    let mut back = Vec::new();
+    for &pred in &preds[header.index()] {
+        let pos = dom.rpo_pos[pred.index()];
+        if pos == u32::MAX { continue; }
+        if pos >= dom.rpo_pos[header.index()] {
+            back.push(pred);
+        } else if entry.replace(pred).is_some() {
+            return None;
+        }
+    }
+    if back.is_empty() { return None; }
+    Some((entry?, back))
+}
 
-fn check_term_operands(func: &Function, bb: BlockId, mut f: impl FnMut(ValueId)) {
-    match &func.blocks[bb.index()].term {
-        Terminator::Goto(t) => {
-            for &a in func.edge_arg_slice(t.args) {
-                f(a);
-            }
+fn used_outside_block(func: &Function, bb: BlockId, defs: &HashSet<ValueId>) -> bool {
+    func.blocks.iter().enumerate().any(|(i, block)| {
+        let mut found = false;
+        if i != bb.index() {
+            func.for_each_block_operand(block, |op| found |= defs.contains(&op));
         }
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            f(*cond);
-            for &a in func.edge_arg_slice(then_target.args) {
-                f(a);
-            }
-            for &a in func.edge_arg_slice(else_target.args) {
-                f(a);
-            }
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            f(*discriminant);
-            for &(_, t) in cases {
-                for &a in func.edge_arg_slice(t.args) {
-                    f(a);
-                }
-            }
-            for &a in func.edge_arg_slice(otherwise.args) {
-                f(a);
-            }
-        }
-        Terminator::Return(Some(rv)) => f(*rv),
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
+        found
+    })
+}
+
+fn clone_insts(func: &mut Function, dst: BlockId, insts: &[ValueId], map: &mut HashMap<ValueId, ValueId>) {
+    for &v in insts {
+        let cloned = clone_inst_into_block(func, dst, v, map);
+        map.insert(v, cloned);
     }
 }
 
 fn remap_block_operands(func: &mut Function, bb: BlockId, map: &HashMap<ValueId, ValueId>) {
-    let sub = |v: ValueId| map.get(&v).copied().unwrap_or(v);
-    let insts = func.blocks[bb.index()].insts.clone();
-    for v in insts {
-        if !func.insts()[v.index()].is_dead() {
-            func.remap_inst_operands(v, sub);
-        }
-    }
-    func.remap_term_operands(bb, sub);
+    func.remap_block_operands(bb, |v| map.get(&v).copied().unwrap_or(v));
 }
 
 fn clone_inst_into_block(
@@ -716,24 +587,7 @@ fn clone_inst_into_block(
     src_v: ValueId,
     map: &HashMap<ValueId, ValueId>,
 ) -> ValueId {
-    let mut rec = func.inst(src_v);
-    rec.flags &= !kfrc_cfg_ir::ir::inst_flags::DEAD;
-    let ty = func.ty(src_v);
-    let fact = func.fact(src_v);
-    if rec.op.uses_extra_slice() {
-        let mapped: Vec<u32> = func
-            .extra_slice(rec.a, rec.b)
-            .iter()
-            .map(|&raw| map.get(&ValueId(raw)).map_or(raw, |nv| nv.0))
-            .collect();
-        let (s, l) = func.push_extra(&mapped);
-        rec.a = s;
-        rec.b = l;
-    }
-    let new_v = func.append_inst(dst_bb, rec, ty, fact);
-    if !rec.op.uses_extra_slice() {
-        func.remap_inst_operands(new_v, |v| map.get(&v).copied().unwrap_or(v));
-    }
+    let new_v = func.clone_inst(dst_bb, src_v, |v| map.get(&v).copied().unwrap_or(v));
     // Fold chained `FieldAddr` offsets into `FieldAddr`/`Load`/`Store` when unrolling
     // pointer-IV loops (`p1 = p0 + 1; load(p1)` -> `load.+1(p0)`), eliminating N-1 `leaq`s!
     let mut rec = func.inst(new_v);
@@ -745,13 +599,7 @@ fn clone_inst_into_block(
             let mut peeled = cur_ptr;
             for _ in 0..4 {
                 let pr = func.inst(peeled);
-                if pr.op == Opcode::Copy
-                    || (pr.op == Opcode::Cast
-                        && matches!(
-                            kfrc_cfg_ir::ir::decode_cast(pr.aux),
-                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                        ))
-                {
+                if pr.is_copy_or_pointer_cast() {
                     peeled = ValueId(pr.a);
                 } else {
                     break;
@@ -778,7 +626,6 @@ fn clone_inst_into_block(
     new_v
 }
 
-
 fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
     crate::util::const_scalar_of(func, v)
 }
@@ -788,10 +635,7 @@ fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
 fn canonicalize_ptr_offset(func: &Function, mut ptr: ValueId, extra_off: u32) -> Option<(ValueId, u64)> {
     let mut total = u64::from(extra_off);
     for _ in 0..8 {
-        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
-            return None;
-        }
-        let rec = func.inst(ptr);
+        let rec = func.get_inst(ptr)?;
         match rec.op {
             Opcode::Copy => ptr = ValueId(rec.a),
             Opcode::Cast if kfrc_cfg_ir::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr => {
@@ -806,4 +650,3 @@ fn canonicalize_ptr_offset(func: &Function, mut ptr: ValueId, extra_off: u32) ->
     }
     Some((ptr, total))
 }
-

@@ -9,16 +9,16 @@
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    AggregateLayout, BinaryOp, BlockId as BodyBlockId, BodyBuilder, Callee, CastKind, ConstantKind,
+    AggregateLayout, BinaryOp, BlockId as BodyBlockId, BodyBuilder, CastKind,
     EnumLayout, FieldIndex, FieldLayout, FunctionAbi, IntegerWidth, LocalDecl, Mutability, Operand,
-    PassMode, Place, RecordedTypes, ScalarValidRange, ScalarValidity, SizeAlign, StatementKind,
+    PassMode, Place, RecordedTypes, ScalarValidRange, ScalarValidity, SizeAlign,
     TagEncoding, Terminator as BodyTerm, TypeShape, UnwindAction,
 };
 use kfrc_cfg::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use kfrc_cfg::build::build_function;
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop, encode_binop, encode_cast,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
+    StackSlotDecl, Terminator, ValueFact, ValueId, decode_binop,
 };
 use kfrc_cfg::opt::forward::{MapCalleeProvider, NoCallees};
 use kfrc_cfg::opt::lattice::solve_combined_lattice;
@@ -38,29 +38,11 @@ fn base_types() -> (
     kfrc_body::TyId,
 ) {
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let usize_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::Pointer,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let bool_ty = types.intern_bool();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let usize_ty = types.intern_int(IntegerWidth::Pointer, false);
     (types, unit_ty, bool_ty, u8_ty, u64_ty, usize_ty)
 }
 
@@ -74,14 +56,8 @@ fn test_stage7_a1_is_freeze_positive_and_unsafecell_negative() {
     //         `&CellStruct` stays `SHARED_UNKNOWN`, so BOTH loads MUST remain!
     for (is_freeze, name) in [(true, "FreezeStruct"), (false, "CellStruct")] {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let unit_ty = types.intern_unit();
         let adt_ty = types.intern(
             TypeShape::Adt {
                 name: name.to_owned(),
@@ -101,73 +77,37 @@ fn test_stage7_a1_is_freeze_positive_and_unsafecell_negative() {
         if is_freeze {
             types.record_freeze(adt_ty);
         }
-        let ref_adt_ty = types.intern(
-            TypeShape::Reference {
-                mutability: Mutability::Not,
-                pointee: adt_ty,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let ref_adt_ty = types.intern_thin_ref(adt_ty, Mutability::Not);
         let mut bb = BodyBuilder::new(
             name,
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             types,
         );
 
-        let ret_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let param_l = bb.add_local(LocalDecl {
-            ty: ref_adt_ty,
-            mutability: Mutability::Not,
-            name: None,
-        });
-        let a_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let b_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let tmp_u = bb.add_local(LocalDecl {
-            ty: unit_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let ret_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let param_l = bb.add_unnamed(ref_adt_ty, Mutability::Not);
+        let a_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let b_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let tmp_u = bb.add_unnamed(unit_ty, Mutability::Mut);
         bb.set_arg_count(1);
 
         let proj_deref_f0 = bb.add_projection(vec![
             kfrc_body::ProjectionElem::Deref,
             kfrc_body::ProjectionElem::Field(FieldIndex(0), u64_ty),
         ]);
-        let ext_fn = bb.add_constant(kfrc_body::Constant {
-            ty: unit_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: "ext_side_effect".to_owned(),
-                abi: FunctionAbi {
-                    args: vec![],
-                    ret: PassMode::Ignore,
-                    c_variadic: false,
-                },
-            }),
-        });
+        let ext_fn = bb.add_function(
+            unit_ty,
+            "ext_side_effect".to_owned(),
+            FunctionAbi::fixed(vec![], PassMode::Ignore),
+        );
 
-        bb.push_statement(StatementKind::Assign(
+        bb.assign(
             Place::local(a_l),
             kfrc_body::Rvalue::Use(Operand::Copy(Place {
                 local: param_l,
                 projection: proj_deref_f0,
             })),
-        ));
+        );
         bb.finish_block(
             BodyTerm::Call {
                 callee: Operand::Constant(ext_fn),
@@ -178,21 +118,21 @@ fn test_stage7_a1_is_freeze_positive_and_unsafecell_negative() {
             },
             false,
         );
-        bb.push_statement(StatementKind::Assign(
+        bb.assign(
             Place::local(b_l),
             kfrc_body::Rvalue::Use(Operand::Copy(Place {
                 local: param_l,
                 projection: proj_deref_f0,
             })),
-        ));
-        bb.push_statement(StatementKind::Assign(
+        );
+        bb.assign(
             Place::local(ret_l),
             kfrc_body::Rvalue::BinaryOp(
                 BinaryOp::Add,
                 Operand::Copy(Place::local(a_l)),
                 Operand::Copy(Place::local(b_l)),
             ),
-        ));
+        );
         bb.finish_block(BodyTerm::Return, false);
         let body = bb.finish();
         let func = build_function(&body).expect("build must succeed");
@@ -235,12 +175,7 @@ fn test_stage7_a2_inhabited_variants_scalar_validity_and_align_known_bits() {
     let (mut types, _unit, bool_ty, u8_ty, u64_ty, usize_ty) = base_types();
 
     // 1. `inhabited_variants`: `Result<u64, Infallible>` has only variant 0 inhabited!
-    let res_ty = types.intern(
-        TypeShape::Adt {
-            name: "Result<u64, Infallible>".into(),
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let res_ty = types.intern_adt("Result<u64, Infallible>", 8, 8);
     types.record_semantic_enum(res_ty, vec![0, 1]);
     types.record_semantic_inhabited_variants(res_ty, vec![0]);
     types.enums.insert(
@@ -255,19 +190,8 @@ fn test_stage7_a2_inhabited_variants_scalar_validity_and_align_known_bits() {
     );
 
     // 2. Signed `NonZeroI32` (L19 negative: MUST NOT produce UnsignedRange { max: u32::MAX }!)
-    let i32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: true,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let nzi32_ty = types.intern(
-        TypeShape::Adt {
-            name: "core::num::NonZero<i32>".into(),
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
+    let i32_ty = types.intern_int(IntegerWidth::W32, true);
+    let nzi32_ty = types.intern_adt("core::num::NonZero<i32>", 4, 4);
     types.record_aggregate(
         nzi32_ty,
         AggregateLayout {
@@ -284,31 +208,10 @@ fn test_stage7_a2_inhabited_variants_scalar_validity_and_align_known_bits() {
     );
 
     // 3. `&u64` (align 8 -> known_zero |= 7) vs `*const u64` (raw pointer -> known_zero == 0!)
-    let ref_u64_ty = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Not,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let raw_u64_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ref_u64_ty = types.intern_thin_ref(u64_ty, Mutability::Not);
+    let raw_u64_ty = types.intern_thin_ptr(u64_ty, Mutability::Not);
 
-    let abi = FunctionAbi {
-        args: vec![
-            PassMode::Direct,
-            PassMode::Direct,
-            PassMode::Direct,
-            PassMode::Direct,
-        ],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(4);
     let mut f = Function::new("test_a2", abi, u64_ty, types);
     let p_res = f.add_param(res_ty, ValueFact::Unknown, 0);
     let p_nzi = f.add_param(nzi32_ty, ValueFact::Unknown, 0);
@@ -317,112 +220,18 @@ fn test_stage7_a2_inhabited_variants_scalar_validity_and_align_known_bits() {
     let bb0 = f.new_block();
 
     // Discriminant(p_res) -> must fold to constant 0!
-    let disc = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, p_res.0, 0),
-        u8_ty,
-        ValueFact::Unknown,
-    );
+    let disc = f.emit(bb0, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, p_res.0, 0), u8_ty);
     // (p_ref as *const u64 as usize) & 7 == 0 -> must fold to constant 1!
-    let ref_raw = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::PtrToPtr),
-            p_ref.0,
-            0,
-        ),
-        raw_u64_ty,
-        ValueFact::Unknown,
-    );
-    let ref_int = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            ref_raw.0,
-            0,
-        ),
-        usize_ty,
-        ValueFact::Unknown,
-    );
-    let c7 = f.add_const(ConstData::Scalar(7));
-    let v7 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c7.0, 0, 0),
-        usize_ty,
-        ValueFact::Const(7),
-    );
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let v0 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        usize_ty,
-        ValueFact::Const(0),
-    );
-    let ref_rem = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::BitAnd),
-            ref_int.0,
-            v7.0,
-        ),
-        usize_ty,
-        ValueFact::Unknown,
-    );
-    let ref_aligned = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Eq),
-            ref_rem.0,
-            v0.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let ref_raw = f.emit_cast(bb0, CastKind::PtrToPtr, p_ref, raw_u64_ty);
+    let ref_int = f.emit_cast(bb0, CastKind::IntToInt, ref_raw, usize_ty);
+    let v7 = f.emit_scalar(bb0, 7, usize_ty);
+    let v0 = f.emit_scalar(bb0, 0, usize_ty);
+    let ref_rem = f.emit_binop(bb0, BinaryOp::BitAnd, ref_int, v7, usize_ty);
+    let ref_aligned = f.emit_binop(bb0, BinaryOp::Eq, ref_rem, v0, bool_ty);
     // Raw pointer `(p_raw as usize) & 7 == 0` -> MUST NOT fold to 1!
-    let raw_int = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            p_raw.0,
-            0,
-        ),
-        usize_ty,
-        ValueFact::Unknown,
-    );
-    let raw_rem = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::BitAnd),
-            raw_int.0,
-            v7.0,
-        ),
-        usize_ty,
-        ValueFact::Unknown,
-    );
-    let raw_aligned = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Eq),
-            raw_rem.0,
-            v0.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let raw_int = f.emit_cast(bb0, CastKind::IntToInt, p_raw, usize_ty);
+    let raw_rem = f.emit_binop(bb0, BinaryOp::BitAnd, raw_int, v7, usize_ty);
+    let raw_aligned = f.emit_binop(bb0, BinaryOp::Eq, raw_rem, v0, bool_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(v0));
 
     let lat = solve_combined_lattice(&mut f);
@@ -469,27 +278,15 @@ fn test_stage7_a3_slice_len_non_zst_upper_bound_vs_zst_negative() {
         Some(SizeAlign { size: 16, align: 8 }),
     );
 
-    let abi = FunctionAbi {
-        args: vec![PassMode::Pair, PassMode::Pair],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::fixed(vec![PassMode::Pair, PassMode::Pair], PassMode::Direct);
     let mut f = Function::new("test_a3", abi, usize_ty, types);
     let p_u64 = f.add_param(ref_slice_u64, ValueFact::Unknown, 0);
     let p_zst = f.add_param(ref_slice_zst, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
-    let len_u64 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, p_u64.0, 0),
-        usize_ty,
-        ValueFact::Unknown,
-    );
-    let len_zst = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, p_zst.0, 0),
-        usize_ty,
-        ValueFact::Unknown,
-    );
+    let len_u64 =
+        f.emit(bb0, InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, p_u64.0, 0), usize_ty);
+    let len_zst =
+        f.emit(bb0, InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, p_zst.0, 0), usize_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(len_u64));
 
     let _ = solve_combined_lattice(&mut f);
@@ -511,31 +308,10 @@ fn test_stage7_a3_slice_len_non_zst_upper_bound_vs_zst_negative() {
 #[test]
 fn test_stage7_a4_offset_unchecked_and_zst_offset_and_zero_trip_licm_negatives() {
     let (mut types, unit_ty, bool_ty, _u8, u64_ty, usize_ty) = base_types();
-    let ptr_u64 = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_zst = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: unit_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ptr_u64 = types.intern_thin_ptr(u64_ty, Mutability::Not);
+    let ptr_zst = types.intern_thin_ptr(unit_ty, Mutability::Not);
 
-    let abi = FunctionAbi {
-        args: vec![
-            PassMode::Direct,
-            PassMode::Direct,
-            PassMode::Direct,
-            PassMode::Direct,
-        ],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(4);
     let mut f = Function::new("test_a4", abi, bool_ty, types);
     let p_u64 = f.add_param(ptr_u64, ValueFact::NonNull, 0);
     let p_zst = f.add_param(ptr_zst, ValueFact::NonNull, 0);
@@ -544,80 +320,14 @@ fn test_stage7_a4_offset_unchecked_and_zst_offset_and_zero_trip_licm_negatives()
     let bb0 = f.new_block();
 
     // 1. Offset(non_null, a) preserves NonNull!
-    let off_a = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Offset),
-            p_u64.0,
-            a.0,
-        ),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
-    let off_b = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Offset),
-            p_u64.0,
-            b.0,
-        ),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
+    let off_a = f.emit_binop(bb0, BinaryOp::Offset, p_u64, a, ptr_u64);
+    let off_b = f.emit_binop(bb0, BinaryOp::Offset, p_u64, b, ptr_u64);
     // 2. Non-ZST `Offset(p_u64, a) == Offset(p_u64, b)` -> folds to `a == b`!
-    let eq_u64 = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Eq),
-            off_a.0,
-            off_b.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let eq_u64 = f.emit_binop(bb0, BinaryOp::Eq, off_a, off_b, bool_ty);
     // 3. ZST `Offset(p_zst, a) == Offset(p_zst, b)` -> MUST NOT fold to `a == b`!
-    let zoff_a = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Offset),
-            p_zst.0,
-            a.0,
-        ),
-        ptr_zst,
-        ValueFact::Unknown,
-    );
-    let zoff_b = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Offset),
-            p_zst.0,
-            b.0,
-        ),
-        ptr_zst,
-        ValueFact::Unknown,
-    );
-    let eq_zst = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Eq),
-            zoff_a.0,
-            zoff_b.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let zoff_a = f.emit_binop(bb0, BinaryOp::Offset, p_zst, a, ptr_zst);
+    let zoff_b = f.emit_binop(bb0, BinaryOp::Offset, p_zst, b, ptr_zst);
+    let eq_zst = f.emit_binop(bb0, BinaryOp::Eq, zoff_a, zoff_b, bool_ty);
     // 4. `AddUnchecked(a, 1)` proves result >= 1!
     let c1 = f.add_const(ConstData::Scalar(1));
     let v1 = f.append_inst(
@@ -626,31 +336,9 @@ fn test_stage7_a4_offset_unchecked_and_zst_offset_and_zero_trip_licm_negatives()
         usize_ty,
         ValueFact::Const(1),
     );
-    let add_u = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::AddUnchecked),
-            a.0,
-            v1.0,
-        ),
-        usize_ty,
-        ValueFact::Unknown,
-    );
+    let add_u = f.emit_binop(bb0, BinaryOp::AddUnchecked, a, v1, usize_ty);
     // Combine eq_u64 and eq_zst so neither is DCE'd.
-    let res = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::BitXor),
-            eq_u64.0,
-            eq_zst.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let res = f.emit_binop(bb0, BinaryOp::BitXor, eq_u64, eq_zst, bool_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(res));
 
     let lat = solve_combined_lattice(&mut f);
@@ -694,11 +382,7 @@ fn test_stage7_a4_offset_unchecked_and_zst_offset_and_zero_trip_licm_negatives()
     // 5. Negative (0-trip speculation): `AddUnchecked` inside a guarded loop body MUST NOT hoist
     //    into the preheader!
     let (types2, _u, bool2, _u8, u64_2, _) = base_types();
-    let abi2 = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi2 = FunctionAbi::direct(2);
     let mut lf = Function::new("test_a4_no_spec_hoist", abi2, u64_2, types2);
     let n = lf.add_param(u64_2, ValueFact::Unknown, 0);
     let x = lf.add_param(u64_2, ValueFact::Unknown, 0);
@@ -706,26 +390,21 @@ fn test_stage7_a4_offset_unchecked_and_zst_offset_and_zero_trip_licm_negatives()
     let hdr = lf.new_block();
     let body = lf.new_block();
     let exit = lf.new_block();
-    let c0 = lf.add_const(ConstData::Scalar(0));
-    let v0 = lf.append_inst(pre, InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0), u64_2, ValueFact::Const(0));
-    let c1 = lf.add_const(ConstData::Scalar(1));
-    let v1 = lf.append_inst(pre, InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0), u64_2, ValueFact::Const(1));
+    let v0 = lf.emit_scalar(pre, 0, u64_2);
+    let v1 = lf.emit_scalar(pre, 1, u64_2);
     let pre_args = lf.push_edge_args(&[v0, v0]);
-    lf.blocks[pre.index()].term = Terminator::Goto(JumpTarget { block: hdr, args: pre_args });
+    lf.blocks[pre.index()].term = Terminator::Goto(JumpTarget::new(hdr, pre_args));
     let iv = lf.add_block_param(hdr, u64_2);
     let acc = lf.add_block_param(hdr, u64_2);
-    let cond = lf.append_inst(hdr, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Lt), iv.0, n.0), bool2, ValueFact::Unknown);
-    lf.blocks[hdr.index()].term = Terminator::Branch {
-        cond,
-        then_target: JumpTarget { block: body, args: RangeU32::EMPTY },
-        else_target: JumpTarget { block: exit, args: RangeU32::EMPTY },
-    };
+    let cond = lf.emit_binop(hdr, BinaryOp::Lt, iv, n, bool2);
+    lf.blocks[hdr.index()].term =
+        Terminator::branch(cond, JumpTarget::empty(body), JumpTarget::empty(exit));
     // Loop-invariant `AddUnchecked(x, 1)` inside conditional `body` (may execute 0 times when n == 0!)
-    let inv_unchecked = lf.append_inst(body, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::AddUnchecked), x.0, v1.0), u64_2, ValueFact::Unknown);
-    let acc2 = lf.append_inst(body, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), acc.0, inv_unchecked.0), u64_2, ValueFact::Unknown);
-    let iv2 = lf.append_inst(body, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), iv.0, v1.0), u64_2, ValueFact::Unknown);
+    let inv_unchecked = lf.emit_binop(body, BinaryOp::AddUnchecked, x, v1, u64_2);
+    let acc2 = lf.emit_binop(body, BinaryOp::Add, acc, inv_unchecked, u64_2);
+    let iv2 = lf.emit_binop(body, BinaryOp::Add, iv, v1, u64_2);
     let back_args = lf.push_edge_args(&[iv2, acc2]);
-    lf.blocks[body.index()].term = Terminator::Goto(JumpTarget { block: hdr, args: back_args });
+    lf.blocks[body.index()].term = Terminator::Goto(JumpTarget::new(hdr, back_args));
     lf.blocks[exit.index()].term = Terminator::Return(Some(acc));
     lf.analyze_cfg_and_escapes();
 
@@ -758,41 +437,25 @@ fn test_stage7_a5_storage_live_dead_dse_and_slot_coloring_and_escaped_negative()
         TypeShape::PlaceAddress { pointee: arr64_ty },
         Some(SizeAlign { size: 8, align: 8 }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
 
     // 1. DSE test: `Store(slot0, x); StorageDead(slot0)` kills the unread tail store on unescaped slot,
     //    while escaped slot1 keeps its store!
     let mut f = Function::new("test_a5_dse", abi.clone(), u64_ty, types.clone());
     let x = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let s1 = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
-    f.append_inst(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), s0.0, 0, 0), unit_ty, ValueFact::Unknown);
-    let a0 = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0), ptr_arr_ty, ValueFact::NonNull);
-    let st0 = f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a0.0, x.0), unit_ty, ValueFact::Unknown);
-    f.append_inst(bb0, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), s0.0, 0, 0), unit_ty, ValueFact::Unknown);
+    f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), s0.0, 0, 0), unit_ty);
+    let a0 = f.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_arr_ty);
+    let st0 = f.emit_store(bb0, AliasDomain::local(0), a0, 0, x, unit_ty);
+    f.emit(bb0, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), s0.0, 0, 0), unit_ty);
     // Escaped slot s1:
-    f.append_inst(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(1), s1.0, 0, 0), unit_ty, ValueFact::Unknown);
-    let a1 = f.append_inst(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s1.0, 0, 0), ptr_arr_ty, ValueFact::NonNull);
-    f.append_inst(bb0, InstRec::new(Opcode::Escape, AliasDomain::local(1), 0, a1.0, 0), unit_ty, ValueFact::Unknown);
-    let st1 = f.append_inst(bb0, InstRec::new(Opcode::Store, AliasDomain::local(1), 0, a1.0, x.0), unit_ty, ValueFact::Unknown);
-    f.append_inst(bb0, InstRec::new(Opcode::StorageDead, AliasDomain::local(1), s1.0, 0, 0), unit_ty, ValueFact::Unknown);
+    f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(1), s1.0, 0, 0), unit_ty);
+    let a1 = f.emit_slot_addr(bb0, s1, AliasDomain::local(1), ptr_arr_ty);
+    f.emit(bb0, InstRec::new(Opcode::Escape, AliasDomain::local(1), 0, a1.0, 0), unit_ty);
+    let st1 = f.emit_store(bb0, AliasDomain::local(1), a1, 0, x, unit_ty);
+    f.emit(bb0, InstRec::new(Opcode::StorageDead, AliasDomain::local(1), s1.0, 0, 0), unit_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(x));
     f.analyze_cfg_and_escapes();
 
@@ -806,35 +469,23 @@ fn test_stage7_a5_storage_live_dead_dse_and_slot_coloring_and_escaped_negative()
     let build_two_slots = |disjoint: bool| -> u32 {
         let mut g = Function::new("test_a5_color", abi.clone(), u64_ty, types.clone());
         let p = g.add_param(u64_ty, ValueFact::Unknown, 0);
-        let sa = g.add_slot(StackSlotDecl {
-            ty: arr64_ty,
-            size: 64,
-            align: 8,
-            alias: AliasDomain::local(0),
-            is_indirect_ret: false,
-        });
-        let sb = g.add_slot(StackSlotDecl {
-            ty: arr64_ty,
-            size: 64,
-            align: 8,
-            alias: AliasDomain::local(1),
-            is_indirect_ret: false,
-        });
+        let sa = g.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(0)));
+        let sb = g.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(1)));
         let bb = g.new_block();
-        g.append_inst(bb, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), sa.0, 0, 0), unit_ty, ValueFact::Unknown);
-        let aa = g.append_inst(bb, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), sa.0, 0, 0), ptr_arr_ty, ValueFact::NonNull);
-        g.append_inst(bb, InstRec::new(Opcode::Store, AliasDomain::local(0), 0, aa.0, p.0), unit_ty, ValueFact::Unknown);
-        let la = g.append_inst(bb, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, aa.0, 0), u64_ty, ValueFact::Unknown);
+        g.emit(bb, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), sa.0, 0, 0), unit_ty);
+        let aa = g.emit_slot_addr(bb, sa, AliasDomain::local(0), ptr_arr_ty);
+        g.emit_store(bb, AliasDomain::local(0), aa, 0, p, unit_ty);
+        let la = g.emit_load(bb, AliasDomain::local(0), aa, 0, u64_ty);
         if disjoint {
-            g.append_inst(bb, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), sa.0, 0, 0), unit_ty, ValueFact::Unknown);
+            g.emit(bb, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), sa.0, 0, 0), unit_ty);
         }
-        g.append_inst(bb, InstRec::new(Opcode::StorageLive, AliasDomain::local(1), sb.0, 0, 0), unit_ty, ValueFact::Unknown);
-        let ab = g.append_inst(bb, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), sb.0, 0, 0), ptr_arr_ty, ValueFact::NonNull);
-        g.append_inst(bb, InstRec::new(Opcode::Store, AliasDomain::local(1), 0, ab.0, la.0), unit_ty, ValueFact::Unknown);
-        let lb = g.append_inst(bb, InstRec::new(Opcode::Load, AliasDomain::local(1), 0, ab.0, 0), u64_ty, ValueFact::Unknown);
-        g.append_inst(bb, InstRec::new(Opcode::StorageDead, AliasDomain::local(1), sb.0, 0, 0), unit_ty, ValueFact::Unknown);
+        g.emit(bb, InstRec::new(Opcode::StorageLive, AliasDomain::local(1), sb.0, 0, 0), unit_ty);
+        let ab = g.emit_slot_addr(bb, sb, AliasDomain::local(1), ptr_arr_ty);
+        g.emit_store(bb, AliasDomain::local(1), ab, 0, la, unit_ty);
+        let lb = g.emit_load(bb, AliasDomain::local(1), ab, 0, u64_ty);
+        g.emit(bb, InstRec::new(Opcode::StorageDead, AliasDomain::local(1), sb.0, 0, 0), unit_ty);
         if !disjoint {
-            g.append_inst(bb, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), sa.0, 0, 0), unit_ty, ValueFact::Unknown);
+            g.emit(bb, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), sa.0, 0, 0), unit_ty);
         }
         g.blocks[bb.index()].term = Terminator::Return(Some(lb));
         g.analyze_cfg_and_escapes();
@@ -880,31 +531,15 @@ fn test_stage7_b1_read_only_escaped_and_inline_unique_and_post_inline_mut_write_
     //    Caller has `x: &mut u64` (`Unique(0)`), calls `read_ref(&*x)` (whose param is `Frozen(0)`),
     //    then writes `*x = 99`, then reads `*x` again -> MUST read 99, NEVER stale value from inlined `read_ref`!
     let (mut types, unit_ty, _bool, _u8, u64_ty, _) = base_types();
-    let ref_u64 = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Not,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let mut_u64 = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Mut,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ref_u64 = types.intern_thin_ref(u64_ty, Mutability::Not);
+    let mut_u64 = types.intern_thin_ref(u64_ty, Mutability::Mut);
 
-    let abi1 = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi1 = FunctionAbi::direct(1);
     let mut callee = Function::new("read_ref", abi1.clone(), u64_ty, types.clone());
     let cp = callee.add_param(ref_u64, ValueFact::NonNull, 8);
     callee.inst_mut(cp).alias = AliasDomain::frozen(0);
     let cbb = callee.new_block();
-    let cld = callee.append_inst(cbb, InstRec::new(Opcode::Load, AliasDomain::frozen(0), 0, cp.0, 0), u64_ty, ValueFact::Unknown);
+    let cld = callee.emit_load(cbb, AliasDomain::frozen(0), cp, 0, u64_ty);
     callee.blocks[cbb.index()].term = Terminator::Return(Some(cld));
     callee.analyze_cfg_and_escapes();
 
@@ -912,19 +547,13 @@ fn test_stage7_b1_read_only_escaped_and_inline_unique_and_post_inline_mut_write_
     let p = caller.add_param(mut_u64, ValueFact::NonNull, 8);
     caller.inst_mut(p).alias = AliasDomain::unique(0);
     let bb = caller.new_block();
-    let cid = caller.add_callee(CalleeDecl {
-        symbol: "read_ref".into(),
-        abi: abi1,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = caller.add_callee(CalleeDecl::sysv("read_ref".into(), abi1));
     let (s, l) = caller.push_extra(&[p.0]);
-    let before_val = caller.append_inst(bb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, s, l), u64_ty, ValueFact::Unknown);
-    let c99 = caller.add_const(ConstData::Scalar(99));
-    let v99 = caller.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c99.0, 0, 0), u64_ty, ValueFact::Const(99));
-    caller.append_inst(bb, InstRec::new(Opcode::Store, AliasDomain::unique(0), 0, p.0, v99.0), unit_ty, ValueFact::Unknown);
-    let after_val = caller.append_inst(bb, InstRec::new(Opcode::Load, AliasDomain::unique(0), 0, p.0, 0), u64_ty, ValueFact::Unknown);
-    let sum = caller.append_inst(bb, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), before_val.0, after_val.0), u64_ty, ValueFact::Unknown);
+    let before_val = caller.emit(bb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, s, l), u64_ty);
+    let v99 = caller.emit_scalar(bb, 99, u64_ty);
+    caller.emit_store(bb, AliasDomain::unique(0), p, 0, v99, unit_ty);
+    let after_val = caller.emit_load(bb, AliasDomain::unique(0), p, 0, u64_ty);
+    let sum = caller.emit_binop(bb, BinaryOp::Add, before_val, after_val, u64_ty);
     caller.blocks[bb.index()].term = Terminator::Return(Some(sum));
     caller.analyze_cfg_and_escapes();
 
@@ -971,100 +600,32 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
     //    `__rust_alloc_zeroed` must lower back to `Call(__rust_alloc_zeroed)` with `ValueFact::Unknown`!
     let build_alloc_fn = |alloc_sym: &str, size: u64, with_null_check: bool| -> Function {
         let mut types = RecordedTypes::new();
-        let u8_ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W8,
-                signed: false,
-            },
-            Some(SizeAlign { size: 1, align: 1 }),
-        );
-        let u64_ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let usize_ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::Pointer,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-        let ptr_u8 = types.intern(
-            TypeShape::RawPointer {
-                mutability: Mutability::Mut,
-                pointee: u8_ty,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u8_ty = types.intern_int(IntegerWidth::W8, false);
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let usize_ty = types.intern_int(IntegerWidth::Pointer, false);
+        let unit_ty = types.intern_unit();
+        let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
         let mut bb = BodyBuilder::new(
             alloc_sym,
-            FunctionAbi {
-                args: vec![],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(0),
             types,
         );
 
-        let ret_l = bb.add_local(LocalDecl {
-            ty: u64_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let ptr_l = bb.add_local(LocalDecl {
-            ty: ptr_u8,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let tmp_u = bb.add_local(LocalDecl {
-            ty: unit_ty,
-            mutability: Mutability::Mut,
-            name: None,
-        });
+        let ret_l = bb.add_unnamed(u64_ty, Mutability::Mut);
+        let ptr_l = bb.add_unnamed(ptr_u8, Mutability::Mut);
+        let tmp_u = bb.add_unnamed(unit_ty, Mutability::Mut);
         bb.set_arg_count(0);
 
-        let c_alloc = bb.add_constant(kfrc_body::Constant {
-            ty: unit_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: alloc_sym.to_owned(),
-                abi: FunctionAbi {
-                    args: vec![PassMode::Direct, PassMode::Direct],
-                    ret: PassMode::Direct,
-                    c_variadic: false,
-                },
-            }),
-        });
-        let c_dealloc = bb.add_constant(kfrc_body::Constant {
-            ty: unit_ty,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: "__rust_dealloc".to_owned(),
-                abi: FunctionAbi {
-                    args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-                    ret: PassMode::Ignore,
-                    c_variadic: false,
-                },
-            }),
-        });
-        let c_sz = bb.add_constant(kfrc_body::Constant {
-            ty: usize_ty,
-            kind: ConstantKind::Scalar(u128::from(size)),
-        });
-        let c_al = bb.add_constant(kfrc_body::Constant {
-            ty: usize_ty,
-            kind: ConstantKind::Scalar(8),
-        });
-        let c_42 = bb.add_constant(kfrc_body::Constant {
-            ty: u8_ty,
-            kind: ConstantKind::Scalar(42),
-        });
-        let c_0 = bb.add_constant(kfrc_body::Constant {
-            ty: u64_ty,
-            kind: ConstantKind::Scalar(0),
-        });
+        let c_alloc = bb.add_function(unit_ty, alloc_sym.to_owned(), FunctionAbi::direct(2));
+        let c_dealloc = bb.add_function(
+            unit_ty,
+            "__rust_dealloc".to_owned(),
+            FunctionAbi::fixed(vec![PassMode::Direct, PassMode::Direct, PassMode::Direct], PassMode::Ignore),
+        );
+        let c_sz = bb.add_scalar(usize_ty, u128::from(size));
+        let c_al = bb.add_scalar(usize_ty, 8);
+        let c_42 = bb.add_scalar(u8_ty, 42);
+        let c_0 = bb.add_scalar(u64_ty, 0);
         let proj_deref = bb.add_projection(vec![kfrc_body::ProjectionElem::Deref]);
 
         bb.finish_block(
@@ -1079,27 +640,17 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
         );
         if with_null_check {
             // Cast ptr to u64 and return it (escapes / observes nullability!).
-            bb.push_statement(StatementKind::Assign(
+            bb.assign(
                 Place::local(ret_l),
-                kfrc_body::Rvalue::Cast(
-                    CastKind::IntToInt,
-                    Operand::Copy(Place::local(ptr_l)),
-                    u64_ty,
-                ),
-            ));
+                kfrc_body::Rvalue::Cast(CastKind::IntToInt, Operand::Copy(Place::local(ptr_l)), u64_ty),
+            );
             bb.finish_block(BodyTerm::Return, false);
         } else {
-            bb.push_statement(StatementKind::Assign(
-                Place {
-                    local: ptr_l,
-                    projection: proj_deref,
-                },
+            bb.assign(
+                Place { local: ptr_l, projection: proj_deref, },
                 kfrc_body::Rvalue::Use(Operand::Constant(c_42)),
-            ));
-            bb.push_statement(StatementKind::Assign(
-                Place::local(ret_l),
-                kfrc_body::Rvalue::Use(Operand::Constant(c_0)),
-            ));
+            );
+            bb.assign(Place::local(ret_l), kfrc_body::Rvalue::Use(Operand::Constant(c_0)));
             bb.finish_block(
                 BodyTerm::Call {
                     callee: Operand::Constant(c_dealloc),
@@ -1189,16 +740,12 @@ fn test_stage7_b2_real_mir_global_alloc_function_lowering_and_l46_soundness() {
 #[test]
 fn assume_refines_later_uses_without_constraining_the_bypass() {
     let (types, unit, boolean, _, word, _) = base_types();
-    let mut f = Function::new("scoped_assume", FunctionAbi {
-        args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false,
-    }, word, types);
+    let mut f = Function::new("scoped_assume", FunctionAbi::direct(2), word, types);
     let x = f.add_param(word, ValueFact::Unknown, 0);
     let flag = f.add_param(boolean, ValueFact::Unknown, 0);
     let [entry, checked, bypass] = std::array::from_fn(|_| f.new_block());
-    let target = |block| JumpTarget { block, args: RangeU32::EMPTY };
-    f.set_term(entry, Terminator::Branch {
-        cond: flag, then_target: target(checked), else_target: target(bypass),
-    });
+    let target = |block| JumpTarget::empty(block);
+    f.set_term(entry, Terminator::branch(flag, target(checked), target(bypass)));
     let literal = |f: &mut Function, n: u64| {
         let c = f.add_const(ConstData::Scalar(n.into()));
         f.append_inst(entry, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
@@ -1206,11 +753,10 @@ fn assume_refines_later_uses_without_constraining_the_bypass() {
     };
     let one = literal(&mut f, 1);
     let limit = literal(&mut f, 200);
-    let test = f.append_inst(checked, InstRec::binop(BinaryOp::Lt, false, x.0, limit.0),
-        boolean, ValueFact::Unknown);
-    let add = |f: &mut Function, bb| f.append_inst(bb, InstRec::binop(BinaryOp::Add, false, x.0, one.0), word, ValueFact::Unknown);
+    let test = f.emit_binop(checked, BinaryOp::Lt, x, limit, boolean);
+    let add = |f: &mut Function, bb| f.emit_binop(bb, BinaryOp::Add, x, one, word);
     let before = add(&mut f, checked);
-    f.append_inst(checked, InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, test.0, 0), unit, ValueFact::Unknown);
+    f.emit(checked, InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, test.0, 0), unit);
     let after = add(&mut f, checked);
     let other = add(&mut f, bypass);
     f.set_term(checked, Terminator::Return(Some(after)));
@@ -1225,16 +771,13 @@ fn assume_refines_later_uses_without_constraining_the_bypass() {
 #[test]
 fn round_down_slice_bound_uses_the_same_dividend() {
     let (types, _, _, _, word, _) = base_types();
-    let mut f = Function::new("round_down_bound", FunctionAbi {
-        args: vec![PassMode::Direct; 2], ret: PassMode::Direct, c_variadic: false
-    }, word, types);
+    let mut f = Function::new("round_down_bound", FunctionAbi::direct(2), word, types);
     let bb = f.new_block();
     let max = isize::MAX as u64;
     let x = f.add_param(word, ValueFact::UnsignedRange { min: 0, max }, 0);
     let y = f.add_param(word, ValueFact::Unknown, 0);
-    let c = f.add_const(ConstData::Scalar(3));
-    let three = f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), word, ValueFact::Const(3));
-    let bin = |f: &mut Function, op, a: ValueId, b: ValueId| f.append_inst(bb, InstRec::binop(op, false, a.0, b.0), word, ValueFact::Unknown);
+    let three = f.emit_scalar(bb, 3, word);
+    let bin = |f: &mut Function, op, a: ValueId, b: ValueId| f.emit_binop(bb, op, a, b, word);
     let rem = bin(&mut f, BinaryOp::Rem, x, three);
     let rounded = bin(&mut f, BinaryOp::Sub, x, rem);
     let unrelated = bin(&mut f, BinaryOp::Sub, y, rem);
@@ -1248,24 +791,10 @@ fn round_down_slice_bound_uses_the_same_dividend() {
 fn returning_cold_calls_discount_work_without_changing_control_flow() {
     for (explicit_path, cold_target) in [(false, false), (true, false), (false, true)] {
         let (types, unit, ..) = base_types();
-        let abi = FunctionAbi {
-            args: vec![],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::fixed(vec![], PassMode::Ignore);
         let mut body = BodyBuilder::new("caller", abi.clone(), types);
-        let dst = body.add_local(LocalDecl {
-            ty: unit,
-            mutability: Mutability::Mut,
-            name: None,
-        });
-        let target = body.add_constant(kfrc_body::Constant {
-            ty: unit,
-            kind: ConstantKind::Function(Callee::Function {
-                symbol: "effect".into(),
-                abi,
-            }),
-        });
+        let dst = body.add_unnamed(unit, Mutability::Mut);
+        let target = body.add_function(unit, "effect".into(), abi);
         if explicit_path {
             body.mark_cold_path();
         }
@@ -1315,7 +844,7 @@ fn returning_cold_calls_discount_work_without_changing_control_flow() {
 
 #[test]
 fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
-    use kfrc_body::{Constant, Rvalue, SwitchTargets};
+    use kfrc_body::{Rvalue, SwitchTargets};
     use kfrc_cfg::eval::{EvalValue, eval_function};
     let high = 1u128 << 100;
     for signed in [false, true] {
@@ -1323,12 +852,8 @@ fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
             let mut types = RecordedTypes::new();
             let wide = types.intern_shape(TypeShape::Int { width: IntegerWidth::W128, signed });
             let byte = types.intern_shape(TypeShape::Int { width: IntegerWidth::W8, signed: false });
-            let mut body = BodyBuilder::new("wide_switch", FunctionAbi {
-                args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
-            }, types);
-            let [out, arg] = [byte, wide].map(|ty| body.add_local(LocalDecl {
-                ty, mutability: Mutability::Mut, name: None,
-            }));
+            let mut body = BodyBuilder::new("wide_switch", FunctionAbi::direct(1), types);
+            let [out, arg] = [byte, wide].map(|ty| body.add_unnamed(ty, Mutability::Mut));
             body.set_arg_count(1);
             let cases = keys.iter().enumerate().map(|(i, &k)| (k, BodyBlockId(i as u32 + 1))).collect();
             body.finish_block(BodyTerm::SwitchInt {
@@ -1336,8 +861,8 @@ fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
                 targets: SwitchTargets { cases, otherwise: BodyBlockId(keys.len() as u32 + 1) },
             }, false);
             for i in 0..=keys.len() {
-                let c = body.add_constant(Constant { ty: byte, kind: ConstantKind::Scalar(i as u128) });
-                body.push_statement(StatementKind::Assign(Place::local(out), Rvalue::Use(Operand::Constant(c))));
+                let c = body.add_scalar(byte, i as u128);
+                body.assign(Place::local(out), Rvalue::Use(Operand::Constant(c)));
                 body.finish_block(BodyTerm::Return, false);
             }
             let before = build_function(&body.finish()).unwrap();
@@ -1357,16 +882,19 @@ fn wide_switch_preserves_high_bits_even_for_the_zero_fast_path() {
 fn branch_expectation_marks_only_the_low_probability_returning_edge() {
     for expected in [false, true] {
         let (types, unit, boolean, ..) = base_types();
-        let mut body = BodyBuilder::new("hint", FunctionAbi {
-            args: vec![PassMode::Direct], ret: PassMode::Ignore, c_variadic: false,
-        }, types);
+        let mut body = BodyBuilder::new("hint", FunctionAbi::fixed(
+            vec![PassMode::Direct],
+            PassMode::Ignore,
+        ), types);
         let local = |ty| LocalDecl { ty, mutability: Mutability::Mut, name: None };
         body.add_local(local(unit));
         let arg = body.add_local(local(boolean));
         let result = body.add_local(local(boolean));
         body.set_arg_count(1);
-        body.push_statement(StatementKind::Assign(Place::local(result),
-            kfrc_body::Rvalue::Expect(Operand::Copy(Place::local(arg)), expected)));
+        body.assign(
+            Place::local(result),
+            kfrc_body::Rvalue::Expect(Operand::Copy(Place::local(arg)), expected),
+        );
         body.finish_block(BodyTerm::SwitchInt {
             discriminant: Operand::Copy(Place::local(result)),
             targets: kfrc_body::SwitchTargets { cases: vec![(0, BodyBlockId(1))], otherwise: BodyBlockId(2) },

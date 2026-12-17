@@ -46,11 +46,8 @@ pub(crate) fn name<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
         context.while_hashing_spans(false, |context| canonical.hash_stable(context, &mut hasher));
         hasher.finish()
     });
-    let result = if crate::config::get().dump_body {
-        format!("{canonical}#{fingerprint}")
-    } else {
-        format!("t#{fingerprint}")
-    };
+    let result =
+        if crate::config::get().dump_body { format!("{canonical}#{fingerprint}") } else { format!("t#{fingerprint}") };
     TYPE_NAME_CACHE.with(|c| {
         let mut map = c.borrow_mut();
         map.insert(canon_key, result.clone());

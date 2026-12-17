@@ -6,14 +6,11 @@ use super::matchers::literal;
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
-    ir::{
-        BlockId, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
-        encode_binop,
-    },
+    ir::{BlockId, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast, encode_binop},
 };
 
 fn byte(f: &Function, v: ValueId) -> bool {
-    f.types.size_align(f.ty(v)).is_some_and(|sa| sa.size == 1)
+    f.types.size_of(f.ty(v)) == Some(1)
 }
 
 // Strip only operations that preserve the entire low byte. ABI lowering
@@ -21,15 +18,10 @@ fn byte(f: &Function, v: ValueId) -> bool {
 fn source(f: &Function, mut v: ValueId) -> Option<ValueId> {
     for _ in 0..7 {
         let r = f.inst(v);
-        if r.uses != 1 || r.is_dead() || r.is_pinned() {
-            return None;
-        }
+        if r.uses != 1 || r.is_dead() || r.is_pinned() { return None; }
         match r.op {
             Opcode::Copy => {}
-            Opcode::Cast
-                if decode_cast(r.aux) == CastKind::Transmute
-                    && byte(f, v)
-                    && byte(f, ValueId(r.a)) => {}
+            Opcode::Cast if decode_cast(r.aux) == CastKind::Transmute && byte(f, v) && byte(f, ValueId(r.a)) => {}
             Opcode::Cast
                 if decode_cast(r.aux) == CastKind::IntToInt
                     && f.scalar_int_info(f.ty(v))?.0 >= 8
@@ -44,9 +36,7 @@ fn source(f: &Function, mut v: ValueId) -> Option<ValueId> {
 
 fn predicate(f: &Function, bb: BlockId, v: ValueId) -> Option<(ValueId, usize, BinaryOp)> {
     let r = f.inst(v);
-    if r.op != Opcode::BinOp || r.is_dead() || r.is_pinned() {
-        return None;
-    }
+    if r.op != Opcode::BinOp || r.is_dead() || r.is_pinned() { return None; }
     let op = decode_binop(r.aux);
     match op {
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge if r.is_signed() => {}
@@ -61,21 +51,14 @@ fn predicate(f: &Function, bb: BlockId, v: ValueId) -> Option<(ValueId, usize, B
         return None;
     }
     let param = source(f, arg)?;
-    let lane = f.blocks[bb.index()]
-        .params
-        .iter()
-        .position(|&p| p == param)?;
+    let lane = f.blocks[bb.index()].params.iter().position(|&p| p == param)?;
     Some((param, lane, op))
 }
 
 fn incoming(f: &Function, v: ValueId, op: BinaryOp) -> Option<InstRec> {
-    if !byte(f, v) {
-        return None;
-    }
+    if !byte(f, v) { return None; }
     let c = f.inst(source(f, v)?);
-    if c.op != Opcode::BinOp || decode_binop(c.aux) != BinaryOp::Cmp {
-        return None;
-    }
+    if c.binary_op() != Some(BinaryOp::Cmp) { return None; }
     let ty = f.ty(ValueId(c.a));
     if ty != f.ty(ValueId(c.b))
         || !matches!(f.types.shape(ty), TypeShape::Int { .. } | TypeShape::Char)
@@ -97,16 +80,11 @@ fn project(
     lane: usize,
     op: BinaryOp,
 ) -> Option<()> {
-    if !(2..=8).contains(&preds.len()) {
-        return None;
-    }
+    if !(2..=8).contains(&preds.len()) { return None; }
     let mut arms = Vec::with_capacity(preds.len());
     for &p in preds {
         let b = &f.blocks[p.index()];
-        if p == bb
-            || b.is_feature_guard
-            || b.required_features != f.blocks[bb.index()].required_features
-        {
+        if p == bb || b.is_feature_guard || b.required_features != f.blocks[bb.index()].required_features {
             return None;
         }
         let mut edge = None;
@@ -117,13 +95,9 @@ fn project(
                 count += 1
             }
         });
-        if count != 1 {
-            return None;
-        }
+        if count != 1 { return None; }
         let v = *f.edge_arg_slice(edge?.args).get(lane)?;
-        if f.ty(v) != f.ty(param) {
-            return None;
-        }
+        if f.ty(v) != f.ty(param) { return None; }
         arms.push((v, incoming(f, v, op)?));
     }
     let ty = f.ty(test);
@@ -152,12 +126,10 @@ fn project(
 // Called with live use counts immediately after the first LIR cleanup.
 pub(super) fn fold(f: &mut Function) -> bool {
     if f.blocks.len() < 3
-        || !f.insts().iter().any(|r| {
-            r.op == Opcode::BinOp
-                && r.aux == encode_binop(BinaryOp::Cmp)
-                && r.uses == 1
-                && !r.is_dead()
-        })
+        || !f
+            .insts()
+            .iter()
+            .any(|r| r.op == Opcode::BinOp && r.aux == encode_binop(BinaryOp::Cmp) && r.uses == 1 && !r.is_dead())
     {
         return false;
     }
@@ -170,18 +142,12 @@ pub(super) fn fold(f: &mut Function) -> bool {
     let mut changed = false;
     for &bb in rpo.iter().skip(1) {
         let b = &f.blocks[bb.index()];
-        if b.params.is_empty() || b.is_feature_guard {
-            continue;
-        }
+        if b.params.is_empty() || b.is_feature_guard { continue; }
         for pos in 0..b.insts.len() {
             let v = f.blocks[bb.index()].insts[pos];
-            let Some((param, lane, op)) = predicate(f, bb, v) else {
-                continue;
-            };
+            let Some((param, lane, op)) = predicate(f, bb, v) else { continue; };
             let incoming = &preds.get_or_insert_with(|| f.predecessors())[bb.index()];
-            if incoming.iter().all(|p| reachable[p.index()])
-                && project(f, bb, incoming, v, param, lane, op).is_some()
-            {
+            if incoming.iter().all(|p| reachable[p.index()]) && project(f, bb, incoming, v, param, lane, op).is_some() {
                 changed = true
             }
         }

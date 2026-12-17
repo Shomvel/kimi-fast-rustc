@@ -53,9 +53,7 @@ fn repair_macro_fusion(insts: &mut Vec<MInst>, frame_reg: Option<PReg>, spill_ra
         [.., MInst::Jcc { .. }, MInst::Jmp { .. }] => insts.len() - 2,
         _ => return,
     };
-    if jcc_idx < 2 {
-        return;
-    }
+    if jcc_idx < 2 { return; }
     // Already macro-fused if immediately preceded by a comparison or ALU flag setter.
     let is_pure_cmp = |inst: &MInst| {
         matches!(
@@ -69,9 +67,7 @@ fn repair_macro_fusion(insts: &mut Vec<MInst>, frame_reg: Option<PReg>, spill_ra
                 | MInst::TestMI { .. }
         )
     };
-    if is_pure_cmp(&insts[jcc_idx - 1]) {
-        return;
-    }
+    if is_pure_cmp(&insts[jcc_idx - 1]) { return; }
     // Scan back up to 4 intervening flag-preserving moves/loads (e.g. RA gap edits).
     let scan_lo = jcc_idx.saturating_sub(5);
     let mut defs_mask = 0u16;
@@ -83,9 +79,7 @@ fn repair_macro_fusion(insts: &mut Vec<MInst>, frame_reg: Option<PReg>, spill_ra
             break;
         }
         let is_safe_mid = match *mi {
-            MInst::Mov { .. } | MInst::Mov32 { .. } | MInst::MovImm { .. } | MInst::Lea { .. } => {
-                true
-            }
+            MInst::Mov { .. } | MInst::Mov32 { .. } | MInst::MovImm { .. } | MInst::Lea { .. } => true,
             MInst::Load { mem, bytes: 8, .. } => {
                 matches!(mem.base, Reg::Phys(p) if Some(p) == frame_reg)
                     && mem.index.is_none()
@@ -94,27 +88,21 @@ fn repair_macro_fusion(insts: &mut Vec<MInst>, frame_reg: Option<PReg>, spill_ra
             }
             _ => false,
         };
-        if !is_safe_mid {
-            return;
-        }
+        if !is_safe_mid { return; }
         mi.for_each_def_reg(|r| {
             if let Reg::Phys(p) = r {
                 defs_mask |= 1u16 << (p as u8);
             }
         });
     }
-    let Some(ci) = cmp_idx else {
-        return;
-    };
+    let Some(ci) = cmp_idx else { return; };
     let mut cmp_uses_mid_def = false;
     insts[ci].for_each_use_reg(|r| {
         if let Reg::Phys(p) = r {
             cmp_uses_mid_def |= (defs_mask & (1u16 << (p as u8))) != 0;
         }
     });
-    if cmp_uses_mid_def {
-        return;
-    }
+    if cmp_uses_mid_def { return; }
     // Slide `cmp/test` down to immediately before `Jcc`. Intervening moves/reloads
     // do not read EFLAGS, and spill-slot loads cannot alias or trap.
     let cmp_inst = insts.remove(ci);
@@ -342,4 +330,3 @@ mod tests {
         ));
     }
 }
-

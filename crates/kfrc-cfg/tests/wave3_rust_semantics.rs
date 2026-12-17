@@ -7,15 +7,13 @@
 //! - Block-local `Opcode::Assume` narrowing `Terminator::Switch` in `lattice`.
 
 use kfrc_body::{
-    BinaryOp, BodyBuilder, Callee, CalleeHints, Constant, ConstantKind, FunctionAbi, IntegerWidth,
-    LocalDecl, Mutability, Operand, PassMode, Place, RecordedTypes, Rvalue, SizeAlign,
-    StatementKind, Terminator as BodyTerm, TypeShape, UnwindAction,
+    BinaryOp, BodyBuilder, CalleeHints, FunctionAbi, IntegerWidth, Mutability, Operand, PassMode, Place, RecordedTypes, Rvalue, Terminator as BodyTerm, UnwindAction,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::build::build_function;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    Terminator, ValueFact, ValueId, encode_binop,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
+    Terminator, ValueFact, ValueId,
 };
 use kfrc_cfg_ir::LirFunction;
 use kfrc_cfg_opt::forward::NoCallees;
@@ -25,59 +23,34 @@ use kfrc_cfg_x64::lower_to_x86_64;
 use kfrc_cfg_x64::mir::{CondCode, MInst};
 
 fn jt(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::default(),
-    }
+    JumpTarget::new(block, RangeU32::default())
 }
 
 fn jt_args(func: &mut Function, block: BlockId, args: &[ValueId]) -> JumpTarget {
     let range = func.push_edge_args(args);
-    JumpTarget { block, args: range }
+    JumpTarget::new(block, range)
 }
 
 #[test]
 fn scev_bce_eliminates_rustc_mir_branch_bounds_check_without_bounds_check_opcode() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Not,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let ptr_ty = types.intern_thin_ptr(u64_ty, Mutability::Not);
+    let unit_ty = types.intern_unit();
 
     let mut f = Function::new(
         "sum_mir_branch_bce",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         u64_ty,
         types,
     );
     let base_ptr = f.add_param(ptr_ty, ValueFact::NonNull, 0);
     let len = f.add_param(u64_ty, ValueFact::Unknown, 1);
-    let panic_cid = f.add_callee(CalleeDecl {
-        symbol: "panic_bounds_check".into(),
-        abi: FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let panic_cid = f.add_callee(CalleeDecl::sysv(
+        "panic_bounds_check".into(),
+        FunctionAbi::fixed(vec![PassMode::Direct, PassMode::Direct], PassMode::Ignore),
+    ));
 
     let bb_pre = f.new_block();
     let bb_hdr = f.new_block();
@@ -108,89 +81,31 @@ fn scev_bce_eliminates_rustc_mir_branch_bounds_check_without_bounds_check_opcode
     // ONLY SCEV BCE proves `i < len` from `{0, +, 1}` + `i != len`!
     let iv = f.add_block_param(bb_hdr, u64_ty);
     let acc = f.add_block_param(bb_hdr, u64_ty);
-    let hdr_cmp = f.append_inst(
-        bb_hdr,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Ne),
-            iv.0,
-            len.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb_hdr.index()].term = Terminator::Branch {
-        cond: hdr_cmp,
-        then_target: jt(bb_chk),
-        else_target: jt(bb_exit),
-    };
+    let hdr_cmp = f.emit_binop(bb_hdr, BinaryOp::Ne, iv, len, bool_ty);
+    f.blocks[bb_hdr.index()].term = Terminator::branch(hdr_cmp, jt(bb_chk), jt(bb_exit));
 
     // MIR-style bounds check inside loop body: `if i < len { body } else { panic_bounds_check(i, len) }`
-    let bce_cmp = f.append_inst(
-        bb_chk,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            iv.0,
-            len.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb_chk.index()].term = Terminator::Branch {
-        cond: bce_cmp,
-        then_target: jt(bb_body),
-        else_target: jt(bb_panic),
-    };
+    let bce_cmp = f.emit_binop(bb_chk, BinaryOp::Lt, iv, len, bool_ty);
+    f.blocks[bb_chk.index()].term = Terminator::branch(bce_cmp, jt(bb_body), jt(bb_panic));
 
     // Body: load base[i], acc += elem, i += 1 -> hdr(next_i, next_acc)
     let elem_ptr = f.append_inst(
         bb_body,
-        InstRec::new(Opcode::IndexAddr, AliasDomain::SHARED_UNKNOWN, 8, base_ptr.0, iv.0),
+        InstRec::index_addr(AliasDomain::SHARED_UNKNOWN, base_ptr, iv, 8),
         ptr_ty,
         ValueFact::NonNull,
     );
-    let val = f.append_inst(
-        bb_body,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, elem_ptr.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let next_acc = f.append_inst(
-        bb_body,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            acc.0,
-            val.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let next_i = f.append_inst(
-        bb_body,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            iv.0,
-            one.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let val = f.emit_load(bb_body, AliasDomain::SHARED_UNKNOWN, elem_ptr, 0, u64_ty);
+    let next_acc = f.emit_binop(bb_body, BinaryOp::Add, acc, val, u64_ty);
+    let next_i = f.emit_binop(bb_body, BinaryOp::Add, iv, one, u64_ty);
     f.blocks[bb_body.index()].term = Terminator::Goto(jt_args(&mut f, bb_hdr, &[next_i, next_acc]));
 
     // Panic block
     let (ps, pl) = f.push_extra(&[iv.0, len.0]);
-    f.append_inst(
+    f.emit(
         bb_panic,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, panic_cid.0, ps, pl),
         unit_ty,
-        ValueFact::Unknown,
     );
     f.blocks[bb_panic.index()].term = Terminator::Unreachable;
 
@@ -217,37 +132,21 @@ fn scev_bce_eliminates_rustc_mir_branch_bounds_check_without_bounds_check_opcode
 #[test]
 fn scev_branch_bce_refuses_wrapping_sub_underflow_on_unknown_len() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let unit_ty = types.intern_unit();
 
     let mut f = Function::new(
         "wrapping_sub_must_not_fold",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
     let len = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let panic_cid = f.add_callee(CalleeDecl {
-        symbol: "panic_bounds_check".into(),
-        abi: FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let panic_cid = f.add_callee(CalleeDecl::sysv(
+        "panic_bounds_check".into(),
+        FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore),
+    ));
 
     let bb_pre = f.new_block();
     let bb_hdr = f.new_block();
@@ -271,77 +170,24 @@ fn scev_branch_bce_refuses_wrapping_sub_underflow_on_unknown_len() {
         ValueFact::Const(1),
     );
     // Wrapping `len - 1` when `len == 0` underflows to `u64::MAX`!
-    let limit = f.append_inst(
-        bb_pre,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Sub),
-            len.0,
-            one.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let limit = f.emit_binop(bb_pre, BinaryOp::Sub, len, one, u64_ty);
     f.blocks[bb_pre.index()].term = Terminator::Goto(jt_args(&mut f, bb_hdr, &[zero]));
 
     let iv = f.add_block_param(bb_hdr, u64_ty);
-    let hdr_cmp = f.append_inst(
-        bb_hdr,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            iv.0,
-            limit.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb_hdr.index()].term = Terminator::Branch {
-        cond: hdr_cmp,
-        then_target: jt(bb_chk),
-        else_target: jt(bb_exit),
-    };
+    let hdr_cmp = f.emit_binop(bb_hdr, BinaryOp::Lt, iv, limit, bool_ty);
+    f.blocks[bb_hdr.index()].term = Terminator::branch(hdr_cmp, jt(bb_chk), jt(bb_exit));
 
     // Check `iv + 1 < len` — UNSOUND to eliminate if `len == 0`!
-    let idx = f.append_inst(
-        bb_chk,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            iv.0,
-            one.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let bce_cmp = f.append_inst(
-        bb_chk,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            idx.0,
-            len.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb_chk.index()].term = Terminator::Branch {
-        cond: bce_cmp,
-        then_target: jt(bb_body),
-        else_target: jt(bb_panic),
-    };
+    let idx = f.emit_binop(bb_chk, BinaryOp::Add, iv, one, u64_ty);
+    let bce_cmp = f.emit_binop(bb_chk, BinaryOp::Lt, idx, len, bool_ty);
+    f.blocks[bb_chk.index()].term = Terminator::branch(bce_cmp, jt(bb_body), jt(bb_panic));
 
     f.blocks[bb_body.index()].term = Terminator::Goto(jt_args(&mut f, bb_hdr, &[idx]));
     let (ps, pl) = f.push_extra(&[idx.0]);
-    f.append_inst(
+    f.emit(
         bb_panic,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, panic_cid.0, ps, pl),
         unit_ty,
-        ValueFact::Unknown,
     );
     f.blocks[bb_panic.index()].term = Terminator::Unreachable;
     f.blocks[bb_exit.index()].term = Terminator::Return(Some(iv));
@@ -362,20 +208,10 @@ fn scev_branch_bce_refuses_wrapping_sub_underflow_on_unknown_len() {
 fn typed_switch_guard_eliminates_redundant_cmp_ja_on_bounded_table_and_bitset() {
     let build_switch_fn = |name: &str, max_fact: u64, is_bitset: bool| {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             name,
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             u64_ty,
             types,
         );
@@ -389,24 +225,12 @@ fn typed_switch_guard_eliminates_redundant_cmp_ja_on_bounded_table_and_bitset() 
         );
         let entry = f.new_block();
         let def_bb = f.new_block();
-        let c99 = f.add_const(ConstData::Scalar(99));
-        let v99 = f.append_inst(
-            def_bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c99.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(99),
-        );
+        let v99 = f.emit_scalar(def_bb, 99, u64_ty);
         f.blocks[def_bb.index()].term = Terminator::Return(Some(v99));
 
         if is_bitset {
             let hit_bb = f.new_block();
-            let c1 = f.add_const(ConstData::Scalar(1));
-            let v1 = f.append_inst(
-                hit_bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, c1.0, 0, 0),
-                u64_ty,
-                ValueFact::Const(1),
-            );
+            let v1 = f.emit_scalar(hit_bb, 1, u64_ty);
             f.blocks[hit_bb.index()].term = Terminator::Return(Some(v1));
             f.blocks[entry.index()].term = Terminator::Switch {
                 discriminant: p,
@@ -491,39 +315,17 @@ fn typed_switch_guard_eliminates_redundant_cmp_ja_on_bounded_table_and_bitset() 
 #[test]
 fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
 
     let mut builder = BodyBuilder::new(
         "calls_noreturn",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         types,
     );
-    let ret_local = builder.add_local(LocalDecl {
-        ty: u64_ty,
-        mutability: Mutability::Mut,
-        name: None,
-    });
-    let _arg0 = builder.add_local(LocalDecl {
-        ty: u64_ty,
-        mutability: Mutability::Not,
-        name: None,
-    });
-    let call_ret = builder.add_local(LocalDecl {
-        ty: unit_ty,
-        mutability: Mutability::Mut,
-        name: None,
-    });
+    let ret_local = builder.add_unnamed(u64_ty, Mutability::Mut);
+    let _arg0 = builder.add_unnamed(u64_ty, Mutability::Not);
+    let call_ret = builder.add_unnamed(unit_ty, Mutability::Mut);
     builder.set_arg_count(1);
     builder.record_callee_hints(
         "my_diverging_abort".into(),
@@ -534,21 +336,12 @@ fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
         },
     );
 
-    let callee_const = builder.add_constant(Constant {
-        ty: unit_ty,
-        kind: ConstantKind::Function(Callee::Function {
-            symbol: "my_diverging_abort".into(),
-            abi: FunctionAbi {
-                args: vec![],
-                ret: PassMode::Ignore,
-                c_variadic: false,
-            },
-        }),
-    });
-    let val42 = builder.add_constant(Constant {
-        ty: u64_ty,
-        kind: ConstantKind::Scalar(42),
-    });
+    let callee_const = builder.add_function(
+        unit_ty,
+        "my_diverging_abort".into(),
+        FunctionAbi::fixed(vec![], PassMode::Ignore),
+    );
+    let val42 = builder.add_scalar(u64_ty, 42);
 
     // Block 0: calls `my_diverging_abort` with a dummy normal continuation target bb1!
     builder.finish_block(
@@ -562,10 +355,7 @@ fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
         false,
     );
     // Block 1 (unreachable continuation): returns 42
-    builder.push_statement(StatementKind::Assign(
-        Place::local(ret_local),
-        Rvalue::Use(Operand::Constant(val42)),
-    ));
+    builder.assign(Place::local(ret_local), Rvalue::Use(Operand::Constant(val42)));
     builder.finish_block(BodyTerm::Return, false);
 
     let body = builder.finish();
@@ -584,23 +374,13 @@ fn callee_hints_noreturn_truncates_block_to_unreachable_and_marks_cold() {
 #[test]
 fn lattice_assume_narrows_same_block_switch_arms() {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let unit_ty = types.intern_unit();
 
     let mut f = Function::new(
         "assume_narrows_switch",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
@@ -611,31 +391,9 @@ fn lattice_assume_narrows_same_block_switch_arms() {
     let bb2 = f.new_block();
     let bb_def = f.new_block();
 
-    let c2_id = f.add_const(ConstData::Scalar(2));
-    let c2 = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c2_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(2),
-    );
-    let lt2 = f.append_inst(
-        entry,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            x.0,
-            c2.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        entry,
-        InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, lt2.0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let c2 = f.emit_scalar(entry, 2, u64_ty);
+    let lt2 = f.emit_binop(entry, BinaryOp::Lt, x, c2, bool_ty);
+    f.emit(entry, InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, lt2.0, 0), unit_ty);
     f.blocks[entry.index()].term = Terminator::Switch {
         discriminant: x,
         cases: vec![(0, jt(bb0)), (1, jt(bb1)), (2, jt(bb2))],

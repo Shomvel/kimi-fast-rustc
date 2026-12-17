@@ -168,7 +168,6 @@ pub(super) fn emit_bswap(bytes: &mut Vec<u8>, bits: u8, dst: PReg, src: PReg) {
     }
 }
 
-
 pub(super) fn emit_shift_ri64(bytes: &mut Vec<u8>, subop: u8, dst: PReg, shift: u8) {
     emit_rex(bytes, true, 0, 0, dst as u8);
     bytes.extend_from_slice(&[0xC1, modrm(3, subop, dst as u8), shift]);
@@ -219,7 +218,6 @@ pub(super) fn emit_setcc_zext(bytes: &mut Vec<u8>, dst: PReg, cc: CondCode) {
     bytes.extend_from_slice(&[0x0F, 0xB6, modrm(3, d, d)]);
 }
 
-
 pub(super) fn emit_modrm_mem(
     bytes: &mut Vec<u8>,
     reg: u8,
@@ -268,7 +266,6 @@ pub(super) fn emit_nop_padding(bytes: &mut Vec<u8>, mut n: usize) {
         n -= slice.len();
     }
 }
-
 
 pub(crate) fn phys(r: Reg) -> PReg {
     match r {
@@ -406,11 +403,7 @@ pub(super) fn emit_group1_mem_imm(out: &mut Vec<u8>, width: u8, sub: u8, mem: Me
 }
 
 #[inline]
-pub(super) fn canonicalize_sib_base_idx(
-    base: u8,
-    idx: Option<(u8, u8)>,
-    disp: i32,
-) -> (u8, Option<(u8, u8)>) {
+pub(super) fn canonicalize_sib_base_idx(base: u8, idx: Option<(u8, u8)>, disp: i32) -> (u8, Option<(u8, u8)>) {
     // Avoid `mod=01 disp8=0` (1 extra byte AND slow 3-source LEA on Zen 4 / Intel)
     // when `base` is `rbp`/`r13` (`base & 7 == 5`), `disp == 0`, and `scale == 1`.
     if disp == 0
@@ -430,10 +423,8 @@ pub(super) fn emit_mem_op_byte(bytes: &mut Vec<u8>, opcodes: &[u8], reg: u8, mem
     let raw_idx = mem.index.map(|(ir, sc)| (phys(ir) as u8, sc));
     let (base, idx) = canonicalize_sib_base_idx(raw_base, raw_idx, mem.disp);
     let idx_num = idx.map_or(0, |(r, _)| r);
-    let rex = 0x40
-        | (if reg >= 8 { 4 } else { 0 })
-        | (if idx_num >= 8 { 2 } else { 0 })
-        | (if base >= 8 { 1 } else { 0 });
+    let rex =
+        0x40 | (if reg >= 8 { 4 } else { 0 }) | (if idx_num >= 8 { 2 } else { 0 }) | (if base >= 8 { 1 } else { 0 });
     if rex != 0x40 || (4..=7).contains(&reg) {
         bytes.push(rex);
     }
@@ -452,13 +443,7 @@ pub(super) fn emit_mem_op(bytes: &mut Vec<u8>, rex_w: bool, opcodes: &[u8], reg:
     emit_modrm_sib_disp(bytes, reg, base, idx, mem.disp);
 }
 
-pub(super) fn emit_modrm_sib_disp(
-    bytes: &mut Vec<u8>,
-    reg: u8,
-    base: u8,
-    idx: Option<(u8, u8)>,
-    disp: i32,
-) {
+pub(super) fn emit_modrm_sib_disp(bytes: &mut Vec<u8>, reg: u8, base: u8, idx: Option<(u8, u8)>, disp: i32) {
     emit_modrm_mem(bytes, reg, base, idx, disp, false);
 }
 
@@ -599,4 +584,3 @@ mod tests {
         }
     }
 }
-

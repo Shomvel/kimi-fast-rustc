@@ -1,8 +1,70 @@
 //! Shared internal utilities for `kfrc-cfg-opt` passes (single source of truth).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, ValueFact, ValueId};
+use kfrc_body::{BinaryOp, Simd128Op, TypeOracle, TypeShape};
+use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, ValueFact, ValueId, decode_binop};
+
+pub(crate) fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
+    match (bop, elem_bytes) {
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 1) => Some(Simd128Op::Add8),
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 2) => Some(Simd128Op::Add16),
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 4) => Some(Simd128Op::Add32),
+        (BinaryOp::Add | BinaryOp::AddUnchecked, 8) => Some(Simd128Op::Add64),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 1) => Some(Simd128Op::Sub8),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 2) => Some(Simd128Op::Sub16),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 4) => Some(Simd128Op::Sub32),
+        (BinaryOp::Sub | BinaryOp::SubUnchecked, 8) => Some(Simd128Op::Sub64),
+        (BinaryOp::BitAnd, _) => Some(Simd128Op::BitAnd),
+        (BinaryOp::BitOr | BinaryOp::BitOrDisjoint, _) => Some(Simd128Op::BitOr),
+        (BinaryOp::BitXor, _) => Some(Simd128Op::BitXor),
+        _ => None,
+    }
+}
+
+pub(crate) fn splat_op_for(elem_bytes: u32) -> Simd128Op {
+    match elem_bytes {
+        1 => Simd128Op::Splat8,
+        2 => Simd128Op::Splat16,
+        4 => Simd128Op::Splat32,
+        8 => Simd128Op::Splat64,
+        _ => unreachable!("unsupported SIMD lane size: {elem_bytes}"),
+    }
+}
+
+/// An edge fact only. The caller must prove type compatibility, dominance
+/// and that any skipped loads, stores or repacking operations are safe.
+pub(crate) struct EqualityBranch {
+    pub cond: ValueId,
+    pub lhs: ValueId,
+    pub rhs: ValueId,
+    pub equal: JumpTarget,
+    pub other: JumpTarget,
+}
+
+impl EqualityBranch {
+    pub fn read(f: &Function, bb: BlockId) -> Option<Self> {
+        let (cond, then_target, else_target) = f.blocks[bb.index()].term.as_branch()?;
+        let cmp = f.inst(cond);
+        if cmp.op != Opcode::BinOp { return None; }
+        let (equal, other) = match decode_binop(cmp.aux) {
+            BinaryOp::Eq => (then_target, else_target),
+            BinaryOp::Ne => (else_target, then_target),
+            _ => return None,
+        };
+        Some(Self { cond, lhs: ValueId(cmp.a), rhs: ValueId(cmp.b), equal, other })
+    }
+
+    /// Keep a physical literal distinct from a value that merely has a known fact.
+    pub fn with_literal(&self, f: &Function) -> Option<(ValueId, ValueId)> {
+        if f.inst(self.lhs).op == Opcode::Const {
+            Some((self.rhs, self.lhs))
+        } else if f.inst(self.rhs).op == Opcode::Const {
+            Some((self.lhs, self.rhs))
+        } else {
+            None
+        }
+    }
+}
 
 /// Ordinary shifts wrap at the width of the left operand. On the defined
 /// inputs of unchecked shifts the same mask is an identity.
@@ -25,13 +87,7 @@ pub(crate) fn unsigned_word(f: &Function, v: ValueId) -> bool {
 }
 
 pub(crate) fn alloc_scalar_const_in(func: &mut Function, val: u64, ty: kfrc_body::TyId) -> ValueId {
-    use kfrc_cfg_ir::{alias::AliasDomain, ir::{ConstData, InstRec, Opcode}};
-    let cid = func.add_const(ConstData::Scalar(u128::from(val)));
-    func.alloc_inst(
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-        ty,
-        ValueFact::Const(val),
-    )
+    func.alloc_scalar(u128::from(val), ty)
 }
 
 /// A known scalar that fits in a word. Unlike a literal, this may come
@@ -42,9 +98,7 @@ pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
         ValueFact::Const(c) => *c,
         _ => func.scalar_literal(v)?.try_into().ok()?,
     };
-    if func.types.size_align(func.ty(v)).is_some_and(|sa| sa.size > 8) {
-        return None;
-    }
+    if func.types.is_wider_than_word(func.ty(v)) { return None; }
     Some(bits)
 }
 
@@ -61,9 +115,7 @@ pub(crate) fn collect_natural_loop(
     visited.insert(header);
     let mut work: Vec<BlockId> = back_preds.to_vec();
     while let Some(b) = work.pop() {
-        if !dom.dominates(header, b) {
-            return None;
-        }
+        if !dom.dominates(header, b) { return None; }
         if visited.insert(b) {
             for &p in &preds[b.index()] {
                 if !visited.contains(&p) {
@@ -81,9 +133,7 @@ pub(crate) fn collect_natural_loop(
 #[inline]
 pub(crate) fn resolve_remap_chain(map: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
     while let Some(&nv) = map.get(&v) {
-        if nv == v {
-            break;
-        }
+        if nv == v { break; }
         v = nv;
     }
     v

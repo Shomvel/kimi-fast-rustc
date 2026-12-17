@@ -6,19 +6,10 @@ use kfrc_cfg::runtime::VolatileOperation;
 use rustc_middle::ty::TyCtxt;
 use rustc_symbol_mangling::mangle_internal_symbol;
 
-pub(crate) fn symbol(
-    tcx: TyCtxt<'_>,
-    operation: VolatileOperation,
-    bits: u8,
-    signed: bool,
-) -> String {
+pub(crate) fn symbol(tcx: TyCtxt<'_>, operation: VolatileOperation, bits: u8, signed: bool) -> String {
     mangle_internal_symbol(
         tcx,
-        &format!(
-            "__kfrc_volatile_{}_{}{bits}",
-            operation.name(),
-            if signed { "i" } else { "u" }
-        ),
+        &format!("__kfrc_volatile_{}_{}{bits}", operation.name(), if signed { "i" } else { "u" }),
     )
 }
 

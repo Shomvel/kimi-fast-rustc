@@ -10,17 +10,7 @@ use crate::mir::{AluOp, FlagDemand, MFunc, MInst, PReg, Reg};
 /// without changing a GPR. The destination must be free even for address
 /// computation; e.g. clearing EAX before cmp [rdi+rax], 0 is not legal.
 pub(super) fn setcc_zero_first(pair: &[MInst]) -> Option<PReg> {
-    let [
-        cmp,
-        MInst::SetCc {
-            dst: Reg::Phys(dst),
-            ..
-        },
-        ..,
-    ] = pair
-    else {
-        return None;
-    };
+    let [cmp, MInst::SetCc { dst: Reg::Phys(dst), .. }, ..] = pair else { return None; };
     if *dst == PReg::Rsp
         || !matches!(
             cmp,
@@ -43,14 +33,10 @@ pub(super) fn setcc_zero_first(pair: &[MInst]) -> Option<PReg> {
 /// Narrowing a compare of two zero-extended bytes preserves CF and ZF,
 /// but not signed conditions. Require one consumer and a fresh byte result.
 pub(super) fn can_compare_byte(insts: &[MInst], i: usize, live: &[bool], lhs: Reg) -> bool {
-    let Some(MInst::Jcc { cc, .. } | MInst::SetCc { cc, .. } | MInst::CMov { cc, .. }) =
-        insts.get(i + 1)
-    else {
+    let Some(MInst::Jcc { cc, .. } | MInst::SetCc { cc, .. } | MInst::CMov { cc, .. }) = insts.get(i + 1) else {
         return false;
     };
-    if i == 0 || live[i + 1] || cc.flags() > FlagDemand::Unsigned {
-        return false;
-    }
+    if i == 0 || live[i + 1] || cc.flags() > FlagDemand::Unsigned { return false; }
     matches!(
         insts[i - 1],
         MInst::Load { dst, bytes: 1, .. }
@@ -63,10 +49,7 @@ pub(super) fn can_compare_byte(insts: &[MInst], i: usize, live: &[bool], lhs: Re
 }
 
 /// Compute per-block, per-instruction EFLAGS liveness (`true` if EFLAGS is live AFTER `inst`).
-pub(super) fn analyze_flow(
-    mfunc: &MFunc,
-    sw_bb0_insts: Option<&[MInst]>,
-) -> (Vec<Vec<bool>>, Option<Vec<bool>>) {
+pub(super) fn analyze_flow(mfunc: &MFunc, sw_bb0_insts: Option<&[MInst]>) -> (Vec<Vec<bool>>, Option<Vec<bool>>) {
     let n_mblocks = mfunc.blocks.len();
     let mut lbl_to_bi: HashMap<u32, usize> = HashMap::default();
     for (bi, b) in mfunc.blocks.iter().enumerate() {
@@ -127,11 +110,12 @@ pub(super) fn analyze_flow(
             for i in (0..n_insts).rev() {
                 // A nonterminal Jcc (notably Jcc; Jmp) also passes flags to
                 // its taken edge. The fixed point already treats Jcc as a use.
-                flags_live[i] = live_f || matches!(
-                    block_insts[i],
-                    MInst::Jcc { target, .. }
-                        if lbl_to_bi.get(&target).is_some_and(|&t| flags_live_in[t])
-                );
+                flags_live[i] = live_f
+                    || matches!(
+                        block_insts[i],
+                        MInst::Jcc { target, .. }
+                            if lbl_to_bi.get(&target).is_some_and(|&t| flags_live_in[t])
+                    );
                 live_f = block_insts[i].flags_live_before(live_f);
             }
             flags_live
@@ -142,17 +126,17 @@ pub(super) fn analyze_flow(
     // (Jcc; Jmp, switch chains) as well, reusing the same physical CFG.
     let headers = (mfunc.blocks.iter().any(|b| b.loop_depth != 0)
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_loop_headers"))
-        .then(|| {
-            for (bi, succs) in phys_succs.iter_mut().enumerate() {
-                for inst in block_insts_of(bi).iter().rev().skip(1) {
-                    if let MInst::Jcc { target, .. } = inst
-                        && let Some(&ti) = lbl_to_bi.get(target)
-                    {
-                        succs.push(ti);
-                    }
+    .then(|| {
+        for (bi, succs) in phys_succs.iter_mut().enumerate() {
+            for inst in block_insts_of(bi).iter().rev().skip(1) {
+                if let MInst::Jcc { target, .. } = inst
+                    && let Some(&ti) = lbl_to_bi.get(target)
+                {
+                    succs.push(ti);
                 }
             }
-            super::align::loop_headers(&phys_succs)
-        });
+        }
+        super::align::loop_headers(&phys_succs)
+    });
     (block_flags_live, headers)
 }

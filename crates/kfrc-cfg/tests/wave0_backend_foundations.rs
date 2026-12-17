@@ -6,13 +6,13 @@
 //! - Fast-LEA constant multiply (`x*3`, `x*5`, `x*9`, `x*10` for 64b & `x*10` for 32b).
 
 use kfrc_body::{
-    BinaryOp, BitCountKind, BodyBuilder, FunctionAbi, IntegerWidth, LocalDecl, Mutability,
+    BinaryOp, BitCountKind, BodyBuilder, FunctionAbi, IntegerWidth, Mutability,
     PassMode, RecordedTypes, SizeAlign, Terminator as BodyTerm, TypeShape,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::build::build_function;
 use kfrc_cfg_ir::ir::{
-    ConstData, Function, InstRec, Opcode, StackSlotDecl, Terminator, ValueFact, encode_binop,
+    ConstData, Function, InstRec, Opcode, StackSlotDecl, Terminator, ValueFact,
 };
 use kfrc_cfg_ir::{LirFunction, TargetFeatureSet};
 use kfrc_cfg_x64::encode::encode_x86_64;
@@ -23,79 +23,28 @@ use kfrc_cfg_x64::mir::{AluOp, MBlock, MFunc, MInst, PReg, Reg};
 #[test]
 fn mut_ref_param_requires_unpin_for_unique_alias_domain() {
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let i64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: true,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let pinned_adt = types.intern(
-        TypeShape::Adt {
-            name: "SelfRefPinned".into(),
-        },
-        Some(SizeAlign { size: 16, align: 8 }),
-    );
-    let unpin_adt = types.intern(
-        TypeShape::Adt {
-            name: "PlainUnpin".into(),
-        },
-        Some(SizeAlign { size: 16, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let i64_ty = types.intern_int(IntegerWidth::W64, true);
+    let pinned_adt = types.intern_adt("SelfRefPinned", 16, 8);
+    let unpin_adt = types.intern_adt("PlainUnpin", 16, 8);
     types.record_unpin(unpin_adt);
 
-    let mut_pinned = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Mut,
-            pointee: pinned_adt,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let mut_unpin = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Mut,
-            pointee: unpin_adt,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let mut_i64 = types.intern(
-        TypeShape::Reference {
-            mutability: Mutability::Mut,
-            pointee: i64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let mut_pinned = types.intern_thin_ref(pinned_adt, Mutability::Mut);
+    let mut_unpin = types.intern_thin_ref(unpin_adt, Mutability::Mut);
+    let mut_i64 = types.intern_thin_ref(i64_ty, Mutability::Mut);
 
     let mut builder = BodyBuilder::new(
         "unpin_check",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(
+        vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
+        PassMode::Ignore,
+    ),
         types,
     );
-    builder.add_local(LocalDecl {
-        ty: unit_ty,
-        mutability: Mutability::Mut,
-        name: None,
-    });
-    builder.add_local(LocalDecl {
-        ty: mut_pinned,
-        mutability: Mutability::Not,
-        name: None,
-    });
-    builder.add_local(LocalDecl {
-        ty: mut_unpin,
-        mutability: Mutability::Not,
-        name: None,
-    });
-    builder.add_local(LocalDecl {
-        ty: mut_i64,
-        mutability: Mutability::Not,
-        name: None,
-    });
+    builder.add_unnamed(unit_ty, Mutability::Mut);
+    builder.add_unnamed(mut_pinned, Mutability::Not);
+    builder.add_unnamed(mut_unpin, Mutability::Not);
+    builder.add_unnamed(mut_i64, Mutability::Not);
     builder.set_arg_count(3);
     builder.finish_block(BodyTerm::Return, false);
     let body = builder.finish();
@@ -124,21 +73,9 @@ fn mut_ref_param_requires_unpin_for_unique_alias_domain() {
 #[test]
 fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
     let mut types = RecordedTypes::new();
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let unit_ty = types.intern_unit();
     let arr_ty = types.intern(
         TypeShape::Array {
             element: u8_ty,
@@ -146,80 +83,27 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
         },
         Some(SizeAlign { size: 64, align: 8 }),
     );
-    let ptr_ty = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: u8_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ptr_ty = types.intern_thin_ptr(u8_ty, Mutability::Mut);
 
     let mut f = Function::new(
         "copy_narrow_slot_64",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
     let p0 = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: arr_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = f.add_slot(StackSlotDecl {
-        ty: arr_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(arr_ty, 64, 8, AliasDomain::local(0)));
+    let s1 = f.add_slot(StackSlotDecl::new(arr_ty, 64, 8, AliasDomain::local(1)));
     let bb = f.new_block();
-    let a0 = f.append_inst(
-        bb,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
-    let a1 = f.append_inst(
-        bb,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s1.0, 0, 0),
-        ptr_ty,
-        ValueFact::NonNull,
-    );
+    let a0 = f.emit_slot_addr(bb, s0, AliasDomain::local(0), ptr_ty);
+    let a1 = f.emit_slot_addr(bb, s1, AliasDomain::local(1), ptr_ty);
     // Narrow 8B store into `s0` at offset 0 and offset 56.
-    f.append_inst(
-        bb,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, a0.0, p0.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 56, a0.0, p0.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    f.emit_store(bb, AliasDomain::local(0), a0, 0, p0, unit_ty);
+    f.emit_store(bb, AliasDomain::local(0), a0, 56, p0, unit_ty);
     let no_copy = f.clone();
-    let c64_id = f.add_const(ConstData::Scalar(64));
-    let c64 = f.append_inst(
-        bb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c64_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(64),
-    );
+    let c64 = f.emit_scalar(bb, 64, u64_ty);
     let (es, el) = f.push_extra(&[a1.0, a0.0, c64.0]);
-    f.append_inst(
-        bb,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, es, el),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    f.emit(bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, es, el), unit_ty);
 
     // An external source can be read wide even though the destination
     // has narrow stores. The reverse copy from s1, however, immediately
@@ -236,14 +120,8 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
                 u64_ty, ValueFact::Const(n),
             );
             let (start, size) = g.push_extra(&[a0.0, src.0, len.0]);
-            g.append_inst(
-                bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, start, size),
-                unit_ty, ValueFact::Unknown,
-            );
-            let result = g.append_inst(
-                bb, InstRec::new(Opcode::Load, AliasDomain::local(0), 0, a0.0, 0),
-                u64_ty, ValueFact::Unknown,
-            );
+            g.emit(bb, InstRec::new(Opcode::CopyBytes, AliasDomain::local(0), 1, start, size), unit_ty);
+            let result = g.emit_load(bb, AliasDomain::local(0), a0, 0, u64_ty);
             g.set_term(bb, Terminator::Return(Some(result)));
             g.analyze_cfg_and_uses();
             let lir = LirFunction::try_seal(g).unwrap();
@@ -267,54 +145,18 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
 
         let vec = g.intern_simd_ty(u8_ty, 16);
         let local = AliasDomain::local(0);
-        let c = g.add_const(ConstData::Scalar(12345));
-        let hi = g.append_inst(
-            bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(12345),
-        );
-        g.append_inst(
-            bb,
-            InstRec::new(Opcode::Store, local, 8, a0.0, hi.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
-        let pair = g.append_inst(
-            bb,
-            InstRec::new(Opcode::Load, local, 0, a0.0, 0),
-            vec,
-            ValueFact::Unknown,
-        );
-        g.append_inst(
-            bb,
-            InstRec::new(Opcode::Store, local, 8, a0.0, pair.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        let hi = g.emit_scalar(bb, 12345, u64_ty);
+        g.emit_store(bb, local, a0, 8, hi, unit_ty);
+        let pair = g.emit_load(bb, local, a0, 0, vec);
+        g.emit_store(bb, local, a0, 8, pair, unit_ty);
         if shared {
-            g.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, local, 32, a0.0, pair.0),
-                unit_ty,
-                ValueFact::Unknown,
-            );
+            g.emit_store(bb, local, a0, 32, pair, unit_ty);
         }
         let off = if shared { 32 } else { 8 };
         let [a, b] = [off, off + 8].map(|disp| {
-            g.append_inst(
-                bb,
-                InstRec::new(Opcode::Load, local, disp, a0.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            )
+            g.emit_load(bb, local, a0, disp, u64_ty)
         });
-        let mix = g.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::BitXor, false, a.0, b.0),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let mix = g.emit_binop(bb, BinaryOp::BitXor, a, b, u64_ty);
         g.set_term(bb, Terminator::Return(Some(mix)));
         g.analyze_cfg_and_uses();
         let lir = LirFunction::try_seal(g).unwrap();
@@ -339,12 +181,7 @@ fn narrow_written_slot_copy_avoids_xmm128_stlf_and_matches_eval() {
         }
     }
 
-    let loaded = f.append_inst(
-        bb,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 56, a1.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let loaded = f.emit_load(bb, AliasDomain::local(1), a1, 56, u64_ty);
     f.blocks[bb.index()].term = Terminator::Return(Some(loaded));
     f.recompute_uses();
 
@@ -386,35 +223,14 @@ fn fast_lea_const_multiply_lowers_and_matches_wrapping_eval() {
         );
         let mut f = Function::new(
             format!("mul_{bits}_{factor}"),
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             int_ty,
             types,
         );
         let p0 = f.add_param(int_ty, ValueFact::Unknown, 0);
         let bb = f.new_block();
-        let cid = f.add_const(ConstData::Scalar(u128::from(factor)));
-        let c = f.append_inst(
-            bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            int_ty,
-            ValueFact::Const(factor),
-        );
-        let prod = f.append_inst(
-            bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Mul),
-                p0.0,
-                c.0,
-            ),
-            int_ty,
-            ValueFact::Unknown,
-        );
+        let c = f.emit_scalar(bb, u128::from(factor), int_ty);
+        let prod = f.emit_binop(bb, BinaryOp::Mul, p0, c, int_ty);
         f.blocks[bb.index()].term = Terminator::Return(Some(prod));
         f.recompute_uses();
 

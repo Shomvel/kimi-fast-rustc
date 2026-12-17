@@ -49,25 +49,11 @@ impl Countdown {
             init
         };
         let min = emit_scalar_const(f, pre, MIN_LEN, f.ty(len));
-        let long = f.append_inst(
-            pre,
-            InstRec::binop(BinaryOp::Ge, false, len.0, min.0),
-            self.flag,
-            ValueFact::Unknown,
-        );
-        f.set_term(
-            pre,
-            Terminator::Branch {
-                cond: long,
-                then_target: plain_target(entry),
-                else_target: plain_target(fallback),
-            },
-        );
+        let long = f.emit_binop(pre, BinaryOp::Ge, len, min, self.flag);
+        f.set_term(pre, Terminator::branch(long, plain_target(entry), plain_target(fallback)));
 
         let xmm = f.ty(zero);
-        let TypeShape::Simd { element, .. } = *f.types.shape(xmm) else {
-            unreachable!()
-        };
+        let TypeShape::Simd { element, .. } = *f.types.shape(xmm) else { unreachable!() };
         let ymm = f.intern_simd_ty(element, 8);
         let step = emit_scalar_const(f, init, STEP.into(), f.ty(len));
         let limit = emit_scalar_const(f, init, (STEP + 4).into(), f.ty(len));
@@ -75,16 +61,11 @@ impl Countdown {
         let a = simd(f, init, ymm, S::ZeroExt128To256, seeds[2], None);
         let initial = [seeds[0], seeds[1], a, z, z, z, z, z, z, z];
         let args = f.push_edge_args(&initial);
-        f.set_term(init, Terminator::Goto(JumpTarget { block: body, args }));
+        f.set_term(init, Terminator::Goto(JumpTarget::new(body, args)));
         let mut next = initial.map(|v| f.add_block_param(body, f.ty(v)));
         let ptr = self.cursor(f, body, next[self.ptr]);
         let n = next[self.len];
-        let bytes = f.append_inst(
-            body,
-            InstRec::new(Opcode::Load, self.alias, 0, ptr.0, 0),
-            ymm,
-            ValueFact::Unknown,
-        );
+        let bytes = f.emit_load(body, self.alias, ptr, 0, ymm);
         for (i, unpack) in [S::UnpackLo8, S::UnpackHi8].into_iter().enumerate() {
             let halves = simd(f, body, ymm, unpack, bytes, Some(z));
             for (j, op) in [S::UnpackLo16, S::UnpackHi16].into_iter().enumerate() {
@@ -95,24 +76,12 @@ impl Countdown {
             }
         }
         next[..2].copy_from_slice(&self.advance(f, body, ptr, n, step));
-        let cond = f.append_inst(
-            body,
-            InstRec::binop(BinaryOp::Ge, false, next[self.len].0, limit.0),
-            self.flag,
-            ValueFact::Unknown,
-        );
+        let cond = f.emit_binop(body, BinaryOp::Ge, next[self.len], limit, self.flag);
         let args = f.push_edge_args(&next);
-        f.set_term(
-            body,
-            Terminator::Branch {
-                cond,
-                then_target: JumpTarget { block: body, args },
-                else_target: plain_target(end),
-            },
-        );
+        f.set_term(body, Terminator::branch(cond, JumpTarget::new(body, args), plain_target(end)));
         let [a, b] = combine(f, end, &next, seeds[3]);
         let args = f.push_edge_args(&[next[0], next[1], a, b]);
-        f.set_term(end, Terminator::Goto(JumpTarget { block: tail, args }));
+        f.set_term(end, Terminator::Goto(JumpTarget::new(tail, args)));
         fallback
     }
 }

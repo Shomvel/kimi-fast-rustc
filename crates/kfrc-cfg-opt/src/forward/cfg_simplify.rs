@@ -1,3 +1,4 @@
+use kfrc_cfg_ir::eval::low_mask;
 use super::*;
 use kfrc_body::fx_hash::HashSet;
 
@@ -37,105 +38,74 @@ impl UseBlocks {
     }
 }
 
+// Bypassing a block is safe only if no successor reads its parameters directly.
+fn params_only_in_term(f: &Function, params: &[ValueId], term: &Terminator) -> bool {
+    params.iter().all(|&p| {
+        let mut uses = 0usize;
+        f.for_each_term_operand(term, |v| uses += usize::from(v == p));
+        f.inst(p).uses as usize <= uses
+    })
+}
+
+fn substitute(params: &[ValueId], args: &[ValueId], v: ValueId) -> ValueId {
+    params.iter().position(|&p| p == v).map_or(v, |i| args[i])
+}
+
 /// Thread jumps through empty `Goto`-forwarding blocks (`mid(p0..): goto dst(args)`).
 /// Eliminates chained trampoline jumps and redundant block-param copies across nested `if`/`match`!
 pub(super) fn thread_empty_goto_blocks(func: &mut Function) {
-    let mut candidates = func.blocks.iter().enumerate().skip(1).filter(|(bi, blk)| {
-        matches!(blk.term, Terminator::Goto(t) if t.block.index() != *bi)
-            && blk.insts.iter().all(|&v| func.inst(v).is_dead())
-    }).peekable();
-    if candidates.peek().is_none() {
-        return;
-    }
+    let mut candidates = func
+        .blocks
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(bi, blk)| {
+            matches!(blk.term, Terminator::Goto(t) if t.block.index() != *bi)
+                && blk.insts.iter().all(|&v| func.inst(v).is_dead())
+        })
+        .peekable();
+    if candidates.peek().is_none() { return; }
     let needs_uses = candidates.any(|(_, blk)| !blk.params.is_empty());
     let rpo = func.compute_rpo();
     if needs_uses {
         func.recompute_uses_in(&rpo);
     }
     let n = func.blocks.len();
-    let mut forward_info: Vec<Option<(BlockId, Vec<ValueId>, Vec<ValueId>)>> = vec![None; n];
+    let mut forward_info = vec![None; n];
     for (bi, blk) in func.blocks.iter().enumerate() {
-        if bi == 0 {
-            continue;
-        }
+        if bi == 0 { continue; }
         if let Terminator::Goto(t) = blk.term
             && t.block.index() != bi
             && blk.insts.iter().all(|&v| func.inst(v).is_dead())
         {
-            let t_args = func.edge_arg_slice(t.args);
-            // Every BlockParam of `mid` must ONLY be used inside `mid`'s `Goto` edge args
-            // (never directly read in a dominated successor, which would lose dominance after threading!).
-            let params_only_forwarded = blk.params.iter().all(|&p| {
-                let in_args = t_args.iter().filter(|&&a| a == p).count();
-                (func.inst(p).uses as usize) <= in_args
-            });
-            if params_only_forwarded {
-                forward_info[bi] = Some((t.block, blk.params.clone(), t_args.to_vec()));
+            if params_only_in_term(func, &blk.params, &blk.term) {
+                forward_info[bi] = Some(t);
             }
         }
     }
-    if forward_info.iter().all(Option::is_none) {
-        return;
-    }
+    if forward_info.iter().all(Option::is_none) { return; }
 
     for &bb in &rpo {
-        let mut term = std::mem::replace(
-            &mut func.blocks[bb.index()].term,
-            Terminator::Unreachable,
-        );
-        let mut thread_target = |t: &mut JumpTarget| {
-            if forward_info[t.block.index()].is_none() {
-                return;
-            }
-            let mut cur_blk = t.block;
-            let mut cur_args = func.edge_arg_slice(t.args).to_vec();
+        func.rewrite_targets(bb, |func, t| {
+            if forward_info[t.block.index()].is_none() { return; }
+            let mut cur = t.block;
+            let mut args = func.edge_arg_slice(t.args).to_vec();
+            let mut scratch = Vec::new();
             let mut changed = false;
             for _ in 0..8 {
-                let Some((next_blk, ref mid_params, ref mid_args)) = forward_info[cur_blk.index()]
-                else {
-                    break;
-                };
-                if next_blk == cur_blk || mid_params.len() != cur_args.len() {
-                    break;
-                }
-                let mut next_args = Vec::with_capacity(mid_args.len());
-                for &ma in mid_args {
-                    if let Some(pos) = mid_params.iter().position(|&p| p == ma) {
-                        next_args.push(cur_args[pos]);
-                    } else {
-                        next_args.push(ma);
-                    }
-                }
-                cur_blk = next_blk;
-                cur_args = next_args;
+                let Some(next) = forward_info[cur.index()] else { break };
+                let params = &func.blocks[cur.index()].params;
+                if params.len() != args.len() { break; }
+                scratch.clear();
+                scratch.extend(func.edge_arg_slice(next.args).iter().map(|&v| substitute(params, &args, v)));
+                std::mem::swap(&mut args, &mut scratch);
+                cur = next.block;
                 changed = true;
             }
             if changed {
-                t.block = cur_blk;
-                t.args = func.push_edge_args(&cur_args);
+                *t = func.edge(cur, &args);
             }
-        };
-        match &mut term {
-            Terminator::Goto(t) => thread_target(t),
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } => {
-                thread_target(then_target);
-                thread_target(else_target);
-            }
-            Terminator::Switch {
-                cases, otherwise, ..
-            } => {
-                for (_, t) in cases {
-                    thread_target(t);
-                }
-                thread_target(otherwise);
-            }
-            Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        func.blocks[bb.index()].term = term;
+        });
     }
 }
 
@@ -153,72 +123,37 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
     let rpo = func.compute_rpo();
     func.recompute_uses_in(&rpo);
     let n = func.blocks.len();
-    // `(cond_param_idx, join_params, then_target, else_target)`
-    let mut branch_info: Vec<Option<(usize, Vec<ValueId>, JumpTarget, JumpTarget)>> = vec![None; n];
+    let mut branch_info = vec![None; n];
     for (bi, blk) in func.blocks.iter().enumerate() {
-        if bi == 0 || blk.params.is_empty() {
-            continue;
-        }
-        if let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = blk.term
+        if bi == 0 || blk.params.is_empty() { continue; }
+        if let Some((cond, then_target, else_target)) = blk.term.as_branch()
             && let Some(cond_pi) = blk.params.iter().position(|&p| p == cond)
             && blk.insts.iter().all(|&v| func.inst(v).is_dead())
             && then_target.block.index() != bi
             && else_target.block.index() != bi
         {
-            let t_args = func.edge_arg_slice(then_target.args);
-            let e_args = func.edge_arg_slice(else_target.args);
-            // Every BlockParam of `bi` must ONLY be used inside `bi`'s own Branch terminator
-            // (never read directly in a dominated successor, which would break dominance!).
-            let params_only_local = blk.params.iter().all(|&p| {
-                let mut local_uses = usize::from(p == cond);
-                local_uses += t_args.iter().filter(|&&a| a == p).count();
-                local_uses += e_args.iter().filter(|&&a| a == p).count();
-                (func.inst(p).uses as usize) <= local_uses
-            });
-            if params_only_local {
-                branch_info[bi] = Some((cond_pi, blk.params.clone(), then_target, else_target));
+            if params_only_in_term(func, &blk.params, &blk.term) {
+                branch_info[bi] = Some((cond_pi, then_target, else_target));
             }
         }
     }
-    if branch_info.iter().all(Option::is_none) {
-        return;
-    }
+    if branch_info.iter().all(Option::is_none) { return; }
 
     for &bb in &rpo {
-        let Terminator::Goto(t) = func.blocks[bb.index()].term else {
-            continue;
-        };
-        let Some((cond_pi, ref join_params, then_t, else_t)) = branch_info[t.block.index()] else {
-            continue;
-        };
-        let args = func.edge_arg_slice(t.args).to_vec();
-        if args.len() != join_params.len() {
-            continue;
-        }
+        let Terminator::Goto(t) = func.blocks[bb.index()].term else { continue; };
+        let Some((cond_pi, then_t, else_t)) = branch_info[t.block.index()] else { continue; };
+        let join_params = &func.blocks[t.block.index()].params;
+        let args = func.edge_arg_slice(t.args);
+        if args.len() != join_params.len() { continue; }
         let subst_target = |func: &mut Function, target: JumpTarget| -> JumpTarget {
-            let old_a = func.edge_arg_slice(target.args);
-            if old_a.is_empty() {
+            if target.args.is_empty() {
                 return target;
             }
-            let mapped: Vec<ValueId> = old_a
-                .iter()
-                .map(|&a| {
-                    if let Some(pos) = join_params.iter().position(|&p| p == a) {
-                        args[pos]
-                    } else {
-                        a
-                    }
-                })
-                .collect();
-            let range = func.push_edge_args(&mapped);
-            JumpTarget {
-                block: target.block,
-                args: range,
-            }
+            let params = &func.blocks[t.block.index()].params;
+            let incoming = func.edge_arg_slice(t.args);
+            let mapped: Vec<_> =
+                func.edge_arg_slice(target.args).iter().map(|&v| substitute(params, incoming, v)).collect();
+            func.edge(target.block, &mapped)
         };
         let cond_arg = args[cond_pi];
         if let Some(cv) = const_scalar_of(func, cond_arg) {
@@ -229,11 +164,7 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
         } else {
             let new_then = subst_target(func, then_t);
             let new_else = subst_target(func, else_t);
-            func.blocks[bb.index()].term = Terminator::Branch {
-                cond: cond_arg,
-                then_target: new_then,
-                else_target: new_else,
-            };
+            func.blocks[bb.index()].term = Terminator::branch(cond_arg, new_then, new_else);
             stats.branches_folded += 1;
         }
     }
@@ -252,29 +183,31 @@ pub fn cleanup_layout_cfg(func: &mut Function) {
     merge_linear_blocks(func);
 }
 
-/// Count edges, not distinct sources: two switch arms can reach the same
-/// block with different arguments. Callers only distinguish 0, 1 and many.
-fn incoming_counts(func: &Function, sources: impl IntoIterator<Item = usize>) -> Vec<u8> {
-    let mut counts = vec![0u8; func.blocks.len()];
-    for src in sources {
-        func.blocks[src].term.for_each_target(|t| {
-            let count = &mut counts[t.block.index()];
-            *count = count.saturating_add(1);
-        });
-    }
-    counts
-}
-
-fn reachable_incoming_counts(func: &Function, rpo: &[BlockId]) -> Vec<u8> {
-    incoming_counts(func, rpo.iter().map(|bb| bb.index()))
-}
-
 /// Both chain folds bypass a non-entry branch without block parameters.
 fn has_chain_block(func: &Function) -> bool {
-    func.blocks
-        .iter()
-        .skip(1)
-        .any(|b| b.params.is_empty() && matches!(b.term, Terminator::Branch { .. }))
+    func.blocks.iter().skip(1).any(|b| b.params.is_empty() && matches!(b.term, Terminator::Branch { .. }))
+}
+
+/// Canonicalize either operand order. Equality chains test the value
+/// itself, while range branches may look through up to four copies.
+fn constant_comparison(f: &Function, rec: InstRec, op: BinaryOp) -> Option<(ValueId, u64, BinaryOp)> {
+    let (a, b) = (ValueId(rec.a), ValueId(rec.b));
+    const_scalar_of(f, b).map(|c| (a, c, op)).or_else(|| const_scalar_of(f, a).map(|c| (b, c, op.swapped_predicate())))
+}
+
+fn unsigned_width(f: &Function, v: ValueId) -> Option<u8> {
+    match f.scalar_int_info(f.ty(v))? {
+        (bits @ (8 | 16 | 32 | 64), false) => Some(bits),
+        _ => None,
+    }
+}
+
+fn passes_local_value(f: &Function, bb: BlockId) -> bool {
+    let block = &f.blocks[bb.index()];
+    block
+        .term
+        .targets()
+        .any(|t| f.edge_arg_slice(t.args).iter().any(|a| block.insts.contains(a) && !f.inst(*a).is_dead()))
 }
 
 /// Wave 20 (`cfg_switchify`): Merge cascaded equality/inequality branches testing the same
@@ -290,140 +223,53 @@ fn has_chain_block(func: &Function) -> bool {
 /// into `Switch(x, [(k0, T0), (k1, T1), (k2, T2)], Default)`, enabling downstream
 /// dense-range and bitmask switch reductions.
 pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
-    if func.blocks.len() < 3
-        || !has_chain_block(func)
-        || PassEnv::get().is_disabled("cfg_switchify")
-    {
-        return;
-    }
+    if func.blocks.len() < 3 || !has_chain_block(func) || PassEnv::get().is_disabled("cfg_switchify") { return; }
     let rpo = func.compute_rpo();
     func.recompute_uses_in(&rpo);
-    let incoming = reachable_incoming_counts(func, &rpo);
+    let incoming = func.incoming_counts(rpo.iter().copied());
 
     // Match `Branch(Eq/Ne(x, Const(k)))` returning `(x, key, match_target, fallthrough_target, cond_inst)`.
     let match_eq_branch = |f: &Function, bb: BlockId| -> Option<(ValueId, u64, JumpTarget, JumpTarget, ValueId)> {
-        let Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } = f.blocks[bb.index()].term
-        else {
-            return None;
-        };
-        let crec = f.inst(cond);
-        if crec.is_dead() || crec.op != Opcode::BinOp {
-            return None;
-        }
-        let bop = decode_binop(crec.aux);
-        if !matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
-            return None;
-        }
-        let a = ValueId(crec.a);
-        let b = ValueId(crec.b);
-        let (x, raw_k) = if let Some(k) = const_scalar_of(f, b) {
-            (a, k)
-        } else if let Some(k) = const_scalar_of(f, a) {
-            (b, k)
-        } else {
-            return None;
-        };
-        let (bits, signed) = f.scalar_int_info(f.ty(x))?;
-        if signed || !matches!(bits, 8 | 16 | 32 | 64) {
-            return None;
-        }
-        let key = if bits < 64 {
-            raw_k & ((1u64 << bits) - 1)
-        } else {
-            raw_k
-        };
-        let (match_t, fall_t) = if bop == BinaryOp::Eq {
-            (then_target, else_target)
-        } else {
-            (else_target, then_target)
-        };
+        let (cond, then_target, else_target) = f.blocks[bb.index()].term.as_branch()?;
+        let rec = f.live_inst(cond)?;
+        let bop @ (BinaryOp::Eq | BinaryOp::Ne) = rec.binary_op()? else { return None };
+        let (x, raw_k, _) = constant_comparison(f, rec, bop)?;
+        let key = raw_k & low_mask(unsigned_width(f, x)?);
+        let (match_t, fall_t) =
+            if bop == BinaryOp::Eq { (then_target, else_target) } else { (else_target, then_target) };
         Some((x, key, match_t, fall_t, cond))
     };
 
     // We followed a fallthrough edge from a reachable head. If it is the
     // only incoming edge, bypassing this pure block cannot affect another path.
     let is_pure_chain_block = |f: &Function, mid: BlockId, cond_v: ValueId| -> bool {
-        if mid == BlockId(0)
-            || !f.blocks[mid.index()].params.is_empty()
-            || incoming[mid.index()] != 1
-        {
-            return false;
-        }
+        if mid == BlockId(0) || !f.blocks[mid.index()].params.is_empty() || incoming[mid.index()] != 1 { return false; }
         let crec = f.inst(cond_v);
-        if crec.uses != 1 {
-            return false;
-        }
-        let mut mid_defs: HashSet<ValueId> = HashSet::default();
-        for &v in &f.blocks[mid.index()].insts {
-            let r = f.inst(v);
-            if r.is_dead() {
-                continue;
-            }
-            mid_defs.insert(v);
-            if v == cond_v {
-                continue;
-            }
-            if r.op == Opcode::Const && r.uses <= 1 {
-                // Must only be used by `cond_v` (or unused).
-                if r.uses == 1 && v != ValueId(crec.a) && v != ValueId(crec.b) {
-                    return false;
-                }
-                continue;
-            }
-            return false;
-        }
-        // Ensure `mid`'s terminator targets don't pass any value defined inside `mid`.
-        let mut escapes = false;
-        f.blocks[mid.index()].term.for_each_target(|t| {
-            for &arg in f.edge_arg_slice(t.args) {
-                if mid_defs.contains(&arg) {
-                    escapes = true;
-                }
-            }
-        });
-        !escapes
+        if crec.uses != 1 { return false; }
+        f.live_insts(&f.blocks[mid.index()].insts).all(|(v, r)| {
+            v == cond_v
+                || (r.op == Opcode::Const
+                    && r.uses <= 1
+                    && (r.uses == 0 || v == ValueId(crec.a) || v == ValueId(crec.b)))
+        }) && !passes_local_value(f, mid)
     };
 
     let mut consumed: HashSet<BlockId> = HashSet::default();
     for &head in &rpo {
-        if consumed.contains(&head) {
-            continue;
-        }
+        if consumed.contains(&head) { continue; }
         let (x, orig_cases_len, mut cases, mut seen_keys, mut cur_fall, head_cond_opt) =
             match &func.blocks[head.index()].term {
-                Terminator::Switch {
-                    discriminant,
-                    cases: existing_cases,
-                    otherwise,
-                } => {
-                    let Some((bits, signed)) = func.scalar_int_info(func.ty(*discriminant)) else {
-                        continue;
-                    };
-                    if signed || !matches!(bits, 8 | 16 | 32 | 64) {
-                        continue;
-                    }
+                Terminator::Switch { discriminant, cases: existing_cases, otherwise } => {
+                    let Some((bits, signed)) = func.scalar_int_info(func.ty(*discriminant)) else { continue; };
+                    if signed || !matches!(bits, 8 | 16 | 32 | 64) { continue; }
                     let mut seen = HashSet::default();
                     for &(k, _) in existing_cases {
                         seen.insert(k);
                     }
-                    (
-                        *discriminant,
-                        existing_cases.len(),
-                        existing_cases.clone(),
-                        seen,
-                        *otherwise,
-                        None,
-                    )
+                    (*discriminant, existing_cases.len(), existing_cases.clone(), seen, *otherwise, None)
                 }
                 Terminator::Branch { .. } => {
-                    let Some((x, k0, match_t0, fall_t0, cond0)) = match_eq_branch(func, head)
-                    else {
-                        continue;
-                    };
+                    let Some((x, k0, match_t0, fall_t0, cond0)) = match_eq_branch(func, head) else { continue; };
                     let mut seen = HashSet::default();
                     seen.insert(k0);
                     (x, 0usize, vec![(k0, match_t0)], seen, fall_t0, Some(cond0))
@@ -433,19 +279,11 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
 
         let mut chain_blocks: Vec<BlockId> = Vec::new();
         while chain_blocks.len() < 64 {
-            if !cur_fall.args.is_empty() {
-                break;
-            }
+            if !cur_fall.args.is_empty() { break; }
             let mid = cur_fall.block;
-            if mid == head || consumed.contains(&mid) || chain_blocks.contains(&mid) {
-                break;
-            }
-            let Some((mx, mk, m_match, m_fall, m_cond)) = match_eq_branch(func, mid) else {
-                break;
-            };
-            if mx != x || !is_pure_chain_block(func, mid, m_cond) {
-                break;
-            }
+            if mid == head || consumed.contains(&mid) || chain_blocks.contains(&mid) { break; }
+            let Some((mx, mk, m_match, m_fall, m_cond)) = match_eq_branch(func, mid) else { break; };
+            if mx != x || !is_pure_chain_block(func, mid, m_cond) { break; }
             if seen_keys.insert(mk) {
                 cases.push((mk, m_match));
             }
@@ -458,15 +296,9 @@ pub(super) fn run_switchify(func: &mut Function, stats: &mut ForwardStats) {
         } else {
             !chain_blocks.is_empty() && cases.len() > orig_cases_len
         };
-        if !should_commit {
-            continue;
-        }
+        if !should_commit { continue; }
 
-        func.blocks[head.index()].term = Terminator::Switch {
-            discriminant: x,
-            cases,
-            otherwise: cur_fall,
-        };
+        func.blocks[head.index()].term = Terminator::Switch { discriminant: x, cases, otherwise: cur_fall };
         if let Some(c0) = head_cond_opt
             && func.inst(c0).uses <= 1
         {
@@ -483,16 +315,8 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
     let mut cur = v;
     for _ in 0..4 {
         let rec = func.inst(cur);
-        if rec.op == Opcode::Copy
-            || (rec.op == Opcode::Cast
-                && matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ))
-        {
-            if func.ty(cur) != func.ty(ValueId(rec.a)) {
-                break;
-            }
+        if rec.is_copy_or_pointer_cast() {
+            if func.ty(cur) != func.ty(ValueId(rec.a)) { break; }
             cur = ValueId(rec.a);
         } else {
             break;
@@ -505,11 +329,7 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
         _ => None,
     };
     if let Some(var) = known_var {
-        let disc = func
-            .types
-            .semantic()
-            .discriminant(func.ty(cur), var)
-            .unwrap_or(u128::from(var));
+        let disc = func.types.semantic().discriminant(func.ty(cur), var).unwrap_or(u128::from(var));
         return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc));
     }
     if rec.op == Opcode::PackWords
@@ -517,36 +337,26 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
         && let Some(el) = func.types.enum_layout(func.ty(cur))
         && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
     {
-        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-            func,
-            dst_ty,
-            u128::from(tag_c),
-        ));
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(tag_c)));
     }
     if let Some(c) = const_scalar_of(func, cur) {
         let cur_ty = func.ty(cur);
         if let Some(el) = func.types.enum_layout(cur_ty) {
             return match &el.encoding {
-                kfrc_body::TagEncoding::Single { discriminant, .. } => Some(
-                    kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, *discriminant),
-                ),
-                kfrc_body::TagEncoding::Direct { .. } => Some(
-                    kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(c)),
-                ),
+                kfrc_body::TagEncoding::Single { discriminant, .. } => {
+                    Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, *discriminant))
+                }
+                kfrc_body::TagEncoding::Direct { .. } => {
+                    Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(c)))
+                }
                 kfrc_body::TagEncoding::Empty => None,
                 kfrc_body::TagEncoding::Niche { .. } => {
                     kfrc_cfg_ir::abi::decode_niche_variant(&func.types, cur_ty, u128::from(c))
-                        .map(|(_, d)| {
-                            kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(d))
-                        })
+                        .map(|(_, d)| kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(d)))
                 }
             };
         }
-        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-            func,
-            dst_ty,
-            u128::from(c),
-        ));
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(c)));
     }
     if !PassEnv::get().is_disabled("phi_three_way_cmp")
         && (reduce::unwrap_three_way_cmp(func, cur).is_some()
@@ -562,24 +372,13 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
         && d_lt == d_eq
         && d_eq == d_gt
     {
-        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-            func,
-            dst_ty,
-            u128::from(d_eq),
-        ));
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(d_eq)));
     }
     None
 }
 
 pub(super) fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: ValueId, new_v: ValueId) {
-    let sub = |v: ValueId| if v == old_v { new_v } else { v };
-    let insts = func.blocks[bb.index()].insts.clone();
-    for v in insts {
-        if !func.insts()[v.index()].is_dead() {
-            func.remap_inst_operands(v, sub);
-        }
-    }
-    func.remap_term_operands(bb, sub);
+    func.remap_block_operands(bb, |v| if v == old_v { new_v } else { v });
 }
 
 /// SSA-dominance-preserving jump threading for `Option`/`Result`/`ControlFlow` discriminant
@@ -588,9 +387,7 @@ pub(super) fn rewrite_val_in_block(func: &mut Function, bb: BlockId, old_v: Valu
 /// Collapses Rust `?` / `ok_or` / `map_err` / `Try::branch` / `slice::get` cascades directly
 /// into straight-line branches with zero intermediate tag bounces.
 pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut ForwardStats) {
-    if !func.blocks.iter().skip(1).any(|b| !b.params.is_empty()) {
-        return;
-    }
+    if !func.blocks.iter().skip(1).any(|b| !b.params.is_empty()) { return; }
     for _iter in 0..16 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
         let n = func.blocks.len();
@@ -599,22 +396,18 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             in_rpo[bb.index()] = true;
         }
 
-        if !dom.rpo.iter().skip(1).any(|b| !func.blocks[b.index()].params.is_empty()) {
-            break;
-        }
+        if !dom.rpo.iter().skip(1).any(|b| !func.blocks[b.index()].params.is_empty()) { break; }
         let use_blocks = UseBlocks::collect(func, &dom.rpo);
 
         let mut threaded_any = false;
         // The new output CFG may not have had its loop metadata rebuilt yet.
         let allow_snapshot = !PassEnv::get().is_disabled("join_snapshot")
-            && dom.rpo.iter().all(|&bb| preds[bb.index()].iter().all(|p| {
-                !in_rpo[p.index()] || dom.rpo_pos[p.index()] < dom.rpo_pos[bb.index()]
-            }));
+            && dom.rpo.iter().all(|&bb| {
+                preds[bb.index()].iter().all(|p| !in_rpo[p.index()] || dom.rpo_pos[p.index()] < dom.rpo_pos[bb.index()])
+            });
         for &join in &dom.rpo {
-            if join == BlockId(0) {
-                continue;
-            }
-            if let Terminator::Branch { then_target, else_target, .. } = func.blocks[join.index()].term
+            if join == BlockId(0) { continue; }
+            if let Some((_, then_target, else_target)) = func.blocks[join.index()].term.as_branch()
                 && then_target.block == else_target.block
                 && !then_target.args.is_empty()
                 && let Some(count) = tag_path::bypass(func, join, &dom, &preds, &use_blocks)
@@ -627,21 +420,14 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 threaded_any = true;
                 break;
             }
-            if func.blocks[join.index()].params.is_empty() {
-                continue;
-            }
+            if func.blocks[join.index()].params.is_empty() { continue; }
             if tag_path::split_retest(func, join, &preds).is_some() {
                 stats.branches_folded += 1;
                 threaded_any = true;
                 break;
             }
             let blk = &func.blocks[join.index()];
-            let mut live_insts: Vec<ValueId> = blk
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
+            let mut live_insts: Vec<ValueId> = blk.insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
             let snapshot = if allow_snapshot {
                 join_snapshot::Snapshot::plan(func, join, &live_insts, &preds, &use_blocks)
             } else {
@@ -650,9 +436,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             if let Some(plan) = &snapshot {
                 live_insts.retain(|&v| plan.retains(v));
             }
-            if live_insts.len() > 4 {
-                continue;
-            }
+            if live_insts.len() > 4 { continue; }
             // Bypassing the join must preserve dominance for values used beyond it.
             // Scalar literals and fieldless variants can move to its immediate dominator once
             // we know an edge will thread. Other escaping instructions block threading.
@@ -663,16 +447,17 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 let external = use_blocks.get(&v).is_some_and(|uses| uses.iter().any(|&b| b != join));
                 let mut on_edge = false;
                 blk.term.for_each_target(|t| on_edge |= func.edge_arg_slice(t.args).contains(&v));
-                if !external && !on_edge {
-                    return false;
-                }
+                if !external && !on_edge { return false; }
                 let rec = func.inst(v);
                 // A panic location used only by one successor need not
                 // keep an Option/Result join or execute on the hot path.
-                if !on_edge && rec.op == Opcode::Const && !rec.is_pinned()
+                if !on_edge
+                    && rec.op == Opcode::Const
+                    && !rec.is_pinned()
                     && matches!(func.consts[rec.aux as usize], ConstData::SymbolAddress { .. })
                     && let Some(&[target]) = use_blocks.get(&v)
-                    && target != join && target != BlockId(0)
+                    && target != join
+                    && target != BlockId(0)
                     && preds[target.index()] == [join]
                     && func.blocks[target.index()].required_features == blk.required_features
                 {
@@ -688,9 +473,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     true
                 }
             });
-            if blocked {
-                continue;
-            }
+            if blocked { continue; }
 
             // Recognize `join` as:
             // (a) Direct branch/switch on `join.params[bp_pi]` (or widening `Cast(IntToInt, bp)`)
@@ -711,10 +494,12 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             // Pinned instructions cannot move, even if they have no operands.
             if live_insts.iter().any(|&v| {
                 let rec = func.inst(v);
-                rec.is_pinned() || !fieldless(rec) && !matches!(
-                    rec.op,
-                    Opcode::Const | Opcode::Copy | Opcode::Cast | Opcode::Discriminant | Opcode::BinOp
-                )
+                rec.is_pinned()
+                    || !fieldless(rec)
+                        && !matches!(
+                            rec.op,
+                            Opcode::Const | Opcode::Copy | Opcode::Cast | Opcode::Discriminant | Opcode::BinOp
+                        )
             }) {
                 continue;
             }
@@ -725,12 +510,11 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 let r = func.inst(cur_test);
                 if r.op == Opcode::Copy {
                     cur_test = ValueId(r.a);
-                } else if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt {
+                } else if r.cast_kind() == Some(CastKind::IntToInt) {
                     let inner = ValueId(r.a);
-                    if let (Some((sb, _)), Some((db, _))) = (
-                        func.scalar_int_info(func.ty(inner)),
-                        func.scalar_int_info(func.ty(cur_test)),
-                    ) && sb <= db
+                    if let (Some((sb, _)), Some((db, _))) =
+                        (func.scalar_int_info(func.ty(inner)), func.scalar_int_info(func.ty(cur_test)))
+                        && sb <= db
                         && db <= 64
                     {
                         cur_test = inner;
@@ -749,14 +533,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 if trec.op == Opcode::Discriminant
                     && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == trec.a)
                 {
-                    JoinTest::Discriminant {
-                        bp_pi,
-                        disc_ty: func.ty(cur_test),
-                        cmp: None,
-                    }
-                } else if trec.op == Opcode::BinOp
-                    && matches!(decode_binop(trec.aux), BinaryOp::Eq | BinaryOp::Ne)
-                    && !matches!(func.types.shape(func.ty(ValueId(trec.a))), TypeShape::Float { .. })
+                    JoinTest::Discriminant { bp_pi, disc_ty: func.ty(cur_test), cmp: None }
+                } else if matches!(trec.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
+                    && !func.types.shape(func.ty(ValueId(trec.a))).is_float()
                 {
                     let op = decode_binop(trec.aux);
                     let lhs = ValueId(trec.a);
@@ -771,14 +550,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     if let Some(bp_pi) = blk.params.iter().position(|&p| p == var_v) {
                         JoinTest::ScalarCmp { bp_pi, op, rhs: k }
                     } else if func.inst(var_v).op == Opcode::Discriminant
-                        && let Some(bp_pi) =
-                            blk.params.iter().position(|&p| p.0 == func.inst(var_v).a)
+                        && let Some(bp_pi) = blk.params.iter().position(|&p| p.0 == func.inst(var_v).a)
                     {
-                        JoinTest::Discriminant {
-                            bp_pi,
-                            disc_ty: func.ty(var_v),
-                            cmp: Some((op, k)),
-                        }
+                        JoinTest::Discriminant { bp_pi, disc_ty: func.ty(var_v), cmp: Some((op, k)) }
                     } else {
                         continue;
                     }
@@ -803,16 +577,12 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     targets.push(t.block);
                 }
             });
-            if self_loop || targets.is_empty() || targets.len() > 6 {
-                continue;
-            }
+            if self_loop || targets.is_empty() || targets.len() > 6 { continue; }
 
             // Evaluate whether an incoming `arg` resolves `join`'s terminator to a known constant target.
             let is_arg_nonzero = |arg: ValueId| -> bool {
-                matches!(
-                    func.fact(arg),
-                    ValueFact::NonNull | ValueFact::UnsignedRange { min: 1.., .. }
-                ) || matches!(func.inst(arg).op, Opcode::SlotAddr | Opcode::SymbolAddr)
+                matches!(func.fact(arg), ValueFact::NonNull | ValueFact::UnsignedRange { min: 1.., .. })
+                    || matches!(func.inst(arg).op, Opcode::SlotAddr | Opcode::SymbolAddr)
             };
             let eval_target = |arg: ValueId| -> Option<JumpTarget> {
                 let val = match join_test {
@@ -855,29 +625,19 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     }
                 };
                 match &func.blocks[join.index()].term {
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => Some(if val != 0 { *then_target } else { *else_target }),
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => Some(
-                        cases
-                            .iter()
-                            .find(|&&(k, _)| k == val)
-                            .map_or(*otherwise, |&(_, t)| t),
-                    ),
+                    Terminator::Branch { then_target, else_target, .. } => {
+                        Some(if val != 0 { *then_target } else { *else_target })
+                    }
+                    Terminator::Switch { cases, otherwise, .. } => {
+                        Some(cases.iter().find(|&&(k, _)| k == val).map_or(*otherwise, |&(_, t)| t))
+                    }
                     _ => None,
                 }
             };
 
             // Check if at least one reachable `Goto` predecessor resolves to a constant target!
-            let rpreds: Vec<BlockId> = preds[join.index()]
-                .iter()
-                .copied()
-                .filter(|p| in_rpo[p.index()] && *p != join)
-                .collect();
+            let rpreds: Vec<BlockId> =
+                preds[join.index()].iter().copied().filter(|p| in_rpo[p.index()] && *p != join).collect();
             let mut threadable_preds: Vec<(BlockId, Vec<ValueId>, JumpTarget)> = Vec::new();
             for &p_bb in &rpreds {
                 if let Terminator::Goto(t) = func.blocks[p_bb.index()].term
@@ -891,32 +651,23 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     }
                 }
             }
-            if threadable_preds.is_empty() {
-                continue;
-            }
+            if threadable_preds.is_empty() { continue; }
 
             // Verify every external use of every `join` param is dominated by a single-predecessor target!
             // Record `(param_idx, target_bb)` pairs that need to be sunk into `target_bb.params`.
             let mut sink_pairs: Vec<(usize, BlockId)> = Vec::new();
             let mut ok_to_thread = true;
             for (pi, &p) in blk.params.iter().enumerate() {
-                let Some(ubbs) = use_blocks.get(&p) else {
-                    continue;
-                };
+                let Some(ubbs) = use_blocks.get(&p) else { continue; };
                 for &u_bb in ubbs {
-                    if u_bb == join {
-                        continue;
-                    }
+                    if u_bb == join { continue; }
                     let dom_target = targets.iter().copied().find(|&t| dom.dominates(t, u_bb));
                     let Some(t_bb) = dom_target else {
                         ok_to_thread = false;
                         break;
                     };
                     // `t_bb` must have `join` as its ONLY reachable predecessor!
-                    let t_rpreds = preds[t_bb.index()]
-                        .iter()
-                        .filter(|p2| in_rpo[p2.index()])
-                        .count();
+                    let t_rpreds = preds[t_bb.index()].iter().filter(|p2| in_rpo[p2.index()]).count();
                     if t_rpreds != 1 {
                         ok_to_thread = false;
                         break;
@@ -925,13 +676,9 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                         sink_pairs.push((pi, t_bb));
                     }
                 }
-                if !ok_to_thread {
-                    break;
-                }
+                if !ok_to_thread { break; }
             }
-            if !ok_to_thread {
-                continue;
-            }
+            if !ok_to_thread { continue; }
 
             if let Some(plan) = snapshot {
                 plan.commit(func, join, dom.idom[join.index()]);
@@ -951,38 +698,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 let p_ty = func.ty(p);
                 let new_bp = func.add_block_param(t_bb, p_ty);
                 // Append `p` to every edge from `join` targeting `t_bb`.
-                let mut jterm = std::mem::replace(
-                    &mut func.blocks[join.index()].term,
-                    Terminator::Unreachable,
-                );
-                let mut add_arg = |t: &mut JumpTarget| {
-                    if t.block == t_bb {
-                        let mut a = func.edge_arg_slice(t.args).to_vec();
-                        a.push(p);
-                        t.args = func.push_edge_args(&a);
-                    }
-                };
-                match &mut jterm {
-                    Terminator::Goto(t) => add_arg(t),
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => {
-                        add_arg(then_target);
-                        add_arg(else_target);
-                    }
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => {
-                        for (_, t) in cases {
-                            add_arg(t);
-                        }
-                        add_arg(otherwise);
-                    }
-                    _ => {}
-                }
-                func.blocks[join.index()].term = jterm;
+                func.extend_edges_to(join, t_bb, &[p]);
 
                 // Rewrite all uses of `p` in blocks dominated by `t_bb` to `new_bp`!
                 for &u_bb in &dom.rpo {
@@ -998,14 +714,10 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             // substituting `join_params[i] -> pred_args[i]` on the updated target edge args!
             for (p_bb, _stale_args, orig_chosen) in threadable_preds {
                 let pred_args = match func.blocks[p_bb.index()].term {
-                    Terminator::Goto(t) if t.block == join => {
-                        func.edge_arg_slice(t.args).to_vec()
-                    }
+                    Terminator::Goto(t) if t.block == join => func.edge_arg_slice(t.args).to_vec(),
                     _ => continue,
                 };
-                if pred_args.len() != join_params.len() {
-                    continue;
-                }
+                if pred_args.len() != join_params.len() { continue; }
                 // Use the chosen *edge*: two arms can share a block but pass
                 // different arguments. Step 1 appended sunk params after these.
                 let old_a = func.edge_arg_slice(orig_chosen.args);
@@ -1013,126 +725,78 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                     .iter()
                     .map(|&a| join_params.iter().position(|&jp| jp == a).map_or(a, |pi| pred_args[pi]))
                     .collect();
-                mapped.extend(sink_pairs.iter().filter_map(|&(pi, target)| {
-                    (target == orig_chosen.block).then_some(pred_args[pi])
-                }));
+                mapped.extend(
+                    sink_pairs
+                        .iter()
+                        .filter_map(|&(pi, target)| (target == orig_chosen.block).then_some(pred_args[pi])),
+                );
                 let range = func.push_edge_args(&mapped);
-                func.blocks[p_bb.index()].term = Terminator::Goto(JumpTarget {
-                    block: orig_chosen.block,
-                    args: range,
-                });
+                func.blocks[p_bb.index()].term = Terminator::Goto(JumpTarget::new(orig_chosen.block, range));
                 stats.branches_folded += 1;
             }
             threaded_any = true;
             break;
         }
 
-        if !threaded_any {
-            break;
-        }
+        if !threaded_any { break; }
     }
 }
-
 
 /// Returns true if `ty` fits cleanly in a single scalar/pointer register (safe for `Select`/`CMov`
 /// and scalar Mem2Reg).
 pub(super) fn is_single_reg_scalar_or_ptr(func: &Function, ty: TyId) -> bool {
-    if func.scalar_int_info(ty).is_some() {
-        return true;
-    }
-    matches!(
-        func.types.shape(ty),
-        TypeShape::Reference { .. }
-            | TypeShape::RawPointer { .. }
-            | TypeShape::PlaceAddress { .. }
-    ) && func.types.size_align(ty).is_some_and(|sa| sa.size <= 8)
+    if func.scalar_int_info(ty).is_some() { return true; }
+    func.types.shape(ty).is_address() && func.types.size_of(ty).is_some_and(|size| size <= 8)
 }
 
 /// A short-circuit expression can repeat the branch comparison on a shared arm:
 /// `if c { join(false) } else { shared: join(c) }`. Use the fact from this
 /// edge only; other predecessors of the shared arm may still need the comparison.
-fn equivalent_comparison_arm(
-    f: &Function,
-    cond: ValueId,
-    on_true: bool,
-    arm: JumpTarget,
-    direct: JumpTarget,
-) -> bool {
+fn equivalent_comparison_arm(f: &Function, cond: ValueId, on_true: bool, arm: JumpTarget, direct: JumpTarget) -> bool {
     let block = &f.blocks[arm.block.index()];
-    let Terminator::Goto(join) = block.term else {
-        return false;
-    };
-    if join.block != direct.block || !block.params.is_empty() || arm.block == direct.block {
-        return false;
-    }
-    let mut live = block
-        .insts
-        .iter()
-        .copied()
-        .filter(|&v| !f.inst(v).is_dead());
-    let Some(test) = live.next() else {
-        return false;
-    };
-    if live.next().is_some() {
-        return false;
-    }
+    let Terminator::Goto(join) = block.term else { return false; };
+    if join.block != direct.block || !block.params.is_empty() || arm.block == direct.block { return false; }
+    let mut live = block.insts.iter().copied().filter(|&v| !f.inst(v).is_dead());
+    let Some(test) = live.next() else { return false; };
+    if live.next().is_some() { return false; }
     let (a, b) = (f.inst(cond), f.inst(test));
-    if a.op != Opcode::BinOp
-        || b.op != Opcode::BinOp
-        || b.is_pinned()
-        || a.is_signed() != b.is_signed()
-    {
+    if a.op != Opcode::BinOp || b.op != Opcode::BinOp || b.is_pinned() || a.is_signed() != b.is_signed() {
         return false;
     }
     let (a_op, b_op) = (decode_binop(a.aux), decode_binop(b.aux));
-    if invert_cmp_op(b_op).is_none()
-        || !matches!(
-            f.types.shape(f.ty(ValueId(a.a))),
-            TypeShape::Int { .. } | TypeShape::Char | TypeShape::Bool
-        )
+    if b_op.inverted_predicate().is_none()
+        || !matches!(f.types.shape(f.ty(ValueId(a.a))), TypeShape::Int { .. } | TypeShape::Char | TypeShape::Bool)
         || f.ty(ValueId(a.a)) != f.ty(ValueId(a.b))
     {
         return false;
     }
-    let Some(inverted) = invert_cmp_op(a_op) else {
-        return false;
-    };
+    let Some(inverted) = a_op.inverted_predicate() else { return false; };
     let fact = if on_true { a_op } else { inverted };
     let fact = if a.a == b.a && a.b == b.b {
         fact
     } else if a.a == b.b && a.b == b.a {
-        swap_cmp_op(fact)
+        fact.swapped_predicate()
     } else {
         return false;
     };
-    let Some(result) = cmp_implies(fact, b_op) else {
-        return false;
-    };
+    let Some(result) = cmp_implies(fact, b_op) else { return false; };
     let args = f.edge_arg_slice(join.args);
     let other = f.edge_arg_slice(direct.args);
     args.len() == other.len()
-        && args.iter().zip(other).all(|(&v, &w)| {
-            if v == test {
-                const_scalar_of(f, w) == Some(u64::from(result))
-            } else {
-                v == w
-            }
-        })
+        && args.iter().zip(other).all(
+            |(&v, &w)| {
+                if v == test { const_scalar_of(f, w) == Some(u64::from(result)) } else { v == w }
+            },
+        )
 }
 
 /// Collapse empty/const/tiny-pure diamond branches (`Branch(cond, bb_t -> join(a), bb_e -> join(b))`)
 /// directly into `Goto(join, [Select(cond, a, b), ...])` (or `Copy(cond)` for `1`/`0`).
 pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut ForwardStats) {
-    if !func
-        .blocks
-        .iter()
-        .any(|b| matches!(b.term, Terminator::Branch { .. }))
-    {
-        return;
-    }
+    if !func.blocks.iter().any(|b| matches!(b.term, Terminator::Branch { .. })) { return; }
     let rpo = func.compute_rpo();
     // Trampolines must be private even with respect to unreachable blocks.
-    let incoming = incoming_counts(func, 0..func.blocks.len());
+    let incoming = func.incoming_counts(func.block_ids());
 
     enum ArmInst {
         Const(ValueId, ConstData, TyId),
@@ -1163,11 +827,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
             let mut live_slots: Vec<kfrc_cfg_ir::ir::SlotId> = Vec::new();
             let mut pure_count = 0usize;
             let mut load_count = 0usize;
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 match rec.op {
                     Opcode::Const => {
                         let data = func.consts[rec.aux as usize].clone();
@@ -1185,26 +845,16 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                     }
                     Opcode::Assume | Opcode::StorageDead | Opcode::Escape => {}
                     Opcode::Load => {
-                        if !allow_spec_load || load_count >= 1 || pure_count >= 4 {
-                            return None;
-                        }
+                        if !allow_spec_load || load_count >= 1 || pure_count >= 4 { return None; }
                         let ty = func.ty(v);
-                        if !is_single_reg_scalar_or_ptr(func, ty) {
-                            return None;
-                        }
+                        if !is_single_reg_scalar_or_ptr(func, ty) { return None; }
                         let size = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, ty));
-                        if !matches!(size, 1 | 2 | 4 | 8) {
-                            return None;
-                        }
-                        if !crate::semantic::SemanticQuery::new(func, &[], None)
-                            .is_speculatable_load(
-                                bb,
-                                v,
-                                crate::semantic::SpecLoadMode::BranchSelect {
-                                    live_slots_in_arm: &live_slots,
-                                },
-                            )
-                        {
+                        if !matches!(size, 1 | 2 | 4 | 8) { return None; }
+                        if !crate::semantic::SemanticQuery::new(func, &[], None).is_speculatable_load(
+                            bb,
+                            v,
+                            crate::semantic::SpecLoadMode::BranchSelect { live_slots_in_arm: &live_slots },
+                        ) {
                             return None;
                         }
                         let mut mrec = rec;
@@ -1220,28 +870,20 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                     | Opcode::FieldAddr
                     | Opcode::IndexAddr
                     | Opcode::Select => {
-                        if pure_count >= 4 {
-                            return None;
-                        }
+                        if pure_count >= 4 { return None; }
                         let ty = func.ty(v);
-                        if !is_single_reg_scalar_or_ptr(func, ty) {
-                            return None;
-                        }
+                        if !is_single_reg_scalar_or_ptr(func, ty) { return None; }
                         let safe = match rec.op {
                             Opcode::BinOp => {
                                 !decode_binop(rec.aux).may_trap()
                                     && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
                                     && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.b)))
                             }
-                            Opcode::UnaryOp => {
-                                is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
-                            }
+                            Opcode::UnaryOp => is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a))),
                             Opcode::Cast => {
                                 matches!(
                                     decode_cast(rec.aux),
-                                    CastKind::IntToInt
-                                        | CastKind::PtrToPtr
-                                        | CastKind::Transmute
+                                    CastKind::IntToInt | CastKind::PtrToPtr | CastKind::Transmute
                                 ) && is_single_reg_scalar_or_ptr(func, func.ty(ValueId(rec.a)))
                             }
                             Opcode::FieldAddr => true,
@@ -1255,9 +897,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                             }
                             _ => false,
                         };
-                        if !safe {
-                            return None;
-                        }
+                        if !safe { return None; }
                         let mut mrec = rec;
                         let resolve_copy = |x: u32| -> u32 {
                             let vx = ValueId(x);
@@ -1284,11 +924,8 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                     _ => return None,
                 }
             }
-            let args: Vec<ValueId> = func
-                .edge_arg_slice(inner.args)
-                .iter()
-                .map(|&a| *copy_map.get(&a).unwrap_or(&a))
-                .collect();
+            let args: Vec<ValueId> =
+                func.edge_arg_slice(inner.args).iter().map(|&a| *copy_map.get(&a).unwrap_or(&a)).collect();
             return Some((inner.block, args, arm_insts));
         }
         let args = func.edge_arg_slice(target.args).to_vec();
@@ -1296,14 +933,7 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
     }
 
     for &bb in &rpo {
-        let (cond, then_t, else_t) = match func.blocks[bb.index()].term {
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => (cond, then_target, else_target),
-            _ => continue,
-        };
+        let Some((cond, then_t, else_t)) = func.blocks[bb.index()].term.as_branch() else { continue; };
         if func.blocks[bb.index()].loop_depth != 0 {
             let direct = if equivalent_comparison_arm(func, cond, true, then_t, else_t) {
                 Some(else_t)
@@ -1318,19 +948,9 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 continue;
             }
         }
-        let Some((t_join, t_args, t_insts)) =
-            resolve_arm(func, &incoming, then_t, allow_spec_load)
-        else {
-            continue;
-        };
-        let Some((e_join, e_args, e_insts)) =
-            resolve_arm(func, &incoming, else_t, allow_spec_load)
-        else {
-            continue;
-        };
-        if t_join != e_join || t_args.len() != e_args.len() || t_join == bb {
-            continue;
-        }
+        let Some((t_join, t_args, t_insts)) = resolve_arm(func, &incoming, then_t, allow_spec_load) else { continue; };
+        let Some((e_join, e_args, e_insts)) = resolve_arm(func, &incoming, else_t, allow_spec_load) else { continue; };
+        if t_join != e_join || t_args.len() != e_args.len() || t_join == bb { continue; }
         // Only fold if at most 4 differing params and every differing param is a single-reg scalar/ptr.
         let mut diff_count = 0usize;
         let mut all_ok = true;
@@ -1344,32 +964,19 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
                 }
             }
         }
-        if !all_ok || diff_count > 4 {
-            continue;
-        }
+        if !all_ok || diff_count > 4 { continue; }
         // Materialize any trampoline constants and <=2 pure scalar insts directly into `bb`.
         let mut remapped: HashMap<ValueId, ValueId> = HashMap::default();
         for item in t_insts.into_iter().chain(e_insts) {
             match item {
                 ArmInst::Const(old_v, data, ty) => {
                     let fact = match data {
-                        ConstData::Scalar(c)
-                            if !func
-                                .types
-                                .size_align(ty)
-                                .is_some_and(|sa| sa.size > 8) =>
-                        {
-                            ValueFact::from_scalar(c)
-                        }
+                        ConstData::Scalar(c) if !func.types.is_wider_than_word(ty) => ValueFact::from_scalar(c),
                         _ => ValueFact::Unknown,
                     };
                     let cid = func.add_const(data);
-                    let nv = func.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        ty,
-                        fact,
-                    );
+                    let nv =
+                        func.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), ty, fact);
                     remapped.insert(old_v, nv);
                 }
                 ArmInst::Pure(old_v, mut rec, ty, fact) => {
@@ -1407,60 +1014,37 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
             }
             let pty = func.ty(func.blocks[t_join.index()].params[i]);
             // Special case: `if cond { 1 } else { 0 }` -> `cond` directly when types match!
-            if const_scalar_of(func, ta) == Some(1)
-                && const_scalar_of(func, ea) == Some(0)
-                && func.ty(cond) == pty
-            {
+            if const_scalar_of(func, ta) == Some(1) && const_scalar_of(func, ea) == Some(0) && func.ty(cond) == pty {
                 merged_args.push(cond);
                 continue;
             }
-            let sel = func.append_inst(
-                bb,
-                InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, ta.0, ea.0),
-                pty,
-                ValueFact::Unknown,
-            );
+            let sel = func.emit(bb, InstRec::select(cond, ta, ea), pty);
             merged_args.push(sel);
         }
         let range = func.push_edge_args(&merged_args);
-        func.blocks[bb.index()].term = Terminator::Goto(JumpTarget {
-            block: t_join,
-            args: range,
-        });
+        func.blocks[bb.index()].term = Terminator::Goto(JumpTarget::new(t_join, range));
         stats.branches_folded += 1;
     }
 }
 
-
 /// Merge single-predecessor `Goto` chains (`bbA -> bbB`) in O(B) time.
 pub fn merge_linear_blocks(func: &mut Function) {
-    if !func.blocks.iter().any(|b| matches!(b.term, Terminator::Goto(_))) {
-        return;
-    }
+    if !func.blocks.iter().any(|b| matches!(b.term, Terminator::Goto(_))) { return; }
     // Contracting A -> B removes B's only incoming edge and transfers
     // all of its outgoing edges to A. No other target changes its number
     // of reachable incoming edges, even for loops or parallel switch arms.
     let rpo = func.compute_rpo();
-    let pred_count = reachable_incoming_counts(func, &rpo);
+    let pred_count = func.incoming_counts(rpo.iter().copied());
     for bb in rpo {
         loop {
             let target = match func.blocks[bb.index()].term {
-                Terminator::Goto(t)
-                    if t.block != bb
-                        && t.block != BlockId(0)
-                        && pred_count[t.block.index()] == 1 =>
-                {
-                    t
-                }
+                Terminator::Goto(t) if t.block != bb && t.block != BlockId(0) && pred_count[t.block.index()] == 1 => t,
                 _ => break,
             };
             let dst = target.block;
             let dst_params = std::mem::take(&mut func.blocks[dst.index()].params);
             let dst_insts = std::mem::take(&mut func.blocks[dst.index()].insts);
-            let dst_term = std::mem::replace(
-                &mut func.blocks[dst.index()].term,
-                Terminator::Unreachable,
-            );
+            let dst_term = std::mem::replace(&mut func.blocks[dst.index()].term, Terminator::Unreachable);
 
             for (bp, index) in dst_params.into_iter().zip(target.args.as_usize_range()) {
                 let arg = func.edge_args[index];
@@ -1469,8 +1053,7 @@ pub fn merge_linear_blocks(func: &mut Function) {
                 func.facts_mut()[bp.index()] = func.fact(arg);
                 func.blocks[bb.index()].insts.push(bp);
             }
-            func.blocks[bb.index()].cold_path_hint |=
-                func.blocks[target.block.index()].cold_path_hint;
+            func.blocks[bb.index()].cold_path_hint |= func.blocks[target.block.index()].cold_path_hint;
             func.blocks[bb.index()].insts.extend(dst_insts);
             let err = func.blocks[dst.index()].returns_err;
             func.blocks[bb.index()].returns_err |= err;
@@ -1480,18 +1063,19 @@ pub fn merge_linear_blocks(func: &mut Function) {
     }
 }
 
-
 /// An untagged constructor cannot have an all-zero representation when
 /// that exact word encodes another variant. This is a layout property,
 /// independent of the enum's *source* discriminant or the payload's IR type.
 pub(super) fn excludes_zero_word(f: &Function, ty: TyId, variant: u32) -> bool {
     let Some(layout) = f.types.enum_layout(ty) else { return false };
-    let kfrc_body::TagEncoding::Niche {
-        untagged_variant, niche_variants, niche_start: 0
-    } = &layout.encoding else { return false };
-    let word = |ty| f.types.size_align(ty).is_some_and(|sa| sa.size == 8);
-    variant == *untagged_variant && !niche_variants.contains(untagged_variant)
-        && !niche_variants.is_empty() && word(ty)
+    let kfrc_body::TagEncoding::Niche { untagged_variant, niche_variants, niche_start: 0 } = &layout.encoding else {
+        return false;
+    };
+    let word = |ty| f.types.size_of(ty) == Some(8);
+    variant == *untagged_variant
+        && !niche_variants.contains(untagged_variant)
+        && !niche_variants.is_empty()
+        && word(ty)
         && layout.tag.is_some_and(|t| t.offset == 0 && word(t.ty))
 }
 
@@ -1503,42 +1087,40 @@ fn reads_absent_reference(f: &Function, target: JumpTarget) -> bool {
     let &[field, read, ..] = b.insts.as_slice() else { return false };
     let r = f.inst(field);
     let load = f.inst(read);
-    if r.op != Opcode::VariantPayload || r.b != 0 || r.is_dead() || r.is_pinned()
-        || load.op != Opcode::Load || load.a != field.0 || load.aux != 0
-        || load.is_dead() || load.is_pinned()
+    if r.op != Opcode::VariantPayload
+        || r.b != 0
+        || r.is_dead()
+        || r.is_pinned()
+        || load.op != Opcode::Load
+        || load.a != field.0
+        || load.aux != 0
+        || load.is_dead()
+        || load.is_pinned()
     {
         return false;
     }
     let param = ValueId(r.a);
     let Some(i) = b.params.iter().position(|&v| v == param) else { return false };
     let Some(&arg) = f.edge_arg_slice(target.args).get(i) else { return false };
-    if f.inst(arg).op != Opcode::Const || const_scalar_of(f, arg) != Some(0)
-        || f.ty(arg) != f.ty(param)
-    {
+    if f.inst(arg).op != Opcode::Const || const_scalar_of(f, arg) != Some(0) || f.ty(arg) != f.ty(param) {
         return false;
     }
-    let TypeShape::Reference { pointee, .. } = *f.types.shape(f.ty(field)) else {
-        return false;
-    };
+    let TypeShape::Reference { pointee, .. } = *f.types.shape(f.ty(field)) else { return false; };
     excludes_zero_word(f, f.ty(param), r.aux)
-        && f.types.size_align(f.ty(field)).is_some_and(|sa| sa.size == 8)
+        && f.types.size_of(f.ty(field)) == Some(8)
         && pointee == f.ty(read)
-        && f.types.size_align(pointee).is_some_and(|sa| sa.size > 0)
+        && f.types.size_of(pointee).is_some_and(|size| size > 0)
 }
 
 /// Prune `Branch` / `Switch` arms that target pure `Terminator::Unreachable` blocks
 /// (such as `Assume(0)` UB-check blocks truncated during forward pass!).
 pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut ForwardStats) {
     let n = func.blocks.len();
-    if n < 2 {
-        return;
-    }
+    if n < 2 { return; }
     let mut is_pure_unreach = vec![false; n];
     let mut any_unreach = false;
     for (bi, blk) in func.blocks.iter().enumerate() {
-        if bi == 0 {
-            continue;
-        }
+        if bi == 0 { continue; }
         if (matches!(blk.term, Terminator::Unreachable)
             || matches!(blk.term, Terminator::Goto(t) if !t.args.is_empty()
                 && blk.insts.iter().all(|&v| func.inst(v).op == Opcode::Const)
@@ -1552,17 +1134,11 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
             any_unreach = true;
         }
     }
-    if !any_unreach {
-        return;
-    }
+    if !any_unreach { return; }
     for bi in 0..n {
         let mut term = std::mem::replace(&mut func.blocks[bi].term, Terminator::Unreachable);
         match &mut term {
-            Terminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } => {
+            Terminator::Branch { then_target, else_target, .. } => {
                 let t_u = is_pure_unreach[then_target.block.index()];
                 let e_u = is_pure_unreach[else_target.block.index()];
                 if t_u && !e_u {
@@ -1576,11 +1152,7 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
                     stats.branches_folded += 1;
                 }
             }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
+            Terminator::Switch { discriminant, cases, otherwise } => {
                 let before = cases.len();
                 cases.retain(|&(_, t)| !is_pure_unreach[t.block.index()]);
                 let oth_u = is_pure_unreach[otherwise.block.index()];
@@ -1597,11 +1169,7 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
                     if cases.is_empty() {
                         term = Terminator::Goto(*otherwise);
                     } else if cases.len() == 1 && cases[0].0 == 0 {
-                        term = Terminator::Branch {
-                            cond: *discriminant,
-                            then_target: *otherwise,
-                            else_target: cases[0].1,
-                        };
+                        term = Terminator::branch(*discriminant, *otherwise, cases[0].1);
                     }
                 }
             }
@@ -1616,43 +1184,25 @@ pub(super) fn prune_unreachable_targets(func: &mut Function, stats: &mut Forward
 /// ONLY the value at field/word `0` (i.e. the overflow flag at field/word `1` is dead).
 /// Eliminates dead `setb`/`seto` + `movzbl` in release-mode iterator increments (e.g.
 /// `Enumerate::next` in `httparse::parse_headers_iter_uninit`) and enables `lea`/IV opts.
-pub(super) fn downgrade_dead_overflow_binops(
-    func: &mut Function,
-    rpo: &[BlockId],
-    stats: &mut ForwardStats,
-) {
+pub(super) fn downgrade_dead_overflow_binops(func: &mut Function, rpo: &[BlockId], stats: &mut ForwardStats) {
     let n_insts = func.num_insts();
     let mut is_cand = vec![false; n_insts];
     let mut any_cand = false;
     for &bb in rpo {
         for &v in &func.blocks[bb.index()].insts {
             let rec = func.inst(v);
-            if !rec.is_dead()
-                && rec.op == Opcode::CheckedBinOp
-                && matches!(
-                    decode_binop(rec.aux),
-                    BinaryOp::AddWithOverflow
-                        | BinaryOp::SubWithOverflow
-                        | BinaryOp::MulWithOverflow
-                )
-            {
+            if !rec.is_dead() && rec.op == Opcode::CheckedBinOp && decode_binop(rec.aux).checked_value_op().is_some() {
                 is_cand[v.index()] = true;
                 any_cand = true;
             }
         }
     }
-    if !any_cand {
-        return;
-    }
+    if !any_cand { return; }
 
     let mut field0_users: HashMap<usize, Vec<ValueId>> = HashMap::default();
     for &bb in rpo {
         let blk = &func.blocks[bb.index()];
-        for &v in &blk.insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&blk.insts) {
             let is_field0 = matches!(rec.op, Opcode::Field | Opcode::ExtractWord) && rec.aux == 0;
             if is_field0 {
                 let src = rec.a as usize;
@@ -1674,84 +1224,20 @@ pub(super) fn downgrade_dead_overflow_binops(
                 }
             });
         }
-        // Any CheckedBinOp used directly in a terminator (Return / edge args / etc.) is disqualified.
-        match &blk.term {
-            Terminator::Goto(t) => {
-                for &a in func.edge_arg_slice(t.args) {
-                    if a.is_valid() && a.index() < n_insts {
-                        is_cand[a.index()] = false;
-                    }
-                }
+        // A return, predicate or edge argument observes the full tuple.
+        func.for_each_term_operand(&blk.term, |v| {
+            if v.is_valid() && v.index() < n_insts {
+                is_cand[v.index()] = false;
             }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                if cond.is_valid() && cond.index() < n_insts {
-                    is_cand[cond.index()] = false;
-                }
-                for t in [then_target, else_target] {
-                    for &a in func.edge_arg_slice(t.args) {
-                        if a.is_valid() && a.index() < n_insts {
-                            is_cand[a.index()] = false;
-                        }
-                    }
-                }
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                if discriminant.is_valid() && discriminant.index() < n_insts {
-                    is_cand[discriminant.index()] = false;
-                }
-                for (_, t) in cases {
-                    for &a in func.edge_arg_slice(t.args) {
-                        if a.is_valid() && a.index() < n_insts {
-                            is_cand[a.index()] = false;
-                        }
-                    }
-                }
-                for &a in func.edge_arg_slice(otherwise.args) {
-                    if a.is_valid() && a.index() < n_insts {
-                        is_cand[a.index()] = false;
-                    }
-                }
-            }
-            Terminator::Return(Some(rv)) => {
-                if rv.is_valid() && rv.index() < n_insts {
-                    is_cand[rv.index()] = false;
-                }
-            }
-            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
+        });
     }
 
     for (vi, users) in field0_users {
-        if !is_cand[vi] || users.is_empty() {
-            continue;
-        }
+        if !is_cand[vi] || users.is_empty() { continue; }
         let rec = func.inst(ValueId(vi as u32));
-        let plain_op = match decode_binop(rec.aux) {
-            BinaryOp::AddWithOverflow => BinaryOp::Add,
-            BinaryOp::SubWithOverflow => BinaryOp::Sub,
-            BinaryOp::MulWithOverflow => BinaryOp::Mul,
-            _ => continue,
-        };
+        let Some(op) = decode_binop(rec.aux).checked_value_op() else { continue };
         let scalar_ty = func.ty(users[0]);
-        let mut new_rec = InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(plain_op),
-            rec.a,
-            rec.b,
-        );
-        if rec.is_signed() {
-            new_rec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
-        }
-        func.insts_mut()[vi] = new_rec;
+        func.insts_mut()[vi] = InstRec::binop(op, rec.is_signed(), rec.a, rec.b);
         func.set_ty(ValueId(vi as u32), scalar_ty);
         func.facts_mut()[vi] = ValueFact::Unknown;
         for u in users {
@@ -1770,21 +1256,6 @@ pub(super) fn downgrade_dead_overflow_binops(
 /// Halves branch density in ASCII/byte-class `match` loops (`semver::parse::identifier`,
 /// `httparse`, `regex`) and eliminates diamond joins so load-CSE keeps the byte in a register.
 pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut ForwardStats) {
-    fn strip_copies(func: &Function, mut v: ValueId) -> ValueId {
-        for _ in 0..4 {
-            if !v.is_valid() || v.index() >= func.num_insts() {
-                break;
-            }
-            let r = func.inst(v);
-            if r.op == Opcode::Copy {
-                v = ValueId(r.a);
-            } else {
-                break;
-            }
-        }
-        v
-    }
-
     #[derive(Clone, Copy)]
     enum BoundKind {
         /// True arm means `x >= bound`.
@@ -1799,43 +1270,15 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
         then_t: JumpTarget,
         else_t: JumpTarget,
     ) -> Option<(ValueId, u8, BoundKind, JumpTarget, JumpTarget)> {
-        let cond = strip_copies(func, cond);
-        let rec = func.inst(cond);
-        if rec.is_dead() || rec.op != Opcode::BinOp || rec.is_signed() {
-            return None;
-        }
-        let op = decode_binop(rec.aux);
-        if !matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
-            return None;
-        }
-        let lhs = ValueId(rec.a);
-        let rhs = ValueId(rec.b);
-        let (x, c, norm_op) = if let Some(c) = const_scalar_of(func, rhs) {
-            (strip_copies(func, lhs), c, op)
-        } else if let Some(c) = const_scalar_of(func, lhs) {
-            let swapped = match op {
-                BinaryOp::Lt => BinaryOp::Gt,
-                BinaryOp::Le => BinaryOp::Ge,
-                BinaryOp::Gt => BinaryOp::Lt,
-                BinaryOp::Ge => BinaryOp::Le,
-                _ => return None,
-            };
-            (strip_copies(func, rhs), c, swapped)
-        } else {
-            return None;
-        };
-        let (bits, signed) = func.scalar_int_info(func.ty(x))?;
-        if signed || !matches!(bits, 8 | 16 | 32 | 64) {
-            return None;
-        }
-        let max_val: u64 = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        if c > max_val {
-            return None;
-        }
+        let rec = func.live_inst(func.strip_copies(cond, 4))?;
+        if rec.is_signed() { return None; }
+        let op = rec.binary_op()?;
+        if !matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) { return None; }
+        let (x, c, norm_op) = constant_comparison(func, rec, op)?;
+        let x = func.strip_copies(x, 4);
+        let bits = unsigned_width(func, x)?;
+        let max_val: u64 = low_mask(bits);
+        if c > max_val { return None; }
         match norm_op {
             BinaryOp::Ge => Some((x, bits, BoundKind::Lower(c), then_t, else_t)),
             BinaryOp::Gt => {
@@ -1848,29 +1291,16 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
         }
     }
 
-    if !has_chain_block(func) {
-        return;
-    }
+    if !has_chain_block(func) { return; }
     for _iter in 0..8 {
         let rpo = func.compute_rpo();
         func.recompute_uses_in(&rpo);
-        let incoming = reachable_incoming_counts(func, &rpo);
+        let incoming = func.incoming_counts(rpo.iter().copied());
         let mut folded_any = false;
 
         for &bb_a in &rpo {
-            let Terminator::Branch {
-                cond: c1,
-                then_target: t1,
-                else_target: e1,
-            } = func.blocks[bb_a.index()].term
-            else {
-                continue;
-            };
-            let Some((x1, bits1, b1, next_t, fail_t)) =
-                extract_unsigned_bound(func, c1, t1, e1)
-            else {
-                continue;
-            };
+            let Some((c1, t1, e1)) = func.blocks[bb_a.index()].term.as_branch() else { continue; };
+            let Some((x1, bits1, b1, next_t, fail_t)) = extract_unsigned_bound(func, c1, t1, e1) else { continue; };
             let next_bb = next_t.block;
             if next_bb == bb_a
                 || next_bb == BlockId(0)
@@ -1879,172 +1309,78 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
             {
                 continue;
             }
-            if incoming[next_bb.index()] != 1 {
+            if incoming[next_bb.index()] != 1 { continue; }
+            let Some((c2, t2, e2)) = func.blocks[next_bb.index()].term.as_branch() else { continue; };
+            // Edges would outlive the definitions in a bypassed block.
+            // Count only local instruction uses and the branch condition.
+            let insts = &func.blocks[next_bb.index()].insts;
+            if insts.len() > 6
+                || func.live_insts(insts).any(|(_, r)| {
+                    !matches!(r.op, Opcode::Const | Opcode::Copy | Opcode::BinOp) || r.is_pinned() || r.uses == u8::MAX
+                })
+                || passes_local_value(func, next_bb)
+            {
                 continue;
             }
-            let Terminator::Branch {
-                cond: c2,
-                then_target: t2,
-                else_target: e2,
-            } = func.blocks[next_bb.index()].term
-            else {
-                continue;
-            };
-            // Ensure `next_bb` has no side effects and none of its values are used outside `next_bb`
-            // in O(1) using saturating `uses` counts compared to uses strictly inside `next_bb`!
-            let next_insts = &func.blocks[next_bb.index()].insts;
-            let all_pure_local = next_insts.len() <= 6
-                && next_insts.iter().all(|&v| {
-                    let r = func.inst(v);
-                    r.is_dead()
-                        || matches!(r.op, Opcode::Const | Opcode::Copy | Opcode::BinOp)
-                            && !r.is_pinned()
-                            && r.uses < u8::MAX
-                });
-            if !all_pure_local {
-                continue;
-            }
-            let mut local_uses = [0u16; 6];
-            let mut live_defs: Vec<(usize, ValueId)> = Vec::new();
-            for &v in next_insts {
-                if !func.inst(v).is_dead() {
-                    live_defs.push((live_defs.len(), v));
-                }
-            }
-            let mut count_use = |op: ValueId| {
-                for &(idx, dv) in &live_defs {
-                    if op == dv {
-                        local_uses[idx] = local_uses[idx].saturating_add(1);
-                    }
+            let mut uses = [0u16; 6];
+            let mut count = |v| {
+                if let Some(i) = insts.iter().position(|&id| id == v) {
+                    uses[i] += 1;
                 }
             };
-            for &v in next_insts {
-                if !func.inst(v).is_dead() {
-                    func.for_each_operand(v, &mut count_use);
-                }
+            for &v in insts {
+                func.for_each_live_operand(v, &mut count);
             }
-            count_use(c2);
-            // L29: NEVER count `t2`/`e2` edge arguments as local uses inside `next_bb`!
-            // If `t2` or `e2` passes a value defined inside `next_bb`, bypassing `next_bb`
-            // would leave a dangling SSA edge argument whose defining block is now dead!
-            let edge_uses_local_def = [t2, e2].iter().any(|t| {
-                func.edge_arg_slice(t.args)
-                    .iter()
-                    .any(|&a| live_defs.iter().any(|&(_, dv)| dv == a))
-            });
-            let escapes = edge_uses_local_def
-                || live_defs
-                    .iter()
-                    .any(|&(idx, dv)| u16::from(func.inst(dv).uses) > local_uses[idx]);
-            if escapes {
-                continue;
-            }
+            count(c2);
+            if func.live_positions(insts).any(|(i, _, r)| u16::from(r.uses) > uses[i]) { continue; }
 
             // Try matching `c2` as either `Lower`/`Upper` with matching `fail_t`.
-            let Some((x2, bits2, b2, pass_t, fail_t2)) =
-                extract_unsigned_bound(func, c2, t2, e2)
-            else {
-                continue;
+            let Some((x2, bits2, b2, pass_t, fail_t2)) = extract_unsigned_bound(func, c2, t2, e2) else { continue; };
+            if x1 != x2 || bits1 != bits2 { continue; }
+            let fails = |t: JumpTarget| {
+                t.block == fail_t.block && func.edge_arg_slice(t.args) == func.edge_arg_slice(fail_t.args)
             };
-            // Check both normal orientation (`next_bb` succeeds -> `pass_t`, fails -> `fail_t`)
-            // and inverted orientation (e.g. `c2` was `x > hi` -> `fail_t` else `pass_t`!).
-            let matched = if x1 == x2
-                && bits1 == bits2
-                && fail_t2.block == fail_t.block
-                && func.edge_arg_slice(fail_t2.args) == func.edge_arg_slice(fail_t.args)
-            {
-                Some((b2, pass_t))
-            } else if x1 == x2
-                && bits1 == bits2
-                && pass_t.block == fail_t.block
-                && func.edge_arg_slice(pass_t.args) == func.edge_arg_slice(fail_t.args)
-            {
-                // Inverted: `b2` holds on the `fail` edge, so its complement holds on `pass`!
-                let max_val: u64 = if bits1 == 64 { u64::MAX } else { (1u64 << bits1) - 1 };
-                match b2 {
-                    BoundKind::Lower(lo2) if lo2 > 0 => Some((BoundKind::Upper(lo2 - 1), fail_t2)),
-                    BoundKind::Upper(hi2) if hi2 < max_val => {
-                        Some((BoundKind::Lower(hi2 + 1), fail_t2))
-                    }
-                    _ => None,
-                }
+            let (b2_norm, final_pass_t) = if fails(fail_t2) {
+                (b2, pass_t)
+            } else if fails(pass_t) {
+                let inverted = match b2 {
+                    BoundKind::Lower(lo) if lo > 0 => BoundKind::Upper(lo - 1),
+                    BoundKind::Upper(hi) if hi < low_mask(bits1) => BoundKind::Lower(hi + 1),
+                    _ => continue,
+                };
+                (inverted, fail_t2)
             } else {
-                None
-            };
-            let Some((b2_norm, final_pass_t)) = matched else {
                 continue;
             };
             let (lo, hi) = match (b1, b2_norm) {
-                (BoundKind::Lower(lo), BoundKind::Upper(hi))
-                | (BoundKind::Upper(hi), BoundKind::Lower(lo)) => (lo, hi),
+                (BoundKind::Lower(lo), BoundKind::Upper(hi)) | (BoundKind::Upper(hi), BoundKind::Lower(lo)) => (lo, hi),
                 _ => continue,
             };
-            let max_val: u64 = if bits1 == 64 { u64::MAX } else { (1u64 << bits1) - 1 };
-            if lo > hi || (lo == 0 && hi == max_val) {
-                continue;
-            }
+            let max_val: u64 = low_mask(bits1);
+            if lo > hi || (lo == 0 && hi == max_val) { continue; }
             let x_ty = func.ty(x1);
-            let bool_ty = func.types.intern(
-                TypeShape::Bool,
-                Some(kfrc_body::SizeAlign { size: 1, align: 1 }),
-            );
+            let bool_ty = func.types.intern_bool();
+            // Append constants in order, including duplicates in the pool.
+            let literal = |f: &mut Function, c: u64| {
+                let id = f.consts.len() as u32;
+                f.consts.push(ConstData::Scalar(u128::from(c)));
+                let rec = InstRec::new(Opcode::Const, AliasDomain::NONE, id, 0, 0);
+                f.append_inst(bb_a, rec, x_ty, ValueFact::Const(c))
+            };
             let diff = if lo == 0 {
                 x1
             } else {
-                let cid = func.consts.len() as u32;
-                func.consts.push(ConstData::Scalar(lo as u128));
-                let c_lo = func.append_inst(
-                    bb_a,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
-                    x_ty,
-                    ValueFact::Const(lo),
-                );
-                func.append_inst(
-                    bb_a,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        AliasDomain::NONE,
-                        encode_binop(BinaryOp::Sub),
-                        x1.0,
-                        c_lo.0,
-                    ),
-                    x_ty,
-                    ValueFact::Unknown,
-                )
+                let c_lo = literal(func, lo);
+                func.emit_binop(bb_a, BinaryOp::Sub, x1, c_lo, x_ty)
             };
-            let span = hi - lo;
-            let cid = func.consts.len() as u32;
-            func.consts.push(ConstData::Scalar(span as u128));
-            let c_span = func.append_inst(
-                bb_a,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid, 0, 0),
-                x_ty,
-                ValueFact::Const(span),
-            );
-            let new_cond = func.append_inst(
-                bb_a,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Le),
-                    diff.0,
-                    c_span.0,
-                ),
-                bool_ty,
-                ValueFact::Unknown,
-            );
-            func.blocks[bb_a.index()].term = Terminator::Branch {
-                cond: new_cond,
-                then_target: final_pass_t,
-                else_target: fail_t,
-            };
+            let c_span = literal(func, hi - lo);
+            let new_cond = func.emit_binop(bb_a, BinaryOp::Le, diff, c_span, bool_ty);
+            func.blocks[bb_a.index()].term = Terminator::branch(new_cond, final_pass_t, fail_t);
             stats.branches_folded += 1;
             folded_any = true;
             break;
         }
-        if !folded_any {
-            break;
-        }
+        if !folded_any { break; }
     }
 }
 
@@ -2071,88 +1407,24 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
     }
     for _iter in 0..8 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
-        let n_insts = func.num_insts();
-        let mut def_block: Vec<Option<BlockId>> = vec![None; n_insts];
-        for &p in &func.param_values {
-            if p.index() < def_block.len() {
-                def_block[p.index()] = Some(BlockId(0));
-            }
-        }
-        for &bb in &dom.rpo {
-            for &p in &func.blocks[bb.index()].params {
-                if p.index() < def_block.len() {
-                    def_block[p.index()] = Some(bb);
-                }
-            }
-            for &v in &func.blocks[bb.index()].insts {
-                if v.index() < def_block.len() {
-                    def_block[v.index()] = Some(bb);
-                }
-            }
-        }
-        let mut used_outside = vec![false; n_insts];
-        for &bb in &dom.rpo {
-            let mut note = |op: ValueId| {
-                if op.is_valid()
-                    && op.index() < def_block.len()
-                    && def_block[op.index()].is_some_and(|db| db != bb)
-                {
-                    used_outside[op.index()] = true;
-                }
-            };
-            for &v in &func.blocks[bb.index()].insts {
-                if !func.inst(v).is_dead() {
-                    func.for_each_operand(v, &mut note);
-                }
-            }
-            match &func.blocks[bb.index()].term {
-                Terminator::Return(Some(rv)) => note(*rv),
-                Terminator::Branch { cond, .. } => note(*cond),
-                Terminator::Switch { discriminant, .. } => note(*discriminant),
-                _ => {}
-            }
-            func.blocks[bb.index()].term.for_each_target(|t| {
-                for &a in func.edge_arg_slice(t.args) {
-                    note(a);
-                }
-            });
-        }
+        let def_block = func.definition_blocks(dom.rpo.iter().copied());
+        let used_outside = func.used_outside_def(&dom.rpo, &def_block);
 
         let mut threaded_any = false;
         'join_loop: for &join in &dom.rpo {
-            if join == BlockId(0) {
-                continue;
-            }
+            if join == BlockId(0) { continue; }
             let jb = &func.blocks[join.index()];
-            if jb.params.is_empty() || jb.is_feature_guard {
-                continue;
-            }
+            if jb.params.is_empty() || jb.is_feature_guard { continue; }
             let term_val = match &jb.term {
                 Terminator::Branch { cond, .. } => *cond,
                 Terminator::Switch { discriminant, .. } => *discriminant,
                 _ => continue,
             };
-            let mut has_self_loop = false;
-            jb.term.for_each_target(|t| {
-                if t.block == join {
-                    has_self_loop = true;
-                }
-            });
-            if has_self_loop {
+            if jb.term.targets().any(|t| t.block == join) || jb.params.iter().any(|&p| used_outside[p.index()]) {
                 continue;
             }
-            if jb.params.iter().any(|&p| used_outside[p.index()]) {
-                continue;
-            }
-            let live_insts: Vec<ValueId> = jb
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
-            if live_insts.len() > 6 {
-                continue;
-            }
+            let live_insts: Vec<ValueId> = jb.insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
+            if live_insts.len() > 6 { continue; }
             for &v in &live_insts {
                 if used_outside[v.index()] {
                     continue 'join_loop;
@@ -2182,20 +1454,13 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                     matched_pi = Some(pi);
                     break;
                 }
-                if def_block.get(cur.index()).copied().flatten() != Some(join) {
-                    break;
-                }
+                if def_block.get(cur.index()).copied().flatten() != Some(join) { break; }
                 let r = func.inst(cur);
                 match r.op {
                     Opcode::Copy | Opcode::Discriminant | Opcode::VariantPayload => {
                         cur = ValueId(r.a);
                     }
-                    Opcode::Cast
-                        if matches!(
-                            decode_cast(r.aux),
-                            CastKind::IntToInt | CastKind::Transmute
-                        ) =>
-                    {
+                    Opcode::Cast if matches!(decode_cast(r.aux), CastKind::IntToInt | CastKind::Transmute) => {
                         cur = ValueId(r.a);
                     }
                     Opcode::BinOp => {
@@ -2209,17 +1474,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                             } else {
                                 break;
                             }
-                        } else if !peeled_cmp
-                            && matches!(
-                                op,
-                                BinaryOp::Eq
-                                    | BinaryOp::Ne
-                                    | BinaryOp::Lt
-                                    | BinaryOp::Le
-                                    | BinaryOp::Gt
-                                    | BinaryOp::Ge
-                            )
-                        {
+                        } else if !peeled_cmp && op.is_predicate() {
                             peeled_cmp = true;
                             if const_scalar_of(func, rr).is_some() {
                                 cur = l;
@@ -2235,25 +1490,13 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                     _ => break,
                 }
             }
-            let Some(bp_pi) = matched_pi else {
-                continue;
-            };
+            let Some(bp_pi) = matched_pi else { continue; };
 
             // Collect every reachable incoming edge into `join`.
-            #[derive(Clone, Copy)]
-            enum EdgeSlot {
-                Goto,
-                BranchThen,
-                BranchElse,
-                SwitchCase(usize),
-                SwitchOther,
-            }
-            let mut incoming: Vec<(BlockId, EdgeSlot, Vec<ValueId>)> = Vec::new();
+            let mut incoming = Vec::new();
             let mut unique_preds: Vec<BlockId> = Vec::new();
             for &p in &preds[join.index()] {
-                if dom.rpo_pos[p.index()] == u32::MAX {
-                    continue;
-                }
+                if dom.rpo_pos[p.index()] == u32::MAX { continue; }
                 if p == join {
                     continue 'join_loop;
                 }
@@ -2266,58 +1509,16 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                 if pb.is_feature_guard || pb.required_features != jb.required_features {
                     continue 'join_loop;
                 }
-                match &pb.term {
-                    Terminator::Goto(t) if t.block == join => {
-                        incoming.push((p, EdgeSlot::Goto, func.edge_arg_slice(t.args).to_vec()));
+                for (index, edge) in pb.term.targets().enumerate() {
+                    if edge.block == join {
+                        incoming.push((p, index, edge.args));
                     }
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => {
-                        if then_target.block == join {
-                            incoming.push((
-                                p,
-                                EdgeSlot::BranchThen,
-                                func.edge_arg_slice(then_target.args).to_vec(),
-                            ));
-                        }
-                        if else_target.block == join {
-                            incoming.push((
-                                p,
-                                EdgeSlot::BranchElse,
-                                func.edge_arg_slice(else_target.args).to_vec(),
-                            ));
-                        }
-                    }
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => {
-                        for (ci, &(_, t)) in cases.iter().enumerate() {
-                            if t.block == join {
-                                incoming.push((
-                                    p,
-                                    EdgeSlot::SwitchCase(ci),
-                                    func.edge_arg_slice(t.args).to_vec(),
-                                ));
-                            }
-                        }
-                        if otherwise.block == join {
-                            incoming.push((
-                                p,
-                                EdgeSlot::SwitchOther,
-                                func.edge_arg_slice(otherwise.args).to_vec(),
-                            ));
-                        }
-                    }
-                    _ => {}
                 }
             }
-            if incoming.len() < 2 || incoming.len() > 6 {
-                continue;
-            }
+            if incoming.len() < 2 || incoming.len() > 6 { continue; }
             let mut any_cmp = false;
-            for (_, _, args) in &incoming {
+            for &(_, _, range) in &incoming {
+                let args = func.edge_arg_slice(range);
                 if args.len() != jb.params.len() {
                     continue 'join_loop;
                 }
@@ -2328,9 +1529,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                     continue 'join_loop;
                 }
             }
-            if !any_cmp {
-                continue;
-            }
+            if !any_cmp { continue; }
 
             // Ensure every external operand used inside `join` dominates every predecessor `p`.
             let mut ext_ops: Vec<ValueId> = Vec::new();
@@ -2346,9 +1545,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
             }
             jb.term.for_each_target(|t| {
                 for &a in func.edge_arg_slice(t.args) {
-                    if a.is_valid()
-                        && a.index() < def_block.len()
-                        && def_block[a.index()].is_some_and(|db| db != join)
+                    if a.is_valid() && a.index() < def_block.len() && def_block[a.index()].is_some_and(|db| db != join)
                     {
                         ext_ops.push(a);
                     }
@@ -2361,139 +1558,81 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                 }
             }
 
-            let join_params = jb.params.clone();
-            let join_term = jb.term.clone();
-            let clone_into = |func: &mut Function, dst_bb: BlockId, args: &[ValueId]| {
-                let mut remap: HashMap<ValueId, ValueId> = HashMap::default();
-                for (pi, &p) in join_params.iter().enumerate() {
-                    remap.insert(p, args[pi]);
-                }
+            for (pred, index, range) in incoming {
+                // A goto can absorb the join. Split only the chosen arm of a
+                // branch/switch, even if several arms have the same destination.
+                let dst = if matches!(func.blocks[pred.index()].term, Terminator::Goto(_)) {
+                    pred
+                } else {
+                    let edge = func.new_block();
+                    func.blocks[edge.index()].loop_depth = func.blocks[pred.index()].loop_depth;
+                    func.blocks[edge.index()].is_cold = func.blocks[pred.index()].is_cold;
+                    func.blocks[edge.index()].required_features = func.blocks[pred.index()].required_features;
+                    let term = &mut func.blocks[pred.index()].term;
+                    *term.targets_mut().nth(index).unwrap() = JumpTarget::empty(edge);
+                    edge
+                };
+                let mut remap = HashMap::default();
+                let params = &func.blocks[join.index()].params;
+                remap.extend(params.iter().copied().zip(func.edge_arg_slice(range).iter().copied()));
                 for &orig in &live_insts {
-                    let r = func.inst(orig);
-                    let ty = func.ty(orig);
-                    let fact = func.fact(orig);
-                    let sub = |v: ValueId| remap.get(&v).copied().unwrap_or(v);
-                    let mut nr = r;
-                    match nr.op {
-                        Opcode::Copy
-                        | Opcode::Cast
-                        | Opcode::Discriminant
-                        | Opcode::VariantPayload => {
-                            nr.a = sub(ValueId(r.a)).0;
-                        }
-                        Opcode::BinOp => {
-                            nr.a = sub(ValueId(r.a)).0;
-                            nr.b = sub(ValueId(r.b)).0;
-                        }
-                        Opcode::Const => {}
-                        _ => {}
-                    }
-                    let nv = func.append_inst(dst_bb, nr, ty, fact);
+                    let nv = func.clone_inst(dst, orig, |v| remap.get(&v).copied().unwrap_or(v));
                     remap.insert(orig, nv);
                 }
-                let sub = |v: ValueId| remap.get(&v).copied().unwrap_or(v);
-                let map_target = |func: &mut Function, t: JumpTarget| -> JumpTarget {
-                    let old_a = func.edge_arg_slice(t.args);
-                    if old_a.is_empty() {
-                        return t;
-                    }
-                    let mapped: Vec<ValueId> = old_a.iter().map(|&a| sub(a)).collect();
-                    JumpTarget {
-                        block: t.block,
-                        args: func.push_edge_args(&mapped),
-                    }
-                };
-                let new_term = match join_term.clone() {
-                    Terminator::Branch {
-                        cond,
-                        then_target,
-                        else_target,
-                    } => Terminator::Branch {
-                        cond: sub(cond),
-                        then_target: map_target(func, then_target),
-                        else_target: map_target(func, else_target),
-                    },
-                    Terminator::Switch {
-                        discriminant,
-                        cases,
-                        otherwise,
-                    } => {
-                        let new_cases = cases
-                            .into_iter()
-                            .map(|(k, t)| (k, map_target(func, t)))
-                            .collect();
-                        let new_other = map_target(func, otherwise);
-                        Terminator::Switch {
-                            discriminant: sub(discriminant),
-                            cases: new_cases,
-                            otherwise: new_other,
-                        }
-                    }
-                    other => other,
-                };
-                func.set_term(dst_bb, new_term);
-            };
-
-            for (pred_bb, slot, args) in incoming {
-                match slot {
-                    EdgeSlot::Goto => {
-                        clone_into(func, pred_bb, &args);
-                    }
-                    EdgeSlot::BranchThen
-                    | EdgeSlot::BranchElse
-                    | EdgeSlot::SwitchCase(_)
-                    | EdgeSlot::SwitchOther => {
-                        let edge_bb = func.new_block();
-                        func.blocks[edge_bb.index()].loop_depth =
-                            func.blocks[pred_bb.index()].loop_depth;
-                        func.blocks[edge_bb.index()].is_cold =
-                            func.blocks[pred_bb.index()].is_cold;
-                        func.blocks[edge_bb.index()].required_features =
-                            func.blocks[pred_bb.index()].required_features;
-                        clone_into(func, edge_bb, &args);
-                        let new_jt = JumpTarget {
-                            block: edge_bb,
-                            args: RangeU32::EMPTY,
-                        };
-                        match &mut func.blocks[pred_bb.index()].term {
-                            Terminator::Branch {
-                                then_target,
-                                else_target,
-                                ..
-                            } => {
-                                if matches!(slot, EdgeSlot::BranchThen) {
-                                    *then_target = new_jt;
-                                } else {
-                                    *else_target = new_jt;
-                                }
-                            }
-                            Terminator::Switch {
-                                cases, otherwise, ..
-                            } => match slot {
-                                EdgeSlot::SwitchCase(ci) => cases[ci].1 = new_jt,
-                                EdgeSlot::SwitchOther => *otherwise = new_jt,
-                                _ => {}
-                            },
-                            _ => {}
-                        }
-                    }
-                }
+                let term = func.clone_terminator(join, |v| remap.get(&v).copied().unwrap_or(v));
+                func.set_term(dst, term);
                 stats.branches_folded += 1;
             }
             threaded_any = true;
             break;
         }
-        if !threaded_any {
-            break;
-        }
+        if !threaded_any { break; }
     }
 }
 
 #[cfg(test)]
 mod thread_tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    #[test]
+    fn three_way_join_keeps_parallel_cases_and_the_default_distinct() {
+        let mut types = RecordedTypes::new();
+        let word = types.intern_int(IntegerWidth::W64, false);
+        let mut f = Function::new("switch_join", FunctionAbi::direct(1), word, types);
+        let input = f.add_param(word, ValueFact::Unknown, 0);
+        let [entry, join, exit] = std::array::from_fn(|_| f.new_block());
+        let [zero, one, limit] = [0, 1, 3].map(|n| f.emit_scalar(entry, n, word));
+        let cmp = f.emit_binop(entry, BinaryOp::Cmp, input, limit, word);
+        let [first, second, otherwise] = [one, zero, cmp].map(|v| f.edge(join, &[v]));
+        f.set_term(entry, Terminator::Switch {
+            discriminant: input,
+            cases: vec![(0, first), (1, second)],
+            otherwise,
+        });
+        let order = f.add_block_param(join, word);
+        let literal = f.emit_scalar(join, 17, word);
+        let [greater, otherwise] = [literal, order].map(|v| f.edge(exit, &[v]));
+        f.set_term(join, Terminator::Switch {
+            discriminant: order,
+            cases: vec![(1, greater)],
+            otherwise,
+        });
+        let result = f.add_block_param(exit, word);
+        f.set_term(exit, Terminator::Return(Some(result)));
+        let before = f.clone();
+        thread_three_way_cmp_joins(&mut f, &mut ForwardStats::default());
+        f.analyze_cfg_and_uses();
+        assert!(!f.compute_rpo().contains(&join));
+        kfrc_cfg_ir::verify::verify_function(&f).unwrap();
+        for n in [0, 1, 2, 3, 4, u64::MAX] {
+            let run = |g: &Function| {
+                eval_function(g, &[EvalValue::Scalar(n)], &HashMap::default()).unwrap().value
+            };
+            assert_eq!(run(&f), run(&before), "input {n}");
+        }
+    }
 
     #[test]
     fn absent_reference_requires_an_immediate_nonzero_read() {
@@ -2511,20 +1650,15 @@ mod thread_tests {
                 untagged_variant: 1, niche_variants: 0..=0, niche_start: 0,
             },
         });
-        let mut f = Function::new("read", FunctionAbi {
-            args: vec![], ret: PassMode::Direct, c_variadic: false,
-        }, word, types);
+        let mut f = Function::new("read", FunctionAbi::direct(0), word, types);
         let src = f.new_block();
         let join = f.new_block();
-        let c = f.add_const(ConstData::Scalar(0));
-        let zero = f.append_inst(src, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-            option, ValueFact::Const(0));
+        let zero = f.emit_scalar(src, 0, option);
         let p = f.add_block_param(join, option);
         let addr = f.append_inst(join, InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 1, p.0, 0),
             reference, ValueFact::NonNull);
-        let read = f.append_inst(join, InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, addr.0, 0),
-            word, ValueFact::Unknown);
-        let target = JumpTarget { block: join, args: f.push_edge_args(&[zero]) };
+        let read = f.emit_load(join, AliasDomain::SHARED_UNKNOWN, addr, 0, word);
+        let target = f.edge(join, &[zero]);
         assert!(reads_absent_reference(&f, target));
         assert!(excludes_zero_word(&f, option, 1));
         assert!(!excludes_zero_word(&f, option, 0));
@@ -2544,62 +1678,30 @@ mod thread_tests {
     #[test]
     fn a_location_used_only_on_failure_follows_the_failure_edge() {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W64,
-                signed: false,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W64, false);
         let mut f = Function::new(
             "location",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             word,
             types,
         );
         let input = f.add_param(word, ValueFact::Unknown, 0);
         let [entry, left, right, join, pass, fail] = std::array::from_fn(|_| f.new_block());
         let flag = f.add_block_param(join, word);
-        let edge = |block| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond: input,
-                then_target: edge(left),
-                else_target: edge(right),
-            },
-        );
+        let edge = |block| JumpTarget::empty(block);
+        f.set_term(entry, Terminator::branch(input, edge(left), edge(right)));
         let emit = |f: &mut Function, bb, data| {
             let c = f.add_const(data);
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-                word,
-                ValueFact::Unknown,
-            )
+            f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), word)
         };
         for (bb, n) in [(left, 1), (right, 0)] {
             let value = emit(&mut f, bb, ConstData::Scalar(n));
             let args = f.push_edge_args(&[value]);
-            f.set_term(bb, Terminator::Goto(JumpTarget { block: join, args }));
+            f.set_term(bb, Terminator::Goto(JumpTarget::new(join, args)));
         }
         let symbol = f.intern_symbol("location_data");
         let addr = emit(&mut f, join, ConstData::SymbolAddress { symbol, addend: 8 });
-        f.set_term(
-            join,
-            Terminator::Branch {
-                cond: flag,
-                then_target: edge(pass),
-                else_target: edge(fail),
-            },
-        );
+        f.set_term(join, Terminator::branch(flag, edge(pass), edge(fail)));
         f.set_term(pass, Terminator::Return(Some(input)));
         f.set_term(fail, Terminator::Return(Some(addr)));
         thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());
@@ -2612,14 +1714,10 @@ mod thread_tests {
     #[test]
     fn threading_preserves_literals_on_parallel_edges_and_in_successors() {
         let mut types = RecordedTypes::new();
-        let word = types.intern(TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }));
-        let err = types.intern(TypeShape::Adt { name: "Error".into() },
-            Some(SizeAlign { size: 8, align: 8 }));
+        let word = types.intern_int(IntegerWidth::W64, false);
+        let err = types.intern_adt("Error", 8, 8);
         types.record_semantic_enum(err, vec![0, 17]);
-        let mut f = Function::new("two_edges", FunctionAbi {
-            args: vec![PassMode::Direct], ret: PassMode::Direct, c_variadic: false,
-        }, word, types);
+        let mut f = Function::new("two_edges", FunctionAbi::direct(1), word, types);
         let input = f.add_param(word, ValueFact::Unknown, 0);
         let [entry, left, right, join, end] = std::array::from_fn(|_| f.new_block());
         let flag = f.add_block_param(join, word);
@@ -2629,12 +1727,10 @@ mod thread_tests {
             f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
                 word, ValueFact::Const(n))
         };
-        let edge = |f: &mut Function, block, args: &[ValueId]| JumpTarget {
-            block, args: f.push_edge_args(args),
-        };
+        let edge = |f: &mut Function, block, args: &[ValueId]| f.edge(block, args);
         let l = edge(&mut f, left, &[]);
         let r = edge(&mut f, right, &[]);
-        f.set_term(entry, Terminator::Branch { cond: input, then_target: l, else_target: r });
+        f.set_term(entry, Terminator::branch(input, l, r));
         for (bb, n) in [(left, 1), (right, 0)] {
             let value = literal(&mut f, bb, n);
             let dest = edge(&mut f, join, &[value]);
@@ -2642,17 +1738,14 @@ mod thread_tests {
         }
         let a = literal(&mut f, join, 1097);
         let b = literal(&mut f, join, 1100);
-        let error = f.append_inst(join, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0),
-            err, ValueFact::Unknown);
+        let error = f.emit(join, InstRec::new(Opcode::MakeVariant, AliasDomain::NONE, 1, 0, 0), err);
         let first = edge(&mut f, end, &[a]);
         let second = edge(&mut f, end, &[b]);
-        f.set_term(join, Terminator::Branch { cond: flag, then_target: first, else_target: second });
-        let total = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, phi.0, a.0),
-            word, ValueFact::Unknown);
-        let tag = f.append_inst(end, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, error.0, 0),
-            word, ValueFact::Unknown);
-        let result = f.append_inst(end, InstRec::binop(BinaryOp::Add, false, total.0, tag.0),
-            word, ValueFact::Unknown);
+        f.set_term(join, Terminator::branch(flag, first, second));
+        let total = f.emit_binop(end, BinaryOp::Add, phi, a, word);
+        let tag =
+            f.emit(end, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, error.0, 0), word);
+        let result = f.emit_binop(end, BinaryOp::Add, total, tag, word);
         f.set_term(end, Terminator::Return(Some(result)));
 
         thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());

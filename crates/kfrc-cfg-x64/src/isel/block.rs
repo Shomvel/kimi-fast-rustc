@@ -2,12 +2,7 @@ use super::*;
 use super::terminator::BitTest;
 
 impl<'a> IselCtx<'a> {
-    pub(super) fn lower_block(
-        &mut self,
-        bb: BlockId,
-        is_entry: bool,
-        fallthrough: Option<BlockId>,
-    ) -> MBlock {
+    pub(super) fn lower_block(&mut self, bb: BlockId, is_entry: bool, fallthrough: Option<BlockId>) -> MBlock {
         self.const_div_cache.clear();
         self.rodata_xmm_cache.clear();
         self.u128_hi_dead.clear();
@@ -26,352 +21,113 @@ impl<'a> IselCtx<'a> {
             let mut stack_float_entries: Vec<(VReg, i32, bool)> = Vec::new();
             let mut stack_vec_entries: Vec<(VReg, i32, u8)> = Vec::new();
             let mut stack_byval_entries: Vec<(VReg, i32)> = Vec::new();
-            let mut abi_reg_idx = 0usize;
-            let mut abi_xmm_idx = 0u8;
-            let mut stack_off = 0u32;
+            let mut args = abi::ArgCursor::default();
             for (i, &pv) in self.func.param_values.iter().enumerate() {
                 if i == 0
                     && let Some((sret_off, _)) = self.wide_sret_slot
                 {
                     if !self.wide_edges.direct_sret && self.func.inst(pv).uses > 0 {
                         let dst = self.vreg_of(pv);
-                        out.push(MInst::SlotAddr {
-                            dst: Reg::Virt(dst),
-                            slot_offset: sret_off,
-                        });
+                        out.push(MInst::SlotAddr { dst: Reg::Virt(dst), slot_offset: sret_off });
                     }
                     continue;
                 }
-                let mode = self
-                    .func
-                    .abi
-                    .args
-                    .get(i)
-                    .copied()
-                    .unwrap_or(PassMode::Direct);
+                let mode = self.func.abi.args.get(i).copied().unwrap_or(PassMode::Direct);
                 let live = self.func.inst(pv).uses > 0;
+                let locs = self.assign_param(&mut args, mode, pv);
+                let lo = self.val_to_vreg[pv.index()].expect("preallocated entry parameter");
+                let hi = self.val_to_vreg_hi[pv.index()];
                 match mode {
                     PassMode::Ignore => {
                         if live {
-                            let dst = self.vreg_of(pv);
-                            self.remat_consts.insert(dst, 0);
-                            out.push(MInst::MovImm {
-                                dst: Reg::Virt(dst),
-                                imm: 0,
-                            });
+                            self.remat_consts.insert(lo, 0);
+                            out.push(MInst::mov_imm(lo, 0));
                         }
-                        continue;
                     }
                     PassMode::IndirectOnStack => {
                         let (size, align) = self.indirect_on_stack_layout(self.func.ty(pv));
-                        stack_off = align_up(stack_off, align);
+                        let off = args.stack_slot(align_up(size, 8), align);
                         if live {
-                            let dst = self.vreg_of(pv);
-                            stack_byval_entries.push((dst, 16 + stack_off as i32));
-                        }
-                        stack_off += align_up(size, 8);
-                    }
-                    PassMode::Vector { bytes } => {
-                        let is_native_vec =
-                            self.vec_class_of_ty(self.func.ty(pv)).is_some() || bytes != 16;
-                        if abi_xmm_idx < 8 {
-                            if live {
-                                if is_native_vec {
-                                    let dst_x = self.vreg_of(pv);
-                                    xmm_entries.push((
-                                        XmmOperand::Virt(dst_x),
-                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                    ));
-                                } else {
-                                    let lo = self.vreg_of(pv);
-                                    let hi = self.val_to_vreg_hi[pv.index()].unwrap_or_else(|| {
-                                        let h = self.alloc_vreg();
-                                        self.val_to_vreg_hi[pv.index()] = Some(h);
-                                        h
-                                    });
-                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Vec128);
-                                    xmm_entries.push((
-                                        XmmOperand::Virt(tmp_x),
-                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                    ));
-                                    xmm_vec128_to_gpr_entries.push((lo, hi, tmp_x));
-                                }
-                            }
-                            abi_xmm_idx += 1;
-                        } else {
-                            let align = u32::from(bytes).max(16);
-                            stack_off = align_up(stack_off, align);
-                            if live {
-                                if is_native_vec {
-                                    let dst_x = self.vreg_of(pv);
-                                    stack_vec_entries.push((dst_x, 16 + stack_off as i32, bytes));
-                                } else {
-                                    let lo = self.vreg_of(pv);
-                                    stack_gpr_entries.push((lo, 16 + stack_off as i32));
-                                    if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                        stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
-                                    }
-                                }
-                            }
-                            stack_off += u32::from(bytes);
+                            stack_byval_entries.push((lo, 16 + off as i32));
                         }
                     }
-                    PassMode::Cast(cast) => {
-                        let mut need_gpr = 0usize;
-                        let mut need_xmm = 0usize;
-                        for l in cast.lanes.into_iter().flatten() {
-                            if l.is_float {
-                                need_xmm += 1;
+                    PassMode::Vector { bytes } => match locs[0] {
+                        Some(abi::ArgLoc::Xmm(index, _)) if live => {
+                            let dst = if let Some(hi) = hi {
+                                let tmp = self.alloc_xmm_vreg(RegClass::Vec128);
+                                xmm_vec128_to_gpr_entries.push((lo, hi, tmp));
+                                tmp
                             } else {
-                                need_gpr += 1;
-                            }
+                                lo
+                            };
+                            xmm_entries.push((XmmOperand::Virt(dst), XmmOperand::Phys(XmmReg(index))));
                         }
-                        let fits_regs = abi_reg_idx + need_gpr <= SYSV_ARG_REGS.len()
-                            && usize::from(abi_xmm_idx) + need_xmm <= 8;
-                        if fits_regs {
-                            if let Some(l0) = cast.lanes[0] {
-                                if l0.is_float {
-                                    if live {
-                                        let dst = self.vreg_of(pv);
-                                        let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
-                                        xmm_entries.push((
-                                            XmmOperand::Virt(tmp_x),
-                                            XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                        ));
-                                        xmm_to_gpr_entries.push((dst, tmp_x, l0.bytes <= 4));
-                                    }
-                                    abi_xmm_idx += 1;
-                                } else {
-                                    if live {
-                                        let dst = self.vreg_of(pv);
-                                        let pr = SYSV_ARG_REGS[abi_reg_idx];
-                                        reg_entries.push((
-                                            Reg::Virt(dst),
-                                            Reg::Phys(PReg::from_u8(pr)),
-                                        ));
-                                    }
-                                    abi_reg_idx += 1;
-                                }
-                            }
-                            if let Some(l1) = cast.lanes[1] {
-                                if l1.is_float {
-                                    if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                        let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
-                                        xmm_entries.push((
-                                            XmmOperand::Virt(tmp_x),
-                                            XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                        ));
-                                        xmm_to_gpr_entries.push((hi, tmp_x, l1.bytes <= 4));
-                                    }
-                                    abi_xmm_idx += 1;
-                                } else {
-                                    if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                        let pr = SYSV_ARG_REGS[abi_reg_idx];
-                                        reg_entries.push((
-                                            Reg::Virt(hi),
-                                            Reg::Phys(PReg::from_u8(pr)),
-                                        ));
-                                    }
-                                    abi_reg_idx += 1;
-                                }
-                            }
-                        } else {
-                            if cast.lanes[0].is_some() {
-                                stack_off = align_up(stack_off, 8);
-                                if live {
-                                    let dst = self.vreg_of(pv);
-                                    stack_gpr_entries.push((dst, 16 + stack_off as i32));
-                                }
-                                stack_off += 8;
-                            }
-                            if cast.lanes[1].is_some() {
-                                stack_off = align_up(stack_off, 8);
-                                if live && let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + stack_off as i32));
-                                }
-                                stack_off += 8;
-                            }
-                        }
-                    }
-                    PassMode::DirectScalar(ScalarAbi {
-                        is_float: true,
-                        bits,
-                        ..
-                    }) => {
-                        if abi_xmm_idx < 8 {
+                        Some(abi::ArgLoc::Stack) => {
+                            let off = args.stack_slot(bytes.into(), u32::from(bytes).max(16));
                             if live {
-                                let dst = self.vreg_of(pv);
-                                if self.is_float_val(pv) {
-                                    xmm_entries.push((
-                                        XmmOperand::Virt(dst),
-                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                    ));
+                                let disp = 16 + off as i32;
+                                if let Some(hi) = hi {
+                                    stack_gpr_entries.extend([(lo, disp), (hi, disp + 8)]);
                                 } else {
-                                    let tmp_x = self.alloc_xmm_vreg(RegClass::Float);
-                                    xmm_entries.push((
-                                        XmmOperand::Virt(tmp_x),
-                                        XmmOperand::Phys(XmmReg(abi_xmm_idx)),
-                                    ));
-                                    xmm_to_gpr_entries.push((dst, tmp_x, bits == 32));
+                                    stack_vec_entries.push((lo, disp, bytes));
                                 }
                             }
-                            abi_xmm_idx += 1;
-                        } else {
-                            stack_off = align_up(stack_off, 8);
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                if self.is_float_val(pv) {
-                                    stack_float_entries.push((
-                                        dst,
-                                        16 + stack_off as i32,
-                                        bits == 32,
-                                    ));
-                                } else {
-                                    stack_gpr_entries.push((dst, 16 + stack_off as i32));
-                                }
-                            }
-                            stack_off += 8;
                         }
-                    }
-                    pair @ (PassMode::Pair | PassMode::ScalarPair(_)) => {
-                        let locations = abi::pair_arg_locs(pair, &mut abi_reg_idx, &mut abi_xmm_idx);
-                        let words = [Some(self.vreg_of(pv)), self.val_to_vreg_hi[pv.index()]];
-                        for (dst, (scalar, loc)) in words.into_iter().zip(locations) {
+                        _ => {}
+                    },
+
+                    _ => {
+                        let native_float =
+                            matches!(mode, PassMode::DirectScalar(s) if s.is_float) && self.is_float_val(pv);
+                        for (dst, loc) in [Some(lo), hi].into_iter().zip(locs) {
+                            let Some(loc) = loc else { continue };
                             let dst = dst.filter(|_| live);
                             match loc {
-                                abi::PairArgLoc::Gpr(pr) => {
+                                abi::ArgLoc::Gpr(pr) => {
                                     if let Some(v) = dst {
                                         reg_entries.push((Reg::Virt(v), Reg::Phys(pr)));
                                     }
                                 }
-                                abi::PairArgLoc::Xmm(index) => {
+                                abi::ArgLoc::Xmm(index, f32) => {
                                     if let Some(v) = dst {
-                                        let x = self.alloc_xmm_vreg(RegClass::Float);
-                                        xmm_entries.push((XmmOperand::Virt(x), XmmOperand::Phys(XmmReg(index))));
-                                        xmm_to_gpr_entries.push((v, x, scalar.is_some_and(|s| s.bits == 32)));
+                                        let reg = if native_float {
+                                            v
+                                        } else {
+                                            let tmp = self.alloc_xmm_vreg(RegClass::Float);
+                                            xmm_to_gpr_entries.push((v, tmp, f32));
+                                            tmp
+                                        };
+                                        xmm_entries.push((XmmOperand::Virt(reg), XmmOperand::Phys(XmmReg(index))));
                                     }
                                 }
-                                abi::PairArgLoc::Stack => {
-                                    stack_off = align_up(stack_off, 8);
+                                abi::ArgLoc::Stack => {
+                                    let off = args.stack_slot(8, 8);
                                     if let Some(v) = dst {
-                                        stack_gpr_entries.push((v, 16 + stack_off as i32));
+                                        let disp = 16 + off as i32;
+                                        if let PassMode::DirectScalar(s) = mode
+                                            && native_float
+                                        {
+                                            stack_float_entries.push((v, disp, s.bits == 32));
+                                        } else {
+                                            stack_gpr_entries.push((v, disp));
+                                        }
                                     }
-                                    stack_off += 8;
                                 }
                             }
-                        }
-                    }
-                    PassMode::DirectScalar(ScalarAbi {
-                        is_float: false,
-                        bits: 128,
-                        ..
-                    }) => {
-                        if abi_reg_idx + 2 <= SYSV_ARG_REGS.len() {
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                reg_entries.push((
-                                    Reg::Virt(dst),
-                                    Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx])),
-                                ));
-                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    reg_entries.push((
-                                        Reg::Virt(hi),
-                                        Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx + 1])),
-                                    ));
-                                }
-                            }
-                            abi_reg_idx += 2;
-                        } else {
-                            stack_off = align_up(stack_off, 8);
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
-                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
-                                }
-                            }
-                            stack_off += 16;
-                        }
-                    }
-                    PassMode::Direct if self.is_128_int(self.func.ty(pv)).is_some() => {
-                        if abi_reg_idx + 2 <= SYSV_ARG_REGS.len() {
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                reg_entries.push((
-                                    Reg::Virt(dst),
-                                    Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx])),
-                                ));
-                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    reg_entries.push((
-                                        Reg::Virt(hi),
-                                        Reg::Phys(PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx + 1])),
-                                    ));
-                                }
-                            }
-                            abi_reg_idx += 2;
-                        } else {
-                            stack_off = align_up(stack_off, 8);
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
-                                if let Some(hi) = self.val_to_vreg_hi[pv.index()] {
-                                    stack_gpr_entries.push((hi, 16 + stack_off as i32 + 8));
-                                }
-                            }
-                            stack_off += 16;
-                        }
-                    }
-                    _ => {
-                        if abi_reg_idx < SYSV_ARG_REGS.len() {
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                let pr = SYSV_ARG_REGS[abi_reg_idx];
-                                reg_entries.push((Reg::Virt(dst), Reg::Phys(PReg::from_u8(pr))));
-                            }
-                            abi_reg_idx += 1;
-                        } else {
-                            stack_off = align_up(stack_off, 8);
-                            if live {
-                                let dst = self.vreg_of(pv);
-                                stack_gpr_entries.push((dst, 16 + stack_off as i32));
-                            }
-                            stack_off += 8;
                         }
                     }
                 }
             }
+
             if !reg_entries.is_empty() {
                 out.push(MInst::ParallelCopy(reg_entries));
             }
             if !xmm_entries.is_empty() {
                 out.push(MInst::ParallelCopyXmm(xmm_entries));
             }
-            for (dst, tmp_x, is_f32) in xmm_to_gpr_entries {
-                out.push(MInst::MovFromXmm {
-                    dst: Reg::Virt(dst),
-                    xmm: XmmOperand::Virt(tmp_x),
-                    is_f32,
-                });
-            }
-            for (lo, hi, tmp_x) in xmm_vec128_to_gpr_entries {
-                let scratch = self.alloc_xmm_vreg(RegClass::Vec128);
-                out.push(MInst::MovFromXmm {
-                    dst: Reg::Virt(lo),
-                    xmm: XmmOperand::Virt(tmp_x),
-                    is_f32: false,
-                });
-                out.push(MInst::MovHiFromXmm {
-                    dst: Reg::Virt(hi),
-                    xmm: XmmOperand::Virt(tmp_x),
-                    tmp: XmmOperand::Virt(scratch),
-                });
-            }
+            self.unpack_xmm_words(xmm_to_gpr_entries, xmm_vec128_to_gpr_entries, &mut out);
             for (dst, disp) in stack_gpr_entries {
-                out.push(MInst::Load {
-                    dst: Reg::Virt(dst),
-                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
-                    bytes: 8,
-                });
+                out.push(MInst::load(dst, MemOp::base_disp(Reg::Phys(PReg::Rbp), disp), 8));
             }
             for (dst, disp, is_f32) in stack_float_entries {
                 out.push(MInst::LoadFloat {
@@ -383,73 +139,41 @@ impl<'a> IselCtx<'a> {
             for (dst, disp, bytes) in stack_vec_entries {
                 let mem = MemOp::base_disp(Reg::Phys(PReg::Rbp), disp);
                 if bytes <= 16 {
-                    out.push(MInst::LoadXmm128 {
-                        xmm: XmmOperand::Virt(dst),
-                        mem,
-                    });
+                    out.push(MInst::LoadXmm128 { xmm: XmmOperand::Virt(dst), mem });
                 } else {
-                    out.push(MInst::LoadVecWide {
-                        reg: XmmOperand::Virt(dst),
-                        mem,
-                        is_512: bytes >= 64,
-                    });
+                    out.push(MInst::LoadVecWide { reg: XmmOperand::Virt(dst), mem, is_512: bytes >= 64 });
                 }
             }
             for (dst, disp) in stack_byval_entries {
-                out.push(MInst::Lea {
-                    dst: Reg::Virt(dst),
-                    mem: MemOp::base_disp(Reg::Phys(PReg::Rbp), disp),
-                });
+                out.push(MInst::lea(dst, MemOp::base_disp(Reg::Phys(PReg::Rbp), disp)));
             }
             // SysV x86-64 callers (including LLVM) may leave upper bits of narrow integer
             // arguments (`bool`/`u8`/`u16`/`u32`/`i8`/`i16`/`i32`) undefined in 64-bit GPRs.
             // Canonicalize live scalar narrow params once at entry.
             for (i, &pv) in self.func.param_values.iter().enumerate() {
-                if i == 0 && self.wide_sret_slot.is_some() {
-                    continue;
-                }
-                if self.func.inst(pv).is_dead() || self.func.inst(pv).uses == 0 {
-                    continue;
-                }
-                let mode = self
-                    .func
-                    .abi
-                    .args
-                    .get(i)
-                    .copied()
-                    .unwrap_or(PassMode::Direct);
+                if i == 0 && self.wide_sret_slot.is_some() { continue; }
+                if self.func.inst(pv).is_dead() || self.func.inst(pv).uses == 0 { continue; }
+                let mode = self.func.abi.args.get(i).copied().unwrap_or(PassMode::Direct);
                 match mode {
                     PassMode::ScalarPair(p) => {
                         let pair_tys = self.func.types.abi_pair(self.func.ty(pv));
-                        if !p[0].is_float
-                            && let Some(dst) = self.val_to_vreg[pv.index()]
-                        {
-                            self.emit_canonicalize_scalar_abi_in_place(
-                                dst,
-                                p[0],
-                                pair_tys.map(|pt| pt[0].ty),
-                                &mut out,
-                            );
-                        }
-                        if !p[1].is_float
-                            && let Some(hi) = self.val_to_vreg_hi[pv.index()]
-                        {
-                            self.emit_canonicalize_scalar_abi_in_place(
-                                hi,
-                                p[1],
-                                pair_tys.map(|pt| pt[1].ty),
-                                &mut out,
-                            );
+                        let words = [self.val_to_vreg[pv.index()], self.val_to_vreg_hi[pv.index()]];
+                        for (i, dst) in words.into_iter().enumerate() {
+                            if !p[i].is_float
+                                && let Some(dst) = dst
+                            {
+                                self.emit_canonicalize_scalar_abi_in_place(
+                                    dst,
+                                    p[i],
+                                    pair_tys.map(|pt| pt[i].ty),
+                                    &mut out,
+                                );
+                            }
                         }
                     }
                     PassMode::DirectScalar(s) if !s.is_float && s.bits < 64 => {
                         if let Some(dst) = self.val_to_vreg[pv.index()] {
-                            self.emit_canonicalize_scalar_abi_in_place(
-                                dst,
-                                s,
-                                Some(self.func.ty(pv)),
-                                &mut out,
-                            );
+                            self.emit_canonicalize_scalar_abi_in_place(dst, s, Some(self.func.ty(pv)), &mut out);
                         }
                     }
                     PassMode::Ignore
@@ -461,11 +185,7 @@ impl<'a> IselCtx<'a> {
                     | PassMode::DirectScalar(_) => {}
                     PassMode::Direct => {
                         if let Some(dst) = self.val_to_vreg[pv.index()] {
-                            self.emit_canonicalize_narrow_in_place(
-                                dst,
-                                self.func.ty(pv),
-                                &mut out,
-                            );
+                            self.emit_canonicalize_narrow_in_place(dst, self.func.ty(pv), &mut out);
                         }
                     }
                 }
@@ -482,8 +202,13 @@ impl<'a> IselCtx<'a> {
             let max_sel_sz = if allow_select_cmp_fuse { 16 } else { 8 };
             for &v in &block.insts {
                 let r = self.func.inst(v);
-                if r.is_dead() || r.op != Opcode::Select || self.is_bank1_val(v)
-                    || self.func.types.size_align(self.func.ty(v)).is_some_and(|sa| sa.size > max_sel_sz) { continue }
+                if r.is_dead()
+                    || r.op != Opcode::Select
+                    || self.is_bank1_val(v)
+                    || self.func.types.size_of(self.func.ty(v)).is_some_and(|size| size > max_sel_sz)
+                {
+                    continue;
+                }
                 let c = ValueId(r.aux);
                 let cmp = self.func.inst(c);
                 let cmp_lhs_ty = self.func.ty(ValueId(cmp.a));
@@ -491,14 +216,16 @@ impl<'a> IselCtx<'a> {
                     !self.is_bank1_val(ValueId(cmp.a))
                         && self.float_bits_of_ty(cmp_lhs_ty).is_none()
                         && self.is_128_int(cmp_lhs_ty).is_none()
-                        && self.func.types.size_align(cmp_lhs_ty).is_some_and(|sa| sa.size <= 8)
+                        && self.func.types.size_of(cmp_lhs_ty).is_some_and(|size| size <= 8)
                 } else {
                     matches!(self.func.types.shape(cmp_lhs_ty), TypeShape::Int { .. })
                         && self.is_128_int(cmp_lhs_ty).is_none()
                 };
-                if cmp.op == Opcode::BinOp && (2..u8::MAX).contains(&cmp.uses)
+                if cmp.op == Opcode::BinOp
+                    && (2..u8::MAX).contains(&cmp.uses)
                     && binop_to_cc(decode_binop(cmp.aux), cmp.is_signed()).is_some()
-                    && lhs_ok {
+                    && lhs_ok
+                {
                     *shared.entry(c).or_default() += 1;
                 }
             }
@@ -531,9 +258,7 @@ impl<'a> IselCtx<'a> {
         if let Some(cv) = fused_cmp_val.filter(|c| !shared.contains_key(c)) {
             let crec = self.func.inst(cv);
             let cop = decode_binop(crec.aux);
-            if matches!(cop, BinaryOp::Eq | BinaryOp::Ne)
-                && self.const_i32(ValueId(crec.b)) == Some(0)
-            {
+            if matches!(cop, BinaryOp::Eq | BinaryOp::Ne) && self.const_i32(ValueId(crec.b)) == Some(0) {
                 let and_id = ValueId(crec.a);
                 let arec = self.func.inst(and_id);
                 if arec.op == Opcode::BinOp
@@ -543,13 +268,8 @@ impl<'a> IselCtx<'a> {
                     && let Some(mask) = self.const_i32(ValueId(arec.b))
                     && mask >= 0
                 {
-                    let is_32 = self.is_32_cmp(self.func.ty(ValueId(arec.a)), false)
-                        || mask >= 0;
-                    let cc = if cop == BinaryOp::Eq {
-                        CondCode::E
-                    } else {
-                        CondCode::Ne
-                    };
+                    let is_32 = self.is_32_cmp(self.func.ty(ValueId(arec.a)), false) || mask >= 0;
+                    let cc = if cop == BinaryOp::Eq { CondCode::E } else { CondCode::Ne };
                     fused_test_and = Some((and_id, ValueId(arec.a), mask, is_32, cc));
                 }
             }
@@ -582,11 +302,7 @@ impl<'a> IselCtx<'a> {
             if !rec.is_dead()
                 && rec.op == Opcode::Select
                 && !self.is_bank1_val(v)
-                && self
-                    .func
-                    .types
-                    .size_align(self.func.ty(v))
-                    .is_none_or(|sa| sa.size <= max_sel_sz)
+                && self.func.types.size_of(self.func.ty(v)).is_none_or(|size| size <= max_sel_sz)
             {
                 let mut c = ValueId(rec.aux);
                 let mut invert = false;
@@ -605,12 +321,8 @@ impl<'a> IselCtx<'a> {
                             break;
                         }
                         if cr.op == Opcode::Copy
-                            || (cr.op == Opcode::Cast
-                                && decode_cast(cr.aux) == CastKind::IntToInt
-                                && matches!(
-                                    self.func.types.shape(self.func.ty(ValueId(cr.a))),
-                                    TypeShape::Bool
-                                ))
+                            || (cr.cast_kind() == Some(CastKind::IntToInt)
+                                && matches!(self.func.types.shape(self.func.ty(ValueId(cr.a))), TypeShape::Bool))
                         {
                             intermediates[n_inter] = c;
                             n_inter += 1;
@@ -647,12 +359,7 @@ impl<'a> IselCtx<'a> {
         }
 
         // Detect Tail-Call Optimization (`CallDirect` immediately followed by `Return` or `Trap`)!
-        let last_live_inst = block
-            .insts
-            .iter()
-            .rev()
-            .copied()
-            .find(|&v| !self.func.inst(v).is_dead());
+        let last_live_inst = block.insts.iter().rev().copied().find(|&v| !self.func.inst(v).is_dead());
         let mut tail_call_inst: Option<ValueId> = None;
         let mut suppress_trap_after_diverge_call = false;
         if let Some(lv) = last_live_inst {
@@ -666,12 +373,7 @@ impl<'a> IselCtx<'a> {
                     let av = ValueId(raw);
                     let mode = callee.abi.args.get(ai).copied();
                     if mode == Some(PassMode::Ignore)
-                        || (mode.is_none()
-                            && self
-                                .func
-                                .types
-                                .size_align(self.func.ty(av))
-                                .is_some_and(|sa| sa.size == 0))
+                        || (mode.is_none() && self.func.types.size_of(self.func.ty(av)) == Some(0))
                     {
                         continue;
                     }
@@ -679,12 +381,24 @@ impl<'a> IselCtx<'a> {
                         Some(PassMode::DirectScalar(ScalarAbi { is_float: true, .. }))
                         | Some(PassMode::Vector { .. }) => xmm_args_cnt += 1,
                         Some(PassMode::ScalarPair(p)) => {
-                            if p[0].is_float { xmm_args_cnt += 1; } else { gpr_args_cnt += 1; }
-                            if p[1].is_float { xmm_args_cnt += 1; } else { gpr_args_cnt += 1; }
+                            if p[0].is_float {
+                                xmm_args_cnt += 1;
+                            } else {
+                                gpr_args_cnt += 1;
+                            }
+                            if p[1].is_float {
+                                xmm_args_cnt += 1;
+                            } else {
+                                gpr_args_cnt += 1;
+                            }
                         }
                         Some(PassMode::Cast(c)) => {
                             for l in c.lanes.into_iter().flatten() {
-                                if l.is_float { xmm_args_cnt += 1; } else { gpr_args_cnt += 1; }
+                                if l.is_float {
+                                    xmm_args_cnt += 1;
+                                } else {
+                                    gpr_args_cnt += 1;
+                                }
                             }
                         }
                         Some(PassMode::IndirectOnStack) => has_stack_only_arg = true,
@@ -705,12 +419,9 @@ impl<'a> IselCtx<'a> {
                     && callee.atomic_kind.is_none()
                     && !callee.symbol.starts_with(crate::asm::X86_ASM_PREFIX);
                 let ret_abi_matches = callee.abi.ret == self.func.abi.ret;
-                let callee_is_never =
-                    matches!(self.func.types.shape(self.func.ty(lv)), TypeShape::Never);
+                let callee_is_never = matches!(self.func.types.shape(self.func.ty(lv)), TypeShape::Never);
                 match &block.term {
-                    Terminator::Return(Some(rv))
-                        if *rv == lv && can_sibling_tco && ret_abi_matches =>
-                    {
+                    Terminator::Return(Some(rv)) if *rv == lv && can_sibling_tco && ret_abi_matches => {
                         tail_call_inst = Some(lv);
                     }
                     Terminator::Return(None) if can_sibling_tco && ret_abi_matches => {
@@ -750,15 +461,9 @@ impl<'a> IselCtx<'a> {
             let mut trunc_uses: HashMap<ValueId, usize> = HashMap::default();
             for &v in &block.insts {
                 let r = self.func.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
-                let is_low_extract = (r.op == Opcode::Cast
-                    && decode_cast(r.aux) == CastKind::IntToInt
-                    && self
-                        .func
-                        .scalar_int_info(self.func.ty(v))
-                        .is_some_and(|(bits, _)| bits <= 64))
+                if r.is_dead() { continue; }
+                let is_low_extract = (r.cast_kind() == Some(CastKind::IntToInt)
+                    && self.func.scalar_int_info(self.func.ty(v)).is_some_and(|(bits, _)| bits <= 64))
                     || (r.op == Opcode::ExtractWord && r.aux == 0);
                 if is_low_extract {
                     let src = ValueId(r.a);
@@ -769,10 +474,7 @@ impl<'a> IselCtx<'a> {
             }
             for (src, cnt) in trunc_uses {
                 let sr = self.func.inst(src);
-                if sr.uses < u8::MAX
-                    && usize::from(sr.uses) == cnt
-                    && self.val_to_vreg_hi[src.index()].is_none()
-                {
+                if sr.uses < u8::MAX && usize::from(sr.uses) == cnt && self.val_to_vreg_hi[src.index()].is_none() {
                     self.u128_hi_dead.insert(src);
                 }
             }
@@ -786,8 +488,7 @@ impl<'a> IselCtx<'a> {
         let mut bit_test = fused_test_and.and_then(|(_, shift, mask, _, cc)| {
             let sr = self.func.inst(shift);
             if mask != 1
-                || sr.op != Opcode::BinOp
-                || decode_binop(sr.aux) != BinaryOp::Shr
+                || sr.binary_op() != Some(BinaryOp::Shr)
                 || sr.is_pinned()
                 || sr.uses != 1
                 || !inst_pos.contains_key(&shift)
@@ -800,11 +501,7 @@ impl<'a> IselCtx<'a> {
             Some(BitTest {
                 bits: ValueId(sr.a),
                 index: ValueId(sr.b),
-                cc: if cc == CondCode::Ne {
-                    CondCode::B
-                } else {
-                    CondCode::Ae
-                },
+                cc: if cc == CondCode::Ne { CondCode::B } else { CondCode::Ae },
             })
         });
         // Match single-bit predicates separately from raw mask values. Only
@@ -829,8 +526,7 @@ impl<'a> IselCtx<'a> {
             let ar = self.func.inst(and_v);
             if ar.is_dead()
                 || ar.is_pinned()
-                || ar.op != Opcode::BinOp
-                || decode_binop(ar.aux) != BinaryOp::BitAnd
+                || ar.binary_op() != Some(BinaryOp::BitAnd)
                 || !inst_pos.contains_key(&and_v)
                 || skipped.contains_key(&and_v)
             {
@@ -840,19 +536,13 @@ impl<'a> IselCtx<'a> {
             let b = ValueId(ar.b);
             // Form 1: `(sh >> s) & 1` or `1 & (sh >> s)` (optional truncating IntToInt cast on `sh`).
             for (cand, one) in [(a, b), (b, a)] {
-                if self.const_u128(one) != Some(1) {
-                    continue;
-                }
+                if self.const_u128(one) != Some(1) { continue; }
                 let mut cur = cand;
                 let mut extra = [ValueId::NONE; 3];
                 let mut n_extra = 0usize;
                 let cr = self.func.inst(cur);
-                let is_low_trunc = (cr.op == Opcode::Cast
-                    && decode_cast(cr.aux) == CastKind::IntToInt
-                    && self
-                        .func
-                        .scalar_int_info(self.func.ty(cur))
-                        .is_some_and(|(bits, _)| bits <= 64))
+                let is_low_trunc = (cr.cast_kind() == Some(CastKind::IntToInt)
+                    && self.func.scalar_int_info(self.func.ty(cur)).is_some_and(|(bits, _)| bits <= 64))
                     || (cr.op == Opcode::ExtractWord && cr.aux == 0);
                 if !cr.is_dead()
                     && !cr.is_pinned()
@@ -869,8 +559,7 @@ impl<'a> IselCtx<'a> {
                 if sr.is_dead()
                     || sr.is_pinned()
                     || sr.uses != 1
-                    || sr.op != Opcode::BinOp
-                    || !matches!(decode_binop(sr.aux), BinaryOp::Shr | BinaryOp::ShrUnchecked)
+                    || !matches!(sr.binary_op(), Some(BinaryOp::Shr | BinaryOp::ShrUnchecked))
                     || !inst_pos.contains_key(&cur)
                     || skipped.contains_key(&cur)
                 {
@@ -878,9 +567,7 @@ impl<'a> IselCtx<'a> {
                 }
                 let x = ValueId(sr.a);
                 let idx = ValueId(sr.b);
-                if self.const_u128(idx).is_some() {
-                    continue;
-                }
+                if self.const_u128(idx).is_some() { continue; }
                 if supported(x) {
                     extra[n_extra] = cur;
                     n_extra += 1;
@@ -894,20 +581,15 @@ impl<'a> IselCtx<'a> {
                     if sr.is_dead()
                         || sr.is_pinned()
                         || sr.uses != 1
-                        || sr.op != Opcode::BinOp
-                        || !matches!(decode_binop(sr.aux), BinaryOp::Shl | BinaryOp::ShlUnchecked)
+                        || !matches!(sr.binary_op(), Some(BinaryOp::Shl | BinaryOp::ShlUnchecked))
                         || !inst_pos.contains_key(&sh_v)
                         || skipped.contains_key(&sh_v)
                     {
                         continue;
                     }
-                    if self.const_u128(ValueId(sr.a)) != Some(1) {
-                        continue;
-                    }
+                    if self.const_u128(ValueId(sr.a)) != Some(1) { continue; }
                     let idx = ValueId(sr.b);
-                    if self.const_u128(idx).is_some() {
-                        continue;
-                    }
+                    if self.const_u128(idx).is_some() { continue; }
                     if supported(x) && self.func.ty(x) == self.func.ty(sh_v) {
                         let extra = [sh_v, ValueId::NONE, ValueId::NONE];
                         return Some((x, idx, extra, 1));
@@ -916,74 +598,58 @@ impl<'a> IselCtx<'a> {
             }
             None
         };
+        // Branches can consume a bare bit. Select and SETcc require a zero comparison.
+        let zero_test = |v: ValueId| {
+            let r = self.func.inst(v);
+            let cc = match r.binary_op()? {
+                BinaryOp::Eq => CondCode::Ae,
+                BinaryOp::Ne => CondCode::B,
+                _ => return None,
+            };
+            let (a, b) = (ValueId(r.a), ValueId(r.b));
+            if self.const_u128(b) == Some(0) {
+                Some((a, cc))
+            } else if self.const_u128(a) == Some(0) {
+                Some((b, cc))
+            } else {
+                None
+            }
+        };
+        let fuse_bit = |value: ValueId, cc, branch: bool, skipped: &mut HashMap<ValueId, ()>| {
+            let r = self.func.inst(value);
+            let unwrap = !r.is_dead()
+                && !r.is_pinned()
+                && r.uses == 1
+                && (r.cast_kind() == Some(CastKind::IntToInt) || (r.op == Opcode::ExtractWord && r.aux == 0))
+                && inst_pos.contains_key(&value)
+                && (branch || !skipped.contains_key(&value));
+            let inner = if unwrap { ValueId(r.a) } else { value };
+            if self.func.inst(inner).uses != 1 { return None; }
+            let (bits, index, extra, n) =
+                match_bt_and(inner, !unwrap, allow_u64_bt && (!branch || allow_word_bt), skipped)?;
+            skipped.insert(inner, ());
+            if unwrap {
+                skipped.insert(value, ());
+            }
+            for &v in &extra[..n] {
+                skipped.insert(v, ());
+            }
+            Some(BitTest { bits, index, cc })
+        };
         if bit_test.is_none()
             && (allow_u128_bt || allow_word_bt)
             && let Terminator::Branch { cond, .. } = block.term
             && !shared.contains_key(&cond)
         {
-            let mut extra_skip = [ValueId::NONE; 4];
-            let mut n_skip = 0usize;
-            let (mut inner, cc) = {
-                let cr = self.func.inst(cond);
-                if !cr.is_dead()
-                    && !cr.is_pinned()
-                    && cr.uses == 1
-                    && cr.op == Opcode::BinOp
-                    && matches!(decode_binop(cr.aux), BinaryOp::Eq | BinaryOp::Ne)
-                    && inst_pos.contains_key(&cond)
-                {
-                    let ca = ValueId(cr.a);
-                    let cb = ValueId(cr.b);
-                    let zero_side = if self.const_u128(cb) == Some(0) {
-                        Some(ca)
-                    } else if self.const_u128(ca) == Some(0) {
-                        Some(cb)
-                    } else {
-                        None
-                    };
-                    if let Some(lhs) = zero_side {
-                        extra_skip[n_skip] = cond;
-                        n_skip += 1;
-                        let cc = if decode_binop(cr.aux) == BinaryOp::Eq {
-                            CondCode::Ae
-                        } else {
-                            CondCode::B
-                        };
-                        (lhs, cc)
-                    } else {
-                        (cond, CondCode::B)
-                    }
-                } else {
-                    (cond, CondCode::B)
-                }
-            };
-            // Unwrap optional single-use `Cast(IntToInt)` on a `BitAnd(..., 1)` result.
-            let mut saw_post_cast = false;
-            let ir = self.func.inst(inner);
-            if !ir.is_dead()
-                && !ir.is_pinned()
-                && ir.uses == 1
-                && ((ir.op == Opcode::Cast && decode_cast(ir.aux) == CastKind::IntToInt)
-                    || (ir.op == Opcode::ExtractWord && ir.aux == 0))
-                && inst_pos.contains_key(&inner)
-            {
-                extra_skip[n_skip] = inner;
-                n_skip += 1;
-                inner = ValueId(ir.a);
-                saw_post_cast = true;
-            }
-            let and_r = self.func.inst(inner);
-            if and_r.uses == 1
-                && let Some((bits, index, extra, n_extra)) =
-                    match_bt_and(inner, !saw_post_cast, allow_word_bt && allow_u64_bt, &skipped_loads)
-            {
-                bit_test = Some(BitTest { bits, index, cc });
-                skipped_loads.insert(inner, ());
-                for &sv in &extra_skip[..n_skip] {
-                    skipped_loads.insert(sv, ());
-                }
-                for &sv in &extra[..n_extra] {
-                    skipped_loads.insert(sv, ());
+            let r = self.func.inst(cond);
+            let cmp = (!r.is_dead() && !r.is_pinned() && r.uses == 1 && inst_pos.contains_key(&cond))
+                .then(|| zero_test(cond))
+                .flatten();
+            let (value, cc) = cmp.unwrap_or((cond, CondCode::B));
+            if let Some(test) = fuse_bit(value, cc, true, &mut skipped_loads) {
+                bit_test = Some(test);
+                if cmp.is_some() {
+                    skipped_loads.insert(cond, ());
                 }
                 fused_cmp_val = None;
                 fused_test_and = None;
@@ -1013,29 +679,41 @@ impl<'a> IselCtx<'a> {
                 let cr = self.func.inst(cmp);
                 if self.const_i32(ValueId(cr.b)) != Some(0) { return None; }
                 let cc = match decode_binop(cr.aux) {
-                    BinaryOp::Eq => CondCode::E, BinaryOp::Ne => CondCode::Ne, _ => return None,
+                    BinaryOp::Eq => CondCode::E,
+                    BinaryOp::Ne => CondCode::Ne,
+                    _ => return None,
                 };
                 (ValueId(cr.a), cc)
-            } else { (cond, CondCode::Ne) };
+            } else {
+                (cond, CondCode::Ne)
+            };
             let ar = self.func.inst(and);
-            if ar.op != Opcode::BinOp || decode_binop(ar.aux) != BinaryOp::BitAnd
-                || ar.uses != 1 || !inst_pos.contains_key(&and) { return None; }
+            if ar.binary_op() != Some(BinaryOp::BitAnd) || ar.uses != 1 || !inst_pos.contains_key(&and) { return None; }
             let a = ValueId(ar.a);
             let b = ValueId(ar.b);
-            for (load,mask) in [(a,b),(b,a)] {
+            for (load, mask) in [(a, b), (b, a)] {
                 let lr = self.func.inst(load);
-                if lr.op != Opcode::Load || lr.is_pinned() || lr.uses != 1
+                if lr.op != Opcode::Load
+                    || lr.is_pinned()
+                    || lr.uses != 1
                     || skipped_loads.contains_key(&load)
                     || self.wide_edges.sub_loads.contains_key(&load)
                     || self.func.ty(load) != self.func.ty(mask)
-                    || !matches!(self.func.scalar_int_info(self.func.ty(load)),Some((8|16|32|64,_))) { continue; }
+                    || !matches!(self.func.scalar_int_info(self.func.ty(load)), Some((8 | 16 | 32 | 64, _)))
+                {
+                    continue;
+                }
                 if let Some(&pos) = inst_pos.get(&load)
                     && effects.mem_safe_between(self.func, pos, block.insts.len(), lr)
-                { return Some((and,load,mask,cc)); }
+                {
+                    return Some((and, load, mask, cc));
+                }
             }
             None
         })();
-        if let Some((_,load,_,_)) = mem_test { skipped_loads.insert(load,()); }
+        if let Some((_, load, _, _)) = mem_test {
+            skipped_loads.insert(load, ());
+        }
         // A single-use load compared only by the branch can stay in
         // memory, including in a loop. Keep the original access width
         // and require it to survive all effects up to the terminator.
@@ -1066,10 +744,7 @@ impl<'a> IselCtx<'a> {
             }
             let lr = self.func.inst(cur);
             let width_ok = matches!(self.func.types.shape(self.func.ty(cur)), TypeShape::Bool)
-                || matches!(
-                    self.func.scalar_int_info(self.func.ty(cur)),
-                    Some((8 | 16 | 32 | 64, _))
-                );
+                || matches!(self.func.scalar_int_info(self.func.ty(cur)), Some((8 | 16 | 32 | 64, _)));
             if !lr.is_dead()
                 && lr.op == Opcode::Load
                 && !lr.is_pinned()
@@ -1093,7 +768,10 @@ impl<'a> IselCtx<'a> {
         };
         for (pi, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
-            if rec.is_dead() || rec.op != Opcode::BinOp || (fused_test_and.is_some() || mem_test.is_some()) && Some(v) == fused_cmp_val {
+            if rec.is_dead()
+                || rec.op != Opcode::BinOp
+                || (fused_test_and.is_some() || mem_test.is_some()) && Some(v) == fused_cmp_val
+            {
                 continue;
             }
             if binop_to_cc(decode_binop(rec.aux), rec.is_signed()).is_none()
@@ -1109,9 +787,7 @@ impl<'a> IselCtx<'a> {
                 block.insts.len()
             } else if let Some((&sel_v, _)) = fused_select_cmps.iter().find(|&(_, &(c, _))| c == v) {
                 // Never fuse a memory load into a 16B pair Select (would execute twice for lo+hi).
-                if self.func.types.size_align(self.func.ty(sel_v)).is_some_and(|sa| sa.size > 8) {
-                    continue;
-                }
+                if self.func.types.is_wider_than_word(self.func.ty(sel_v)) { continue; }
                 inst_pos.get(&sel_v).copied().unwrap_or(pi)
             } else {
                 pi
@@ -1135,10 +811,7 @@ impl<'a> IselCtx<'a> {
                 let (bits, signed) = match self.func.scalar_int_info(self.func.ty(load)) {
                     Some((1, false)) if allow_cmp_mem_zero => (8u8, false),
                     Some((b @ (8 | 16 | 32 | 64), s)) => (b, s),
-                    None if allow_cmp_mem_zero
-                        && eq
-                        && self.func.types.size_align(self.func.ty(load)).is_some_and(|sa| sa.size == 1) =>
-                    {
+                    None if allow_cmp_mem_zero && eq && self.func.types.size_of(self.func.ty(load)) == Some(1) => {
                         (8u8, false)
                     }
                     _ => return None,
@@ -1150,9 +823,15 @@ impl<'a> IselCtx<'a> {
                         None => return None,
                     };
                     if (!lhs && !(allow_cmp_mem_zero && eq))
-                        || bits > dest_bits || bits > 16 || cand_rec.is_pinned()
-                        || decode_cast(cand_rec.aux) != CastKind::IntToInt || cand_rec.uses != 1
-                        || !inst_pos.contains_key(&cand) { return None; }
+                        || bits > dest_bits
+                        || bits > 16
+                        || cand_rec.is_pinned()
+                        || decode_cast(cand_rec.aux) != CastKind::IntToInt
+                        || cand_rec.uses != 1
+                        || !inst_pos.contains_key(&cand)
+                    {
+                        return None;
+                    }
                     // Reinterpreting a byte or word keeps all its bits. The
                     // branch uses the signedness after the cast. Widening
                     // still requires the original extension to match.
@@ -1168,22 +847,20 @@ impl<'a> IselCtx<'a> {
                     let min = if cmp_signed { -(1i64 << (bits - 1)) } else { 0 };
                     let max = (1i64 << (bits - u8::from(cmp_signed))) - 1;
                     if k < min || k > max { return None; }
-                } else if self.func.ty(other) != self.func.ty(cand)
-                    || (bits < 32 && !eq && signed != rec.is_signed())
-                {
+                } else if self.func.ty(other) != self.func.ty(cand) || (bits < 32 && !eq && signed != rec.is_signed()) {
                     return None;
                 }
                 let pos = *inst_pos.get(&load)?;
                 (pos < exec_pos && effects.mem_safe_between(self.func, pos, exec_pos, lr)).then_some(load)
             };
-            if let Some(load) = can_fuse(lhs_id,rhs_id,true) {
-                fused_cmp_loads.insert(v,(load,true));
-                skipped_loads.insert(load,());
-                skipped_loads.insert(lhs_id,());
-            } else if let Some(load) = can_fuse(rhs_id,lhs_id,false) {
-                fused_cmp_loads.insert(v,(load,false));
-                skipped_loads.insert(load,());
-                skipped_loads.insert(rhs_id,());
+            if let Some(load) = can_fuse(lhs_id, rhs_id, true) {
+                fused_cmp_loads.insert(v, (load, true));
+                skipped_loads.insert(load, ());
+                skipped_loads.insert(lhs_id, ());
+            } else if let Some(load) = can_fuse(rhs_id, lhs_id, false) {
+                fused_cmp_loads.insert(v, (load, false));
+                skipped_loads.insert(load, ());
+                skipped_loads.insert(rhs_id, ());
             }
         }
 
@@ -1193,13 +870,9 @@ impl<'a> IselCtx<'a> {
         let unwrap_vec_cast = !kfrc_cfg_ir::PassEnv::get().is_disabled("vec_fuse_unwrap_cast");
         for (pi, &v) in block.insts.iter().enumerate() {
             let rec = self.func.inst(v);
-            if rec.is_dead() || rec.op != Opcode::VecBinOp {
-                continue;
-            }
+            if rec.is_dead() || rec.op != Opcode::VecBinOp { continue; }
             let width_bits = self.func.vec_width_bits(self.func.ty(v)).unwrap_or(0);
-            if width_bits != 256 && width_bits != 512 {
-                continue;
-            }
+            if width_bits != 256 && width_bits != 512 { continue; }
             let sop = decode_simd128(rec.aux);
             if sop.is_unary()
                 || sop.is_bitmask()
@@ -1216,81 +889,53 @@ impl<'a> IselCtx<'a> {
             }
             let lhs_id = ValueId(rec.a);
             let rhs_id = ValueId(rec.b);
-            let can_fuse_vec = |cand: ValueId,
-                                skipped: &HashMap<ValueId, ()>|
-             -> Option<(ValueId, [ValueId; 4], usize)> {
-                let mut cur = cand;
-                let mut intermediates = [ValueId::NONE; 4];
-                let mut n_inter = 0usize;
-                if unwrap_vec_cast {
-                    while n_inter < 4 {
-                        let r = self.func.inst(cur);
-                        if r.is_dead()
-                            || r.uses != 1
-                            || skipped.contains_key(&cur)
-                            || self.func.vec_width_bits(self.func.ty(cur)) != Some(width_bits)
-                            || !inst_pos.contains_key(&cur)
-                        {
-                            break;
+            let can_fuse_vec =
+                |cand: ValueId, skipped: &HashMap<ValueId, ()>| -> Option<(ValueId, [ValueId; 4], usize)> {
+                    let mut cur = cand;
+                    let mut intermediates = [ValueId::NONE; 4];
+                    let mut n_inter = 0usize;
+                    if unwrap_vec_cast {
+                        while n_inter < 4 {
+                            let r = self.func.inst(cur);
+                            if r.is_dead()
+                                || r.uses != 1
+                                || skipped.contains_key(&cur)
+                                || self.func.vec_width_bits(self.func.ty(cur)) != Some(width_bits)
+                                || !inst_pos.contains_key(&cur)
+                            {
+                                break;
+                            }
+                            let is_trans_copy = r.op == Opcode::Copy || r.cast_kind() == Some(CastKind::Transmute);
+                            if !is_trans_copy { break; }
+                            intermediates[n_inter] = cur;
+                            n_inter += 1;
+                            cur = ValueId(r.a);
                         }
-                        let is_trans_copy = r.op == Opcode::Copy
-                            || (r.op == Opcode::Cast
-                                && decode_cast(r.aux) == CastKind::Transmute);
-                        if !is_trans_copy {
-                            break;
-                        }
-                        intermediates[n_inter] = cur;
-                        n_inter += 1;
-                        cur = ValueId(r.a);
                     }
-                }
-                let lrec = self.func.inst(cur);
-                if lrec.is_dead()
-                    || lrec.op != Opcode::Load
-                    || lrec.uses != 1
-                    || skipped.contains_key(&cur)
-                    || self.func.vec_width_bits(self.func.ty(cur)) != Some(width_bits)
-                {
-                    return None;
-                }
-                if let Some(&lpos) = inst_pos.get(&cur)
-                    && lpos < pi
-                    && effects.mem_safe_between(self.func, lpos, pi, lrec)
-                {
-                    return Some((cur, intermediates, n_inter));
-                }
-                None
-            };
-            let is_comm = matches!(
-                sop,
-                Simd128Op::BitAnd
-                    | Simd128Op::BitOr
-                    | Simd128Op::BitXor
-                    | Simd128Op::Add8
-                    | Simd128Op::Add16
-                    | Simd128Op::Add32
-                    | Simd128Op::Add64
-                    | Simd128Op::MulLo16
-                    | Simd128Op::MulHiU16
-                    | Simd128Op::CmpEq8
-                    | Simd128Op::CmpEq16
-                    | Simd128Op::CmpEq32
-                    | Simd128Op::CmpEq64
-                    | Simd128Op::MinU8
-                    | Simd128Op::MaxU8
-                    | Simd128Op::MinS8
-                    | Simd128Op::MaxS8
-            );
-            if let Some((load_v, inter, n_inter)) = can_fuse_vec(rhs_id, &skipped_loads) {
-                fused_vec_loads.insert(v, (load_v, false));
-                skipped_loads.insert(load_v, ());
-                for &iv in &inter[..n_inter] {
-                    skipped_loads.insert(iv, ());
-                }
-            } else if is_comm
-                && let Some((load_v, inter, n_inter)) = can_fuse_vec(lhs_id, &skipped_loads)
-            {
-                fused_vec_loads.insert(v, (load_v, true));
+                    let lrec = self.func.inst(cur);
+                    if lrec.is_dead()
+                        || lrec.op != Opcode::Load
+                        || lrec.uses != 1
+                        || skipped.contains_key(&cur)
+                        || self.func.vec_width_bits(self.func.ty(cur)) != Some(width_bits)
+                    {
+                        return None;
+                    }
+                    if let Some(&lpos) = inst_pos.get(&cur)
+                        && lpos < pi
+                        && effects.mem_safe_between(self.func, lpos, pi, lrec)
+                    {
+                        return Some((cur, intermediates, n_inter));
+                    }
+                    None
+                };
+            let mut fused = can_fuse_vec(rhs_id, &skipped_loads);
+            let swap = fused.is_none() && crate::mir::simd_commutes(sop, true);
+            if swap {
+                fused = can_fuse_vec(lhs_id, &skipped_loads);
+            }
+            if let Some((load_v, inter, n_inter)) = fused {
+                fused_vec_loads.insert(v, (load_v, swap));
                 skipped_loads.insert(load_v, ());
                 for &iv in &inter[..n_inter] {
                     skipped_loads.insert(iv, ());
@@ -1307,16 +952,11 @@ impl<'a> IselCtx<'a> {
             src3_load: Option<ValueId>,
         }
         let mut fused_ternlogs: HashMap<ValueId, FusedTernlog> = HashMap::default();
-        if self
-            .func
-            .target_features
-            .has(kfrc_cfg_ir::TargetFeatureSet::AVX512F)
+        if self.func.target_features.has(kfrc_cfg_ir::TargetFeatureSet::AVX512F)
             && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_vpternlogq")
         {
             for (pi, &v) in block.insts.iter().enumerate().rev() {
-                if skipped_loads.contains_key(&v) {
-                    continue;
-                }
+                if skipped_loads.contains_key(&v) { continue; }
                 let rec = self.func.inst(v);
                 if rec.is_dead()
                     || rec.op != Opcode::VecBinOp
@@ -1328,46 +968,43 @@ impl<'a> IselCtx<'a> {
                 let lhs_id = ValueId(rec.a);
                 let rhs_id = ValueId(rec.b);
                 let outer_load = fused_vec_loads.get(&v).copied();
-                let find_inner_xor = |cand: ValueId,
-                                      skipped: &HashMap<ValueId, ()>|
-                 -> Option<(ValueId, [ValueId; 4], usize)> {
-                    let mut cur = cand;
-                    let mut inter = [ValueId::NONE; 4];
-                    let mut n_inter = 0usize;
-                    while n_inter < 4 {
-                        let r = self.func.inst(cur);
-                        if r.is_dead()
-                            || r.uses != 1
-                            || skipped.contains_key(&cur)
-                            || self.func.vec_width_bits(self.func.ty(cur)) != Some(512)
-                            || !inst_pos.contains_key(&cur)
-                        {
-                            break;
+                let find_inner_xor =
+                    |cand: ValueId, skipped: &HashMap<ValueId, ()>| -> Option<(ValueId, [ValueId; 4], usize)> {
+                        let mut cur = cand;
+                        let mut inter = [ValueId::NONE; 4];
+                        let mut n_inter = 0usize;
+                        while n_inter < 4 {
+                            let r = self.func.inst(cur);
+                            if r.is_dead()
+                                || r.uses != 1
+                                || skipped.contains_key(&cur)
+                                || self.func.vec_width_bits(self.func.ty(cur)) != Some(512)
+                                || !inst_pos.contains_key(&cur)
+                            {
+                                break;
+                            }
+                            if r.op == Opcode::Copy || r.cast_kind() == Some(CastKind::Transmute) {
+                                inter[n_inter] = cur;
+                                n_inter += 1;
+                                cur = ValueId(r.a);
+                            } else {
+                                break;
+                            }
                         }
-                        if r.op == Opcode::Copy
-                            || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::Transmute)
+                        let ir = self.func.inst(cur);
+                        if !ir.is_dead()
+                            && ir.op == Opcode::VecBinOp
+                            && decode_simd128(ir.aux) == Simd128Op::BitXor
+                            && ir.uses == 1
+                            && !skipped.contains_key(&cur)
+                            && self.func.vec_width_bits(self.func.ty(cur)) == Some(512)
+                            && inst_pos.get(&cur).is_some_and(|&ip| ip < pi)
                         {
-                            inter[n_inter] = cur;
-                            n_inter += 1;
-                            cur = ValueId(r.a);
+                            Some((cur, inter, n_inter))
                         } else {
-                            break;
+                            None
                         }
-                    }
-                    let ir = self.func.inst(cur);
-                    if !ir.is_dead()
-                        && ir.op == Opcode::VecBinOp
-                        && decode_simd128(ir.aux) == Simd128Op::BitXor
-                        && ir.uses == 1
-                        && !skipped.contains_key(&cur)
-                        && self.func.vec_width_bits(self.func.ty(cur)) == Some(512)
-                        && inst_pos.get(&cur).is_some_and(|&ip| ip < pi)
-                    {
-                        Some((cur, inter, n_inter))
-                    } else {
-                        None
-                    }
-                };
+                    };
                 // Try the side that does NOT hold `outer_load` first (or either side if no outer_load).
                 let candidates = match outer_load {
                     Some((_, false)) => [(lhs_id, rhs_id)],
@@ -1386,9 +1023,7 @@ impl<'a> IselCtx<'a> {
                         found = Some((m, lhs_id));
                     }
                 }
-                let Some(((inner_v, inter, n_inter), other_outer)) = found else {
-                    continue;
-                };
+                let Some(((inner_v, inter, n_inter), other_outer)) = found else { continue; };
                 let inner_load = fused_vec_loads.get(&inner_v).copied();
                 if outer_load.is_some() && inner_load.is_some() {
                     // Two fused memory operands already take 2 `vpxorq [mem]` ops.
@@ -1404,9 +1039,7 @@ impl<'a> IselCtx<'a> {
                     let safe = inst_pos
                         .get(&il)
                         .is_some_and(|&lpos| lpos < pi && effects.mem_safe_between(self.func, lpos, pi, ilrec));
-                    if !safe {
-                        continue;
-                    }
+                    if !safe { continue; }
                     let inner_reg = if swapped { ib } else { ia };
                     (inner_reg, other_outer, None, Some(il))
                 } else {
@@ -1416,8 +1049,7 @@ impl<'a> IselCtx<'a> {
                 // single-use products of the same accumulator, the later
                 // product can reuse the old accumulator's register. Tying
                 // the earlier one instead forces a copy on the backedge.
-                let prefer_late = block.loop_depth > 0
-                    && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_ternlog_tie");
+                let prefer_late = block.loop_depth > 0 && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_ternlog_tie");
                 let rank = |v: ValueId| {
                     let single = self.func.inst(v).uses == 1;
                     (single, if single && prefer_late { inst_pos.get(&v) } else { None })
@@ -1426,7 +1058,9 @@ impl<'a> IselCtx<'a> {
                 if rank(src2) > rank(src1) {
                     std::mem::swap(&mut src1, &mut src2);
                 }
-                if let Some(rc) = reg_c && rank(rc) > rank(src1) {
+                if let Some(rc) = reg_c
+                    && rank(rc) > rank(src1)
+                {
                     src3 = Some(src1);
                     src1 = rc;
                 }
@@ -1436,15 +1070,7 @@ impl<'a> IselCtx<'a> {
                 for &iv in &inter[..n_inter] {
                     skipped_loads.insert(iv, ());
                 }
-                fused_ternlogs.insert(
-                    v,
-                    FusedTernlog {
-                        src1,
-                        src2,
-                        src3,
-                        src3_load: mem_load,
-                    },
-                );
+                fused_ternlogs.insert(v, FusedTernlog { src1, src2, src3, src3_load: mem_load });
             }
         }
 
@@ -1452,15 +1078,11 @@ impl<'a> IselCtx<'a> {
         // into a single hardware `MInst::DivRem` (`rax` quotient + `rdx` remainder).
         let mut fused_div_rems: HashMap<ValueId, (ValueId, ValueId)> = HashMap::default();
         if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_sdiv_const") {
-            let mut seen_dyn_div: HashMap<
-                (ValueId, ValueId, bool, kfrc_body::TyId),
-                (ValueId, bool),
-            > = HashMap::default();
+            let mut seen_dyn_div: HashMap<(ValueId, ValueId, bool, kfrc_body::TyId), (ValueId, bool)> =
+                HashMap::default();
             for &v in &block.insts {
                 let rec = self.func.inst(v);
-                if rec.is_dead() || rec.op != Opcode::BinOp {
-                    continue;
-                }
+                if rec.is_dead() || rec.op != Opcode::BinOp { continue; }
                 let bop = decode_binop(rec.aux);
                 let is_rem = match bop {
                     BinaryOp::Div | BinaryOp::DivExact => false,
@@ -1470,16 +1092,10 @@ impl<'a> IselCtx<'a> {
                 let lhs_id = ValueId(rec.a);
                 let rhs_id = ValueId(rec.b);
                 let ty = self.func.ty(lhs_id);
-                let Some((bits, ty_signed)) = self.func.scalar_int_info(ty) else {
-                    continue;
-                };
-                if !matches!(bits, 8 | 16 | 32 | 64) {
-                    continue;
-                }
+                let Some((bits, ty_signed)) = self.func.scalar_int_info(ty) else { continue; };
+                if !matches!(bits, 8 | 16 | 32 | 64) { continue; }
                 // Only fuse dynamic (non-constant) divisors; constant divisors use magic-multiply cache.
-                if self.const_u64(rhs_id).is_some() {
-                    continue;
-                }
+                if self.const_u64(rhs_id).is_some() { continue; }
                 let is_signed = rec.is_signed() || ty_signed;
                 let key = (lhs_id, rhs_id, is_signed, ty);
                 if let Some(&(first_v, first_is_rem)) = seen_dyn_div.get(&key) {
@@ -1502,73 +1118,20 @@ impl<'a> IselCtx<'a> {
         if allow_u128_bt || allow_u64_bt || allow_word_bt {
             // Upgrade `Select(Ne/Eq(bt_val, 0), t, e)` from `fused_select_cmps` directly into
             // `TestRI 64; CMov; Bt; CMov` (eliminating `SetCc` + `CmpRI 0`!).
-            let sel_keys: Vec<(ValueId, ValueId, bool)> = fused_select_cmps
-                .iter()
-                .map(|(&s, &(c, inv))| (s, c, inv))
-                .collect();
-            for (sel_v, cmp_v, inv) in sel_keys {
-                if shared.contains_key(&cmp_v)
-                    || self.func.types.size_align(self.func.ty(sel_v)).is_some_and(|sa| sa.size > 8)
+            fused_select_cmps.retain(|&sel, &mut (cmp, inv)| {
+                let r = self.func.inst(cmp);
+                if !shared.contains_key(&cmp)
+                    && !self.func.types.is_wider_than_word(self.func.ty(sel))
+                    && !r.is_dead()
+                    && !r.is_pinned()
+                    && let Some((value, cc)) = zero_test(cmp)
+                    && let Some(test) = fuse_bit(value, if inv { cc.invert() } else { cc }, false, &mut skipped_loads)
                 {
-                    continue;
+                    fused_select_bt.insert(sel, test);
+                    return false;
                 }
-                let crec = self.func.inst(cmp_v);
-                if crec.is_dead() || crec.is_pinned() || crec.op != Opcode::BinOp {
-                    continue;
-                }
-                let bop = decode_binop(crec.aux);
-                if !matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
-                    continue;
-                }
-                let ca = ValueId(crec.a);
-                let cb = ValueId(crec.b);
-                let inner_opt = if self.const_u128(cb) == Some(0) {
-                    Some(ca)
-                } else if self.const_u128(ca) == Some(0) {
-                    Some(cb)
-                } else {
-                    None
-                };
-                if let Some(mut inner) = inner_opt {
-                    let mut post_cast = None;
-                    let ir = self.func.inst(inner);
-                    if !ir.is_dead()
-                        && !ir.is_pinned()
-                        && ir.uses == 1
-                        && ((ir.op == Opcode::Cast && decode_cast(ir.aux) == CastKind::IntToInt)
-                            || (ir.op == Opcode::ExtractWord && ir.aux == 0))
-                        && inst_pos.contains_key(&inner)
-                        && !skipped_loads.contains_key(&inner)
-                    {
-                        post_cast = Some(inner);
-                        inner = ValueId(ir.a);
-                    }
-                    if self.func.inst(inner).uses == 1
-                        && let Some((bits, index, extra, n_extra)) = match_bt_and(
-                            inner,
-                            post_cast.is_none(),
-                            allow_u64_bt,
-                            &skipped_loads,
-                        )
-                    {
-                        let base_cc = if bop == BinaryOp::Eq {
-                            CondCode::Ae
-                        } else {
-                            CondCode::B
-                        };
-                        let cc = if inv { base_cc.invert() } else { base_cc };
-                        fused_select_cmps.remove(&sel_v);
-                        fused_select_bt.insert(sel_v, BitTest { bits, index, cc });
-                        skipped_loads.insert(inner, ());
-                        if let Some(pc) = post_cast {
-                            skipped_loads.insert(pc, ());
-                        }
-                        for &sv in &extra[..n_extra] {
-                            skipped_loads.insert(sv, ());
-                        }
-                    }
-                }
-            }
+                true
+            });
             for &v in block.insts.iter().rev() {
                 let rec = self.func.inst(v);
                 if rec.is_dead()
@@ -1583,56 +1146,13 @@ impl<'a> IselCtx<'a> {
                 }
                 let bop = decode_binop(rec.aux);
                 if matches!(bop, BinaryOp::Eq | BinaryOp::Ne) {
-                    let a = ValueId(rec.a);
-                    let b = ValueId(rec.b);
-                    let inner_opt = if self.const_u128(b) == Some(0) {
-                        Some(a)
-                    } else if self.const_u128(a) == Some(0) {
-                        Some(b)
-                    } else {
-                        None
-                    };
-                    if let Some(mut inner) = inner_opt {
-                        let mut post_cast = None;
-                        let ir = self.func.inst(inner);
-                        if !ir.is_dead()
-                            && !ir.is_pinned()
-                            && ir.uses == 1
-                            && ((ir.op == Opcode::Cast
-                                && decode_cast(ir.aux) == CastKind::IntToInt)
-                                || (ir.op == Opcode::ExtractWord && ir.aux == 0))
-                            && inst_pos.contains_key(&inner)
-                            && !skipped_loads.contains_key(&inner)
-                        {
-                            post_cast = Some(inner);
-                            inner = ValueId(ir.a);
-                        }
-                        if self.func.inst(inner).uses == 1
-                            && let Some((bits, index, extra, n_extra)) = match_bt_and(
-                                inner,
-                                post_cast.is_none(),
-                                allow_u64_bt,
-                                &skipped_loads,
-                            )
-                        {
-                            let cc = if bop == BinaryOp::Eq {
-                                CondCode::Ae
-                            } else {
-                                CondCode::B
-                            };
-                            fused_val_bt.insert(v, BitTest { bits, index, cc });
-                            skipped_loads.insert(inner, ());
-                            if let Some(pc) = post_cast {
-                                skipped_loads.insert(pc, ());
-                            }
-                            for &sv in &extra[..n_extra] {
-                                skipped_loads.insert(sv, ());
-                            }
-                        }
+                    if let Some((value, cc)) = zero_test(v)
+                        && let Some(test) = fuse_bit(value, cc, false, &mut skipped_loads)
+                    {
+                        fused_val_bt.insert(v, test);
                     }
                 } else if bop == BinaryOp::BitAnd
-                    && let Some((bits, index, extra, n_extra)) =
-                        match_bt_and(v, false, allow_u64_bt, &skipped_loads)
+                    && let Some((bits, index, extra, n_extra)) = match_bt_and(v, false, allow_u64_bt, &skipped_loads)
                 {
                     fused_val_bt.insert(v, BitTest { bits, index, cc: CondCode::B });
                     for &sv in &extra[..n_extra] {
@@ -1645,22 +1165,24 @@ impl<'a> IselCtx<'a> {
         // single-use local operations that preserve the low five/six bits.
         // The original bounds guards and any shared index remain intact.
         if allow_word_bt {
-            let index_int = |v| matches!(
-                self.func.types.shape(self.func.ty(v)),
-                TypeShape::Int { width, .. } if (8..=64).contains(&width.bits(64))
-            );
-            for bt in bit_test.iter_mut()
-                .chain(fused_val_bt.values_mut())
-                .chain(fused_select_bt.values_mut())
-            {
-                let Some((width @ (32 | 64), _)) = self.func.scalar_int_info(self.func.ty(bt.bits))
-                else { continue };
+            let index_int = |v| {
+                matches!(
+                    self.func.types.shape(self.func.ty(v)),
+                    TypeShape::Int { width, .. } if (8..=64).contains(&width.bits(64))
+                )
+            };
+            for bt in bit_test.iter_mut().chain(fused_val_bt.values_mut()).chain(fused_select_bt.values_mut()) {
+                let Some((width @ (32 | 64), _)) = self.func.scalar_int_info(self.func.ty(bt.bits)) else { continue };
                 let mask = Some(u64::from(width - 1));
                 for _ in 0..4 {
                     let idx = bt.index;
                     let r = self.func.inst(idx);
-                    if r.uses != 1 || r.is_pinned() || r.is_dead() || !index_int(idx)
-                        || !inst_pos.contains_key(&idx) || skipped_loads.contains_key(&idx)
+                    if r.uses != 1
+                        || r.is_pinned()
+                        || r.is_dead()
+                        || !index_int(idx)
+                        || !inst_pos.contains_key(&idx)
+                        || skipped_loads.contains_key(&idx)
                     {
                         break;
                     }
@@ -1678,9 +1200,7 @@ impl<'a> IselCtx<'a> {
                         }
                         _ => break,
                     };
-                    if !index_int(next) || skipped_loads.contains_key(&next) {
-                        break;
-                    }
+                    if !index_int(next) || skipped_loads.contains_key(&next) { break; }
                     skipped_loads.insert(idx, ());
                     bt.index = next;
                 }
@@ -1764,29 +1284,21 @@ impl<'a> IselCtx<'a> {
                 let cc = bt.cc;
                 if let (Some(tc), Some(ec)) = (self.const_i32(t_id), self.const_i32(e_id)) {
                     if tc == 1 && ec == 0 {
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(dst),
-                            cc,
-                        });
+                        out.push(MInst::setcc(dst, cc));
                         continue;
                     }
                     if tc == 0 && ec == 1 {
-                        out.push(MInst::SetCc {
-                            dst: Reg::Virt(dst),
-                            cc: cc.invert(),
-                        });
+                        out.push(MInst::setcc(dst, cc.invert()));
                         continue;
                     }
                 }
                 let t = self.vreg_of(t_id);
                 let e = self.vreg_of(e_id);
-                let is_32_val = matches!(
-                    self.func.scalar_int_info(self.func.ty(v)),
-                    Some((32, _))
-                ) || matches!(
-                    self.func.scalar_int_info(self.func.ty(v)),
-                    Some((bits, false)) if bits <= 32
-                );
+                let is_32_val = matches!(self.func.scalar_int_info(self.func.ty(v)), Some((32, _)))
+                    || matches!(
+                        self.func.scalar_int_info(self.func.ty(v)),
+                        Some((bits, false)) if bits <= 32
+                    );
                 out.push(MInst::CMov {
                     dst: Reg::Virt(dst),
                     cc,
@@ -1800,10 +1312,7 @@ impl<'a> IselCtx<'a> {
                 let dst = self.vreg_of(v);
                 self.emit_bit_test(bt, &mut out);
                 let cc = bt.cc;
-                out.push(MInst::SetCc {
-                    dst: Reg::Virt(dst),
-                    cc,
-                });
+                out.push(MInst::setcc(dst, cc));
                 if self.is_128_int(self.func.ty(v)).is_some() && !self.u128_hi_dead.contains(&v) {
                     let dst_hi = self.val_to_vreg_hi[v.index()].unwrap_or_else(|| {
                         let h = self.alloc_vreg();
@@ -1811,10 +1320,7 @@ impl<'a> IselCtx<'a> {
                         h
                     });
                     self.remat_consts.insert(dst_hi, 0);
-                    out.push(MInst::MovImm {
-                        dst: Reg::Virt(dst_hi),
-                        imm: 0,
-                    });
+                    out.push(MInst::mov_imm(dst_hi, 0));
                 }
                 continue;
             }
@@ -1823,13 +1329,7 @@ impl<'a> IselCtx<'a> {
                 continue;
             }
             if let Some(&(cmp_v, invert)) = fused_select_cmps.get(&v) {
-                self.lower_fused_select(
-                    v,
-                    cmp_v,
-                    invert,
-                    fused_cmp_loads.get(&cmp_v).copied(),
-                    &mut out,
-                );
+                self.lower_fused_select(v, cmp_v, invert, fused_cmp_loads.get(&cmp_v).copied(), &mut out);
                 continue;
             }
             if let Some(&ft) = fused_ternlogs.get(&v) {
@@ -1861,122 +1361,34 @@ impl<'a> IselCtx<'a> {
                 continue;
             }
             if let Some(&(q_v, r_v)) = fused_div_rems.get(&v) {
-                let lhs_id = ValueId(rec.a);
-                let rhs_id = ValueId(rec.b);
-                let lhs = self.vreg_of(lhs_id);
-                let rhs = self.vreg_of(rhs_id);
-                let dst_q = self.vreg_of(q_v);
-                let dst_r = self.vreg_of(r_v);
-                let int_info = self.func.scalar_int_info(self.func.ty(lhs_id));
-                let is_signed_div = rec.is_signed() || matches!(int_info, Some((_, true)));
-                let allow_div32 = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_div32");
-                let fits_u32 = |vid: ValueId| -> bool {
-                    matches!(
-                        self.func.fact(vid),
-                        ValueFact::Const(c) if c <= u32::MAX as u64
-                    ) || matches!(
-                        self.func.fact(vid),
-                        ValueFact::UnsignedRange { max, .. } if max <= u32::MAX as u64
-                    )
-                };
-                let is_32_div = allow_div32
-                    && match int_info {
-                        Some((bits, _)) if bits <= 32 => true,
-                        Some((64, false)) if !is_signed_div => {
-                            fits_u32(lhs_id) && fits_u32(rhs_id)
-                        }
-                        _ => false,
-                    };
-                let (div_lhs, div_rhs) = if let Some((bits, signed)) = int_info
-                    && bits < if is_32_div { 32 } else { 64 }
-                {
-                    if signed || rec.is_signed() {
-                        (
-                            self.emit_sext_from_bits(lhs, bits, &mut out),
-                            self.emit_sext_from_bits(rhs, bits, &mut out),
-                        )
-                    } else {
-                        (
-                            self.emit_mask_bits(lhs, bits, &mut out),
-                            self.emit_mask_bits(rhs, bits, &mut out),
-                        )
-                    }
-                } else {
-                    (lhs, rhs)
-                };
-                out.push(MInst::DivRem {
-                    dst_q: Reg::Virt(dst_q),
-                    dst_r: Reg::Virt(dst_r),
-                    lhs: Reg::Virt(div_lhs),
-                    rhs: Reg::Virt(div_rhs),
-                    signed: is_signed_div,
-                    is_32: is_32_div,
-                });
-                if let Some((bits, _)) = int_info {
-                    if bits < 32 {
-                        self.emit_canonicalize_narrow_in_place(dst_q, self.func.ty(q_v), &mut out);
-                        self.emit_canonicalize_narrow_in_place(dst_r, self.func.ty(r_v), &mut out);
-                    } else if bits == 32 && is_signed_div && is_32_div {
-                        out.push(MInst::Movsx {
-                            dst: Reg::Virt(dst_q),
-                            src: Reg::Virt(dst_q),
-                            src_bits: 32,
-                        });
-                        out.push(MInst::Movsx {
-                            dst: Reg::Virt(dst_r),
-                            src: Reg::Virt(dst_r),
-                            src_bits: 32,
-                        });
-                    }
-                }
+                self.lower_div(v, (ValueId(rec.a), ValueId(rec.b)), Some((q_v, r_v)), &mut out);
                 continue;
             }
-            self.lower_inst(
-                v,
-                fused_cmp_loads.get(&v).copied(),
-                fused_vec_loads.get(&v).copied(),
-                None,
-                &mut out,
-            );
+            self.lower_inst(v, fused_cmp_loads.get(&v).copied(), fused_vec_loads.get(&v).copied(), None, &mut out);
         }
 
         if let Some(tv) = tail_call_inst {
             let trec = self.func.inst(tv);
-            let callee_sym = self.func.callees[trec.aux as usize].symbol.clone();
-            let callee_abi = self.func.callees[trec.aux as usize].abi.clone();
+            let callee = &self.func.callees[trec.aux as usize];
             let expanded = self.expand_call_args_abi(
                 self.func.extra_slice(trec.a, trec.b),
-                Some(&callee_abi),
+                &callee.abi.args,
+                callee.abi.c_variadic,
                 &mut out,
             );
-            debug_assert!(
-                expanded.stack_args.is_empty(),
-                "sibling TCO must not overflow arguments onto the stack"
-            );
-            let has_wide_vec_arg = callee_abi
-                .args
-                .iter()
-                .any(|m| matches!(m, PassMode::Vector { bytes } if *bytes > 16));
-            let varargs_al = callee_abi.c_variadic.then_some(expanded.xmm_used);
+            debug_assert!(expanded.stack_args.is_empty(), "sibling TCO must not overflow arguments onto the stack");
             out.push(MInst::TailCallDirect {
-                symbol: callee_sym,
+                symbol: callee.symbol.clone(),
                 args: expanded.gpr_args,
                 xmm_args: expanded.xmm_args,
-                has_wide_vec_arg,
-                varargs_al,
+                has_wide_vec_arg: expanded.has_wide_vec_arg,
+                varargs_al: expanded.varargs_al,
             });
             return MBlock {
                 label: bb.0,
                 loop_depth: block.loop_depth,
-                is_cold: if is_entry {
-                    block.is_cold
-                } else {
-                    block.infrequent()
-                },
-                is_diverging: matches!(
-                    block.term,
-                    Terminator::Trap { .. } | Terminator::Unreachable
-                ),
+                is_cold: if is_entry { block.is_cold } else { block.infrequent() },
+                is_diverging: matches!(block.term, Terminator::Trap { .. } | Terminator::Unreachable),
                 insts: out,
             };
         }

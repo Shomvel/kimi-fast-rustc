@@ -14,14 +14,7 @@ fn mask_zero_taken(b: &MBlock) -> Option<bool> {
     if let [prefix @ .., MInst::Jmp { .. }] = ops {
         ops = prefix;
     }
-    let [
-        prefix @ ..,
-        MInst::CmpRI { lhs, imm: 0, .. },
-        MInst::Jcc { cc, .. },
-    ] = ops
-    else {
-        return None;
-    };
+    let [prefix @ .., MInst::CmpRI { lhs, imm: 0, .. }, MInst::Jcc { cc, .. }] = ops else { return None; };
     let taken = match cc {
         CondCode::E => true,
         CondCode::Ne => false,
@@ -30,22 +23,17 @@ fn mask_zero_taken(b: &MBlock) -> Option<bool> {
     let mut tested = *lhs;
     for inst in prefix.iter().rev() {
         match *inst {
-            MInst::Mov { dst, src }
-            | MInst::Mov32 { dst, src }
-            | MInst::Movsx {
-                dst,
-                src,
-                src_bits: 32,
-            } if dst == tested => tested = src,
-            MInst::Simd128Xmm {
-                bitmask_dst: Some(dst),
-                ..
+            MInst::Mov { dst, src } | MInst::Mov32 { dst, src } | MInst::Movsx { dst, src, src_bits: 32 }
+                if dst == tested =>
+            {
+                tested = src
             }
-            | MInst::SimdWideXmm {
-                bitmask_dst: Some(dst),
-                is_512: false,
-                ..
-            } if dst == tested => return Some(taken),
+            MInst::Simd128Xmm { bitmask_dst: Some(dst), .. }
+            | MInst::SimdWideXmm { bitmask_dst: Some(dst), is_512: false, .. }
+                if dst == tested =>
+            {
+                return Some(taken);
+            }
             _ => return None,
         }
     }
@@ -57,23 +45,15 @@ fn mask_zero_taken(b: &MBlock) -> Option<bool> {
 /// if `ext_tsp_layout` is disabled or the CFG exceeds `1024` blocks.
 pub(super) fn place(blocks: &mut Vec<MBlock>) {
     let n = blocks.len();
-    if n < 3 || !blocks.iter().any(|b| b.loop_depth != 0 || b.is_cold) {
-        return;
-    }
-    let labels: HashMap<_, _> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.label, i))
-        .collect();
+    if n < 3 || !blocks.iter().any(|b| b.loop_depth != 0 || b.is_cold) { return; }
+    let labels: HashMap<_, _> = blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
     let next = |i: usize| {
         let mut options = [None; 2];
         let insts = &blocks[i].insts[..];
         match insts {
-            [
-                ..,
-                MInst::Jcc { target: taken, .. },
-                MInst::Jmp { target: otherwise },
-            ] => options = [labels.get(otherwise).copied(), labels.get(taken).copied()],
+            [.., MInst::Jcc { target: taken, .. }, MInst::Jmp { target: otherwise }] => {
+                options = [labels.get(otherwise).copied(), labels.get(taken).copied()]
+            }
             [.., MInst::Jmp { target }] => options[0] = labels.get(target).copied(),
             _ if blocks[i].falls_through() => {
                 options[0] = (i + 1 < n).then_some(i + 1);
@@ -95,9 +75,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
                 [.., MInst::Jcc { cc, .. }, MInst::Jmp { .. }] | [.., MInst::Jcc { cc, .. }] => *cc,
                 _ => continue,
             };
-            let [Some(ft), Some(taken)] = next(x) else {
-                continue;
-            };
+            let [Some(ft), Some(taken)] = next(x) else { continue; };
             let (c, j) = match cc {
                 CondCode::E => (taken, ft),
                 CondCode::Ne => (ft, taken),
@@ -111,14 +89,8 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
                 && !slow[j]
                 && blocks[c].loop_depth == b.loop_depth
                 && blocks[j].loop_depth == b.loop_depth
-                && blocks[c]
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i, MInst::CallDirect { .. } | MInst::CallIndirect { .. }))
-                && !blocks[c]
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i, MInst::Jcc { .. } | MInst::JumpTable { .. }))
+                && blocks[c].insts.iter().any(|i| matches!(i, MInst::CallDirect { .. } | MInst::CallIndirect { .. }))
+                && !blocks[c].insts.iter().any(|i| matches!(i, MInst::Jcc { .. } | MInst::JumpTable { .. }))
             {
                 slow[c] = true;
             }
@@ -126,13 +98,8 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
     }
 
     let detect_scan_latch = |i: usize, ft: Option<usize>, other: Option<usize>| -> Option<usize> {
-        let (Some(a), Some(b)) = (ft, other) else {
-            return None;
-        };
-        if slow[i]
-            || blocks[i].loop_depth == 0
-            || kfrc_cfg_ir::PassEnv::get().is_disabled("scan_latch")
-        {
+        let (Some(a), Some(b)) = (ft, other) else { return None; };
+        if slow[i] || blocks[i].loop_depth == 0 || kfrc_cfg_ir::PassEnv::get().is_disabled("scan_latch") {
             return None;
         }
         let taken = mask_zero_taken(&blocks[i])?;
@@ -155,9 +122,7 @@ pub(super) fn place(blocks: &mut Vec<MBlock>) {
         place_greedy_legacy(blocks, &next, &slow, &detect_scan_latch)
     };
 
-    if order.iter().copied().eq(0..n) {
-        return;
-    }
+    if order.iter().copied().eq(0..n) { return; }
 
     // Preserve every implicit edge broken by placement. The ordinary final
     // branch fold can now invert Jcc/Jmp pairs against the new successor.
@@ -180,13 +145,8 @@ fn place_greedy_legacy(
     let n = blocks.len();
     let mut order = Vec::with_capacity(n);
     let mut placed = vec![false; n];
-    for seed in std::iter::once(0)
-        .chain((1..n).filter(|&i| !slow[i]))
-        .chain((1..n).filter(|&i| slow[i]))
-    {
-        if placed[seed] {
-            continue;
-        }
+    for seed in std::iter::once(0).chain((1..n).filter(|&i| !slow[i])).chain((1..n).filter(|&i| slow[i])) {
+        if placed[seed] { continue; }
         let mut i = seed;
         loop {
             order.push(i);
@@ -230,11 +190,7 @@ fn place_ext_tsp(
         (tree, depths, preds)
     });
     let depth = |i: usize| loops.as_ref().map_or(0, |(_, d, _)| d[i]);
-    let backedge = |src: usize, dst: usize| {
-        loops
-            .as_ref()
-            .is_some_and(|(tree, _, _)| tree.dominates(dst, src))
-    };
+    let backedge = |src: usize, dst: usize| loops.as_ref().is_some_and(|(tree, _, _)| tree.dominates(dst, src));
     // When alternative conditional branches join at a step, rotating
     // the step saves a jump on all paths. Keep a straight-line predecessor
     // or an inner loop's exit connected instead of moving the jump there.
@@ -244,8 +200,7 @@ fn place_ext_tsp(
             && next(src) == [Some(dst), None]
             && !blocks[src].insts.iter().any(|i| matches!(i, MInst::Jcc { .. }))
             && preds[src].iter().all(|&p| {
-                depths[p] == depths[src]
-                    && matches!(next(p), [Some(a), Some(b)] if a != b && (a == src || b == src))
+                depths[p] == depths[src] && matches!(next(p), [Some(a), Some(b)] if a != b && (a == src || b == src))
             })
     };
     let has_call_or_ret = |j: usize| {
@@ -262,20 +217,12 @@ fn place_ext_tsp(
 
     let mut edges: Vec<(usize, usize, i64)> = Vec::with_capacity(n * 2);
     for i in 0..n {
-        let freq: i64 = if slow[i] {
-            1
-        } else {
-            100i64 << (3 * depth(i).min(4))
-        };
+        let freq: i64 = if slow[i] { 1 } else { 100i64 << (3 * depth(i).min(4)) };
         let [ft, other] = next(i);
         match (ft, other) {
             (Some(a), Some(b)) if a != b => {
                 let (wa, wb) = if let Some(zero) = detect_scan_latch(i, Some(a), Some(b)) {
-                    if zero == a {
-                        (90i64, 10i64)
-                    } else {
-                        (10i64, 90i64)
-                    }
+                    if zero == a { (90i64, 10i64) } else { (10i64, 90i64) }
                 } else {
                     let score_edge = |dst: usize, is_ft: bool| -> i64 {
                         if slow[dst] {
@@ -339,9 +286,7 @@ fn place_ext_tsp(
     let mut merge_edges: Vec<(usize, usize, i64)> = edges
         .iter()
         .copied()
-        .filter(|&(a, b, _)| {
-            b != 0 && slow[a] == slow[b] && (!backedge(a, b) || shared_latch(a, b))
-        })
+        .filter(|&(a, b, _)| b != 0 && slow[a] == slow[b] && (!backedge(a, b) || shared_latch(a, b)))
         .collect();
     merge_edges.sort_by_key(|&(a, b, w)| (std::cmp::Reverse(w), a, b));
 
@@ -349,9 +294,7 @@ fn place_ext_tsp(
     let mut owner: Vec<usize> = (0..n).collect();
     for &(a, b, _) in &merge_edges {
         let (x, y) = (owner[a], owner[b]);
-        if x == y || chains[x].last() != Some(&a) || chains[y].first() != Some(&b) {
-            continue;
-        }
+        if x == y || chains[x].last() != Some(&a) || chains[y].first() != Some(&b) { continue; }
         let tail = std::mem::take(&mut chains[y]);
         for &j in &tail {
             owner[j] = x;
@@ -385,10 +328,7 @@ fn place_ext_tsp(
 
     // Bounded Ext-TSP 2-opt refinement strictly within the hot/warm prefix `[1..hot_len]`.
     if (3..=256).contains(&hot_len) && edges.len() <= 1024 {
-        let size: Vec<i64> = blocks
-            .iter()
-            .map(|b| ((b.insts.len() as i64) + 1) * 4)
-            .collect();
+        let size: Vec<i64> = blocks.iter().map(|b| ((b.insts.len() as i64) + 1) * 4).collect();
         score::refine(&mut order, hot_len, &size, &edges);
     }
 
@@ -411,9 +351,7 @@ pub(super) fn fold_split_latches(blocks: &mut Vec<MBlock>) {
             remove.insert(w[1].label, (i, target));
         }
     }
-    if remove.is_empty() {
-        return;
-    }
+    if remove.is_empty() { return; }
     for b in blocks.iter() {
         for inst in &b.insts {
             match inst {

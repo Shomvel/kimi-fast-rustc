@@ -1,7 +1,8 @@
 use super::*;
+use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-use kfrc_cfg_ir::ir::{CalleeDecl, CallingConv, JumpTarget};
+use kfrc_cfg_ir::ir::{CalleeDecl, JumpTarget};
 use kfrc_cfg_ir::verify::verify_function;
 
 fn helper(abi: ScalarAbi, signed: bool) -> Function {
@@ -29,11 +30,7 @@ fn helper(abi: ScalarAbi, signed: bool) -> Function {
     let mode = PassMode::DirectScalar(abi);
     let mut f = Function::new(
         "helper",
-        FunctionAbi {
-            args: vec![mode],
-            ret: mode,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(vec![mode], mode),
         ty,
         t,
     );
@@ -41,18 +38,8 @@ fn helper(abi: ScalarAbi, signed: bool) -> Function {
     let b = f.new_block();
     if abi.bits == 1 {
         let [yes, no] = [(); 2].map(|_| f.new_block());
-        let target = |block| JumpTarget {
-            block,
-            args: Default::default(),
-        };
-        f.set_term(
-            b,
-            Terminator::Branch {
-                cond: p,
-                then_target: target(yes),
-                else_target: target(no),
-            },
-        );
+        let target = |block| JumpTarget::new(block, Default::default());
+        f.set_term(b, Terminator::branch(p, target(yes), target(no)));
         for (bb, n) in [(yes, 1), (no, 0)] {
             let val = crate::reducers::emit_scalar_const(&mut f, bb, n, ty);
             f.set_term(bb, Terminator::Return(Some(val)));
@@ -71,19 +58,10 @@ fn caller(symbol: &str, f: &Function, value: Option<u64>) -> Function {
     let v = value.map_or(k, |c| {
         crate::reducers::emit_scalar_const(&mut caller, b, c, f.return_ty)
     });
-    let d = caller.add_callee(CalleeDecl {
-        symbol: f.symbol.clone(),
-        abi: f.abi.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let d = caller.add_callee(CalleeDecl::sysv(f.symbol.clone(), f.abi.clone()));
     let (start, len) = caller.push_extra(&[v.0]);
-    let result = caller.append_inst(
-        b,
-        InstRec::new(Opcode::Call, AliasDomain::NONE, d.0, start, len),
-        f.return_ty,
-        ValueFact::Unknown,
-    );
+    let result =
+        caller.emit(b, InstRec::new(Opcode::Call, AliasDomain::NONE, d.0, start, len), f.return_ty);
     caller.set_term(b, Terminator::Return(Some(result)));
     caller.analyze_cfg_and_uses();
     caller

@@ -41,9 +41,7 @@ pub fn promote_cross_shard_locals(
         shared: bool,
         depends_on_local: bool,
     }
-    let mut placements: Vec<_> = (0..graph.nodes.len())
-        .map(|_| Placement::default())
-        .collect();
+    let mut placements: Vec<_> = (0..graph.nodes.len()).map(|_| Placement::default()).collect();
     for (si, shard) in shards.iter().enumerate() {
         for &id in &shard.symbols {
             placements[id.index()].owner = Some(si);
@@ -65,12 +63,8 @@ pub fn promote_cross_shard_locals(
     let mut moves = Vec::new();
     let prefix = format!("__kfrc_xsh_{crate_id:016x}_");
     for (index, placement) in placements.iter_mut().enumerate() {
-        let (Some(owner), Some(user)) = (placement.owner, placement.first_user) else {
-            continue;
-        };
-        if !placement.shared && owner == user {
-            continue;
-        }
+        let (Some(owner), Some(user)) = (placement.owner, placement.first_user) else { continue; };
+        if !placement.shared && owner == user { continue; }
         let tid = GlobalSymId(index as u32);
         // Only move leaves. Moving a source could invalidate the recorded
         // user shard for one of its own local dependencies.
@@ -80,11 +74,7 @@ pub fn promote_cross_shard_locals(
             continue;
         }
         let old_name = graph.node(tid).name.clone();
-        let new_name = if old_name.starts_with(&prefix) {
-            old_name.clone()
-        } else {
-            format!("{prefix}{old_name}")
-        };
+        let new_name = if old_name.starts_with(&prefix) { old_name.clone() } else { format!("{prefix}{old_name}") };
         if graph.lookup(&new_name).is_some_and(|other| other != tid) {
             return Err(ProgramVerifyError {
                 phase: ProgramVerifyPhase::PreEmit,
@@ -120,9 +110,7 @@ pub fn promote_cross_shard_locals(
     // Compact each shard once, not once per relocated symbol.
     if !moves.is_empty() {
         for (i, shard) in shards.iter_mut().enumerate() {
-            shard
-                .symbols
-                .retain(|s| placements[s.index()].owner == Some(i));
+            shard.symbols.retain(|s| placements[s.index()].owner == Some(i));
         }
         for (user, id) in moves {
             shards[user].symbols.push(id);
@@ -141,9 +129,7 @@ pub fn promote_cross_shard_locals(
                             }
                         }
                     }
-                    FuncStage::Adapter {
-                        code, owned_data, ..
-                    } => {
+                    FuncStage::Adapter { code, owned_data, .. } => {
                         for r in &mut code.relocations {
                             if let Some(nn) = promoted_renames.get(&r.target) {
                                 r.target = nn.clone();

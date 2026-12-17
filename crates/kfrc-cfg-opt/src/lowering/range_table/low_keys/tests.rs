@@ -1,27 +1,17 @@
 use super::*;
-use kfrc_body::{DataObject, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{DataObject, FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-use kfrc_cfg_ir::ir::{JumpTarget, RangeU32};
+use kfrc_cfg_ir::ir::JumpTarget;
 use kfrc_cfg_ir::verify::verify_function;
 
 fn fixture(reverse: bool, start: u64) -> Function {
     let mut types = RecordedTypes::new();
-    let word = types.intern(
-        TypeShape::Int {
-            signed: false,
-            width: IntegerWidth::W64,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let word = types.intern_int(IntegerWidth::W64, false);
     let bit = types.intern_shape(TypeShape::Bool);
     let ptr = types.intern_shape(TypeShape::PlaceAddress { pointee: word });
     let mut f = Function::new(
         "index",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         word,
         types,
     );
@@ -50,7 +40,7 @@ fn fixture(reverse: bool, start: u64) -> Function {
         )
     });
     let args = f.push_edge_args(&[n, initial]);
-    let dest = JumpTarget { block: head, args };
+    let dest = JumpTarget::new(head, args);
     f.set_term(
         entry,
         Terminator::Switch {
@@ -59,21 +49,15 @@ fn fixture(reverse: bool, start: u64) -> Function {
             otherwise: dest,
         },
     );
-    let mut add = |r, ty| f.append_inst(head, r, ty, ValueFact::Unknown);
+    let mut add = |r, ty| f.emit(head, r, ty);
     let half = add(InstRec::binop(BinaryOp::Shr, false, size.0, one.0), word);
     let mid = add(InstRec::binop(BinaryOp::Add, false, base.0, half.0), word);
     let row = add(
-        InstRec::new(
-            Opcode::IndexAddr,
-            AliasDomain::READONLY_CONST,
-            8,
-            p.0,
-            mid.0,
-        ),
+        InstRec::index_addr(AliasDomain::READONLY_CONST, p, mid, 8),
         ptr,
     );
     let low = add(
-        InstRec::new(Opcode::Load, AliasDomain::READONLY_CONST, 0, row.0, 0),
+        InstRec::load(AliasDomain::READONLY_CONST, row, 0),
         word,
     );
     let (cmp, t, e) = if reverse {
@@ -83,23 +67,13 @@ fn fixture(reverse: bool, start: u64) -> Function {
     };
     let cmp = add(cmp, bit);
     let result = add(
-        InstRec::new(Opcode::Select, AliasDomain::NONE, cmp.0, t.0, e.0),
+        InstRec::select(cmp, t, e),
         word,
     );
     let next = add(InstRec::binop(BinaryOp::Sub, false, size.0, half.0), word);
     let cond = add(InstRec::binop(BinaryOp::Gt, false, next.0, one.0), bit);
     let args = f.push_edge_args(&[next, result]);
-    f.set_term(
-        head,
-        Terminator::Branch {
-            cond,
-            then_target: JumpTarget { block: head, args },
-            else_target: JumpTarget {
-                block: exit,
-                args: RangeU32::EMPTY,
-            },
-        },
-    );
+    f.set_term(head, Terminator::branch(cond, JumpTarget::new(head, args), JumpTarget::empty(exit)));
     f.set_term(exit, Terminator::Return(Some(result)));
     f.analyze_cfg_and_uses();
     f
@@ -166,10 +140,7 @@ fn bypass_skips_only_proven_default_lookups() {
             };
             cases[0] = (
                 special,
-                JumpTarget {
-                    block: other,
-                    args: RangeU32::EMPTY,
-                },
+                JumpTarget::empty(other),
             );
             f.analyze_cfg_and_uses();
             let old = f.clone();

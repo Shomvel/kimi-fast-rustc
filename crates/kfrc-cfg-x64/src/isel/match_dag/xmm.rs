@@ -10,44 +10,31 @@ pub(super) fn match_load(
 ) -> Option<(XmmIntLoad, ValueId, Option<[ValueId; 2]>)> {
     use kfrc_body::Simd128Op as S;
     use kfrc_cfg_ir::ir::decode_simd128;
-    if func.vec_width_bits(func.ty(root)) != Some(128) {
-        return None;
-    }
+    if func.vec_width_bits(func.ty(root)) != Some(128) { return None; }
     let single_local = |v: ValueId| {
         let rec = func.inst(v);
         effects.inst_pos.contains_key(&v) && rec.uses == 1 && !rec.is_dead() && !rec.is_pinned()
     };
     let unpack_zero = |v: ValueId, op| {
         let rec = func.inst(v);
-        if rec.op != Opcode::VecBinOp || decode_simd128(rec.aux) != op {
-            return None;
-        }
+        if rec.op != Opcode::VecBinOp || decode_simd128(rec.aux) != op { return None; }
         let z = func.inst(ValueId(rec.b));
-        (z.op == Opcode::Const && matches!(func.consts[z.aux as usize], ConstData::VecZero))
-            .then_some(ValueId(rec.a))
+        (z.op == Opcode::Const && matches!(func.consts[z.aux as usize], ConstData::VecZero)).then_some(ValueId(rec.a))
     };
     let (insert, middle) = if func.inst(root).op == Opcode::VecUnary {
         (root, None)
     } else {
-        if !func.target_features.has_sse4_1() {
-            return None;
-        }
+        if !func.target_features.has_sse4_1() { return None; }
         let mid = unpack_zero(root, S::UnpackLo16)?;
         let insert = unpack_zero(mid, S::UnpackLo8)?;
-        if !single_local(mid) || !single_local(insert) {
-            return None;
-        }
+        if !single_local(mid) || !single_local(insert) { return None; }
         (insert, Some(mid))
     };
     let ir = func.inst(insert);
-    if ir.op != Opcode::VecUnary || decode_simd128(ir.aux) != S::ScalarToVecZero {
-        return None;
-    }
+    if ir.op != Opcode::VecUnary || decode_simd128(ir.aux) != S::ScalarToVecZero { return None; }
     let load = ValueId(ir.a);
     let lr = func.inst(load);
-    if lr.op != Opcode::Load || !single_local(load) {
-        return None;
-    }
+    if lr.op != Opcode::Load || !single_local(load) { return None; }
     let kind = match (func.scalar_int_info(func.ty(load))?.0, middle.is_some()) {
         (32, true) => XmmIntLoad::BytesToDwords,
         (32, false) => XmmIntLoad::Dword,
@@ -56,18 +43,14 @@ pub(super) fn match_load(
     };
     let pos = effects.inst_pos[&load];
     let end = effects.inst_pos[&root];
-    (pos < end && effects.mem_safe_between(func, pos, end, lr)).then_some((
-        kind,
-        load,
-        middle.map(|mid| [mid, insert]),
-    ))
+    (pos < end && effects.mem_safe_between(func, pos, end, lr)).then_some((kind, load, middle.map(|mid| [mid, insert])))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use kfrc_body::{
-        FunctionAbi, IntegerWidth, PassMode, RecordedTypes, Simd128Op as S, SizeAlign, TypeShape,
+        FunctionAbi, IntegerWidth, RecordedTypes, Simd128Op as S,
     };
     use kfrc_cfg_ir::{
         TargetFeatureSet,
@@ -78,28 +61,12 @@ mod tests {
     #[test]
     fn widening_load_requires_sse41_and_no_intervening_write() {
         let mut types = RecordedTypes::new();
-        let word = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W32,
-                signed: false,
-            },
-            Some(SizeAlign { size: 4, align: 4 }),
-        );
-        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-        let ptr = types.intern(
-            TypeShape::RawPointer {
-                pointee: word,
-                mutability: kfrc_body::Mutability::Mut,
-            },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
+        let word = types.intern_int(IntegerWidth::W32, false);
+        let unit = types.intern_unit();
+        let ptr = types.intern_thin_ptr(word, kfrc_body::Mutability::Mut);
         let mut f = Function::new(
             "widen",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             word,
             types,
         );
@@ -108,20 +75,10 @@ mod tests {
         let b = f.new_block();
         let z = f.add_const(ConstData::VecZero);
         let v = |f: &mut Function, op, aux, a, rhs, ty| {
-            f.append_inst(
-                b,
-                InstRec::new(op, AliasDomain::NONE, aux, a, rhs),
-                ty,
-                ValueFact::Unknown,
-            )
+            f.emit(b, InstRec::new(op, AliasDomain::NONE, aux, a, rhs), ty)
         };
         let zero = v(&mut f, Opcode::Const, z.0, 0, 0, vec_ty);
-        let load = f.append_inst(
-            b,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, arg.0, 0),
-            word,
-            ValueFact::Unknown,
-        );
+        let load = f.emit_load(b, AliasDomain::SHARED_UNKNOWN, arg, 0, word);
         let insert = v(
             &mut f,
             Opcode::VecUnary,
@@ -186,12 +143,7 @@ mod tests {
         assert!(covered.is_empty());
         let c = f.add_const(ConstData::Scalar(7));
         let val = v(&mut f, Opcode::Const, c.0, 0, 0, word);
-        let st = f.append_inst(
-            b,
-            InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 0, arg.0, val.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        let st = f.emit_store(b, AliasDomain::SHARED_UNKNOWN, arg, 0, val, unit);
         let insts = &mut f.blocks[b.index()].insts;
         insts.truncate(insts.len() - 2);
         insts.splice(2..2, [val, st]);

@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign};
+use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     eval::{EvalValue, eval_function},
@@ -7,72 +7,34 @@ use kfrc_cfg_ir::{
 };
 
 fn abi(n: usize) -> FunctionAbi {
-    FunctionAbi {
-        args: vec![PassMode::Direct; n],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    }
+    FunctionAbi::direct(n)
 }
 
 fn edge(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: Default::default(),
-    }
+    JumpTarget::new(block, Default::default())
 }
 
 fn fixture(case: usize) -> (Function, Function) {
     let mut types = RecordedTypes::new();
-    let ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ty = types.intern_int(IntegerWidth::W64, false);
     let unit = types.intern_shape(TypeShape::Unit);
     let mut read = Function::new("read", abi(1), ty, types.clone());
     let param = read.add_param(ty, ValueFact::Unknown, 0);
     let [first, normal, panic] = [(); 3].map(|_| read.new_block());
     let local = AliasDomain::local(0);
     let slot = |f: &mut Function, block| {
-        let s = f.add_slot(StackSlotDecl {
-            ty,
-            size: 8,
-            align: 8,
-            alias: local,
-            is_indirect_ret: false,
-        });
-        f.append_inst(
-            block,
-            InstRec::new(Opcode::SlotAddr, local, s.0, 0, 0),
-            ty,
-            ValueFact::Unknown,
-        )
+        let s = f.add_slot(StackSlotDecl::new(ty, 8, 8, local));
+        f.emit(block, InstRec::new(Opcode::SlotAddr, local, s.0, 0, 0), ty)
     };
     let tmp = slot(&mut read, first);
-    let x = read.append_inst(
-        first,
-        InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, 0, param.0, 0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let x = read.emit_load(first, AliasDomain::SHARED_UNKNOWN, param, 0, ty);
     let put = |f: &mut Function, b, ptr: ValueId, y: ValueId| {
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::Store, local, 0, ptr.0, y.0),
-            unit,
-            ValueFact::Unknown,
-        )
+        f.emit_store(b, local, ptr, 0, y, unit)
     };
     put(&mut read, first, if case == 1 { param } else { tmp }, x);
     read.set_term(
         first,
-        Terminator::Branch {
-            cond: if case == 2 { tmp } else { x },
-            then_target: edge(normal),
-            else_target: edge(panic),
-        },
+        Terminator::branch(if case == 2 { tmp } else { x }, edge(normal), edge(panic)),
     );
     read.set_term(
         normal,
@@ -88,12 +50,7 @@ fn fixture(case: usize) -> (Function, Function) {
         },
     );
     if case == 5 {
-        read.append_inst(
-            normal,
-            InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, x.0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        read.emit(normal, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, x.0, 0), ty);
     }
     if case == 6 {
         read.set_term(panic, Terminator::Goto(edge(first)));
@@ -115,43 +72,21 @@ fn fixture(case: usize) -> (Function, Function) {
     });
     let call = |f: &mut Function, b, v: ValueId| {
         let (a, n) = f.push_extra(&[v.0]);
-        f.append_inst(
-            b,
-            InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, a, n),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit(b, InstRec::new(Opcode::Call, AliasDomain::NONE, callee.0, a, n), ty)
     };
     let a = call(&mut f, entry, ptr);
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: side,
-            then_target: edge(left),
-            else_target: edge(right),
-        },
-    );
+    f.set_term(entry, Terminator::branch(side, edge(left), edge(right)));
     if case == 8 {
         put(&mut f, right, ptr, side);
     }
     if case == 9 {
-        f.append_inst(
-            left,
-            InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, side.0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        f.emit(left, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, side.0, 0), ty);
     }
     for b in [left, right] {
         f.set_term(b, Terminator::Goto(edge(join)));
     }
     let b = call(&mut f, join, if case == 10 { side } else { ptr });
-    let sum = f.append_inst(
-        join,
-        InstRec::binop(BinaryOp::Add, false, a.0, b.0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let sum = f.emit_binop(join, BinaryOp::Add, a, b, ty);
     f.set_term(join, Terminator::Return(Some(sum)));
     f.analyze_cfg_and_uses();
     (read, f)

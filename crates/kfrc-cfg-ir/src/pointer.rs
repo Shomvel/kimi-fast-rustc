@@ -6,16 +6,12 @@
 
 use kfrc_body::{BinaryOp, CastKind, TypeShape};
 
-use crate::ir::{
-    Function, Opcode, SlotId, ValueFact, ValueId, decode_binop, decode_cast,
-};
+use crate::ir::{Function, Opcode, SlotId, ValueFact, ValueId, decode_binop, decode_cast};
 
 /// Extract a non-float, non-vector scalar constant as `u64` from `ValueFact::Const` or `Opcode::Const`.
 #[inline]
 pub fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if !v.is_valid() || v.index() >= func.num_insts() {
-        return None;
-    }
+    if !v.is_valid() || v.index() >= func.num_insts() { return None; }
     let ty = func.ty(v);
     if matches!(
         func.types.shape(ty),
@@ -36,23 +32,10 @@ pub fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
 pub fn trace_base_offset_signed(func: &Function, mut ptr: ValueId, extra_off: u32) -> (ValueId, i64) {
     let mut off = i64::from(extra_off);
     for _ in 0..8 {
-        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(ptr);
-        if rec.is_dead() {
-            break;
-        }
+        let Some(rec) = func.get_inst(ptr) else { break; };
+        if rec.is_dead() { break; }
         match rec.op {
-            Opcode::Copy => ptr = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                ptr = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => ptr = ValueId(rec.a),
             Opcode::FieldAddr => {
                 if let Some(n) = off.checked_add(i64::from(rec.aux)) {
                     off = n;
@@ -127,13 +110,8 @@ pub fn trace_field_offset(func: &Function, v: ValueId) -> Option<(ValueId, u64)>
 fn trace_offset(func: &Function, mut v: ValueId, extended: bool) -> Option<(ValueId, u64)> {
     let mut off = 0u64;
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
-        if rec.is_dead() {
-            break;
-        }
+        let Some(rec) = func.get_inst(v) else { break; };
+        if rec.is_dead() { break; }
         match rec.op {
             Opcode::Copy => v = ValueId(rec.a),
             Opcode::Cast
@@ -147,9 +125,7 @@ fn trace_offset(func: &Function, mut v: ValueId, extended: bool) -> Option<(Valu
                 v = ValueId(rec.a);
             }
             Opcode::IndexAddr if extended => {
-                let Some(k) = scalar_const_u64(func, ValueId(rec.b)) else {
-                    break;
-                };
+                let Some(k) = scalar_const_u64(func, ValueId(rec.b)) else { break; };
                 let delta = k.checked_mul(u64::from(rec.aux))?;
                 off = off.checked_add(delta)?;
                 v = ValueId(rec.a);
@@ -163,10 +139,7 @@ fn trace_offset(func: &Function, mut v: ValueId, extended: bool) -> Option<(Valu
 /// Trace `v` to a local `StackSlot` base and exact non-negative byte offset, if provable.
 pub fn trace_slot_offset(func: &Function, v: ValueId) -> Option<(SlotId, u64)> {
     let (base, off) = trace_base_offset_u64(func, v)?;
-    if !base.is_valid() || base.index() >= func.num_insts() {
-        return None;
-    }
-    let rec = func.inst(base);
+    let rec = func.get_inst(base)?;
     if !rec.is_dead() && rec.op == Opcode::SlotAddr && (rec.aux as usize) < func.slots.len() {
         Some((SlotId(rec.aux), off))
     } else {

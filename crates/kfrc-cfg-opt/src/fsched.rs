@@ -18,8 +18,7 @@ use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::{BinaryOp, FloatIntrinsic};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-    decode_float_intrinsic,
+    BlockId, ConstData, DomTree, Function, Opcode, ValueFact, ValueId, decode_binop, decode_float_intrinsic,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,53 +30,6 @@ pub struct FschedStats {
 
 const CAP: usize = 6;
 const MAX_INSTS: usize = 2000;
-
-fn for_each_inst_operand(func: &Function, v: ValueId, f: impl FnMut(ValueId)) {
-    if func.inst(v).is_dead() {
-        return;
-    }
-    func.for_each_operand(v, f);
-}
-
-fn for_each_term_operand(func: &Function, term: &Terminator, mut f: impl FnMut(ValueId)) {
-    match term {
-        Terminator::Goto(t) => {
-            for &a in func.edge_arg_slice(t.args) {
-                f(a);
-            }
-        }
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            f(*cond);
-            for &a in func.edge_arg_slice(then_target.args) {
-                f(a);
-            }
-            for &a in func.edge_arg_slice(else_target.args) {
-                f(a);
-            }
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            f(*discriminant);
-            for &(_, t) in cases {
-                for &a in func.edge_arg_slice(t.args) {
-                    f(a);
-                }
-            }
-            for &a in func.edge_arg_slice(otherwise.args) {
-                f(a);
-            }
-        }
-        Terminator::Return(Some(v)) => f(*v),
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-}
 
 fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
     let rec = func.inst(v);
@@ -112,10 +64,7 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
             let bop = decode_binop(rec.aux);
             // Integer Div/Rem can trap on zero; FP Div never traps.
             if matches!(bop, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
-                matches!(
-                    func.types.shape(func.ty(ValueId(rec.a))),
-                    kfrc_body::TypeShape::Float { .. }
-                )
+                func.types.shape(func.ty(ValueId(rec.a))).is_float()
             } else {
                 true
             }
@@ -143,22 +92,14 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
 fn is_expensive_op(func: &Function, v: ValueId) -> bool {
     let rec = func.inst(v);
     match rec.op {
-        Opcode::BinOp => matches!(
-            decode_binop(rec.aux),
-            BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem
-        ),
-        Opcode::FloatIntrinsic => matches!(
-            decode_float_intrinsic(rec.aux),
-            FloatIntrinsic::Sqrt
-        ),
+        Opcode::BinOp => matches!(decode_binop(rec.aux), BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem),
+        Opcode::FloatIntrinsic => matches!(decode_float_intrinsic(rec.aux), FloatIntrinsic::Sqrt),
         _ => false,
     }
 }
 
 fn has_const_rhs(func: &Function, v: ValueId) -> bool {
-    if matches!(func.fact(v), ValueFact::Const(_)) {
-        return true;
-    }
+    if matches!(func.fact(v), ValueFact::Const(_)) { return true; }
     let rec = func.inst(v);
     rec.op == Opcode::Const && matches!(func.consts.get(rec.aux as usize), Some(ConstData::Scalar(_)))
 }
@@ -189,31 +130,25 @@ pub(crate) fn dom_lca(dom: &DomTree, mut a: BlockId, mut b: BlockId) -> BlockId 
 
 fn sink_constants(func: &mut Function) -> u32 {
     let nv = func.num_insts();
-    if nv == 0 {
-        return 0;
-    }
+    if nv == 0 { return 0; }
     let dom = DomTree::build(func);
     let mut def_bb = vec![BlockId::NONE; nv];
     let mut ncd = vec![BlockId::NONE; nv];
     let mut sinkable_vals: Vec<(ValueId, BlockId)> = Vec::new();
 
     for &bb in &dom.rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&func.blocks[bb.index()].insts) {
             if matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) {
                 def_bb[v.index()] = bb;
                 sinkable_vals.push((v, bb));
             }
-            for_each_inst_operand(func, v, |op| {
+            func.for_each_live_operand(v, |op| {
                 if def_bb[op.index()].is_valid() {
                     ncd[op.index()] = dom_lca(&dom, ncd[op.index()], bb);
                 }
             });
         }
-        for_each_term_operand(func, &func.blocks[bb.index()].term, |op| {
+        func.for_each_term_operand(&func.blocks[bb.index()].term, |op| {
             if def_bb[op.index()].is_valid() {
                 ncd[op.index()] = dom_lca(&dom, ncd[op.index()], bb);
             }
@@ -228,24 +163,13 @@ fn sink_constants(func: &mut Function) -> u32 {
     //    rather than occupying callee-saved registers from function entry).
     for (v, orig_bb) in sinkable_vals {
         let mut target = ncd[v.index()];
-        if !target.is_valid() || target == orig_bb {
-            continue;
-        }
-        if !dom.dominates(orig_bb, target) {
-            continue;
-        }
+        if !target.is_valid() || target == orig_bb { continue; }
+        if !dom.dominates(orig_bb, target) { continue; }
         let def_cold = func.blocks[orig_bb.index()].is_cold;
         let orig_depth = func.blocks[orig_bb.index()].loop_depth;
-        if func.blocks[target.index()].loop_depth > orig_depth
-            && (def_cold || !func.blocks[target.index()].is_cold)
-        {
-            if !sink_to_preheader {
-                continue;
-            }
-            while target != orig_bb
-                && target.is_valid()
-                && func.blocks[target.index()].loop_depth > orig_depth
-            {
+        if func.blocks[target.index()].loop_depth > orig_depth && (def_cold || !func.blocks[target.index()].is_cold) {
+            if !sink_to_preheader { continue; }
+            while target != orig_bb && target.is_valid() && func.blocks[target.index()].loop_depth > orig_depth {
                 target = dom.idom[target.index()];
             }
             if !target.is_valid()
@@ -265,7 +189,7 @@ fn sink_constants(func: &mut Function) -> u32 {
                 .iter()
                 .position(|&u| {
                     let mut hit = false;
-                    for_each_inst_operand(func, u, |op| {
+                    func.for_each_live_operand(u, |op| {
                         if op == v {
                             hit = true;
                         }
@@ -282,17 +206,7 @@ fn sink_constants(func: &mut Function) -> u32 {
     let mut used_outside = vec![false; nv];
     let mut single_use_bb = vec![BlockId::NONE; nv];
     for &bb in &dom.rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            for_each_inst_operand(func, v, |op| {
-                let cur = single_use_bb[op.index()];
-                if !cur.is_valid() {
-                    single_use_bb[op.index()] = bb;
-                } else if cur != bb {
-                    used_outside[op.index()] = true;
-                }
-            });
-        }
-        for_each_term_operand(func, &func.blocks[bb.index()].term, |op| {
+        func.for_each_block_operand(&func.blocks[bb.index()], |op| {
             let cur = single_use_bb[op.index()];
             if !cur.is_valid() {
                 single_use_bb[op.index()] = bb;
@@ -304,22 +218,14 @@ fn sink_constants(func: &mut Function) -> u32 {
 
     for &bb in &dom.rpo {
         let len = func.blocks[bb.index()].insts.len();
-        if len < 3 || len > MAX_INSTS {
-            continue;
-        }
+        if len < 3 || len > MAX_INSTS { continue; }
         // Snapshot pure constant candidates in reverse so earlier moves don't disturb later indices.
         let snapshot = func.blocks[bb.index()].insts.clone();
         for &v in snapshot.iter().rev() {
-            let rec = func.inst(v);
-            if rec.is_dead() || !matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) {
-                continue;
-            }
-            if used_outside[v.index()] || single_use_bb[v.index()] != bb {
-                continue;
-            }
-            let Some(cur_pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == v) else {
-                continue;
-            };
+            let Some(rec) = func.live_inst(v) else { continue };
+            if !matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) { continue; }
+            if used_outside[v.index()] || single_use_bb[v.index()] != bb { continue; }
+            let Some(cur_pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == v) else { continue; };
             let first_use = func.blocks[bb.index()]
                 .insts
                 .iter()
@@ -327,7 +233,7 @@ fn sink_constants(func: &mut Function) -> u32 {
                 .skip(cur_pos + 1)
                 .find_map(|(idx, &u)| {
                     let mut hit = false;
-                    for_each_inst_operand(func, u, |op| {
+                    func.for_each_live_operand(u, |op| {
                         if op == v {
                             hit = true;
                         }
@@ -351,41 +257,38 @@ fn sink_constants(func: &mut Function) -> u32 {
 // one through a long chain of early exits. If its sole use is the backedge,
 // compute it at the latch. The original definition dominates that use.
 fn sink_cursor_updates(f: &mut Function) -> u32 {
-    if !f.has_loops {
-        return 0;
-    }
+    if !f.has_loops { return 0; }
     let mut moves = Vec::new();
     for (i, latch) in f.blocks.iter().enumerate() {
-        if latch.loop_depth == 0 || latch.is_feature_guard {
-            continue;
-        }
+        if latch.loop_depth == 0 || latch.is_feature_guard { continue; }
         latch.term.for_each_target(|edge| {
             let header = &f.blocks[edge.block.index()];
-            if i == edge.block.index() || header.loop_depth != latch.loop_depth
-                || header.required_features != latch.required_features || header.is_feature_guard
+            if i == edge.block.index()
+                || header.loop_depth != latch.loop_depth
+                || header.required_features != latch.required_features
+                || header.is_feature_guard
             {
                 return;
             }
             for &v in f.edge_arg_slice(edge.args) {
                 let r = f.inst(v);
-                if r.op == Opcode::FieldAddr && !r.is_pinned() && !r.is_dead()
-                    && r.aux != 0 && header.insts.contains(&v)
+                if r.op == Opcode::FieldAddr
+                    && !r.is_pinned()
+                    && !r.is_dead()
+                    && r.aux != 0
+                    && header.insts.contains(&v)
                 {
                     moves.push((edge.block, BlockId(i as u32), v));
                 }
             }
         });
     }
-    if moves.is_empty() {
-        return 0;
-    }
+    if moves.is_empty() { return 0; }
     f.recompute_uses();
     let dom = DomTree::build(f);
     let mut n = 0;
     for (head, latch, v) in moves {
-        if f.inst(v).uses != 1 || !dom.dominates(head, latch) {
-            continue;
-        }
+        if f.inst(v).uses != 1 || !dom.dominates(head, latch) { continue; }
         f.blocks[head.index()].insts.retain(|&u| u != v);
         f.blocks[latch.index()].insts.push(v);
         n += 1;
@@ -398,9 +301,7 @@ fn sink_cursor_updates(f: &mut Function) -> u32 {
 
 fn sink_increments(func: &mut Function) -> u32 {
     let nv = func.num_insts();
-    if nv == 0 {
-        return 0;
-    }
+    if nv == 0 { return 0; }
     let mut moved = sink_cursor_updates(func);
     // Count uses per block and check whether any value is used in a terminator or across multiple blocks.
     let mut home_bb = vec![BlockId::NONE; nv];
@@ -409,7 +310,7 @@ fn sink_increments(func: &mut Function) -> u32 {
     for (bi, blk) in func.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
         for &v in &blk.insts {
-            for_each_inst_operand(func, v, |op| {
+            func.for_each_live_operand(v, |op| {
                 let h = home_bb[op.index()];
                 if !h.is_valid() {
                     home_bb[op.index()] = bb;
@@ -418,7 +319,7 @@ fn sink_increments(func: &mut Function) -> u32 {
                 }
             });
         }
-        for_each_term_operand(func, &blk.term, |op| {
+        func.for_each_term_operand(&blk.term, |op| {
             multi_or_term[op.index()] = true;
         });
     }
@@ -426,15 +327,10 @@ fn sink_increments(func: &mut Function) -> u32 {
     for bi in 0..func.blocks.len() {
         let bb = BlockId(bi as u32);
         let len = func.blocks[bi].insts.len();
-        if len < 3 || len > MAX_INSTS {
-            continue;
-        }
+        if len < 3 || len > MAX_INSTS { continue; }
         let snapshot = func.blocks[bi].insts.clone();
         for &q in &snapshot {
-            let rec = func.inst(q);
-            if rec.is_dead() {
-                continue;
-            }
+            let Some(rec) = func.live_inst(q) else { continue };
             let base = match rec.op {
                 Opcode::FieldAddr => ValueId(rec.a),
                 Opcode::BinOp
@@ -446,24 +342,18 @@ fn sink_increments(func: &mut Function) -> u32 {
                             | BinaryOp::SubUnchecked
                             | BinaryOp::Offset
                     ) && has_const_rhs(func, ValueId(rec.b)) =>
-                {
-                    ValueId(rec.a)
-                }
+                ValueId(rec.a),
                 _ => continue,
             };
-            if multi_or_term[base.index()] || home_bb[base.index()] != bb {
-                continue;
-            }
-            let Some(q_pos) = func.blocks[bi].insts.iter().position(|&x| x == q) else {
-                continue;
-            };
+            if multi_or_term[base.index()] || home_bb[base.index()] != bb { continue; }
+            let Some(q_pos) = func.blocks[bi].insts.iter().position(|&x| x == q) else { continue; };
             // Find last in-block use of `base` and first in-block use of `q` after `q_pos`.
             let mut last_base_use = q_pos;
             let mut first_q_use = func.blocks[bi].insts.len();
             for (idx, &u) in func.blocks[bi].insts.iter().enumerate().skip(q_pos + 1) {
                 let mut uses_base = false;
                 let mut uses_q = false;
-                for_each_inst_operand(func, u, |op| {
+                func.for_each_live_operand(u, |op| {
                     if op == base {
                         uses_base = true;
                     }
@@ -495,13 +385,9 @@ fn sink_increments(func: &mut Function) -> u32 {
 fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
     let insts = func.blocks[bb.index()].insts.clone();
     let n = insts.len();
-    if n < 8 || n > MAX_INSTS {
-        return false;
-    }
+    if n < 8 || n > MAX_INSTS { return false; }
     let exp_count = insts.iter().filter(|&&v| is_expensive_op(func, v)).count();
-    if exp_count < 2 {
-        return false;
-    }
+    if exp_count < 2 { return false; }
 
     let mut pos: HashMap<ValueId, usize> = HashMap::default();
     pos.reserve(n);
@@ -516,7 +402,7 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
 
     for k in 0..n {
         let v = insts[k];
-        for_each_inst_operand(func, v, |op| {
+        func.for_each_live_operand(v, |op| {
             if let Some(&p) = pos.get(&op)
                 && p < k
                 && !preds[k].contains(&p)
@@ -555,17 +441,11 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
     let mut order: Vec<usize> = Vec::with_capacity(n);
 
     while !ready.is_empty() {
-        let consumes = |k: usize| {
-            preds[k]
-                .iter()
-                .any(|&p| users[p].contains(&k) && rem_users[p] > 0)
-        };
+        let consumes = |k: usize| preds[k].iter().any(|&p| users[p].contains(&k) && rem_users[p] > 0);
         let restrict = live >= CAP && ready.iter().any(|&k| consumes(k));
         let mut best: Option<usize> = None;
         for (ri, &k) in ready.iter().enumerate() {
-            if restrict && !consumes(k) {
-                continue;
-            }
+            if restrict && !consumes(k) { continue; }
             let better = match best {
                 None => true,
                 Some(bi) => {
@@ -599,9 +479,7 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
         }
     }
 
-    if order.len() != n || order.iter().enumerate().all(|(a, &k)| a == k) {
-        return false;
-    }
+    if order.len() != n || order.iter().enumerate().all(|(a, &k)| a == k) { return false; }
     func.blocks[bb.index()].insts = order.into_iter().map(|k| insts[k]).collect();
     true
 }
@@ -639,18 +517,17 @@ pub fn run_fsched(func: &mut Function) -> FschedStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
+    use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
     use kfrc_cfg_ir::eval::{EvalValue, eval_function};
     use kfrc_cfg_ir::alias::AliasDomain;
-    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, RangeU32, encode_binop};
+    use kfrc_cfg_ir::ir::{InstRec, JumpTarget, Terminator, encode_binop};
     use kfrc_cfg_ir::verify::verify_function;
 
     fn test_abi(n_args: usize, has_ret: bool) -> FunctionAbi {
-        FunctionAbi {
-            args: vec![PassMode::Direct; n_args],
-            ret: if has_ret { PassMode::Direct } else { PassMode::Ignore },
-            c_variadic: false,
-        }
+        FunctionAbi::fixed(
+            vec![PassMode::Direct; n_args],
+            if has_ret { PassMode::Direct } else { PassMode::Ignore },
+        )
     }
 
     fn emit_const(f: &mut Function, bb: BlockId, val: u64, ty: kfrc_body::TyId) -> ValueId {
@@ -665,11 +542,7 @@ mod tests {
 
     fn add_param(f: &mut Function, ty: kfrc_body::TyId) -> ValueId {
         let idx = f.param_values.len() as u32;
-        let v = f.alloc_inst(
-            InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let v = f.alloc_value(InstRec::new(Opcode::Param, AliasDomain::NONE, idx, 0, 0), ty);
         f.param_values.push(v);
         f.param_tys.push(ty);
         v
@@ -678,11 +551,8 @@ mod tests {
     #[test]
     fn fsched_sinks_constants_and_increments_and_schedules_divs() {
         let mut types = RecordedTypes::new();
-        let u64_ty = types.intern(
-            TypeShape::Int { width: IntegerWidth::W64, signed: false },
-            Some(SizeAlign { size: 8, align: 8 }),
-        );
-        let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let u64_ty = types.intern_int(IntegerWidth::W64, false);
+        let bool_ty = types.intern_bool();
         let mut f = Function::new("fsched_t", test_abi(3, true), u64_ty, types);
         let p0 = add_param(&mut f, u64_ty);
         let p1 = add_param(&mut f, u64_ty);
@@ -693,28 +563,25 @@ mod tests {
 
         // Constant in entry used ONLY in `bb1`: should sink to `bb1`.
         let c_only_bb1 = emit_const(&mut f, bb0, 77, u64_ty);
-        f.blocks[bb0.index()].term = Terminator::Branch {
-            cond,
-            then_target: JumpTarget { block: bb1, args: RangeU32::EMPTY },
-            else_target: JumpTarget { block: bb2, args: RangeU32::EMPTY },
-        };
+        f.blocks[bb0.index()].term =
+            Terminator::branch(cond, JumpTarget::empty(bb1), JumpTarget::empty(bb2));
 
         // `bb1`: two independent div chains interleaved with unrelated adds -> scheduler should hoist div chains.
         let c1 = emit_const(&mut f, bb1, 1, u64_ty);
         let c3 = emit_const(&mut f, bb1, 3, u64_ty);
         let c5 = emit_const(&mut f, bb1, 5, u64_ty);
-        let d1_num = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p0.0, c_only_bb1.0), u64_ty, ValueFact::Unknown);
+        let d1_num = f.emit_binop(bb1, BinaryOp::Add, p0, c_only_bb1, u64_ty);
         let mut d1_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d1_num.0, c3.0);
         d1_rec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
-        let d1 = f.append_inst(bb1, d1_rec, u64_ty, ValueFact::Unknown);
+        let d1 = f.emit(bb1, d1_rec, u64_ty);
         // Unrelated non-head work between the two divs:
-        let u1 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), d1.0, c1.0), u64_ty, ValueFact::Unknown);
-        let u2 = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Mul), u1.0, c3.0), u64_ty, ValueFact::Unknown);
-        let d2_num = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), p1.0, c5.0), u64_ty, ValueFact::Unknown);
+        let u1 = f.emit_binop(bb1, BinaryOp::Add, d1, c1, u64_ty);
+        let u2 = f.emit_binop(bb1, BinaryOp::Mul, u1, c3, u64_ty);
+        let d2_num = f.emit_binop(bb1, BinaryOp::Add, p1, c5, u64_ty);
         let mut d2_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Div), d2_num.0, c5.0);
         d2_rec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
-        let d2 = f.append_inst(bb1, d2_rec, u64_ty, ValueFact::Unknown);
-        let sum = f.append_inst(bb1, InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), u2.0, d2.0), u64_ty, ValueFact::Unknown);
+        let d2 = f.emit(bb1, d2_rec, u64_ty);
+        let sum = f.emit_binop(bb1, BinaryOp::Add, u2, d2, u64_ty);
         f.blocks[bb1.index()].term = Terminator::Return(Some(sum));
 
         let c0 = emit_const(&mut f, bb2, 0, u64_ty);

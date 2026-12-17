@@ -14,45 +14,17 @@ struct Arm {
 
 fn arm(f: &Function, guard: BlockId) -> Option<Arm> {
     let block = &f.blocks[guard.index()];
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = block.term
-    else {
-        return None;
-    };
-    let r = f.inst(cond);
-    if r.op != Opcode::BinOp || block.is_feature_guard {
-        return None;
-    }
-    let (compare, miss) = match decode_binop(r.aux) {
-        BinaryOp::Eq => (then_target, else_target),
-        BinaryOp::Ne => (else_target, then_target),
-        _ => return None,
-    };
-    if !compare.args.is_empty() || !miss.args.is_empty() || compare.block == miss.block {
-        return None;
-    }
+    if block.is_feature_guard { return None; }
+    let branch = crate::util::EqualityBranch::read(f, guard)?;
+    let (compare, miss) = (branch.equal, branch.other);
+    if !compare.args.is_empty() || !miss.args.is_empty() || compare.block == miss.block { return None; }
     let body = &f.blocks[compare.block.index()];
-    let Terminator::Branch {
-        then_target,
-        else_target,
-        ..
-    } = body.term
-    else {
-        return None;
-    };
-    if body.is_feature_guard || (then_target != miss && else_target != miss) {
-        return None;
-    }
+    let (_, then_target, else_target) = body.term.as_branch()?;
+    if body.is_feature_guard || (then_target != miss && else_target != miss) { return None; }
     // Single-byte arms may already be scalar loads. The guard alone
     // determines which body runs; no inspection of that body's effects.
-    let (len, k) = if f.inst(ValueId(r.a)).op == Opcode::SliceLen {
-        (ValueId(r.a), ValueId(r.b))
-    } else {
-        (ValueId(r.b), ValueId(r.a))
-    };
+    let (len, k) =
+        if f.inst(branch.lhs).op == Opcode::SliceLen { (branch.lhs, branch.rhs) } else { (branch.rhs, branch.lhs) };
     if f.inst(len).op != Opcode::SliceLen
         || f.scalar_int_info(f.ty(len)) != Some((64, false))
         || f.ty(k) != f.ty(len)
@@ -60,16 +32,8 @@ fn arm(f: &Function, guard: BlockId) -> Option<Arm> {
     {
         return None;
     }
-    let bytes @ 0..=8 = scalar_const_u64(f, k)? else {
-        return None;
-    };
-    Some(Arm {
-        guard,
-        compare,
-        miss,
-        len,
-        bytes: bytes as u8,
-    })
+    let bytes @ 0..=8 = scalar_const_u64(f, k)? else { return None; };
+    Some(Arm { guard, compare, miss, len, bytes: bytes as u8 })
 }
 
 // Only literal construction and comparisons may move to the dispatch block.
@@ -84,9 +48,7 @@ fn can_hoist(f: &Function, bb: BlockId) -> bool {
                 || (!r.is_pinned()
                     && match r.op {
                         Opcode::Const => true,
-                        Opcode::MakeSlice => [r.a, r.b]
-                            .iter()
-                            .all(|&x| f.inst(ValueId(x)).op == Opcode::Const),
+                        Opcode::MakeSlice => [r.a, r.b].iter().all(|&x| f.inst(ValueId(x)).op == Opcode::Const),
                         Opcode::Cast => {
                             decode_cast(r.aux) == CastKind::Transmute
                                 && f.inst(ValueId(r.a)).op == Opcode::MakeSlice
@@ -103,70 +65,44 @@ fn can_hoist(f: &Function, bb: BlockId) -> bool {
 }
 
 pub(super) fn group(f: &mut Function) -> bool {
-    if f.has_loops {
-        return false;
-    }
-    let Some(first) = arm(f, BlockId(0)) else {
-        return false;
-    };
+    if f.has_loops { return false; }
+    let Some(first) = arm(f, BlockId(0)) else { return false; };
     let len = first.len;
     let preds = f.predecessors();
     let mut arms = Vec::new();
     let mut current = first;
     loop {
         // No external entry may observe a threaded miss or bypass a definition.
-        if preds[current.compare.block.index()] != [current.guard] || current.len != len {
-            break;
-        }
+        if preds[current.compare.block.index()] != [current.guard] || current.len != len { break; }
         let next = current.miss.block;
         let incoming = &preds[next.index()];
-        let closed = incoming.len() == 2
-            && incoming.contains(&current.guard)
-            && incoming.contains(&current.compare.block);
+        let closed =
+            incoming.len() == 2 && incoming.contains(&current.guard) && incoming.contains(&current.compare.block);
         arms.push(current);
-        if !closed || !can_hoist(f, next) || arms.len() >= 64 {
-            break;
-        }
+        if !closed || !can_hoist(f, next) || arms.len() >= 64 { break; }
         let Some(a) = arm(f, next) else { break };
         current = a;
     }
-    if arms.len() < 6 {
-        return false;
-    }
+    if arms.len() < 6 { return false; }
     let otherwise = arms.last().unwrap().miss;
     let mut heads = [None; 9];
     // Work backwards: a failed comparison tries the next literal of this
     // length, or the original continuation if the group has been exhausted.
     for a in arms.iter().rev() {
-        let next = heads[a.bytes as usize]
-            .replace(a.compare)
-            .unwrap_or(otherwise);
-        f.blocks[a.compare.block.index()]
-            .term
-            .for_each_target_mut(|t| {
-                if *t == a.miss {
-                    *t = next;
-                }
-            });
+        let next = heads[a.bytes as usize].replace(a.compare).unwrap_or(otherwise);
+        f.blocks[a.compare.block.index()].term.for_each_target_mut(|t| {
+            if *t == a.miss {
+                *t = next;
+            }
+        });
     }
     for a in arms.iter().skip(1) {
         let insts = std::mem::take(&mut f.blocks[a.guard.index()].insts);
         f.blocks[0].insts.extend(insts);
         f.blocks[a.guard.index()].term = Terminator::Unreachable;
     }
-    let cases = heads
-        .into_iter()
-        .enumerate()
-        .filter_map(|(k, t)| Some((k as u64, t?)))
-        .collect();
-    f.set_term(
-        BlockId(0),
-        Terminator::Switch {
-            discriminant: len,
-            cases,
-            otherwise,
-        },
-    );
+    let cases = heads.into_iter().enumerate().filter_map(|(k, t)| Some((k as u64, t?))).collect();
+    f.set_term(BlockId(0), Terminator::Switch { discriminant: len, cases, otherwise });
     true
 }
 

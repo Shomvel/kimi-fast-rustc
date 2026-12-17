@@ -32,13 +32,8 @@ pub enum RegClass {
 }
 
 impl RegClass {
-    pub const ALL: [RegClass; 5] = [
-        RegClass::Int,
-        RegClass::Float,
-        RegClass::Vec128,
-        RegClass::Vec256,
-        RegClass::Vec512,
-    ];
+    pub const ALL: [RegClass; 5] =
+        [RegClass::Int, RegClass::Float, RegClass::Vec128, RegClass::Vec256, RegClass::Vec512];
     /// Number of register banks.
     pub const NUM_BANKS: usize = 2;
     /// Spill-slot width buckets (in 8-byte units): `{1, 2, 4, 8}`.
@@ -223,9 +218,7 @@ impl PRegSet {
         (0..2usize).flat_map(move |w| {
             let mut bits = self.0[w];
             std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
+                if bits == 0 { return None; }
                 let t = bits.trailing_zeros();
                 bits &= bits - 1;
                 Some(PReg((w as u32 * 64 + t) as u8))

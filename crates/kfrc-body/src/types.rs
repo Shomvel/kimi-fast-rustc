@@ -105,6 +105,33 @@ pub enum TypeShape {
     },
 }
 
+impl TypeShape {
+    pub const fn is_float(&self) -> bool {
+        matches!(self, Self::Float { .. })
+    }
+
+    pub const fn is_int128(&self) -> bool {
+        matches!(self, Self::Int { width: IntegerWidth::W128, .. })
+    }
+
+    pub const fn is_unsigned_int(&self) -> bool {
+        matches!(self, Self::Int { signed: false, .. })
+    }
+
+    pub const fn is_shared_ref(&self) -> bool {
+        matches!(self, Self::Reference { mutability: Mutability::Not, .. })
+    }
+
+    pub const fn is_rust_pointer(&self) -> bool {
+        matches!(self, Self::Reference { .. } | Self::RawPointer { .. })
+    }
+
+    /// Include internal addresses even when the pointee is unsized.
+    pub const fn is_address(&self) -> bool {
+        self.is_rust_pointer() || matches!(self, Self::PlaceAddress { .. })
+    }
+}
+
 /// An append-only interner from shapes to `TyId`s.
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
@@ -171,11 +198,7 @@ impl fmt::Display for TypeDisplay<'_> {
                 }
             }
             TypeShape::Float { bits } => write!(formatter, "f{bits}"),
-            TypeShape::Simd {
-                element,
-                lanes,
-                nominal,
-            } => {
+            TypeShape::Simd { element, lanes, nominal } => {
                 if let Some(name) = nominal {
                     write!(formatter, "{name}")
                 } else {
@@ -197,39 +220,21 @@ impl fmt::Display for TypeDisplay<'_> {
                 }
                 formatter.write_str(")")
             }
-            TypeShape::Array { element, length } => {
-                write!(formatter, "[{}; {length}]", self.table.display(*element))
-            }
+            TypeShape::Array { element, length } => write!(formatter, "[{}; {length}]", self.table.display(*element)),
             TypeShape::Slice { element } => write!(formatter, "[{}]", self.table.display(*element)),
             TypeShape::Str => formatter.write_str("str"),
-            TypeShape::Reference {
-                mutability,
-                pointee,
-            } => {
-                let mutability = if *mutability == Mutability::Mut {
-                    "mut "
-                } else {
-                    ""
-                };
+            TypeShape::Reference { mutability, pointee } => {
+                let mutability = if *mutability == Mutability::Mut { "mut " } else { "" };
                 write!(formatter, "&{mutability}{}", self.table.display(*pointee))
             }
-            TypeShape::RawPointer {
-                mutability,
-                pointee,
-            } => {
-                let mutability = if *mutability == Mutability::Mut {
-                    "mut"
-                } else {
-                    "const"
-                };
+            TypeShape::RawPointer { mutability, pointee } => {
+                let mutability = if *mutability == Mutability::Mut { "mut" } else { "const" };
                 write!(formatter, "*{mutability} {}", self.table.display(*pointee))
             }
-            TypeShape::PlaceAddress { pointee } => {
-                write!(formatter, "addr({})", self.table.display(*pointee))
+            TypeShape::PlaceAddress { pointee } => write!(formatter, "addr({})", self.table.display(*pointee)),
+            TypeShape::Adt { name } | TypeShape::FunctionItem { name } | TypeShape::Other { name } => {
+                formatter.write_str(name)
             }
-            TypeShape::Adt { name }
-            | TypeShape::FunctionItem { name }
-            | TypeShape::Other { name } => formatter.write_str(name),
         }
     }
 }

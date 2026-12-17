@@ -62,9 +62,7 @@ pub(crate) fn copy_holder(occ: &[(Range, u32)], ranges: &[Range], skip: u32) -> 
     let mut holder = None;
     let mut cursor = 0usize;
     for &range in ranges {
-        if cursor >= occ.len() {
-            break;
-        }
+        if cursor >= occ.len() { break; }
         if occ[cursor].0.to <= range.from {
             cursor += occ[cursor..].partition_point(|(r, _)| r.to <= range.from);
         }
@@ -108,42 +106,37 @@ pub(crate) fn put(occ: &mut Vec<(Range, u32)>, ranges: &[Range], id: u32) {
 impl RegAllocator {
     #[inline]
     pub(crate) fn endpoint_reg(&self, endpoint: u32) -> u8 {
-        if endpoint < PREG_LIMIT {
-            endpoint as u8
-        } else {
-            self.intervals[(endpoint - PREG_LIMIT) as usize].reg
-        }
+        if endpoint < PREG_LIMIT { endpoint as u8 } else { self.intervals[(endpoint - PREG_LIMIT) as usize].reg }
     }
 
     /// Index real copies by both endpoint pieces, including copies currently
     /// elided. Their weights must also count when considering a new color.
     pub(crate) fn build_affinities(&mut self, f: &RaFunc, env: &RegEnv, allowed: PRegSet) -> bool {
-        let banks = env.allocatable.each_ref().map(|regs| {
-            regs.iter().fold(PRegSet::EMPTY, |bank, &reg| bank.with(reg)).intersect(allowed)
-        });
+        let banks = env
+            .allocatable
+            .each_ref()
+            .map(|regs| regs.iter().fold(PRegSet::EMPTY, |bank, &reg| bank.with(reg)).intersect(allowed));
         let mut links = std::mem::take(&mut self.copy_links);
         links.clear();
         let mut has_moves = false;
         let mut add = |from: u32, to: u32, gap: u32, edge: bool, avoid: bool| {
-            if from == to || (from < PREG_LIMIT && to < PREG_LIMIT) {
-                return;
-            }
+            if from == to || (from < PREG_LIMIT && to < PREG_LIMIT) { return; }
             let (a, b) = (self.endpoint_reg(from), self.endpoint_reg(to));
-            if a == NO_REG || b == NO_REG {
-                return;
-            }
+            if a == NO_REG || b == NO_REG { return; }
             let id = from.max(to) - PREG_LIMIT;
             let bank = banks[self.intervals[id as usize].class.bank()];
-            if !bank.contains(PReg(a)) || !bank.contains(PReg(b)) {
-                return;
-            }
+            if !bank.contains(PReg(a)) || !bank.contains(PReg(b)) { return; }
             has_moves |= if avoid { a == b } else { a != b };
             let b = self.inst_block[gap as usize] as usize;
             let block = &f.blocks[b];
             let mut weight = self.block_weight[b];
             // A remaining copy can keep an edge block and its jump alive.
-            if edge && b != 0 && block.succ_len == 1 && block.inst_end - block.inst_start == 1
-                && f.insts[gap as usize].op_len == 0 && f.insts[gap as usize].clobber == NO_CLOBBER
+            if edge
+                && b != 0
+                && block.succ_len == 1
+                && block.inst_end - block.inst_start == 1
+                && f.insts[gap as usize].op_len == 0
+                && f.insts[gap as usize].clobber == NO_CLOBBER
             {
                 weight = weight.saturating_mul(2);
             }
@@ -169,9 +162,7 @@ impl RegAllocator {
                     handled_tied = true;
                 }
             }
-            if handled_tied {
-                continue;
-            }
+            if handled_tied { continue; }
             let dst = endpoint(ops[0].reg, 2 * i + 1);
             // A commuting operation costs no copy when the result shares a
             // register with either input: count the one it shares now.
@@ -204,9 +195,7 @@ impl RegAllocator {
             }
         }
         self.copy_links = links;
-        if !has_moves {
-            return false;
-        }
+        if !has_moves { return false; }
         let len = self.intervals.len();
         self.affinity_start.clear();
         self.affinity_start.resize(len + 1, 0);
@@ -268,7 +257,13 @@ impl RegAllocator {
         scores.iter().find(|a| a.0 == r).map_or(CopyScore::default(), |a| a.1)
     }
 
-    pub(crate) fn copy_blocker(&self, occ: &[Vec<(Range, u32)>], id: u32, to: u8, skip: u32) -> Result<Option<u32>, ()> {
+    pub(crate) fn copy_blocker(
+        &self,
+        occ: &[Vec<(Range, u32)>],
+        id: u32,
+        to: u8,
+        skip: u32,
+    ) -> Result<Option<u32>, ()> {
         let it = &self.intervals[id as usize];
         if self.conflicts_with_fixed(PReg(to), it) {
             return Err(());
@@ -288,7 +283,12 @@ impl RegAllocator {
     /// Score it with `id` already in the proposed register so their shared
     /// copies contribute only once to the combined improvement.
     pub(crate) fn displace(
-        &self, occ: &[Vec<(Range, u32)>], id: u32, blocker: u32, gain: CopyScore, regs: &[PReg],
+        &self,
+        occ: &[Vec<(Range, u32)>],
+        id: u32,
+        blocker: u32,
+        gain: CopyScore,
+        regs: &[PReg],
         scores: &mut CopyScores,
     ) -> Option<u8> {
         let cur = self.intervals[id as usize].reg;
@@ -297,13 +297,9 @@ impl RegAllocator {
         let without_copies = gain.difference(Self::score_for(scores, blocked));
         let mut best = None;
         for &(reg, score) in &*scores {
-            if reg == blocked {
-                continue;
-            }
+            if reg == blocked { continue; }
             let gain = without_copies.plus(score);
-            if !gain.improves() || best.is_some_and(|(r, s)| s > gain || s == gain && r == cur) {
-                continue;
-            }
+            if !gain.improves() || best.is_some_and(|(r, s)| s > gain || s == gain && r == cur) { continue; }
             if self.copy_blocker(occ, blocker, reg, id) == Ok(None) {
                 best = Some((reg, gain));
             }
@@ -311,13 +307,12 @@ impl RegAllocator {
         if let Some((reg, _)) = best {
             return Some(reg);
         }
-        if !without_copies.improves() {
-            return None;
-        }
+        if !without_copies.improves() { return None; }
         // When none of the blocker's affinities can be satisfied, stop at
         // the first free register that keeps the combined move profitable.
         // Try the other half of the swap first.
-        std::iter::once(PReg(cur)).chain(regs.iter().copied().filter(|r| r.0 != cur))
+        std::iter::once(PReg(cur))
+            .chain(regs.iter().copied().filter(|r| r.0 != cur))
             .find(|r| {
                 r.0 != blocked
                     && without_copies.plus(Self::score_for(scores, r.0)).improves()
@@ -334,15 +329,11 @@ impl RegAllocator {
         let occupied = &occ[to as usize];
         for &id in members {
             let it = &self.intervals[id as usize];
-            if self.conflicts_with_fixed(PReg(to), it) {
-                return false;
-            }
+            if self.conflicts_with_fixed(PReg(to), it) { return false; }
             for &range in &it.ranges {
                 for holder in range_holders(occupied, range) {
                     if !blockers.contains(&holder) {
-                        if blockers.len() == MAX_BLOCKERS {
-                            return false;
-                        }
+                        if blockers.len() == MAX_BLOCKERS { return false; }
                         blockers.push(holder);
                     }
                 }
@@ -355,13 +346,9 @@ impl RegAllocator {
         let occupied = &occ[cur as usize];
         for &id in &blockers {
             let it = &self.intervals[id as usize];
-            if self.conflicts_with_fixed(PReg(cur), it) {
-                return false;
-            }
+            if self.conflicts_with_fixed(PReg(cur), it) { return false; }
             for &range in &it.ranges {
-                if range_holders(occupied, range).any(|holder| !members.contains(&holder)) {
-                    return false;
-                }
+                if range_holders(occupied, range).any(|holder| !members.contains(&holder)) { return false; }
             }
         }
         let mut before = CopyScore::default();
@@ -371,7 +358,9 @@ impl RegAllocator {
                 for &(other, weight) in self.copy_neighbors(id) {
                     // Copies within or between the two groups have the
                     // same cost before and after exchanging their colors.
-                    if other >= PREG_LIMIT && (members.contains(&(other - PREG_LIMIT)) || blockers.contains(&(other - PREG_LIMIT))) {
+                    if other >= PREG_LIMIT
+                        && (members.contains(&(other - PREG_LIMIT)) || blockers.contains(&(other - PREG_LIMIT)))
+                    {
                         continue;
                     }
                     let color = self.endpoint_reg(other);
@@ -383,9 +372,7 @@ impl RegAllocator {
                 }
             }
         }
-        if !after.difference(before).improves() {
-            return false;
-        }
+        if !after.difference(before).improves() { return false; }
         for (group, color) in [(members, cur), (&blockers, to)] {
             for &id in group {
                 take(&mut occ[color as usize], &self.intervals[id as usize].ranges, id);
@@ -405,15 +392,16 @@ impl RegAllocator {
     /// Already-coalesced pieces can be stuck in one register because moving
     /// any one piece would split their copies. Try moving a small connected
     /// group together, preserving its internal copies.
-    pub(crate) fn recolor_groups(&mut self, occ: &mut Vec<Vec<(Range, u32)>>, scores: &mut CopyScores, mut built: bool) {
+    pub(crate) fn recolor_groups(
+        &mut self,
+        occ: &mut Vec<Vec<(Range, u32)>>,
+        scores: &mut CopyScores,
+        mut built: bool,
+    ) {
         const MAX_PIECES: usize = 6;
         // Occupancy-list updates shift ranges. Keep the extra search bounded
         // while still allowing large state-machine functions a modest budget.
-        let mut swaps_left = if self.inst_block.len() <= 16_384 {
-            128
-        } else {
-            32
-        };
+        let mut swaps_left = if self.inst_block.len() <= 16_384 { 128 } else { 32 };
         let mut members: Vec<u32> = Vec::new();
         self.use_fill.clear();
         self.use_fill.resize(self.intervals.len(), 0);
@@ -424,19 +412,17 @@ impl RegAllocator {
             } else {
                 self.endpoint_reg(from) != self.endpoint_reg(to)
             };
-            if !unsatisfied {
-                continue;
-            }
+            if !unsatisfied { continue; }
             'candidate: for endpoint in [from, to] {
-                if endpoint < PREG_LIMIT {
-                    continue;
-                }
+                if endpoint < PREG_LIMIT { continue; }
                 let id = endpoint - PREG_LIMIT;
-                if std::mem::replace(&mut self.use_fill[id as usize], 1) != 0 {
-                    continue;
-                }
+                if std::mem::replace(&mut self.use_fill[id as usize], 1) != 0 { continue; }
                 let cur = self.intervals[id as usize].reg;
-                if swaps_left == 0 && !self.copy_neighbors(id).iter().any(|&(other, w)| w & AVOID_LINK == 0 && other >= PREG_LIMIT && self.endpoint_reg(other) == cur) {
+                if swaps_left == 0
+                    && !self.copy_neighbors(id).iter().any(|&(other, w)| {
+                        w & AVOID_LINK == 0 && other >= PREG_LIMIT && self.endpoint_reg(other) == cur
+                    })
+                {
                     continue;
                 }
                 members.clear();
@@ -466,17 +452,13 @@ impl RegAllocator {
                 scores.clear();
                 for &member in &members {
                     for &(other, weight) in self.copy_neighbors(member) {
-                        if other >= PREG_LIMIT && members.contains(&(other - PREG_LIMIT)) {
-                            continue;
-                        }
+                        if other >= PREG_LIMIT && members.contains(&(other - PREG_LIMIT)) { continue; }
                         Self::add_copy_score(scores, self.endpoint_reg(other), weight);
                     }
                 }
                 let here = Self::score_for(scores, cur);
                 scores.retain(|(r, score)| *r != cur && score.difference(here).improves());
-                if scores.is_empty() {
-                    continue;
-                }
+                if scores.is_empty() { continue; }
                 if !built {
                     self.build_occ(occ);
                     built = true;
@@ -493,13 +475,9 @@ impl RegAllocator {
                     }
                 }
                 for &(to, _) in &*scores {
-                    if swaps_left == 0 {
-                        break;
-                    }
+                    if swaps_left == 0 { break; }
                     swaps_left -= 1;
-                    if self.swap_copy_group(occ, &members, cur, to) {
-                        break;
-                    }
+                    if self.swap_copy_group(occ, &members, cur, to) { break; }
                 }
             }
         }
@@ -522,19 +500,20 @@ impl RegAllocator {
         let [saved_lo, saved_hi] = env.callee_saved.0;
         let allowed = self.allocatable.intersect(PRegSet([free_saved.0[0] | !saved_lo, free_saved.0[1] | !saved_hi]));
         self.before_float_recolor.clear();
-        if !self.build_affinities(f, env, allowed) {
-            return;
-        }
+        if !self.build_affinities(f, env, allowed) { return; }
         if self.bank_count[1] > 0 {
             self.before_float_recolor.extend(
-                self.intervals.iter().enumerate()
+                self.intervals
+                    .iter()
+                    .enumerate()
                     .filter(|(_, it)| it.reg != NO_REG && it.class.bank() == RegClass::Float.bank())
                     .map(|(id, it)| (id as u32, it.reg)),
             );
         }
-        let regs = env.allocatable.each_ref().map(|bank| {
-            bank.iter().copied().filter(|r| allowed.contains(*r)).collect::<Vec<_>>()
-        });
+        let regs = env
+            .allocatable
+            .each_ref()
+            .map(|bank| bank.iter().copied().filter(|r| allowed.contains(*r)).collect::<Vec<_>>());
         let mut occ = std::mem::take(&mut self.occ);
         let mut built = false;
         let mut scores = CopyScores::new();
@@ -557,9 +536,7 @@ impl RegAllocator {
                 let here = Self::score_for(&scores, it.reg);
                 let neutral_improves = CopyScore::default().difference(here).improves();
                 scores.retain(|(r, score)| *r != it.reg && (*score == here || score.difference(here).improves()));
-                if scores.is_empty() && !neutral_improves {
-                    continue;
-                }
+                if scores.is_empty() && !neutral_improves { continue; }
                 scores.sort_unstable_by_key(|&(_, score)| Reverse(score));
                 if !built {
                     self.build_occ(&mut occ);
@@ -569,8 +546,9 @@ impl RegAllocator {
                 for &(to, score) in &scores {
                     let Ok(holder) = self.copy_blocker(&occ, id, to, NONE) else { continue };
                     if let Some(y) = holder {
-                        let Some(q) = self.displace(&occ, id, y, score.difference(here), bank, &mut displaced)
-                        else { continue };
+                        let Some(q) = self.displace(&occ, id, y, score.difference(here), bank, &mut displaced) else {
+                            continue;
+                        };
                         // Remove both pieces before inserting either: in a
                         // swap their old ranges can overlap the new ranges.
                         let (x, yit) = (&self.intervals[id as usize], &self.intervals[y as usize]);
@@ -605,9 +583,7 @@ impl RegAllocator {
                     }
                 }
             }
-            if !changed {
-                break;
-            }
+            if !changed { break; }
         }
         self.recolor_groups(&mut occ, &mut scores, built);
         self.occ = occ;

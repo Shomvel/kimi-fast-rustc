@@ -16,8 +16,7 @@ pub(super) struct Alignment {
 impl Alignment {
     pub fn new(f: &crate::mir::MFunc) -> Self {
         Self {
-            cold: f.section_tier == kfrc_body::CodeSectionTier::Cold
-                || f.blocks.first().is_some_and(|b| b.is_cold),
+            cold: f.section_tier == kfrc_body::CodeSectionTier::Cold || f.blocks.first().is_some_and(|b| b.is_cold),
             has_loop: false,
             vector_loop: false,
             required: 1,
@@ -27,8 +26,9 @@ impl Alignment {
 
     pub fn observe(&mut self, inst: &MInst, in_loop: bool) {
         match inst {
-            MInst::Simd128Xmm { .. } | MInst::SimdWideXmm { .. } | MInst::Vpternlogq512 { .. }
-                if in_loop => self.vector_loop = true,
+            MInst::Simd128Xmm { .. } | MInst::SimdWideXmm { .. } | MInst::Vpternlogq512 { .. } if in_loop => {
+                self.vector_loop = true
+            }
             MInst::InlineAsm { align, .. } if *align > 1 => {
                 self.aligned_asm = true;
                 self.required = self.required.max(u64::from(*align));
@@ -101,32 +101,24 @@ pub(super) fn plan(
     respect_rel8_slack: bool,
 ) -> Option<Vec<u8>> {
     let blocks = &ctx.mfunc.blocks;
-    let indices: HashMap<_, _> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.label, i))
-        .collect();
+    let indices: HashMap<_, _> = blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
     let offsets: Vec<_> = blocks.iter().map(|b| ctx.label_offsets[&b.label]).collect();
     let mut ends = vec![0usize; blocks.len()];
     let align_latch = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_align_latch");
     for &(at, label, _, long) in &ctx.fixups {
-        let Some(&i) = indices.get(&label) else {
-            continue;
-        };
-        if i == 0 || offsets[i] > at || blocks[i].is_cold || blocks[i].loop_depth == 0 {
-            continue;
-        }
+        let Some(&i) = indices.get(&label) else { continue; };
+        if i == 0 || offsets[i] > at || blocks[i].is_cold || blocks[i].loop_depth == 0 { continue; }
         if let Some(h) = headers
             && !h[i]
         {
             // A rotated loop may enter at the test, then jump back to an
             // increment immediately before it. Align that repeated entry
             // when its padding cannot execute on the fallthrough path.
-            let rotated = align_latch && !blocks[i - 1].falls_through()
-                && blocks[i].falls_through() && h.get(i + 1) == Some(&true);
-            if !rotated {
-                continue;
-            }
+            let rotated = align_latch
+                && !blocks[i - 1].falls_through()
+                && blocks[i].falls_through()
+                && h.get(i + 1) == Some(&true);
+            if !rotated { continue; }
         }
         let src = offsets.partition_point(|&off| off <= at) - 1;
         if !blocks[src].is_cold && blocks[src].loop_depth >= blocks[i].loop_depth {
@@ -141,8 +133,8 @@ pub(super) fn plan(
         backedge: Option<(usize, usize)>,
     }
     let mut headers = Vec::new();
-    let fuse_align = max_align >= 32 && !ctx.jcc_spans.is_empty()
-        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
+    let fuse_align =
+        max_align >= 32 && !ctx.jcc_spans.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_fuse_align");
     // Empty blocks can share the header's address. Group all labels at
     // that address, reusing the end-offset scratch space as a reverse map.
     let mut first = 0;
@@ -178,15 +170,11 @@ pub(super) fn plan(
     }
     if respect_rel8_slack {
         for &(at, label, _, long) in &ctx.fixups {
-            if long {
-                continue;
-            }
+            if long { continue; }
             let to = ctx.label_offsets[&label];
             let lo = headers.partition_point(|h| h.offset <= at.min(to));
             let hi = headers.partition_point(|h| h.offset <= at.max(to));
-            if hi == lo {
-                continue;
-            }
+            if hi == lo { continue; }
             let disp = to as isize - (at as isize + 1);
             let slack = if to > at { 127 - disp } else { 128 + disp };
             let share = slack as usize / (hi - lo);
@@ -198,8 +186,7 @@ pub(super) fn plan(
     }
     let mut pads = vec![0; blocks.len()];
     let mut added = 0;
-    let move_padding = !respect_rel8_slack
-        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_skip_padding");
+    let move_padding = !respect_rel8_slack && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_skip_padding");
     let bound_padding = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_bound_padding");
     let mut previous_header = None;
     for Header { first: i, offset: off, end, mut limit, backedge } in headers {
@@ -209,8 +196,11 @@ pub(super) fn plan(
         // change the insertion point during the rel8-slack fallback.
         let mut place = i;
         if i > 0 && blocks[i - 1].falls_through() {
-            if move_padding && i >= 2 && !blocks[i - 2].falls_through()
-                && previous_header != Some(i - 1) && offsets[i - 2] != offsets[i - 1]
+            if move_padding
+                && i >= 2
+                && !blocks[i - 2].falls_through()
+                && previous_header != Some(i - 1)
+                && offsets[i - 2] != offsets[i - 1]
             {
                 place -= 1;
             } else if bound_padding && blocks[i - 1].loop_depth > 0 {
@@ -247,14 +237,9 @@ pub(super) fn plan(
     // Even a non-header join can split both a backwards branch and
     // the first instruction it jumps to. With no header pads shifting
     // offsets, move both into the next fetch window at once.
-    if max_align >= 32
-        && !respect_rel8_slack
-        && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_join_boundary")
-    {
+    if max_align >= 32 && !respect_rel8_slack && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_join_boundary") {
         for &(start, end, label) in &ctx.jcc_spans {
-            if !touches_boundary(start, end) {
-                continue;
-            }
+            if !touches_boundary(start, end) { continue; }
             let Some(&i) = indices.get(&label) else { continue };
             let at = offsets[i];
             let pad = at.wrapping_neg() & 31;

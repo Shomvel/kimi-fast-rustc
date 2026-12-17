@@ -18,10 +18,7 @@ pub use self::ipcp::{IpLattice, run_module_ipcp, run_module_ipsccp};
 
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet};
 use kfrc_body::{CastKind, TypeOracle};
-use kfrc_cfg_ir::ir::{
-    ConstData, Function, JumpTarget, Opcode, RangeU32, Terminator, ValueId,
-    decode_cast,
-};
+use kfrc_cfg_ir::ir::{BlockId, ConstData, Function, Opcode, ValueId, decode_cast};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpcpStats {
@@ -55,14 +52,10 @@ pub(crate) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
         match rec.op {
             Opcode::Copy => v = ValueId(rec.a),
             Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) && func.types.size_align(func.ty(v)).is_some_and(|dst| {
-                    func.types
-                        .size_align(func.ty(ValueId(rec.a)))
-                        .is_some_and(|src| src.size == dst.size)
-                }) =>
+                if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute)
+                    && func.types.size_align(func.ty(v)).is_some_and(|dst| {
+                        func.types.size_align(func.ty(ValueId(rec.a))).is_some_and(|src| src.size == dst.size)
+                    }) =>
             {
                 v = ValueId(rec.a);
             }
@@ -83,225 +76,29 @@ pub(crate) fn symbol_addr_of(func: &Function, v: ValueId) -> Option<(String, i64
         },
         _ => return None,
     };
-    if func.is_weak_extern_symbol(sid) {
-        return None;
-    }
+    if func.is_weak_extern_symbol(sid) { return None; }
     Some((func.symbols.get(sid.index())?.clone(), off))
 }
 
-pub(super) fn for_each_inst_operand(func: &Function, v: ValueId, f: impl FnMut(ValueId)) {
-    if func.inst(v).is_dead() {
-        return;
-    }
-    func.for_each_operand(v, f);
-}
-
-pub(super) fn for_each_term_operand(func: &Function, term: &Terminator, mut f: impl FnMut(ValueId)) {
-    match term {
-        Terminator::Goto(t) => {
-            for &a in func.edge_arg_slice(t.args) {
-                f(a);
-            }
-        }
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
-            f(*cond);
-            for &a in func.edge_arg_slice(then_target.args) {
-                f(a);
-            }
-            for &a in func.edge_arg_slice(else_target.args) {
-                f(a);
-            }
-        }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            f(*discriminant);
-            for &(_, t) in cases {
-                for &a in func.edge_arg_slice(t.args) {
-                    f(a);
-                }
-            }
-            for &a in func.edge_arg_slice(otherwise.args) {
-                f(a);
-            }
-        }
-        Terminator::Return(Some(v)) => f(*v),
-        Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-}
-
-pub(super) fn term_targets(term: &Terminator) -> Vec<JumpTarget> {
-    let mut out = Vec::new();
-    match term {
-        Terminator::Goto(t) => out.push(*t),
-        Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } => {
-            out.push(*then_target);
-            out.push(*else_target);
-        }
-        Terminator::Switch {
-            cases, otherwise, ..
-        } => {
-            for &(_, t) in cases {
-                out.push(t);
-            }
-            out.push(*otherwise);
-        }
-        Terminator::Return(_) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-    }
-    out
-}
-
+/// Track changes only on attached edges; the pool may also contain obsolete arguments.
 pub(super) fn replace_all_uses(func: &mut Function, from: ValueId, to: ValueId) -> bool {
     let mut changed = false;
-    for vi in 0..func.num_insts() {
-        let rec = func.insts()[vi];
-        if rec.is_dead() {
-            continue;
+    let mut replace = |v| {
+        if v == from {
+            changed = true;
+            to
+        } else {
+            v
         }
-        match rec.op {
-            Opcode::Param
-            | Opcode::BlockParam
-            | Opcode::Const
-            | Opcode::SlotAddr
-            | Opcode::StorageLive
-            | Opcode::StorageDead
-            | Opcode::SymbolAddr
-            | Opcode::TlsAddr => {}
-            Opcode::Copy
-            | Opcode::Opaque
-            | Opcode::UnaryOp
-            | Opcode::Cast
-            | Opcode::Field
-            | Opcode::Discriminant
-            | Opcode::VariantPayload
-            | Opcode::SlicePtr
-            | Opcode::SliceLen
-            | Opcode::FieldAddr
-            | Opcode::Load
-            | Opcode::Escape
-            | Opcode::Assume
-            | Opcode::ExtractWord
-            | Opcode::VecUnary => {
-                if ValueId(rec.a) == from {
-                    func.insts_mut()[vi].a = to.0;
-                    changed = true;
-                }
-            }
-            Opcode::BinOp
-            | Opcode::CheckedBinOp
-            | Opcode::UpdateField
-            | Opcode::MakeSlice
-            | Opcode::IndexAddr
-            | Opcode::Store
-            | Opcode::BoundsCheck
-            | Opcode::HeapAlloc
-            | Opcode::PackWords
-            | Opcode::VecBinOp => {
-                if ValueId(rec.a) == from {
-                    func.insts_mut()[vi].a = to.0;
-                    changed = true;
-                }
-                if ValueId(rec.b) == from {
-                    func.insts_mut()[vi].b = to.0;
-                    changed = true;
-                }
-            }
-            Opcode::Select => {
-                if ValueId(rec.aux) == from {
-                    func.insts_mut()[vi].aux = to.0;
-                    changed = true;
-                }
-                if ValueId(rec.a) == from {
-                    func.insts_mut()[vi].a = to.0;
-                    changed = true;
-                }
-                if ValueId(rec.b) == from {
-                    func.insts_mut()[vi].b = to.0;
-                    changed = true;
-                }
-            }
-            Opcode::MakeAggregate
-            | Opcode::MakeVariant
-            | Opcode::Call
-            | Opcode::CallIndirect
-            | Opcode::InlineAsm
-            | Opcode::CopyBytes
-            | Opcode::HeapFree
-            | Opcode::IntIntrinsic
-            | Opcode::FloatIntrinsic
-            | Opcode::VecOp3 => {
-                let s = rec.a as usize;
-                let l = rec.b as usize;
-                for raw in &mut func.extra[s..s + l] {
-                    if ValueId(*raw) == from {
-                        *raw = to.0;
-                        changed = true;
-                    }
-                }
-            }
+    };
+    for i in 0..func.num_insts() {
+        let v = ValueId(i as u32);
+        if !func.inst(v).is_dead() {
+            func.remap_inst_operands(v, &mut replace);
         }
     }
-    for bi in 0..func.blocks.len() {
-        let mut term = func.blocks[bi].term.clone();
-        let rw = |edge_args: &mut [ValueId], range: RangeU32| -> bool {
-            let s = range.start as usize;
-            let l = range.len as usize;
-            let mut hit = false;
-            for a in &mut edge_args[s..s + l] {
-                if *a == from {
-                    *a = to;
-                    hit = true;
-                }
-            }
-            hit
-        };
-        match &mut term {
-            Terminator::Goto(t) => changed |= rw(&mut func.edge_args, t.args),
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                if *cond == from {
-                    *cond = to;
-                    changed = true;
-                }
-                changed |= rw(&mut func.edge_args, then_target.args);
-                changed |= rw(&mut func.edge_args, else_target.args);
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                if *discriminant == from {
-                    *discriminant = to;
-                    changed = true;
-                }
-                for (_, t) in cases.iter_mut() {
-                    changed |= rw(&mut func.edge_args, t.args);
-                }
-                changed |= rw(&mut func.edge_args, otherwise.args);
-            }
-            Terminator::Return(Some(v)) => {
-                if *v == from {
-                    *v = to;
-                    changed = true;
-                }
-            }
-            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        func.blocks[bi].term = term;
+    for i in 0..func.blocks.len() {
+        func.remap_term_operands(BlockId(i as u32), &mut replace);
     }
     changed
 }
@@ -311,11 +108,7 @@ pub(super) fn collect_ir_addr_taken(funcs: &FxHashMap<String, Function>) -> Hash
     let mut taken = HashSet::default();
     for f in funcs.values() {
         for blk in &f.blocks {
-            for &v in &blk.insts {
-                let rec = f.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (_, rec) in f.live_insts(&blk.insts) {
                 match rec.op {
                     Opcode::SymbolAddr => {
                         if let Some(s) = f.symbols.get(rec.aux as usize)
@@ -325,8 +118,7 @@ pub(super) fn collect_ir_addr_taken(funcs: &FxHashMap<String, Function>) -> Hash
                         }
                     }
                     Opcode::Const => {
-                        if let Some(ConstData::SymbolAddress { symbol, .. }) =
-                            f.consts.get(rec.aux as usize)
+                        if let Some(ConstData::SymbolAddress { symbol, .. }) = f.consts.get(rec.aux as usize)
                             && let Some(s) = f.symbols.get(symbol.index())
                             && funcs.contains_key(s)
                         {
@@ -340,4 +132,3 @@ pub(super) fn collect_ir_addr_taken(funcs: &FxHashMap<String, Function>) -> Hash
     }
     taken
 }
-

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod algebra;
+mod checked_fold;
 pub mod devirt;
 pub mod forward;
 pub mod fsched;
@@ -34,10 +35,8 @@ pub(crate) mod util;
 pub use kfrc_cfg_ir::PassEnv;
 
 use kfrc_cfg_ir::analysis::AnalysisCache;
-use kfrc_cfg_ir::ir::{CompileTier, FuncFlags, Function, Opcode, Terminator, ValueId};
-use crate::forward::{
-    CalleeProvider, ForwardStats, fused_forward_reduce_with_semantic,
-};
+use kfrc_cfg_ir::ir::{CompileTier, FuncFlags, Function, Opcode, ValueId};
+use crate::forward::{CalleeProvider, ForwardStats, fused_forward_reduce_with_semantic};
 use crate::idioms::{IdiomStats, run_endian_combine};
 use crate::lattice::solve_combined_lattice;
 use crate::legalize::LegalizeStats;
@@ -60,10 +59,7 @@ pub struct OptCache {
 
 impl OptCache {
     pub fn new(func: &Function) -> Self {
-        Self {
-            ir: AnalysisCache::new(func),
-            ..Self::default()
-        }
+        Self { ir: AnalysisCache::new(func), ..Self::default() }
     }
 
     /// Return cached [`SemanticAnalysis`] when `(graph_id, cfg_epoch, def_epoch)` matches
@@ -93,11 +89,7 @@ impl OptCache {
             return &self.semantic.as_ref().unwrap().1;
         }
         self.semantic_solves += 1;
-        if self
-            .semantic
-            .take()
-            .is_some_and(|(k, _)| k.0 != func.graph_id)
-        {
+        if self.semantic.take().is_some_and(|(k, _)| k.0 != func.graph_id) {
             self.graph_invalidations += 1;
         }
         let lat = solve_combined_lattice(func);
@@ -113,24 +105,13 @@ impl OptCache {
     }
 
     /// Run the same guarded pass and invalidate its outputs after each forward round.
-    fn run_memcpyopt(
-        &mut self,
-        f: &mut Function,
-        inline: bool,
-        stats: &mut MemcpyOptStats,
-    ) -> bool {
+    fn run_memcpyopt(&mut self, f: &mut Function, inline: bool, stats: &mut MemcpyOptStats) -> bool {
         let env = PassEnv::get();
-        if env.is_disabled("memcpyopt") {
-            return false;
-        }
+        if env.is_disabled("memcpyopt") { return false; }
         let has_copies = f.has_opcode_flag(FuncFlags::HAS_COPY_BYTES);
-        if !has_copies && !f.slots.iter().any(|s| s.size >= 16) {
-            return false;
-        }
+        if !has_copies && !f.slots.iter().any(|s| s.size >= 16) { return false; }
         let mc = run_memcpyopt_stage_cached(f, inline, self, has_copies);
-        if mc == MemcpyOptStats::default() {
-            return false;
-        }
+        if mc == MemcpyOptStats::default() { return false; }
         *stats += mc;
         f.bump_mem_epoch();
         f.bump_def_epoch();
@@ -145,9 +126,7 @@ impl OptCache {
     #[inline]
     pub fn semantic_if_fresh(&self, func: &Function) -> Option<&SemanticAnalysis> {
         let key = (func.graph_id, func.cfg_epoch, func.def_epoch);
-        self.semantic
-            .as_ref()
-            .and_then(|(k, s)| (*k == key).then_some(s))
+        self.semantic.as_ref().and_then(|(k, s)| (*k == key).then_some(s))
     }
 }
 
@@ -222,8 +201,7 @@ pub fn classify_compile_tier(func: &Function, flags: FuncFlags) -> CompileTier {
         return CompileTier::Tier2Hot;
     }
     if !alloc_fast
-        && (func.blocks.first().is_some_and(|b| b.is_cold)
-            || (is_cold_symbol_name(&func.symbol) && !func.has_loops))
+        && (func.blocks.first().is_some_and(|b| b.is_cold) || (is_cold_symbol_name(&func.symbol) && !func.has_loops))
     {
         return CompileTier::Tier0Cold;
     }
@@ -250,8 +228,7 @@ pub fn tier0_cold_cleanup(func: &mut Function) {
             let mut steps = 0u8;
             while cur.index() < n && steps < 16 {
                 let crec = func.inst(cur);
-                if !crec.is_dead() && crec.op == Opcode::Copy && func.ty(ValueId(crec.a)) == dst_ty
-                {
+                if !crec.is_dead() && crec.op == Opcode::Copy && func.ty(ValueId(crec.a)) == dst_ty {
                     cur = ValueId(crec.a);
                     steps += 1;
                 } else {
@@ -264,158 +241,47 @@ pub fn tier0_cold_cleanup(func: &mut Function) {
         }
     }
 
-    let resolve = |raw: u32| -> u32 {
-        let idx = raw as usize;
-        if idx < copy_root.len() {
-            copy_root[idx].0
-        } else {
-            raw
-        }
-    };
-
-    // Rewrite value operands across instructions, extra slices, and terminators in O(N).
-    let n_blocks = func.blocks.len();
-    for bi in 0..n_blocks {
-        let insts_len = func.blocks[bi].insts.len();
-        for ii in 0..insts_len {
+    let resolve = |v: ValueId| copy_root.get(v.index()).copied().unwrap_or(v);
+    // Cold cleanup can see unattached or incomplete ranges. Keep skipping
+    // them here, without weakening the checked, general IR traversal.
+    for bi in 0..func.blocks.len() {
+        for ii in 0..func.blocks[bi].insts.len() {
             let v = func.blocks[bi].insts[ii];
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            match rec.op {
-                Opcode::Const
-                | Opcode::Param
-                | Opcode::BlockParam
-                | Opcode::SlotAddr
-                | Opcode::SymbolAddr
-                | Opcode::TlsAddr => {}
-                Opcode::Select => {
-                    let r = func.inst_mut(v);
-                    r.aux = resolve(r.aux);
-                    r.a = resolve(r.a);
-                    r.b = resolve(r.b);
-                }
-                Opcode::BinOp
-                | Opcode::CheckedBinOp
-                | Opcode::MakeSlice
-                | Opcode::PackWords
-                | Opcode::IndexAddr
-                | Opcode::Store
-                | Opcode::BoundsCheck
-                | Opcode::HeapAlloc
-                | Opcode::VecBinOp => {
-                    let r = func.inst_mut(v);
-                    r.a = resolve(r.a);
-                    r.b = resolve(r.b);
-                }
-                Opcode::Copy
-                | Opcode::Opaque
-                | Opcode::Cast
-                | Opcode::UnaryOp
-                | Opcode::Field
-                | Opcode::FieldAddr
-                | Opcode::Discriminant
-                | Opcode::VariantPayload
-                | Opcode::SlicePtr
-                | Opcode::SliceLen
-                | Opcode::Load
-                | Opcode::ExtractWord
-                | Opcode::Assume
-                | Opcode::Escape
-                | Opcode::VecUnary => {
-                    let r = func.inst_mut(v);
-                    r.a = resolve(r.a);
-                }
-                Opcode::UpdateField => {
-                    let r = func.inst_mut(v);
-                    r.a = resolve(r.a);
-                    r.b = resolve(r.b);
-                }
-                op if op.uses_extra_slice() => {
-                    let start = rec.a as usize;
-                    let end = start + rec.b as usize;
-                    if end <= func.extra.len() {
-                        for slot in &mut func.extra[start..end] {
-                            *slot = resolve(*slot);
-                        }
-                    }
-                }
-                _ => {}
+            if !rec.is_dead() && (!rec.op.uses_extra_slice() || rec.a as usize + rec.b as usize <= func.extra.len()) {
+                func.remap_inst_operands(v, resolve);
             }
         }
-        let mut edge_ranges = Vec::new();
-        match &mut func.blocks[bi].term {
-            Terminator::Goto(t) => edge_ranges.push(t.args),
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                *cond = ValueId(resolve(cond.0));
-                edge_ranges.push(then_target.args);
-                edge_ranges.push(else_target.args);
-            }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                *discriminant = ValueId(resolve(discriminant.0));
-                for &(_, t) in cases.iter() {
-                    edge_ranges.push(t.args);
-                }
-                edge_ranges.push(otherwise.args);
-            }
-            Terminator::Return(Some(rv)) => {
-                *rv = ValueId(resolve(rv.0));
-            }
-            Terminator::Return(None) | Terminator::Trap { .. } | Terminator::Unreachable => {}
-        }
-        for range in edge_ranges {
-            let r = range.as_usize_range();
-            if r.end <= func.edge_args.len() {
-                for arg in &mut func.edge_args[r] {
-                    *arg = ValueId(resolve(arg.0));
+        let term = &mut func.blocks[bi].term;
+        term.remap_operand(resolve);
+        for t in term.targets() {
+            if let Some(args) = func.edge_args.get_mut(t.args.as_usize_range()) {
+                for arg in args {
+                    *arg = resolve(*arg);
                 }
             }
         }
     }
 
-    func.recompute_uses();
-    for bi in 0..n_blocks {
-        let mut kept = Vec::with_capacity(func.blocks[bi].insts.len());
-        let old = std::mem::take(&mut func.blocks[bi].insts);
-        for v in old {
+    // Removing unused instructions cannot change reachability.
+    let rpo = func.compute_rpo();
+    func.recompute_uses_in(&rpo);
+    for bi in 0..func.blocks.len() {
+        let mut insts = std::mem::take(&mut func.blocks[bi].insts);
+        insts.retain(|&v| {
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
-            let is_side_effecting = rec.is_pinned()
-                || matches!(
-                    rec.op,
-                    Opcode::Store
-                        | Opcode::Call
-                        | Opcode::CallIndirect
-                        | Opcode::CopyBytes
-                        | Opcode::HeapAlloc
-                        | Opcode::HeapFree
-                        | Opcode::BoundsCheck
-                        | Opcode::InlineAsm
-                        | Opcode::StorageLive
-                        | Opcode::StorageDead
-                        | Opcode::Assume
-                        | Opcode::Escape
-                );
-            if rec.uses == 0 && !is_side_effecting {
+            if rec.is_dead() { return false; }
+            // Opaque only needs retaining when pinned, as before.
+            let effect = rec.is_pinned() || (rec.op != Opcode::Opaque && rec.op.has_side_effects());
+            if rec.uses == 0 && !effect {
                 func.inst_mut(v).mark_dead();
-                continue;
+                return false;
             }
-            kept.push(v);
-        }
-        func.blocks[bi].insts = kept;
+            true
+        });
+        func.blocks[bi].insts = insts;
     }
-    func.recompute_uses();
+    func.recompute_uses_in(&rpo);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -431,12 +297,7 @@ pub struct OptConfig {
 
 impl Default for OptConfig {
     fn default() -> Self {
-        Self {
-            optimize: true,
-            inline: true,
-            run_loops: true,
-            max_forward_rounds: 4,
-        }
+        Self { optimize: true, inline: true, run_loops: true, max_forward_rounds: 4 }
     }
 }
 
@@ -444,23 +305,13 @@ impl OptConfig {
     /// Lightweight callee preparation config: runs constant folding, SROA, Mem2Reg, and DCE
     /// to expose true compact helper sizes without prematurely unrolling loops.
     pub const fn pre_opt_fast() -> Self {
-        Self {
-            optimize: true,
-            inline: false,
-            run_loops: false,
-            max_forward_rounds: 2,
-        }
+        Self { optimize: true, inline: false, run_loops: false, max_forward_rounds: 2 }
     }
 
     /// Pre-inlining CGSCC config: collapses helper call chains while keeping loops un-unrolled
     /// until final Phase 2a lowering.
     pub const fn pre_inline_fast() -> Self {
-        Self {
-            optimize: true,
-            inline: true,
-            run_loops: false,
-            max_forward_rounds: 3,
-        }
+        Self { optimize: true, inline: true, run_loops: false, max_forward_rounds: 3 }
     }
 }
 
@@ -476,21 +327,9 @@ struct PreservedAnalyses {
 }
 
 impl PreservedAnalyses {
-    const CFG_AND_MEM: Self = Self {
-        cfg: true,
-        mem: true,
-        defs: false,
-    };
-    const CFG_ONLY: Self = Self {
-        cfg: true,
-        mem: false,
-        defs: false,
-    };
-    const NONE: Self = Self {
-        cfg: false,
-        mem: false,
-        defs: false,
-    };
+    const CFG_AND_MEM: Self = Self { cfg: true, mem: true, defs: false };
+    const CFG_ONLY: Self = Self { cfg: true, mem: false, defs: false };
+    const NONE: Self = Self { cfg: false, mem: false, defs: false };
 }
 
 struct PassState<'a> {
@@ -500,10 +339,7 @@ struct PassState<'a> {
 
 impl<'a> PassState<'a> {
     fn new(env: &'a PassEnv) -> Self {
-        Self {
-            env,
-            escapes_valid: true,
-        }
+        Self { env, escapes_valid: true }
     }
 
     fn record(&mut self, func: &mut Function, name: &str, preserved: PreservedAnalyses) {
@@ -532,10 +368,7 @@ impl<'a> PassState<'a> {
 fn trivial_lattice(func: &Function) -> bool {
     func.blocks.len() == 1
         && func.num_insts() <= 24
-        && !matches!(
-            func.blocks[0].term,
-            kfrc_cfg_ir::ir::Terminator::Switch { .. }
-        )
+        && !matches!(func.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. })
         && !func.blocks[0].insts.iter().any(|&v| {
             let r = func.inst(v);
             !r.is_dead() && matches!(r.op, kfrc_cfg_ir::ir::Opcode::Discriminant)
@@ -546,8 +379,7 @@ fn trivial_lattice(func: &Function) -> bool {
 /// optimize it. Do not reopen inlining, loop work, or iterative cleanup.
 pub fn simplify_after_ipa(mut func: Function, callees: &dyn CalleeProvider) -> Function {
     let env = PassEnv::get();
-    let lattice = (!env.is_disabled("lattice") && !trivial_lattice(&func))
-        .then(|| solve_combined_lattice(&mut func));
+    let lattice = (!env.is_disabled("lattice") && !trivial_lattice(&func)).then(|| solve_combined_lattice(&mut func));
     let (reduced, _) = forward::fused_forward_reduce(func, lattice.as_ref(), callees, false);
     env.post_pass(&reduced, "ipa_revisit");
     reduced
@@ -555,11 +387,7 @@ pub fn simplify_after_ipa(mut func: Function, callees: &dyn CalleeProvider) -> F
 
 /// Run the full `kfrc-cfg` optimization pipeline on `func`, returning the optimized
 /// function and measured telemetry.
-pub fn optimize_function(
-    func: Function,
-    callees: &dyn CalleeProvider,
-    cfg: OptConfig,
-) -> (Function, OptStats) {
+pub fn optimize_function(func: Function, callees: &dyn CalleeProvider, cfg: OptConfig) -> (Function, OptStats) {
     optimize_function_with_cha(func, callees, cfg, None)
 }
 
@@ -576,21 +404,13 @@ pub fn optimize_function_with_cha(
     if !cfg.optimize {
         func.analyze_cfg_and_uses();
         stats.flags = func.compute_flags();
-        stats.tier = Some(if func.has_loops {
-            FuncTier::HotLoop
-        } else {
-            FuncTier::FastScalar
-        });
+        stats.tier = Some(if func.has_loops { FuncTier::HotLoop } else { FuncTier::FastScalar });
         return (func, stats);
     }
 
     func.analyze_cfg_and_escapes();
     stats.flags = func.compute_flags();
-    let tier = if func.has_loops {
-        FuncTier::HotLoop
-    } else {
-        FuncTier::FastScalar
-    };
+    let tier = if func.has_loops { FuncTier::HotLoop } else { FuncTier::FastScalar };
     stats.tier = Some(tier);
 
     if (env.verify || env.verify_each_pass)
@@ -605,15 +425,19 @@ pub fn optimize_function_with_cha(
     if compile_tier == CompileTier::Tier0Cold && !env.is_disabled("tier0_bypass") {
         tier0_cold_cleanup(&mut func);
         stats.flags = func.compute_flags();
-        if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&func) {
+        if env.verify
+            && let Err(e) = kfrc_cfg_ir::verify::verify_function(&func)
+        {
             panic!("verify post-tier0 `{}` failed: {e}", func.symbol);
         }
         env.post_pass(&func, "tier0_cold_cleanup");
         return (func, stats);
     }
 
-    if cfg.inline && stats.flags.has(FuncFlags::HAS_COPY_BYTES)
-        && stats.flags.has(FuncFlags::HAS_CALLS) && !env.is_disabled("forward")
+    if cfg.inline
+        && stats.flags.has(FuncFlags::HAS_COPY_BYTES)
+        && stats.flags.has(FuncFlags::HAS_CALLS)
+        && !env.is_disabled("forward")
         && !env.is_disabled("result_forward")
     {
         let forwarded = result_forward::run(&mut func, callees);
@@ -665,7 +489,9 @@ pub fn optimize_function_with_cha(
         func
     } else {
         let (r, fstats) = fused_forward_reduce_with_semantic(func, sem_opt, callees, cfg.inline);
-        if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&r) {
+        if env.verify
+            && let Err(e) = kfrc_cfg_ir::verify::verify_function(&r)
+        {
             panic!("verify post-round0 `{}` failed: {e}", r.symbol);
         }
         env.post_pass(&r, "forward");
@@ -675,9 +501,7 @@ pub fn optimize_function_with_cha(
 
     // Phase 1b.5: Intra-function join/vtable + Pillar 7 CHA devirtualization (`devirt`) before
     // follow-up rounds so newly devirtualized direct calls can immediately inline in round 1!
-    if !env.is_disabled("devirt")
-        && reduced.has_opcode_flag(FuncFlags::HAS_CALLS)
-    {
+    if !env.is_disabled("devirt") && reduced.has_opcode_flag(FuncFlags::HAS_CALLS) {
         let dv = devirt::run_devirt_with_cha(&mut reduced, None, cha);
         if dv.calls_devirtualized > 0
             || dv.calls_pruned_uninhabited > 0
@@ -706,13 +530,13 @@ pub fn optimize_function_with_cha(
     // scalarized or stack-promoted `Box<T>` allocations collapse into pure SSA registers!
     if !env.is_disabled("pea") && reduced.has_opcode_flag(FuncFlags::HAS_HEAP_OPS) {
         let pea_st = reducers::run_partial_escape_analysis(&mut reduced, callees);
-        let pea_progress = pea_st.scalarized > 0
-            || pea_st.stack_promoted > 0
-            || pea_st.sunk_allocs > 0
-            || pea_st.loads_forwarded > 0;
+        let pea_progress =
+            pea_st.scalarized > 0 || pea_st.stack_promoted > 0 || pea_st.sunk_allocs > 0 || pea_st.loads_forwarded > 0;
         stats.pea += pea_st;
         if pea_progress {
-            if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced) {
+            if env.verify
+                && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced)
+            {
                 panic!("verify post-pea `{}` failed: {e}", reduced.symbol);
             }
             env.post_pass(&reduced, "pea");
@@ -738,9 +562,7 @@ pub fn optimize_function_with_cha(
             // reader call boundaries inside large parsers (`serde_json`, `semver`, `httparse`),
             // while `InlinePolicy::caller_hard_cap` continues to block all larger callees > 3600!
             let hard_stop = reduced.live_inst_count() > if is_tf_caller { 6000 } else { 5600 };
-            if !prev_progress || (hard_stop && !prev_inlined) {
-                break;
-            }
+            if !prev_progress || (hard_stop && !prev_inlined) { break; }
             let allow_inline = cfg.inline && !hard_stop;
             let skip_mid_lat = reduced.blocks.len() == 1
                 && reduced.num_insts() <= 24
@@ -750,32 +572,23 @@ pub fn optimize_function_with_cha(
             } else {
                 Some(cache.semantic(&mut reduced, false))
             };
-            let (mut reduced2, f2) =
-                fused_forward_reduce_with_semantic(reduced, sem_mid, callees, allow_inline);
-            if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced2) {
-                panic!(
-                    "verify post-round{} `{}` failed: {e}",
-                    _round + 1,
-                    reduced2.symbol
-                );
+            let (mut reduced2, f2) = fused_forward_reduce_with_semantic(reduced, sem_mid, callees, allow_inline);
+            if env.verify
+                && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced2)
+            {
+                panic!("verify post-round{} `{}` failed: {e}", _round + 1, reduced2.symbol);
             }
             env.post_pass(&reduced2, "forward");
             let mut mc_changed = false;
             if !env.is_disabled("pea") && reduced2.has_opcode_flag(FuncFlags::HAS_HEAP_OPS) {
                 let pea2 = reducers::run_partial_escape_analysis(&mut reduced2, callees);
-                if pea2.scalarized > 0
-                    || pea2.stack_promoted > 0
-                    || pea2.sunk_allocs > 0
-                    || pea2.loads_forwarded > 0
-                {
+                if pea2.scalarized > 0 || pea2.stack_promoted > 0 || pea2.sunk_allocs > 0 || pea2.loads_forwarded > 0 {
                     stats.pea += pea2;
                     mc_changed = true;
-                    if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced2) {
-                        panic!(
-                            "verify post-pea-round{} `{}` failed: {e}",
-                            _round + 1,
-                            reduced2.symbol
-                        );
+                    if env.verify
+                        && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced2)
+                    {
+                        panic!("verify post-pea-round{} `{}` failed: {e}", _round + 1, reduced2.symbol);
                     }
                     env.post_pass(&reduced2, "pea");
                 }
@@ -789,9 +602,7 @@ pub fn optimize_function_with_cha(
                 || mc_changed;
             stats.forward += f2;
             reduced = reduced2;
-            if hard_stop {
-                break;
-            }
+            if hard_stop { break; }
         }
         // Wave 20 (`inline_post_hardstop_clean`): If the final round inlined new callees
         // (either hitting `max_rounds` or crossing `hard_stop` mid-round), always run one
@@ -799,24 +610,17 @@ pub fn optimize_function_with_cha(
         if prev_inlined && !env.is_disabled("inline_post_hardstop_clean") {
             let skip_clean_lat = reduced.blocks.len() == 1
                 && reduced.num_insts() <= 24
-                && !matches!(
-                    reduced.blocks[0].term,
-                    kfrc_cfg_ir::ir::Terminator::Switch { .. }
-                );
+                && !matches!(reduced.blocks[0].term, kfrc_cfg_ir::ir::Terminator::Switch { .. });
             let sem_clean = if env.is_disabled("lattice") || skip_clean_lat {
                 None
             } else {
                 Some(cache.semantic(&mut reduced, false))
             };
-            let (mut cleaned, fc) =
-                fused_forward_reduce_with_semantic(reduced, sem_clean, callees, false);
+            let (mut cleaned, fc) = fused_forward_reduce_with_semantic(reduced, sem_clean, callees, false);
             if env.verify
                 && let Err(e) = kfrc_cfg_ir::verify::verify_function(&cleaned)
             {
-                panic!(
-                    "verify post-final-inline-clean `{}` failed: {e}",
-                    cleaned.symbol
-                );
+                panic!("verify post-final-inline-clean `{}` failed: {e}", cleaned.symbol);
             }
             env.post_pass(&cleaned, "forward");
             cache.run_memcpyopt(&mut cleaned, cfg.inline, &mut stats.memcpyopt);
@@ -830,25 +634,15 @@ pub fn optimize_function_with_cha(
     // `summary.has_loops` clears to `false` without breaching the 80-inst Thin-Import threshold!
     if !cfg.run_loops && reduced.has_loops && !env.is_disabled("unroll") {
         let prev_u = stats.loops.loops_unrolled;
-        loops::run_full_unroll(
-            &mut reduced,
-            loops::FullUnrollBudget::PRE_OPT_FAST,
-            false,
-            &mut stats.loops,
-        );
+        loops::run_full_unroll(&mut reduced, loops::FullUnrollBudget::PRE_OPT_FAST, false, &mut stats.loops);
         if stats.loops.loops_unrolled > prev_u {
             reduced.analyze_cfg_and_escapes();
             reduced.bump_cfg_epoch();
             reduced.bump_def_epoch();
             env.post_pass(&reduced, "pre_opt_unroll");
             if !env.is_disabled("forward") {
-                let lat_u = if env.is_disabled("lattice") {
-                    None
-                } else {
-                    Some(cache.semantic(&mut reduced, false))
-                };
-                let (cleaned_u, fu) =
-                    fused_forward_reduce_with_semantic(reduced, lat_u, callees, false);
+                let lat_u = if env.is_disabled("lattice") { None } else { Some(cache.semantic(&mut reduced, false)) };
+                let (cleaned_u, fu) = fused_forward_reduce_with_semantic(reduced, lat_u, callees, false);
                 stats.forward += fu;
                 reduced = cleaned_u;
                 reduced.analyze_cfg_and_escapes();
@@ -877,10 +671,7 @@ pub fn optimize_function_with_cha(
             pass_state.record(&mut reduced, "tagsplit", PreservedAnalyses::NONE);
         }
     }
-    if cfg.run_loops
-        && flags.has(FuncFlags::HAS_LOOPS)
-        && !reduced.data_objects.is_empty()
-        && !env.is_disabled("peel")
+    if cfg.run_loops && flags.has(FuncFlags::HAS_LOOPS) && !reduced.data_objects.is_empty() && !env.is_disabled("peel")
     {
         let pl = loop_ext::run_peel(&mut reduced);
         if pl > 0 {
@@ -888,9 +679,7 @@ pub fn optimize_function_with_cha(
             pass_state.record(&mut reduced, "peel", PreservedAnalyses::NONE);
         }
     }
-    if cfg.run_loops
-        && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS | FuncFlags::HAS_BOUNDS_CHECK)
-    {
+    if cfg.run_loops && flags.has_any(FuncFlags::HAS_LOOPS | FuncFlags::HAS_HEAP_OPS | FuncFlags::HAS_BOUNDS_CHECK) {
         let lstats = optimize_loops_and_heap_with_semantic(&mut reduced, callees, Some(&mut cache));
         stats.loops = lstats;
         if stats.loops.changed() {
@@ -919,11 +708,7 @@ pub fn optimize_function_with_cha(
             let dse = dse_slots + dse_sl;
             if dse > 0 {
                 stats.memcpyopt.dead_slot_writes_removed += dse;
-                pass_state.record(
-                    &mut reduced,
-                    "straight_line_dse",
-                    PreservedAnalyses::CFG_ONLY,
-                );
+                pass_state.record(&mut reduced, "straight_line_dse", PreservedAnalyses::CFG_ONLY);
             }
         }
         if !env.is_disabled("memcpyopt") && !env.is_disabled("endian_combine") {
@@ -967,16 +752,16 @@ pub fn optimize_function_with_cha(
             || stats.loop_ext.rodata_loops_peeled > 0
             || stats.slp.store_packs_vectorized > 0)
     {
-        if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced) {
+        if env.verify
+            && let Err(e) = kfrc_cfg_ir::verify::verify_function(&reduced)
+        {
             panic!("verify post-loops `{}` failed: {e}", reduced.symbol);
         }
-        let lat2 = if env.is_disabled("lattice") {
-            None
-        } else {
-            Some(cache.semantic(&mut reduced, false))
-        };
+        let lat2 = if env.is_disabled("lattice") { None } else { Some(cache.semantic(&mut reduced, false)) };
         let (cleaned, f2) = fused_forward_reduce_with_semantic(reduced, lat2, callees, false);
-        if env.verify && let Err(e) = kfrc_cfg_ir::verify::verify_function(&cleaned) {
+        if env.verify
+            && let Err(e) = kfrc_cfg_ir::verify::verify_function(&cleaned)
+        {
             panic!("verify post-loops-cleanup `{}` failed: {e}", cleaned.symbol);
         }
         env.post_pass(&cleaned, "post_loops_cleanup");
@@ -998,10 +783,7 @@ pub fn optimize_function_with_cha(
     // `SliceCmp` + `SwitchLut`) in one single-pass RPO double-buffered sweep (zero `rewrite_val_everywhere`),
     // followed by `bump` loop rewrite when loops remain.
     if cfg.run_loops {
-        if reduced.has_loops
-            && !env.is_disabled("prefix_lut")
-            && reducers::prefix_lut::run(&mut reduced)
-        {
+        if reduced.has_loops && !env.is_disabled("prefix_lut") && reducers::prefix_lut::run(&mut reduced) {
             stats.scalar_ext.prefix_tables += 1;
             env.post_pass(&reduced, "prefix_lut");
         }
@@ -1043,15 +825,9 @@ pub fn optimize_function_with_cha(
 /// around the exchange_malloc lang item) require a real effect summary.
 fn is_allocation(func: &Function, v: ValueId) -> bool {
     let rec = func.inst(v);
-    if rec.op == Opcode::HeapAlloc {
-        return true;
-    }
-    if rec.op != Opcode::Call {
-        return false;
-    }
-    let Some(callee) = func.callees.get(rec.aux as usize) else {
-        return false;
-    };
+    if rec.op == Opcode::HeapAlloc { return true; }
+    if rec.op != Opcode::Call { return false; }
+    let Some(callee) = func.callees.get(rec.aux as usize) else { return false; };
     is_allocator_call(func, callee, func.extra_slice(rec.a, rec.b), func.ty(v))
 }
 
@@ -1080,7 +856,6 @@ fn is_allocator_call(
         && callee.abi.args.iter().all(|m| *m == PassMode::Direct)
         && args.iter().all(|&arg| {
             let ty = func.ty(ValueId(arg));
-            matches!(func.types.shape(ty), TypeShape::Int { .. })
-                && func.scalar_int_info(ty) == Some((64, false))
+            matches!(func.types.shape(ty), TypeShape::Int { .. }) && func.scalar_int_info(ty) == Some((64, false))
         })
 }

@@ -4,13 +4,7 @@
 use super::*;
 
 pub(super) fn run(f: &mut Function, stats: &mut LoopOptStats) {
-    if !f
-        .blocks
-        .iter()
-        .any(|b| b.loop_depth > 0 && (2..=3).contains(&b.params.len()))
-    {
-        return;
-    }
+    if !f.blocks.iter().any(|b| b.loop_depth > 0 && (2..=3).contains(&b.params.len())) { return; }
     let preds = f.predecessors();
     f.recompute_uses();
     for bb in f.compute_rpo() {
@@ -31,33 +25,13 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     {
         return None;
     }
-    let Terminator::Branch {
-        cond,
-        then_target: back,
-        else_target: exit,
-    } = body.term
-    else {
-        return None;
-    };
-    if back.block != bb || exit.block == bb {
-        return None;
-    }
+    let (cond, back, exit) = body.term.as_branch()?;
+    if back.block != bb || exit.block == bb { return None; }
     let pre = *preds[bb.index()].iter().find(|&&p| p != bb)?;
     let p = &f.blocks[pre.index()];
-    let Terminator::Goto(input) = p.term else {
-        return None;
-    };
-    let &[guard] = preds[pre.index()].as_slice() else {
-        return None;
-    };
-    let Terminator::Branch {
-        cond: test,
-        then_target,
-        else_target,
-    } = f.blocks[guard.index()].term
-    else {
-        return None;
-    };
+    let Terminator::Goto(input) = p.term else { return None; };
+    let &[guard] = preds[pre.index()].as_slice() else { return None; };
+    let (test, then_target, else_target) = f.blocks[guard.index()].term.as_branch()?;
     if then_target.block != pre
         || else_target.block == pre
         || guard == bb
@@ -74,38 +48,19 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     };
     let (start, limit) = lt(test)?;
     let (next, bound) = lt(cond)?;
-    let word = |v| {
-        matches!(f.types.shape(f.ty(v)), TypeShape::Int { signed: false, .. })
-            && f.scalar_int_info(f.ty(v)) == Some((64, false))
-    };
-    if bound != limit
-        || !word(start)
-        || !word(limit)
-        || const_u64(f, limit).is_some_and(|n| n <= 32)
-    {
-        return None;
-    }
+    let word = |v| f.types.shape(f.ty(v)).is_unsigned_int() && f.scalar_int_info(f.ty(v)) == Some((64, false));
+    if bound != limit || !word(start) || !word(limit) || const_u64(f, limit).is_some_and(|n| n <= 32) { return None; }
     let initial = f.edge_arg_slice(input.args);
     let updates = f.edge_arg_slice(back.args);
-    if initial.len() != body.params.len() || updates.len() != body.params.len() {
-        return None;
-    }
+    if initial.len() != body.params.len() || updates.len() != body.params.len() { return None; }
     let mut ptr = None;
     let mut counter = None;
     for (i, (&arg, &update)) in body.params.iter().zip(updates).enumerate() {
         let r = f.inst(update);
-        if !body.insts.contains(&update)
-            || r.a != arg.0
-            || r.is_pinned()
-            || f.ty(arg) != f.ty(update)
-        {
-            return None;
-        }
+        if !body.insts.contains(&update) || r.a != arg.0 || r.is_pinned() || f.ty(arg) != f.ty(update) { return None; }
         match r.op {
             Opcode::FieldAddr
-                if r.aux == 1
-                    && ptr.is_none()
-                    && matches!(f.types.shape(f.ty(arg)), TypeShape::RawPointer { .. }) =>
+                if r.aux == 1 && ptr.is_none() && matches!(f.types.shape(f.ty(arg)), TypeShape::RawPointer { .. }) =>
             {
                 ptr = Some(i)
             }
@@ -125,18 +80,10 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     let iv = body.params[counter?];
     let mut store = None;
     let mut locals = body.params.clone();
-    for &v in &body.insts {
-        let r = f.inst(v);
-        if r.is_dead() {
-            continue;
-        }
+    for (v, r) in f.live_insts(&body.insts) {
         locals.push(v);
-        if v == cond || updates.contains(&v) {
-            continue;
-        }
-        if r.op != Opcode::Store || r.a != dst.0 || r.aux != 0 || store.replace(r).is_some() {
-            return None;
-        }
+        if v == cond || updates.contains(&v) { continue; }
+        if r.op != Opcode::Store || r.a != dst.0 || r.aux != 0 || store.replace(r).is_some() { return None; }
     }
     let st = store?;
     let byte = ValueId(st.b);
@@ -158,9 +105,7 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
             }
         }
         n += updates.iter().chain(out).filter(|&&op| op == v).count();
-        if n >= 255 || n != usize::from(f.inst(v).uses) {
-            return None;
-        }
+        if n >= 255 || n != usize::from(f.inst(v).uses) { return None; }
     }
     let exit_values: Vec<_> = out
         .iter()
@@ -173,21 +118,16 @@ fn lower(f: &mut Function, bb: BlockId, preds: &[Vec<BlockId>]) -> Option<()> {
     for v in old {
         f.inst_mut(v).mark_dead();
     }
-    let count = f.append_inst(
-        bb,
-        InstRec::binop(BinaryOp::Sub, false, limit.0, iv.0),
-        f.ty(limit),
-        ValueFact::Unknown,
-    );
+    let count = f.emit_binop(bb, BinaryOp::Sub, limit, iv, f.ty(limit));
     super::idiom::emit_fill(f, bb, dst, byte, count, st.alias);
     let mut args = Vec::new();
     for (base, ty) in exit_values {
         let r = if base == dst {
-            InstRec::new(Opcode::IndexAddr, AliasDomain::NONE, 1, base.0, count.0)
+            InstRec::index_addr(AliasDomain::NONE, base, count, 1)
         } else {
             InstRec::binop(BinaryOp::Add, false, base.0, count.0)
         };
-        args.push(f.append_inst(bb, r, ty, ValueFact::Unknown));
+        args.push(f.emit(bb, r, ty));
     }
     let args = f.push_edge_args(&args);
     f.set_term(bb, Terminator::Goto(JumpTarget { args, ..exit }));

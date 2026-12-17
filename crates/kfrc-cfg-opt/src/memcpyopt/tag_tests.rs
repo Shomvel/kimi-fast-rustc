@@ -1,5 +1,5 @@
 use super::{MemcpyOptStats, run_memcpyopt, run_slot_tag_threading};
-use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, TypeShape};
+use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, TypeShape};
 use kfrc_cfg_ir::{
     alias::AliasDomain as D,
     eval::{EvalValue, eval_function},
@@ -21,11 +21,7 @@ fn deep_tag_write_supersedes_the_earlier_constant() {
                 let unit = t.intern_shape(TypeShape::Unit);
                 let mut f = Function::new(
                     "tag",
-                    FunctionAbi {
-                        args: vec![PassMode::Direct],
-                        ret: PassMode::Direct,
-                        c_variadic: false,
-                    },
+                    FunctionAbi::direct(1),
                     word,
                     t,
                 );
@@ -33,19 +29,8 @@ fn deep_tag_write_supersedes_the_earlier_constant() {
                 let [entry, left, right, join, yes, no] = [(); 6].map(|_| f.new_block());
                 let [tag, src] = [0, 1].map(|i| {
                     let alias = D::local(i);
-                    let sid = f.add_slot(StackSlotDecl {
-                        ty: word,
-                        size: 8,
-                        align: 8,
-                        alias,
-                        is_indirect_ret: false,
-                    });
-                    f.append_inst(
-                        entry,
-                        InstRec::new(Opcode::SlotAddr, alias, sid.0, 0, 0),
-                        ptr,
-                        ValueFact::NonNull,
-                    )
+                    let sid = f.add_slot(StackSlotDecl::new(word, 8, 8, alias));
+                    f.emit_slot_addr(entry, sid, alias, ptr)
                 });
                 let [zero, one, len] = [0, 1, 8].map(|x| {
                     let id = f.add_const(ConstData::Scalar(x));
@@ -56,22 +41,10 @@ fn deep_tag_write_supersedes_the_earlier_constant() {
                         ValueFact::Const(x as u64),
                     )
                 });
-                let jt = |block| JumpTarget {
-                    block,
-                    args: RangeU32::EMPTY,
-                };
-                let branch = |cond, a, b| Terminator::Branch {
-                    cond,
-                    then_target: jt(a),
-                    else_target: jt(b),
-                };
+                let jt = |block| JumpTarget::empty(block);
+                let branch = |cond, a, b| Terminator::branch(cond, jt(a), jt(b));
                 let store = |f: &mut Function, bb, p: ValueId, val: ValueId| {
-                    f.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Store, f.ptr_access_alias(p), 0, p.0, val.0),
-                        unit,
-                        ValueFact::Unknown,
-                    );
+                    f.emit_store(bb, f.ptr_access_alias(p), p, 0, val, unit);
                 };
                 f.set_term(entry, branch(flag, left, right));
                 store(&mut f, left, tag, zero);
@@ -89,33 +62,16 @@ fn deep_tag_write_supersedes_the_earlier_constant() {
                     store(&mut f, left, p, one);
                 } else {
                     let (a, b) = f.push_extra(&[p.0, src.0, len.0]);
-                    f.append_inst(
-                        left,
-                        InstRec::new(Opcode::CopyBytes, D::local(0), 1, a, b),
-                        unit,
-                        ValueFact::Unknown,
-                    );
+                    f.emit(left, InstRec::new(Opcode::CopyBytes, D::local(0), 1, a, b), unit);
                 }
                 f.set_term(left, Terminator::Goto(jt(join)));
                 store(&mut f, right, tag, zero);
                 f.set_term(right, Terminator::Goto(jt(join)));
-                let x = f.append_inst(
+                let x = f.emit_load(join, D::local(0), tag, 0, word);
+                let eq = f.emit(
                     join,
-                    InstRec::new(Opcode::Load, D::local(0), 0, tag.0, 0),
-                    word,
-                    ValueFact::Unknown,
-                );
-                let eq = f.append_inst(
-                    join,
-                    InstRec::new(
-                        Opcode::BinOp,
-                        D::NONE,
-                        encode_binop(BinaryOp::Eq),
-                        x.0,
-                        one.0,
-                    ),
+                    InstRec::new(Opcode::BinOp, D::NONE, encode_binop(BinaryOp::Eq), x.0, one.0),
                     boolean,
-                    ValueFact::Unknown,
                 );
                 f.set_term(join, branch(eq, yes, no));
                 f.set_term(yes, Terminator::Return(Some(one)));

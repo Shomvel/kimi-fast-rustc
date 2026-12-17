@@ -10,14 +10,8 @@ mod tests;
 const MAX_BODY: usize = 12;
 
 enum Choice {
-    Tuple {
-        param: ValueId,
-        edges: [(BlockId, ValueId); 2],
-    },
-    Select {
-        cond: ValueId,
-        start: usize,
-    },
+    Tuple { param: ValueId, edges: [(BlockId, ValueId); 2] },
+    Select { cond: ValueId, start: usize },
 }
 
 fn local_address(f: &Function, v: ValueId, ty: TyId) -> bool {
@@ -25,15 +19,8 @@ fn local_address(f: &Function, v: ValueId, ty: TyId) -> bool {
     addr.op == Opcode::SlotAddr
         && addr.alias.is_local()
         && !f.slots[addr.aux as usize].is_indirect_ret
-        && matches!(
-            f.types.shape(ty),
-            TypeShape::Reference { .. } | TypeShape::RawPointer { .. }
-        )
-        && f.types.size_align(ty).is_some_and(|s| {
-            f.types
-                .size_align(f.ty(v))
-                .is_some_and(|a| a.size == s.size)
-        })
+        && f.types.shape(ty).is_rust_pointer()
+        && f.types.size_align(ty).is_some_and(|s| f.types.size_align(f.ty(v)).is_some_and(|a| a.size == s.size))
 }
 
 fn choice(f: &Function, graph: &SlotGraph, join: BlockId) -> Option<Choice> {
@@ -54,32 +41,21 @@ fn choice(f: &Function, graph: &SlotGraph, join: BlockId) -> Option<Choice> {
             && local_address(f, ValueId(r.a), f.ty(v))
             && local_address(f, ValueId(r.b), f.ty(v))
         {
-            return Some(Choice::Select {
-                cond: ValueId(r.aux),
-                start: start + i,
-            });
+            return Some(Choice::Select { cond: ValueId(r.aux), start: start + i });
         }
     }
     None
 }
 
 pub(super) fn split(f: &mut Function, graph: &SlotGraph, stats: &mut ForwardStats) -> bool {
-    if !graph.has_loop || PassEnv::get().is_disabled("slot_join") {
-        return false;
-    }
+    if !graph.has_loop || PassEnv::get().is_disabled("slot_join") { return false; }
     let mut counts = None;
     for &join in &graph.dom.rpo {
         let b = &f.blocks[join.index()];
-        if b.loop_depth == 0 || b.infrequent() || b.is_feature_guard {
-            continue;
-        }
-        let Some(choice) = choice(f, graph, join) else {
-            continue;
-        };
+        if b.loop_depth == 0 || b.infrequent() || b.is_feature_guard { continue; }
+        let Some(choice) = choice(f, graph, join) else { continue; };
         let uses = counts.get_or_insert_with(|| f.use_counts_and_visit(&graph.dom.rpo, |_, _| {}));
-        let Some(region) = region(f, graph, join, &choice, uses) else {
-            continue;
-        };
+        let Some(region) = region(f, graph, join, &choice, uses) else { continue; };
         if matches!(choice, Choice::Tuple { .. }) {
             stats.aggregates_folded += 2;
         }
@@ -91,15 +67,8 @@ pub(super) fn split(f: &mut Function, graph: &SlotGraph, stats: &mut ForwardStat
     false
 }
 
-fn inputs(
-    f: &Function,
-    graph: &SlotGraph,
-    join: BlockId,
-    param: ValueId,
-) -> Option<[(BlockId, ValueId); 2]> {
-    let [a, b] = graph.preds[join.index()][..] else {
-        return None;
-    };
+fn inputs(f: &Function, graph: &SlotGraph, join: BlockId, param: ValueId) -> Option<[(BlockId, ValueId); 2]> {
+    let [a, b] = graph.preds[join.index()][..] else { return None; };
     let mut edges = Vec::new();
     for pred in [a, b] {
         // Only forward edges. Never rescan a high-fanout switch once per join.
@@ -116,25 +85,14 @@ fn inputs(
                 edges.push((pred, v));
             }
         });
-        if a == b {
-            break;
-        }
+        if a == b { break; }
     }
-    let TypeShape::Tuple(fields) = f.types.shape(f.ty(param)) else {
-        return None;
-    };
+    let TypeShape::Tuple(fields) = f.types.shape(f.ty(param)) else { return None; };
     for &(_, pack) in &edges {
         let r = f.inst(pack);
-        if r.op != Opcode::MakeAggregate
-            || f.ty(pack) != f.ty(param)
-            || r.b as usize != fields.len()
-        {
-            return None;
-        }
+        if r.op != Opcode::MakeAggregate || f.ty(pack) != f.ty(param) || r.b as usize != fields.len() { return None; }
         for (&arg, &ty) in f.extra_slice(r.a, r.b).iter().zip(fields) {
-            if !local_address(f, ValueId(arg), ty) {
-                return None;
-            }
+            if !local_address(f, ValueId(arg), ty) { return None; }
         }
     }
     edges.try_into().ok()
@@ -142,29 +100,16 @@ fn inputs(
 
 // Keep growth bounded: one short block, plus a private update block if
 // the join guards its writes. No outgoing edge carries a cloned value.
-fn region(
-    f: &Function,
-    graph: &SlotGraph,
-    join: BlockId,
-    choice: &Choice,
-    uses: &[u8],
-) -> Option<Vec<BlockId>> {
+fn region(f: &Function, graph: &SlotGraph, join: BlockId, choice: &Choice, uses: &[u8]) -> Option<Vec<BlockId>> {
     let (param, start) = match *choice {
         Choice::Tuple { param, edges } => {
-            if edges.iter().any(|&(_, pack)| uses[pack.index()] != 1) {
-                return None;
-            }
+            if edges.iter().any(|&(_, pack)| uses[pack.index()] != 1) { return None; }
             (Some(param), 0)
         }
         Choice::Select { start, .. } => (None, start),
     };
     let mut blocks = vec![join];
-    if let Terminator::Branch {
-        then_target,
-        else_target,
-        ..
-    } = f.blocks[join.index()].term
-    {
+    if let Some((_, then_target, else_target)) = f.blocks[join.index()].term.as_branch() {
         for bb in [then_target.block, else_target.block] {
             let b = &f.blocks[bb.index()];
             if bb != BlockId(0)
@@ -177,13 +122,7 @@ fn region(
             }
         }
     }
-    if blocks.len() > 2
-        || blocks
-            .iter()
-            .map(|bb| f.blocks[bb.index()].insts.len())
-            .sum::<usize>()
-            > MAX_BODY + start
-    {
+    if blocks.len() > 2 || blocks.iter().map(|bb| f.blocks[bb.index()].insts.len()).sum::<usize>() > MAX_BODY + start {
         return None;
     }
     let mut local = HashMap::default();
@@ -198,25 +137,17 @@ fn region(
         for &v in &b.insts[skip..] {
             let r = f.inst(v);
             let a = ValueId(r.a);
-            if r.is_dead() {
-                continue;
-            }
+            if r.is_dead() { continue; }
             match r.op {
                 Opcode::Select
                     if matches!(*choice, Choice::Select { cond, .. } if cond.0 == r.aux)
                         && bb == join
                         && local_address(f, a, f.ty(v))
                         && local_address(f, ValueId(r.b), f.ty(v)) =>
-                {
-                    addresses.push(v)
-                }
+                addresses.push(v),
                 Opcode::Field if Some(a) == param => {
-                    let TypeShape::Tuple(fields) = f.types.shape(f.ty(a)) else {
-                        return None;
-                    };
-                    if fields.get(r.aux as usize) != Some(&f.ty(v)) {
-                        return None;
-                    }
+                    let TypeShape::Tuple(fields) = f.types.shape(f.ty(a)) else { return None; };
+                    if fields.get(r.aux as usize) != Some(&f.ty(v)) { return None; }
                     addresses.push(v);
                 }
                 Opcode::FieldAddr if addresses.contains(&a) => addresses.push(v),
@@ -232,27 +163,20 @@ fn region(
                 }
                 if (Some(arg) == param && r.op != Opcode::Field)
                     || (addresses.contains(&arg)
-                        && (arg != a
-                            || r.op == Opcode::BinOp
-                            || (r.op == Opcode::Store && arg.0 == r.b)))
+                        && (arg != a || r.op == Opcode::BinOp || (r.op == Opcode::Store && arg.0 == r.b)))
                 {
                     escapes = true;
                 }
             });
-            if escapes {
-                return None;
-            }
+            if escapes { return None; }
             local.insert(v, 0);
         }
         match b.term {
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } if then_target.args.is_empty()
-                && else_target.args.is_empty()
-                && Some(cond) != param
-                && !addresses.contains(&cond) =>
+            Terminator::Branch { cond, then_target, else_target }
+                if then_target.args.is_empty()
+                    && else_target.args.is_empty()
+                    && Some(cond) != param
+                    && !addresses.contains(&cond) =>
             {
                 if let Some(n) = local.get_mut(&cond) {
                     *n += 1;
@@ -302,9 +226,7 @@ fn specialize(f: &mut Function, mut region: Vec<BlockId>, choice: Choice) {
             let body = std::mem::take(&mut b.insts);
             for v in body {
                 let rec = f.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+                if rec.is_dead() { continue; }
                 if matches!(rec.op, Opcode::Field | Opcode::Select) {
                     let addr = match choice {
                         Choice::Tuple { edges, .. } => {
@@ -340,19 +262,9 @@ fn specialize(f: &mut Function, mut region: Vec<BlockId>, choice: Choice) {
             });
         }
     }
-    let [yes, no] = targets.map(|block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    });
+    let [yes, no] = targets.map(|block| JumpTarget::empty(block));
     match choice {
-        Choice::Select { cond, .. } => f.set_term(
-            join,
-            Terminator::Branch {
-                cond,
-                then_target: yes,
-                else_target: no,
-            },
-        ),
+        Choice::Select { cond, .. } => f.set_term(join, Terminator::branch(cond, yes, no)),
         Choice::Tuple { param, edges } => {
             for ((pred, pack), target) in edges.into_iter().zip([yes, no]) {
                 let mut term = f.blocks[pred.index()].term.clone();

@@ -125,6 +125,16 @@ pub enum Opcode {
     PackWords = 61,
 }
 
+/// Which fields in a packed instruction are value IDs, not immediates or pool indices.
+#[derive(Clone, Copy)]
+pub(super) enum OperandLayout {
+    None,
+    Unary,
+    Binary,
+    Select,
+    Extra,
+}
+
 impl Opcode {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -227,20 +237,58 @@ impl Opcode {
     }
 
     #[inline]
-    pub const fn uses_extra_slice(self) -> bool {
-        matches!(
-            self,
+    pub(super) const fn operands(self) -> OperandLayout {
+        match self {
+            Self::Param
+            | Self::BlockParam
+            | Self::Const
+            | Self::SymbolAddr
+            | Self::TlsAddr
+            | Self::SlotAddr
+            | Self::StorageLive
+            | Self::StorageDead => OperandLayout::None,
+            Self::Copy
+            | Self::Opaque
+            | Self::UnaryOp
+            | Self::Cast
+            | Self::VecUnary
+            | Self::Field
+            | Self::Discriminant
+            | Self::VariantPayload
+            | Self::SlicePtr
+            | Self::SliceLen
+            | Self::FieldAddr
+            | Self::Load
+            | Self::Escape
+            | Self::Assume
+            | Self::ExtractWord => OperandLayout::Unary,
+            Self::BinOp
+            | Self::CheckedBinOp
+            | Self::VecBinOp
+            | Self::UpdateField
+            | Self::MakeSlice
+            | Self::IndexAddr
+            | Self::Store
+            | Self::BoundsCheck
+            | Self::HeapAlloc
+            | Self::PackWords => OperandLayout::Binary,
+            Self::Select => OperandLayout::Select,
             Self::IntIntrinsic
-                | Self::FloatIntrinsic
-                | Self::VecOp3
-                | Self::MakeAggregate
-                | Self::MakeVariant
-                | Self::CopyBytes
-                | Self::HeapFree
-                | Self::Call
-                | Self::CallIndirect
-                | Self::InlineAsm
-        )
+            | Self::FloatIntrinsic
+            | Self::VecOp3
+            | Self::MakeAggregate
+            | Self::MakeVariant
+            | Self::CopyBytes
+            | Self::HeapFree
+            | Self::Call
+            | Self::CallIndirect
+            | Self::InlineAsm => OperandLayout::Extra,
+        }
+    }
+
+    #[inline]
+    pub const fn uses_extra_slice(self) -> bool {
+        matches!(self.operands(), OperandLayout::Extra)
     }
 
     /// True for high-level semantic IR (L1 `SirFunction`) opcodes that MUST be
@@ -289,20 +337,8 @@ const _: () = assert!(std::mem::size_of::<InstRec>() == 16);
 impl InstRec {
     #[inline]
     pub const fn new(op: Opcode, alias: AliasDomain, aux: u32, a: u32, b: u32) -> Self {
-        let flags = if op.has_side_effects() {
-            inst_flags::PINNED
-        } else {
-            inst_flags::NONE
-        };
-        Self {
-            op,
-            flags,
-            uses: 0,
-            alias,
-            aux,
-            a,
-            b,
-        }
+        let flags = if op.has_side_effects() { inst_flags::PINNED } else { inst_flags::NONE };
+        Self { op, flags, uses: 0, alias, aux, a, b }
     }
 
     /// Construct an `Opcode::BinOp` instruction that automatically enforces the
@@ -317,15 +353,30 @@ impl InstRec {
         if signed {
             flags |= inst_flags::SIGNED;
         }
-        Self {
-            op: Opcode::BinOp,
-            flags,
-            uses: 0,
-            alias: AliasDomain::NONE,
-            aux: encode_binop(bop),
-            a,
-            b,
-        }
+        Self { op: Opcode::BinOp, flags, uses: 0, alias: AliasDomain::NONE, aux: encode_binop(bop), a, b }
+    }
+
+    /// Decode only the operation whose payload the instruction owns.
+    #[inline]
+    pub fn cast_kind(self) -> Option<CastKind> {
+        (self.op == Opcode::Cast).then(|| decode_cast(self.aux))
+    }
+
+    #[inline]
+    pub fn binary_op(self) -> Option<BinaryOp> {
+        (self.op == Opcode::BinOp).then(|| decode_binop(self.aux))
+    }
+
+    /// Representation changes accepted by pointer provenance walks.
+    /// Callers still check widths and destination types when required.
+    #[inline]
+    pub fn is_pointer_cast(self) -> bool {
+        matches!(self.cast_kind(), Some(CastKind::PtrToPtr | CastKind::Transmute))
+    }
+
+    #[inline]
+    pub fn is_copy_or_pointer_cast(self) -> bool {
+        self.op == Opcode::Copy || self.is_pointer_cast()
     }
 
     #[inline]
@@ -363,173 +414,59 @@ impl InstRec {
     }
 }
 
-/// Compact semantic fact stored in a side column (`Function::facts`), avoiding
-/// node-count inflation from explicit `Observe`/`Require` IR nodes.
+// Keep the stable InstRec::aux tags independent of the Rust enum order.
+// Encoding stays exhaustive; verification can reject unrecognized tags.
+macro_rules! op_tags {
+    ($ty:ident, $encode:ident, $try_decode:ident, $decode:ident;
+     $($variant:ident = $tag:literal),+ $(,)?) => {
+        pub fn $encode(op: $ty) -> u32 {
+            match op { $($ty::$variant => $tag,)+ }
+        }
 
-/// Compact `BinaryOp` <-> `u32` encoding for `InstRec::aux`.
-pub fn encode_binop(op: BinaryOp) -> u32 {
-    match op {
-        BinaryOp::Add => 0,
-        BinaryOp::AddUnchecked => 1,
-        BinaryOp::AddWithOverflow => 2,
-        BinaryOp::Sub => 3,
-        BinaryOp::SubUnchecked => 4,
-        BinaryOp::SubWithOverflow => 5,
-        BinaryOp::Mul => 6,
-        BinaryOp::MulUnchecked => 7,
-        BinaryOp::MulWithOverflow => 8,
-        BinaryOp::Div => 9,
-        BinaryOp::DivExact => 10,
-        BinaryOp::Rem => 11,
-        BinaryOp::BitXor => 12,
-        BinaryOp::BitAnd => 13,
-        BinaryOp::BitOr => 14,
-        BinaryOp::BitOrDisjoint => 15,
-        BinaryOp::Shl => 16,
-        BinaryOp::ShlUnchecked => 17,
-        BinaryOp::Shr => 18,
-        BinaryOp::ShrUnchecked => 19,
-        BinaryOp::Eq => 20,
-        BinaryOp::Lt => 21,
-        BinaryOp::Le => 22,
-        BinaryOp::Ne => 23,
-        BinaryOp::Ge => 24,
-        BinaryOp::Gt => 25,
-        BinaryOp::Cmp => 26,
-        BinaryOp::Offset => 27,
-    }
+        pub fn $try_decode(raw: u32) -> Option<$ty> {
+            match raw {
+                $($tag => Some($ty::$variant),)+
+                _ => None,
+            }
+        }
+
+        pub fn $decode(raw: u32) -> $ty {
+            $try_decode(raw).unwrap_or_else(|| {
+                unreachable!("invalid encoded {} tag {raw}", stringify!($ty))
+            })
+        }
+    };
 }
 
-pub fn try_decode_binop(raw: u32) -> Option<BinaryOp> {
-    Some(match raw {
-        0 => BinaryOp::Add,
-        1 => BinaryOp::AddUnchecked,
-        2 => BinaryOp::AddWithOverflow,
-        3 => BinaryOp::Sub,
-        4 => BinaryOp::SubUnchecked,
-        5 => BinaryOp::SubWithOverflow,
-        6 => BinaryOp::Mul,
-        7 => BinaryOp::MulUnchecked,
-        8 => BinaryOp::MulWithOverflow,
-        9 => BinaryOp::Div,
-        10 => BinaryOp::DivExact,
-        11 => BinaryOp::Rem,
-        12 => BinaryOp::BitXor,
-        13 => BinaryOp::BitAnd,
-        14 => BinaryOp::BitOr,
-        15 => BinaryOp::BitOrDisjoint,
-        16 => BinaryOp::Shl,
-        17 => BinaryOp::ShlUnchecked,
-        18 => BinaryOp::Shr,
-        19 => BinaryOp::ShrUnchecked,
-        20 => BinaryOp::Eq,
-        21 => BinaryOp::Lt,
-        22 => BinaryOp::Le,
-        23 => BinaryOp::Ne,
-        24 => BinaryOp::Ge,
-        25 => BinaryOp::Gt,
-        26 => BinaryOp::Cmp,
-        27 => BinaryOp::Offset,
-        _ => return None,
-    })
+op_tags! {
+    BinaryOp, encode_binop, try_decode_binop, decode_binop;
+    Add = 0, AddUnchecked = 1, AddWithOverflow = 2,
+    Sub = 3, SubUnchecked = 4, SubWithOverflow = 5,
+    Mul = 6, MulUnchecked = 7, MulWithOverflow = 8,
+    Div = 9, DivExact = 10, Rem = 11,
+    BitXor = 12, BitAnd = 13, BitOr = 14, BitOrDisjoint = 15,
+    Shl = 16, ShlUnchecked = 17, Shr = 18, ShrUnchecked = 19,
+    Eq = 20, Lt = 21, Le = 22, Ne = 23, Ge = 24, Gt = 25,
+    Cmp = 26, Offset = 27,
 }
 
-pub fn decode_binop(raw: u32) -> BinaryOp {
-    try_decode_binop(raw).unwrap_or_else(|| unreachable!("invalid encoded BinaryOp tag {raw}"))
+op_tags! {
+    UnaryOp, encode_unop, try_decode_unop, decode_unop;
+    Not = 0, Neg = 1, PtrMetadata = 2,
 }
 
-pub fn encode_unop(op: UnaryOp) -> u32 {
-    match op {
-        UnaryOp::Not => 0,
-        UnaryOp::Neg => 1,
-        UnaryOp::PtrMetadata => 2,
-    }
+op_tags! {
+    CastKind, encode_cast, try_decode_cast, decode_cast;
+    IntToInt = 0, IntToFloat = 1, FloatToInt = 2, FloatToFloat = 3,
+    PtrToPtr = 4, Transmute = 5, Other = 6,
 }
 
-pub fn try_decode_unop(raw: u32) -> Option<UnaryOp> {
-    Some(match raw {
-        0 => UnaryOp::Not,
-        1 => UnaryOp::Neg,
-        2 => UnaryOp::PtrMetadata,
-        _ => return None,
-    })
-}
-
-pub fn decode_unop(raw: u32) -> UnaryOp {
-    try_decode_unop(raw).unwrap_or_else(|| unreachable!("invalid encoded UnaryOp tag {raw}"))
-}
-
-pub fn encode_cast(kind: CastKind) -> u32 {
-    match kind {
-        CastKind::IntToInt => 0,
-        CastKind::IntToFloat => 1,
-        CastKind::FloatToInt => 2,
-        CastKind::FloatToFloat => 3,
-        CastKind::PtrToPtr => 4,
-        CastKind::Transmute => 5,
-        CastKind::Other => 6,
-    }
-}
-
-pub fn try_decode_cast(raw: u32) -> Option<CastKind> {
-    Some(match raw {
-        0 => CastKind::IntToInt,
-        1 => CastKind::IntToFloat,
-        2 => CastKind::FloatToInt,
-        3 => CastKind::FloatToFloat,
-        4 => CastKind::PtrToPtr,
-        5 => CastKind::Transmute,
-        6 => CastKind::Other,
-        _ => return None,
-    })
-}
-
-pub fn decode_cast(raw: u32) -> CastKind {
-    try_decode_cast(raw).unwrap_or_else(|| unreachable!("invalid encoded CastKind tag {raw}"))
-}
-
-pub fn encode_float_intrinsic(op: FloatIntrinsic) -> u32 {
-    match op {
-        FloatIntrinsic::Abs => 0,
-        FloatIntrinsic::Sqrt => 1,
-        FloatIntrinsic::Floor => 2,
-        FloatIntrinsic::Ceil => 3,
-        FloatIntrinsic::Trunc => 4,
-        FloatIntrinsic::Round => 5,
-        FloatIntrinsic::RoundTiesEven => 6,
-        FloatIntrinsic::CopySign => 7,
-        FloatIntrinsic::MinNum => 8,
-        FloatIntrinsic::MaxNum => 9,
-        FloatIntrinsic::Minimum => 10,
-        FloatIntrinsic::Maximum => 11,
-        FloatIntrinsic::Fma => 12,
-        FloatIntrinsic::FloatToIntUnchecked => 13,
-    }
-}
-
-pub fn try_decode_float_intrinsic(raw: u32) -> Option<FloatIntrinsic> {
-    Some(match raw {
-        0 => FloatIntrinsic::Abs,
-        1 => FloatIntrinsic::Sqrt,
-        2 => FloatIntrinsic::Floor,
-        3 => FloatIntrinsic::Ceil,
-        4 => FloatIntrinsic::Trunc,
-        5 => FloatIntrinsic::Round,
-        6 => FloatIntrinsic::RoundTiesEven,
-        7 => FloatIntrinsic::CopySign,
-        8 => FloatIntrinsic::MinNum,
-        9 => FloatIntrinsic::MaxNum,
-        10 => FloatIntrinsic::Minimum,
-        11 => FloatIntrinsic::Maximum,
-        12 => FloatIntrinsic::Fma,
-        13 => FloatIntrinsic::FloatToIntUnchecked,
-        _ => return None,
-    })
-}
-
-pub fn decode_float_intrinsic(raw: u32) -> FloatIntrinsic {
-    try_decode_float_intrinsic(raw)
-        .unwrap_or_else(|| unreachable!("invalid encoded FloatIntrinsic tag {raw}"))
+op_tags! {
+    FloatIntrinsic, encode_float_intrinsic, try_decode_float_intrinsic, decode_float_intrinsic;
+    Abs = 0, Sqrt = 1, Floor = 2, Ceil = 3,
+    Trunc = 4, Round = 5, RoundTiesEven = 6,
+    CopySign = 7, MinNum = 8, MaxNum = 9,
+    Minimum = 10, Maximum = 11, Fma = 12, FloatToIntUnchecked = 13,
 }
 
 #[inline]
@@ -538,8 +475,7 @@ pub fn encode_simd_op(op: SimdOp) -> u32 {
 }
 
 pub fn decode_simd_op(raw: u32) -> SimdOp {
-    SimdOp::from_payload(raw)
-        .unwrap_or_else(|| unreachable!("invalid encoded SimdOp payload {raw}"))
+    SimdOp::from_payload(raw).unwrap_or_else(|| unreachable!("invalid encoded SimdOp payload {raw}"))
 }
 
 #[inline]
@@ -551,4 +487,3 @@ pub fn encode_simd128(op: SimdOp) -> u32 {
 pub fn decode_simd128(raw: u32) -> SimdOp {
     decode_simd_op(raw)
 }
-

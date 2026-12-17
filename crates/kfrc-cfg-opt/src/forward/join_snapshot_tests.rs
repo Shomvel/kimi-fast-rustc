@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::ir::StackSlotDecl;
 
 #[test]
@@ -13,67 +13,35 @@ fn snapshot_stays_at_join_if_either_arm_can_observe_the_store() {
     let unit = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "snapshot",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         word,
         types,
     );
     let arg = f.add_param(word, ValueFact::Unknown, 0);
     let [entry, l, r, join, yes, no] = [(); 6].map(|_| f.new_block());
-    let edge = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
-    let branch = |cond, x, y| Terminator::Branch {
-        cond,
-        then_target: edge(x),
-        else_target: edge(y),
-    };
+    let edge = |block| JumpTarget::empty(block);
+    let branch = |cond, x, y| Terminator::branch(cond, edge(x), edge(y));
     f.set_term(entry, branch(arg, l, r));
     for (bb, n) in [(l, 1), (r, 0)] {
         let id = f.add_const(ConstData::Scalar(n));
-        let v = f.append_inst(
-            bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-            word,
-            ValueFact::Unknown,
-        );
+        let v = f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), word);
         let args = f.push_edge_args(&[v]);
-        f.set_term(bb, Terminator::Goto(JumpTarget { block: join, args }));
+        f.set_term(bb, Terminator::Goto(JumpTarget::new(join, args)));
     }
     let tag = f.add_block_param(join, word);
     let dom = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: word,
-        size: 8,
-        align: 8,
-        alias: dom,
-        is_indirect_ret: false,
-    });
-    let ptr = f.append_inst(
-        join,
-        InstRec::new(Opcode::SlotAddr, dom, slot.0, 0, 0),
-        addr,
-        ValueFact::NonNull,
-    );
-    let store = f.append_inst(
-        join,
-        InstRec::new(Opcode::Store, dom, 0, ptr.0, arg.0),
-        unit,
-        ValueFact::Unknown,
-    );
+    let slot = f.add_slot(StackSlotDecl::new(word, 8, 8, dom));
+    let ptr = f.emit_slot_addr(join, slot, dom, addr);
+    let store = f.emit_store(join, dom, ptr, 0, arg, unit);
     f.set_term(join, branch(tag, yes, no));
-    let load = InstRec::new(Opcode::Load, dom, 0, ptr.0, 0);
-    let v = f.append_inst(yes, load, word, ValueFact::Unknown);
+    let load = InstRec::load(dom, ptr, 0);
+    let v = f.emit(yes, load, word);
     f.set_term(yes, Terminator::Return(Some(v)));
     f.set_term(no, Terminator::Return(Some(arg)));
     for observer in [false, true] {
         let mut f = f.clone();
         if observer {
-            let other = f.append_inst(no, load, word, ValueFact::Unknown);
+            let other = f.emit(no, load, word);
             f.set_term(no, Terminator::Return(Some(other)));
         }
         thread_variant_branch_blocks(&mut f, &mut ForwardStats::default());
@@ -97,11 +65,7 @@ fn niche_bits_cross_integer_types_but_not_an_overlapping_write() {
     let ptr = t.intern_shape(TypeShape::PlaceAddress { pointee: word });
     let mut f = Function::new(
         "niche",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         usize_ty,
         t,
     );
@@ -110,20 +74,15 @@ fn niche_bits_cross_integer_types_but_not_an_overlapping_write() {
     let bb = f.new_block();
     let bits = 0x8000_0000_0000_0012_u64;
     let id = f.add_const(ConstData::Scalar(bits.into()));
-    let c = f.append_inst(
-        bb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-        word,
-        ValueFact::Unknown,
-    );
+    let c = f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), word);
     let mem = |op, off, val| InstRec::new(op, AliasDomain::SHARED_UNKNOWN, off, p.0, val);
-    f.append_inst(bb, mem(Opcode::Store, 0, c.0), word, ValueFact::Unknown);
+    f.emit(bb, mem(Opcode::Store, 0, c.0), word);
     for overwrite in [false, true] {
         let mut f = f.clone();
         if overwrite {
-            f.append_inst(bb, mem(Opcode::Store, 7, arg.0), byte, ValueFact::Unknown);
+            f.emit(bb, mem(Opcode::Store, 7, arg.0), byte);
         }
-        let v = f.append_inst(bb, mem(Opcode::Load, 0, 0), usize_ty, ValueFact::Unknown);
+        let v = f.emit(bb, mem(Opcode::Load, 0, 0), usize_ty);
         f.set_term(bb, Terminator::Return(Some(v)));
         f.analyze_cfg_and_escapes();
         f.recompute_uses();

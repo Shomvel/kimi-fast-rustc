@@ -23,16 +23,9 @@ pub enum AlgebraRewrite {
     /// Fold the whole expression directly to an integer/bool scalar constant.
     Const(u64),
     /// Replace with `BinOp(op, lhs_from_inner, Const(new_rhs))`.
-    BinOpConst {
-        op: BinaryOp,
-        new_rhs: u64,
-    },
+    BinOpConst { op: BinaryOp, new_rhs: u64 },
     /// Replace `(x >= A) & (x < B)` / `(x >= A) & (x <= B)` with `(x - A) <op> (B - A)`.
-    RangeSubCmp {
-        sub_const: u64,
-        cmp_op: BinaryOp,
-        cmp_const: u64,
-    },
+    RangeSubCmp { sub_const: u64, cmp_op: BinaryOp, cmp_const: u64 },
 }
 
 #[inline]
@@ -51,134 +44,49 @@ pub fn unsigned_type_max(bits: u32) -> u128 {
 /// Soundness: for all non-negative integers `x`, `floor(floor(x / c1) / c2) == floor(x / (c1 * c2))`.
 /// If `c1 * c2 > type_max(bits)`, then `x < c1 * c2` for every representable `x`, so the result is `0`.
 pub fn simplify_unsigned_div_div(c1: u64, c2: u64, bits: u32) -> Option<AlgebraRewrite> {
-    if c1 == 0 || c2 == 0 || bits == 0 || bits > 64 {
-        return None;
-    }
+    if c1 == 0 || c2 == 0 || bits == 0 || bits > 64 { return None; }
     let prod = u128::from(c1) * u128::from(c2);
     let max_val = unsigned_type_max(bits);
     if prod > max_val {
         Some(AlgebraRewrite::Const(0))
     } else {
-        Some(AlgebraRewrite::BinOpConst {
-            op: BinaryOp::Div,
-            new_rhs: prod as u64,
-        })
+        Some(AlgebraRewrite::BinOpConst { op: BinaryOp::Div, new_rhs: prod as u64 })
     }
 }
 
 /// Simplify unsigned `(x / c) <cmp> k` into a direct comparison on `x` (or a constant bool),
 /// eliminating data dependencies on the division latency before conditional branches!
-pub fn simplify_unsigned_div_cmp(
-    c: u64,
-    cmp: BinaryOp,
-    k: u64,
-    bits: u32,
-) -> Option<AlgebraRewrite> {
-    if c <= 1 || bits == 0 || bits > 64 {
-        return None;
-    }
-    let max_val = unsigned_type_max(bits);
-    let c128 = u128::from(c);
-    let k128 = u128::from(k);
-    match cmp {
-        // `floor(x / c) > k` <=> `x >= (k + 1) * c`
-        BinaryOp::Gt => {
-            let thresh = (k128 + 1).checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Ge,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        // `floor(x / c) >= k` <=> `x >= k * c`
-        BinaryOp::Ge => {
-            if k == 0 {
-                return Some(AlgebraRewrite::Const(1));
-            }
-            let thresh = k128.checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Ge,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        // `floor(x / c) < k` <=> `x < k * c`
-        BinaryOp::Lt => {
-            if k == 0 {
-                return Some(AlgebraRewrite::Const(0));
-            }
-            let thresh = k128.checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(1))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Lt,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        // `floor(x / c) <= k` <=> `x <= (k + 1) * c - 1` (or `x < (k + 1) * c`)
-        BinaryOp::Le => {
-            let thresh = (k128 + 1).checked_mul(c128)?;
-            if thresh > max_val {
-                Some(AlgebraRewrite::Const(1))
-            } else {
-                Some(AlgebraRewrite::BinOpConst {
-                    op: BinaryOp::Lt,
-                    new_rhs: thresh as u64,
-                })
-            }
-        }
-        _ => None,
-    }
+pub fn simplify_unsigned_div_cmp(c: u64, cmp: BinaryOp, k: u64, bits: u32) -> Option<AlgebraRewrite> {
+    if c <= 1 || bits == 0 || bits > 64 { return None; }
+    // Use a single exclusive boundary. The full product fits u128 even
+    // at (u64::MAX + 1) * u64::MAX.
+    let (op, round_up) = match cmp {
+        BinaryOp::Gt => (BinaryOp::Ge, true),
+        BinaryOp::Ge => (BinaryOp::Ge, false),
+        BinaryOp::Lt => (BinaryOp::Lt, false),
+        BinaryOp::Le => (BinaryOp::Lt, true),
+        _ => return None,
+    };
+    let threshold = (u128::from(k) + u128::from(round_up)) * u128::from(c);
+    Some(if threshold == 0 || threshold > unsigned_type_max(bits) {
+        AlgebraRewrite::Const(u64::from(op.compare(0, threshold)?))
+    } else {
+        AlgebraRewrite::BinOpConst { op, new_rhs: threshold as u64 }
+    })
 }
 
 /// Fuse unsigned range checks `(x >= lo) & (x < hi)` -> `(x - lo) < (hi - lo)`
 /// and `(x >= lo) & (x <= hi)` -> `(x - lo) <= (hi - lo)` (wrapping unsigned subtraction!).
-pub fn simplify_unsigned_range_and(
-    lo: u64,
-    upper_op: BinaryOp,
-    hi: u64,
-    bits: u32,
-) -> Option<AlgebraRewrite> {
-    if lo == 0 || bits == 0 || bits > 64 {
-        return None;
-    }
+pub fn simplify_unsigned_range_and(lo: u64, upper_op: BinaryOp, hi: u64, bits: u32) -> Option<AlgebraRewrite> {
+    if lo == 0 || bits == 0 || bits > 64 { return None; }
     let max_val = unsigned_type_max(bits) as u64;
-    if lo > max_val || hi > max_val {
-        return None;
-    }
-    match upper_op {
-        BinaryOp::Lt => {
-            if hi <= lo {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::RangeSubCmp {
-                    sub_const: lo,
-                    cmp_op: BinaryOp::Lt,
-                    cmp_const: hi - lo,
-                })
-            }
-        }
-        BinaryOp::Le => {
-            if hi < lo {
-                Some(AlgebraRewrite::Const(0))
-            } else {
-                Some(AlgebraRewrite::RangeSubCmp {
-                    sub_const: lo,
-                    cmp_op: BinaryOp::Le,
-                    cmp_const: hi - lo,
-                })
-            }
-        }
-        _ => None,
-    }
+    if lo > max_val || hi > max_val { return None; }
+    if !matches!(upper_op, BinaryOp::Lt | BinaryOp::Le) { return None; }
+    Some(if upper_op.compare(lo, hi)? {
+        AlgebraRewrite::RangeSubCmp { sub_const: lo, cmp_op: upper_op, cmp_const: hi - lo }
+    } else {
+        AlgebraRewrite::Const(0)
+    })
 }
 
 #[cfg(test)]

@@ -27,12 +27,7 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
                 symbol: name,
                 bytes: vec![0xe9, 0x00, 0x00, 0x00, 0x00],
                 align: 16,
-                relocations: vec![CodeRelocation {
-                    offset: 1,
-                    target,
-                    addend: -4,
-                    kind: CodeRelocationKind::Call,
-                }],
+                relocations: vec![CodeRelocation { offset: 1, target, addend: -4, kind: CodeRelocationKind::Call }],
                 section_tier: kfrc_body::CodeSectionTier::Normal,
             },
             binding: SymbolBinding::Global { hidden: true },
@@ -50,21 +45,13 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>) -> Option<CompiledModule> {
         binding: SymbolBinding::Global { hidden: true },
     });
 
-    let name = CodegenUnitNameBuilder::new(tcx)
-        .build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"))
-        .to_string();
+    let name = CodegenUnitNameBuilder::new(tcx).build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator")).to_string();
     let outputs = tcx.output_filenames(());
-    let path = outputs.temp_path_for_cgu(
-        OutputType::Object,
-        &name,
-        tcx.sess.invocation_temp.as_deref(),
-    );
+    let path = outputs.temp_path_for_cgu(OutputType::Object, &name, tcx.sess.invocation_temp.as_deref());
     let bytes = kfrc_object::write_object(&functions)
         .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: allocator shim: {error}")));
-    std::fs::write(&path, bytes).unwrap_or_else(|error| {
-        tcx.dcx()
-            .fatal(format!("kfrc: writing {}: {error}", path.display()))
-    });
+    std::fs::write(&path, bytes)
+        .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: writing {}: {error}", path.display())));
     Some(CompiledModule {
         name,
         kind: ModuleKind::Allocator,

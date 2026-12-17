@@ -4,11 +4,7 @@ use kfrc_cfg_ir::ir::{Function, Opcode, ValueId, decode_binop};
 
 pub(super) fn op(f: &Function, v: ValueId, op: BinaryOp) -> Option<(ValueId, ValueId)> {
     let r = f.inst(v);
-    (r.op == Opcode::BinOp
-        && !r.is_dead()
-        && !r.is_signed()
-        && !r.is_pinned()
-        && decode_binop(r.aux) == op)
+    (r.op == Opcode::BinOp && !r.is_dead() && !r.is_signed() && !r.is_pinned() && decode_binop(r.aux) == op)
         .then_some((ValueId(r.a), ValueId(r.b)))
 }
 

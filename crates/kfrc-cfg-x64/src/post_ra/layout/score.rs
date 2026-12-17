@@ -5,11 +5,7 @@ type Edge = (usize, usize, i64);
 /// Chains are sorted by head, entry first. For each placed tail only
 /// outgoing edges can beat the first available head. Repeated jump-table
 /// targets contribute their combined weight.
-pub(super) fn order_chains(
-    chains: &[Vec<usize>],
-    edges: &[Edge],
-    mut owner: Vec<usize>,
-) -> Vec<usize> {
+pub(super) fn order_chains(chains: &[Vec<usize>], edges: &[Edge], mut owner: Vec<usize>) -> Vec<usize> {
     let n = owner.len();
     let mut result = Vec::with_capacity(n);
     if chains.len() <= 1 {
@@ -103,9 +99,7 @@ pub(super) fn refine(order: &mut [usize], hot_len: usize, size: &[i64], edges: &
         let mut improved = false;
         for i in 1..hot_len {
             for j in i + 1..(i + 8).min(hot_len) {
-                if trials == 256 {
-                    return;
-                }
+                if trials == 256 { return; }
                 trials += 1;
                 let lo = offset[order[i]];
                 let hi = offset[order[j]] + size[order[j]];
@@ -117,17 +111,12 @@ pub(super) fn refine(order: &mut [usize], hot_len: usize, size: &[i64], edges: &
                         let (a, b, w) = edges[idx];
                         let old = offset[b] - offset[a] - size[a];
                         let new = if a == v {
-                            let target = if (lo..hi).contains(&offset[b]) {
-                                lo + hi - offset[b] - size[b]
-                            } else {
-                                offset[b]
-                            };
+                            let target =
+                                if (lo..hi).contains(&offset[b]) { lo + hi - offset[b] - size[b] } else { offset[b] };
                             target - after - size[a]
                         } else {
                             // Count internal edges once, at their source.
-                            if (lo..hi).contains(&offset[a]) {
-                                continue;
-                            }
+                            if (lo..hi).contains(&offset[a]) { continue; }
                             after - offset[a] - size[a]
                         };
                         gain += w * (bonus(new) - bonus(old));
@@ -144,9 +133,7 @@ pub(super) fn refine(order: &mut [usize], hot_len: usize, size: &[i64], edges: &
                 }
             }
         }
-        if !improved {
-            break;
-        }
+        if !improved { break; }
     }
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     eval::{EvalValue, eval_function},
@@ -10,54 +10,23 @@ use kfrc_cfg_ir::{
 #[test]
 fn private_initialization_is_only_needed_by_the_consumer() {
     let mut types = RecordedTypes::new();
-    let ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ty = types.intern_int(IntegerWidth::W64, false);
     let unit = types.intern_shape(TypeShape::Unit);
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("format", abi, ty, types);
     let x = f.add_param(ty, ValueFact::Unknown, 0);
     let y = f.add_param(ty, ValueFact::Unknown, 1);
     let [entry, ok, fail] = [(); 3].map(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty,
-        size: 8,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(ty, 8, 8, local));
     let address = InstRec::new(Opcode::SlotAddr, local, slot.0, 0, 0);
-    let addr = f.append_inst(entry, address, ty, ValueFact::Unknown);
-    let store = f.append_inst(
-        entry,
-        InstRec::new(Opcode::Store, local, 0, addr.0, x.0),
-        unit,
-        ValueFact::Unknown,
-    );
-    let edge = |block| JumpTarget {
-        block,
-        args: Default::default(),
-    };
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: y,
-            then_target: edge(ok),
-            else_target: edge(fail),
-        },
-    );
+    let addr = f.emit(entry, address, ty);
+    let store = f.emit_store(entry, local, addr, 0, x, unit);
+    let edge = |block| JumpTarget::new(block, Default::default());
+    f.set_term(entry, Terminator::branch(y, edge(ok), edge(fail)));
     f.set_term(ok, Terminator::Return(Some(y)));
-    let load = InstRec::new(Opcode::Load, local, 0, addr.0, 0);
-    let read = f.append_inst(fail, load, ty, ValueFact::Unknown);
+    let load = InstRec::load(local, addr, 0);
+    let read = f.emit(fail, load, ty);
     f.set_term(fail, Terminator::Unreachable);
     f.blocks[fail.index()].is_cold = true;
     f.analyze_cfg_and_uses();
@@ -66,11 +35,11 @@ fn private_initialization_is_only_needed_by_the_consumer() {
         let mut g = f.clone();
         match case {
             0 => {
-                g.append_inst(ok, load, ty, ValueFact::Unknown);
+                g.emit(ok, load, ty);
             }
             1 => g.set_term(ok, Terminator::Return(Some(addr))),
             2 => {
-                g.append_inst(ok, address, ty, ValueFact::Unknown);
+                g.emit(ok, address, ty);
             }
             3 => g.blocks[fail.index()].is_cold = false,
             4 => g.blocks[fail.index()].is_feature_guard = true,
@@ -78,12 +47,7 @@ fn private_initialization_is_only_needed_by_the_consumer() {
             6 => g.inst_mut(store).aux = 4,
             7 => g.slots[0].is_indirect_ret = true,
             8 => {
-                g.append_inst(
-                    fail,
-                    InstRec::new(Opcode::StorageDead, local, 0, 0, 0),
-                    unit,
-                    ValueFact::Unknown,
-                );
+                g.emit(fail, InstRec::new(Opcode::StorageDead, local, 0, 0, 0), unit);
             }
             _ => g.has_loops = true,
         }

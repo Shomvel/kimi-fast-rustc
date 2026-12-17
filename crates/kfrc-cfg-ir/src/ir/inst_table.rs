@@ -47,11 +47,7 @@ impl InstTable {
 
     #[inline]
     pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            insts: Vec::with_capacity(cap),
-            tys: Vec::with_capacity(cap),
-            facts: Vec::with_capacity(cap),
-        }
+        Self { insts: Vec::with_capacity(cap), tys: Vec::with_capacity(cap), facts: Vec::with_capacity(cap) }
     }
 
     #[inline]

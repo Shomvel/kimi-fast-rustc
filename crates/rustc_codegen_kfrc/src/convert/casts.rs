@@ -1,10 +1,7 @@
 //! Pointer coercions and representation casts at the MIR boundary.
 
 use super::Converter;
-use kfrc_body::{
-    CastKind, Constant, ConstantKind, FieldIndex, LocalDecl, Mutability, Operand, Place,
-    ProjectionElem, Rvalue, StatementKind, TyId,
-};
+use kfrc_body::{CastKind, Constant, ConstantKind, FieldIndex, Mutability, Operand, Place, ProjectionElem, Rvalue, TyId};
 use rustc_middle::mir;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{self, Instance, Ty, TypingEnv};
@@ -24,50 +21,31 @@ impl<'tcx> Converter<'tcx> {
         let reified = match kind {
             mir::CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _) => {
                 let ty::FnDef(def_id, args) = *source.kind() else {
-                    return Err(format!(
-                        "function-pointer reification requires a function item, not `{source}`"
-                    ));
+                    return Err(format!("function-pointer reification requires a function item, not `{source}`"));
                 };
                 Some(
-                    Instance::resolve_for_fn_ptr(
-                        self.tcx,
-                        TypingEnv::fully_monomorphized(),
-                        def_id,
-                        args,
-                    )
-                    .ok_or_else(|| format!("cannot resolve `{source}` as a function pointer"))?,
+                    Instance::resolve_for_fn_ptr(self.tcx, TypingEnv::fully_monomorphized(), def_id, args)
+                        .ok_or_else(|| format!("cannot resolve `{source}` as a function pointer"))?,
                 )
             }
             mir::CastKind::PointerCoercion(PointerCoercion::ClosureFnPointer(_), _) => {
                 let ty::Closure(def_id, args) = *source.kind() else {
-                    return Err(format!(
-                        "closure-pointer reification requires a closure, not `{source}`"
-                    ));
+                    return Err(format!("closure-pointer reification requires a closure, not `{source}`"));
                 };
-                Some(Instance::resolve_closure(
-                    self.tcx,
-                    def_id,
-                    args,
-                    ty::ClosureKind::FnOnce,
-                ))
+                Some(Instance::resolve_closure(self.tcx, def_id, args, ty::ClosureKind::FnOnce))
             }
             _ => None,
         };
         if let Some(instance) = reified {
             crate::constants::require_direct_linkage(self.tcx, instance.def_id())?;
             let symbol = self.tcx.symbol_name(instance).name.to_string();
-            return Ok(Rvalue::Use(Operand::Constant(self.builder.add_constant(
-                Constant {
-                    ty: target_ty,
-                    kind: ConstantKind::Address { symbol, addend: 0 },
-                },
-            ))));
+            return Ok(Rvalue::Use(Operand::Constant(
+                self.builder
+                    .add_constant(Constant { ty: target_ty, kind: ConstantKind::Address { symbol, addend: 0 } }),
+            )));
         }
         let mut converted = self.operand(operand)?;
-        if matches!(
-            kind,
-            mir::CastKind::PointerCoercion(PointerCoercion::Unsize, _)
-        ) {
+        if matches!(kind, mir::CastKind::PointerCoercion(PointerCoercion::Unsize, _)) {
             return self.unsize_pointer(converted, source, target);
         }
         let source_wide = self.is_wide_pointer(source)?;
@@ -102,18 +80,13 @@ impl<'tcx> Converter<'tcx> {
                 Operand::Copy(place) | Operand::Move(place) => place,
                 Operand::Constant(_) => {
                     let value = self.cast_temporary(source_ty, Rvalue::Use(converted));
-                    let Operand::Copy(place) = value else {
-                        unreachable!()
-                    };
+                    let Operand::Copy(place) = value else { unreachable!() };
                     place
                 }
             };
             let mut fields = self.builder.projection(place.projection).to_vec();
             fields.push(ProjectionElem::Field(FieldIndex(0), field_ty));
-            converted = Operand::Copy(Place {
-                local: place.local,
-                projection: self.builder.add_projection(fields),
-            });
+            converted = Operand::Copy(Place { local: place.local, projection: self.builder.add_projection(fields) });
         }
         let kind = match kind {
             mir::CastKind::IntToInt
@@ -141,13 +114,8 @@ impl<'tcx> Converter<'tcx> {
     }
 
     pub(super) fn cast_temporary(&mut self, ty: TyId, value: Rvalue) -> Operand {
-        let local = self.builder.add_local(LocalDecl {
-            ty,
-            mutability: Mutability::Not,
-            name: None,
-        });
-        self.builder
-            .push_statement(StatementKind::Assign(Place::local(local), value));
+        let local = self.builder.add_unnamed(ty, Mutability::Not);
+        self.builder.assign(Place::local(local), value);
         Operand::Copy(Place::local(local))
     }
 }

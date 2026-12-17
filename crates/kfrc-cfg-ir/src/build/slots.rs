@@ -1,32 +1,33 @@
 use kfrc_body::{
     AggregateKind, BlockId as BodyBlockId, Body, Callee, ConstantKind, LocalId, Operand, PassMode, Place,
-    ProjectionElem, RecordedTypes, Rvalue, StatementKind, TagEncoding, Terminator as BodyTerm,
-    TyId, TypeOracle, TypeShape,
+    ProjectionElem, RecordedTypes, Rvalue, StatementKind, TagEncoding, Terminator as BodyTerm, TyId, TypeOracle,
+    TypeShape,
 };
 
-pub(super) fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
+fn scalar_shape(shape: &TypeShape) -> bool {
+    shape.is_address()
+        || matches!(
+            shape,
+            TypeShape::Int { .. }
+                | TypeShape::Float { .. }
+                | TypeShape::Bool
+                | TypeShape::Char
+                | TypeShape::Unit
+                | TypeShape::Never
+                | TypeShape::FunctionItem { .. }
+        )
+}
+
+fn opaque_scalar(types: &RecordedTypes, ty: TyId) -> bool {
+    types.aggregate(ty).is_none() && types.size_of(ty).is_some_and(|size| size <= 8)
+}
+
+fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
     let sem = types.semantic();
-    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() || sem.is_enum(ty) {
-        return false;
-    }
-    if sem.is_vector(ty) {
-        return true;
-    }
-    matches!(
-        types.shape(ty),
-        TypeShape::Int { .. }
-            | TypeShape::Float { .. }
-            | TypeShape::Bool
-            | TypeShape::Char
-            | TypeShape::Unit
-            | TypeShape::Never
-            | TypeShape::FunctionItem { .. }
-            | TypeShape::Reference { .. }
-            | TypeShape::RawPointer { .. }
-            | TypeShape::PlaceAddress { .. }
-    ) || (matches!(types.shape(ty), TypeShape::Other { .. })
-        && !types.aggregate(ty).is_some()
-        && types.size_align(ty).is_some_and(|sa| sa.size <= 8))
+    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() || sem.is_enum(ty) { return false; }
+    sem.is_vector(ty)
+        || scalar_shape(types.shape(ty))
+        || (matches!(types.shape(ty), TypeShape::Other { .. }) && opaque_scalar(types, ty))
 }
 
 /// Returns `true` iff values of type `ty` can be represented bit-exactly in 1 or 2 SSA words
@@ -35,84 +36,41 @@ pub(super) fn is_primitive_scalar(types: &RecordedTypes, ty: TyId) -> bool {
 /// `opt/forward.rs`'s Field-Level SROA + Mem2Reg then promotes back into SSA registers).
 pub(super) fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
     let sem = types.semantic();
-    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() {
-        return false;
-    }
-    if crate::ir::Function::vec_width_bits_in(types, ty).is_some() {
-        return true;
-    }
-    if let Some(sa) = types.size_align(ty) {
-        if sa.size == 0 {
-            return true;
-        }
-        if sa.size > 16 {
-            return false;
-        }
-    }
-    if sem.is_vector(ty) {
-        return true;
-    }
+    if sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() { return false; }
+    if crate::ir::Function::vec_width_bits_in(types, ty).is_some() { return true; }
+    let size = types.size_of(ty);
+    if size == Some(0) { return true; }
+    if size.is_some_and(|size| size > 16) { return false; }
+    if sem.is_vector(ty) || scalar_shape(types.shape(ty)) { return true; }
     match types.shape(ty) {
-        TypeShape::Int { .. }
-        | TypeShape::Float { .. }
-        | TypeShape::Bool
-        | TypeShape::Char
-        | TypeShape::Unit
-        | TypeShape::Never
-        | TypeShape::FunctionItem { .. }
-        | TypeShape::Reference { .. }
-        | TypeShape::RawPointer { .. }
-        | TypeShape::PlaceAddress { .. } => true,
-        TypeShape::Other { .. } => {
-            !types.aggregate(ty).is_some()
-                && !sem.is_enum(ty)
-                && types.size_align(ty).is_some_and(|sa| sa.size <= 8)
-        }
+        TypeShape::Other { .. } => !sem.is_enum(ty) && opaque_scalar(types, ty),
         TypeShape::Array { .. } => false,
         TypeShape::Tuple(elems) => {
-            if elems.len() == 2
-                && types.size_align(ty).is_some_and(|sa| sa.size == 16)
-                && is_primitive_scalar(types, elems[0])
-                && is_primitive_scalar(types, elems[1])
-                && types.size_align(elems[0]).is_none_or(|s| s.size <= 8)
-                && types.size_align(elems[1]).is_none_or(|s| s.size <= 8)
-            {
-                if let Some(agg) = types.aggregate(ty) {
-                    agg.fields.len() == 2 && agg.fields[0].offset == 0 && agg.fields[1].offset == 8
-                } else {
-                    true
-                }
-            } else {
-                false
-            }
+            elems.len() == 2
+                && size == Some(16)
+                && elems.iter().all(|&t| is_primitive_scalar(types, t) && types.size_of(t).is_none_or(|size| size <= 8))
+                && types
+                    .aggregate(ty)
+                    .is_none_or(|agg| matches!(agg.fields.as_slice(), [a, b] if a.offset == 0 && b.offset == 8))
         }
         _ => {
-            if sem.is_enum(ty) {
-                let sa_ok = types.size_align(ty).is_some_and(|sa| sa.size == 16);
-                if !sa_ok {
-                    return false;
-                }
-                if let Some(el) = types.enum_layout(ty) {
-                    let tag_ok = matches!(el.encoding, TagEncoding::Direct { .. })
-                        && el.tag.is_none_or(|t| {
-                            t.offset == 0 && types.size_align(t.ty).is_some_and(|s| s.size == 8)
-                        });
-                    if !tag_ok {
-                        return false;
-                    }
-                }
-                if let Some(agg) = types.aggregate(ty) {
-                    return agg.variants.iter().all(|vfields| {
-                        vfields.is_empty()
-                            || (vfields.len() == 1
-                                && vfields[0].offset == 8
-                                && is_primitive_scalar(types, vfields[0].ty)
-                                && types.size_align(vfields[0].ty).is_some_and(|s| s.size <= 8))
-                    });
-                }
-                return true;
-            }
-            false
+            size == Some(16)
+                && sem.is_enum(ty)
+                && types.enum_layout(ty).is_none_or(|layout| {
+                    matches!(layout.encoding, TagEncoding::Direct { .. })
+                        && layout.tag.is_none_or(|t| t.offset == 0 && types.size_of(t.ty) == Some(8))
+                })
+                && types.aggregate(ty).is_none_or(|agg| {
+                    agg.variants.iter().all(|fields| match fields.as_slice() {
+                        [] => true,
+                        [f] => {
+                            f.offset == 8
+                                && is_primitive_scalar(types, f.ty)
+                                && types.size_of(f.ty).is_some_and(|size| size <= 8)
+                        }
+                        _ => false,
+                    })
+                })
         }
     }
 }
@@ -123,31 +81,40 @@ pub(super) fn can_be_pure_ssa(types: &RecordedTypes, ty: TyId) -> bool {
 fn register_enum_local(types: &RecordedTypes, ty: TyId) -> bool {
     let Some(layout) = types.enum_layout(ty) else { return false };
     let Some(tag) = layout.tag else { return false };
-    let Some(size) = types.size_align(ty).map(|l| l.size) else { return false };
+    let Some(size) = types.size_of(ty) else { return false };
     let Some(agg) = types.aggregate(ty) else { return false };
     if size == 16 && matches!(layout.encoding, TagEncoding::Direct { .. }) && tag.offset == 0 {
-        return types.size_align(tag.ty).is_some_and(|l| matches!(l.size, 1 | 2 | 4 | 8))
+        return types.size_of(tag.ty).is_some_and(|size| matches!(size, 1 | 2 | 4 | 8))
             && types.abi_pair(ty).is_none_or(|[a, b]| a.offset == 0 && b.offset == 8)
-            && !agg.variants.is_empty() && agg.variants.iter().all(|fields| match fields.as_slice() {
+            && !agg.variants.is_empty()
+            && agg.variants.iter().all(|fields| match fields.as_slice() {
                 [] => true,
-                [f] => f.offset == 8 && is_primitive_scalar(types, f.ty)
-                    && types.size_align(f.ty).is_some_and(|l| matches!(l.size, 1 | 2 | 4 | 8))
-                    && !matches!(types.shape(f.ty), TypeShape::Float { .. } | TypeShape::Simd { .. }),
+                [f] => {
+                    f.offset == 8
+                        && is_primitive_scalar(types, f.ty)
+                        && types.size_of(f.ty).is_some_and(|size| matches!(size, 1 | 2 | 4 | 8))
+                        && !matches!(types.shape(f.ty), TypeShape::Float { .. } | TypeShape::Simd { .. })
+                }
                 _ => false,
             });
     }
-    if !matches!(size, 1 | 2 | 4 | 8) || tag.offset != 0
+    if !matches!(size, 1 | 2 | 4 | 8)
+        || tag.offset != 0
         || types.size_align(tag.ty).is_none_or(|l| l.size != size)
         || types.abi_pair(ty).is_some()
     {
         return false;
     }
     match &layout.encoding {
-        TagEncoding::Direct { discriminants } => !discriminants.is_empty() &&
-            agg.variants.len() == discriminants.len() && agg.variants.iter().all(Vec::is_empty),
+        TagEncoding::Direct { discriminants } => {
+            !discriminants.is_empty()
+                && agg.variants.len() == discriminants.len()
+                && agg.variants.iter().all(Vec::is_empty)
+        }
         TagEncoding::Niche { untagged_variant, .. } => {
             let Some([payload]) = agg.variants.get(*untagged_variant as usize).map(Vec::as_slice) else { return false };
-            payload.offset == 0 && types.size_align(payload.ty).is_some_and(|l| l.size == size)
+            payload.offset == 0
+                && types.size_align(payload.ty).is_some_and(|l| l.size == size)
                 && is_primitive_scalar(types, payload.ty)
                 && !matches!(types.shape(payload.ty), TypeShape::Float { .. } | TypeShape::Simd { .. })
                 && agg.variants.iter().enumerate().all(|(i, v)| i == *untagged_variant as usize || v.is_empty())
@@ -164,18 +131,31 @@ pub(super) fn enum_constructors(body: &Body) -> std::borrow::Cow<'_, [StatementK
     for block in &body.blocks {
         let range = block.statements.start as usize..block.statements.end as usize;
         for (within, pair) in body.statements[range.clone()].windows(2).enumerate() {
-            let [StatementKind::Assign(dst, Rvalue::Use(payload)), StatementKind::SetDiscriminant(place, tag)] = pair else { continue };
+            let [StatementKind::Assign(dst, Rvalue::Use(payload)), StatementKind::SetDiscriminant(place, tag)] = pair
+            else {
+                continue;
+            };
             if !place.is_local() || place.local != dst.local { continue; }
-            let [ProjectionElem::Downcast(variant), ProjectionElem::Field(index, field_ty)] = body.projection(dst.projection) else { continue };
+            let [ProjectionElem::Downcast(variant), ProjectionElem::Field(index, field_ty)] =
+                body.projection(dst.projection)
+            else {
+                continue;
+            };
             let ty = body.local(place.local).ty;
-            if variant != tag || index.0 != 0 || body.types.size_align(ty).is_none_or(|l| l.size > 16) { continue; }
-            let Some([field]) = body.types.aggregate(ty).and_then(|agg| agg.variants.get(tag.0 as usize)).map(Vec::as_slice) else { continue };
+            if variant != tag || index.0 != 0 || body.types.size_of(ty).is_none_or(|size| size > 16) { continue; }
+            let Some([field]) =
+                body.types.aggregate(ty).and_then(|agg| agg.variants.get(tag.0 as usize)).map(Vec::as_slice)
+            else {
+                continue;
+            };
             if field.ty != *field_ty { continue; }
             let i = range.start + within;
             let stmts = stmts.to_mut();
-            stmts[i] = StatementKind::Assign(*place, Rvalue::Aggregate(
-                AggregateKind::Adt { ty, variant: *tag }, vec![*payload]));
-            stmts[i+1] = StatementKind::Nop;
+            stmts[i] = StatementKind::Assign(
+                *place,
+                Rvalue::Aggregate(AggregateKind::Adt { ty, variant: *tag }, vec![*payload]),
+            );
+            stmts[i + 1] = StatementKind::Nop;
         }
     }
     stmts
@@ -197,8 +177,7 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
     for (arg_i, mode) in body.abi.args.iter().enumerate() {
         if matches!(*mode, PassMode::Indirect | PassMode::IndirectOnStack)
             && arg_i + 1 < needs.len()
-            && crate::ir::Function::vec_width_bits_in(&body.types, body.locals[arg_i + 1].ty)
-                .is_none()
+            && crate::ir::Function::vec_width_bits_in(&body.types, body.locals[arg_i + 1].ty).is_none()
         {
             needs[arg_i + 1] = true;
         }
@@ -256,7 +235,12 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
                             needs[p.local.index()] = true;
                         }
                     }
-                    Rvalue::Use(o) | Rvalue::Expect(o, _) | Rvalue::Opaque(o) | Rvalue::UnaryOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => {
+                    Rvalue::Use(o)
+                    | Rvalue::Expect(o, _)
+                    | Rvalue::Opaque(o)
+                    | Rvalue::UnaryOp(_, o)
+                    | Rvalue::Cast(_, o, _)
+                    | Rvalue::Repeat(o, _) => {
                         check_operand(body, o, &mut needs);
                     }
                     Rvalue::BinaryOp(_, l, r) => {
@@ -279,16 +263,15 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
                 }
             }
             StatementKind::Assume(o) => check_operand(body, o, &mut needs),
-            StatementKind::CopyNonOverlapping {
-                src, dst, count, ..
-            } => {
+            StatementKind::CopyNonOverlapping { src, dst, count, .. } => {
                 check_operand(body, src, &mut needs);
                 check_operand(body, dst, &mut needs);
                 check_operand(body, count, &mut needs);
             }
             StatementKind::SetDiscriminant(p, variant) => {
                 check_place_write(body, *p, &mut needs);
-                if p.is_local() && body.types.semantic().field_count(body.local(p.local).ty, Some(variant.0)) != Some(0) {
+                if p.is_local() && body.types.semantic().field_count(body.local(p.local).ty, Some(variant.0)) != Some(0)
+                {
                     // A bare tag update may retain an existing payload. The SSA
                     // tag-only constructor is valid for a fieldless variant only.
                     needs[p.local.index()] = true;
@@ -300,96 +283,41 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
 
     for block in &body.blocks {
         match &block.terminator {
-            BodyTerm::SwitchInt { discriminant, .. } => {
-                check_operand(body, discriminant, &mut needs)
-            }
-            BodyTerm::Call {
-                callee,
-                args,
-                destination,
-                ..
-            } => {
+            BodyTerm::SwitchInt { discriminant, .. } => check_operand(body, discriminant, &mut needs),
+            BodyTerm::Call { callee, args, destination, .. }
+            | BodyTerm::CallIndirect { function: callee, args, destination, .. } => {
                 check_operand(body, callee, &mut needs);
-                for a in args {
-                    check_operand(body, a, &mut needs);
+                for arg in args {
+                    check_operand(body, arg, &mut needs);
                 }
                 check_place_write(body, *destination, &mut needs);
-                if let Operand::Constant(cid) = callee
-                    && let ConstantKind::Function(Callee::Function { abi, .. }) =
-                        &body.constant(*cid).kind
-                {
-                    if abi.ret == PassMode::Indirect {
-                        let dproj = body.projection(destination.projection);
-                        let is_pure_vec = dproj.is_empty()
-                            && crate::ir::Function::vec_width_bits_in(
-                                &body.types,
-                                body.locals[destination.local.index()].ty,
-                            )
-                            .is_some();
-                        if !is_pure_vec && !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
-                            needs[destination.local.index()] = true;
-                        }
+                let abi = match (&block.terminator, callee) {
+                    (BodyTerm::CallIndirect { abi, .. }, _) => abi,
+                    (_, Operand::Constant(id)) => match &body.constant(*id).kind {
+                        ConstantKind::Function(Callee::Function { abi, .. }) => abi,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                // A dereference already supplies its own address. Whole SIMD
+                // values use a temporary only at the ABI boundary.
+                let mut indirect = |p: Place| {
+                    let proj = body.projection(p.projection);
+                    let local = p.local.index();
+                    let vector = proj.is_empty()
+                        && crate::ir::Function::vec_width_bits_in(&body.types, body.locals[local].ty).is_some();
+                    if !vector && !matches!(proj.first(), Some(ProjectionElem::Deref)) {
+                        needs[local] = true;
                     }
-                    for (i, a) in args.iter().enumerate() {
-                        if matches!(
-                            abi.args.get(i),
-                            Some(PassMode::Indirect | PassMode::IndirectOnStack)
-                        ) && let Operand::Copy(p) | Operand::Move(p) = a
-                        {
-                            let pproj = body.projection(p.projection);
-                            let is_pure_vec = pproj.is_empty()
-                                && crate::ir::Function::vec_width_bits_in(
-                                    &body.types,
-                                    body.locals[p.local.index()].ty,
-                                )
-                                .is_some();
-                            if !is_pure_vec && !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
-                                needs[p.local.index()] = true;
-                            }
-                        }
-                    }
-                }
-            }
-            BodyTerm::CallIndirect {
-                function,
-                abi,
-                args,
-                destination,
-                ..
-            } => {
-                check_operand(body, function, &mut needs);
-                for a in args {
-                    check_operand(body, a, &mut needs);
-                }
-                check_place_write(body, *destination, &mut needs);
+                };
                 if abi.ret == PassMode::Indirect {
-                    let dproj = body.projection(destination.projection);
-                    let is_pure_vec = dproj.is_empty()
-                        && crate::ir::Function::vec_width_bits_in(
-                            &body.types,
-                            body.locals[destination.local.index()].ty,
-                        )
-                        .is_some();
-                    if !is_pure_vec && !matches!(dproj.first(), Some(ProjectionElem::Deref)) {
-                        needs[destination.local.index()] = true;
-                    }
+                    indirect(*destination);
                 }
-                for (i, a) in args.iter().enumerate() {
-                    if matches!(
-                        abi.args.get(i),
-                        Some(PassMode::Indirect | PassMode::IndirectOnStack)
-                    ) && let Operand::Copy(p) | Operand::Move(p) = a
+                for (mode, arg) in abi.args.iter().zip(args) {
+                    if matches!(mode, PassMode::Indirect | PassMode::IndirectOnStack)
+                        && let Operand::Copy(p) | Operand::Move(p) = arg
                     {
-                        let pproj = body.projection(p.projection);
-                        let is_pure_vec = pproj.is_empty()
-                            && crate::ir::Function::vec_width_bits_in(
-                                &body.types,
-                                body.locals[p.local.index()].ty,
-                            )
-                            .is_some();
-                        if !is_pure_vec && !matches!(pproj.first(), Some(ProjectionElem::Deref)) {
-                            needs[p.local.index()] = true;
-                        }
+                        indirect(*p);
                     }
                 }
             }
@@ -397,14 +325,8 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
             BodyTerm::Drop { place, .. } => check_place_read(body, *place, &mut needs),
             BodyTerm::InlineAsm(asm) => {
                 let needs_asm_slot = |ty: TyId| -> bool {
-                    body.types.size_align(ty).is_some_and(|l| l.size > 8)
-                        && !matches!(
-                            body.types.shape(ty),
-                            TypeShape::Int {
-                                width: kfrc_body::IntegerWidth::W128,
-                                ..
-                            }
-                        )
+                    body.types.is_wider_than_word(ty)
+                        && !body.types.shape(ty).is_int128()
                         && crate::ir::Function::vec_width_bits_in(&body.types, ty).is_none()
                 };
                 for op in &asm.operands {
@@ -420,11 +342,7 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
                                 }
                             }
                         }
-                        kfrc_body::AsmOperand::Out {
-                            place: Some(p),
-                            ty,
-                            ..
-                        } => {
+                        kfrc_body::AsmOperand::Out { place: Some(p), ty, .. } => {
                             check_place_write(body, *p, &mut needs);
                             if ty.is_some_and(&needs_asm_slot) {
                                 let pproj = body.projection(p.projection);
@@ -433,13 +351,7 @@ pub(super) fn classify_slot_locals(body: &Body, statements: &[StatementKind]) ->
                                 }
                             }
                         }
-                        kfrc_body::AsmOperand::InOut {
-                            in_val,
-                            out_place,
-                            in_ty,
-                            out_ty,
-                            ..
-                        } => {
+                        kfrc_body::AsmOperand::InOut { in_val, out_place, in_ty, out_ty, .. } => {
                             check_operand(body, in_val, &mut needs);
                             if needs_asm_slot(*in_ty)
                                 && let Operand::Copy(p) | Operand::Move(p) = in_val
@@ -511,10 +423,7 @@ pub(super) fn compute_body_idom(
     if !rpo.is_empty() {
         idom[rpo[0].index()] = Some(rpo[0]);
     }
-    let intersect = |mut b1: BodyBlockId,
-                     mut b2: BodyBlockId,
-                     idom: &[Option<BodyBlockId>]|
-     -> BodyBlockId {
+    let intersect = |mut b1: BodyBlockId, mut b2: BodyBlockId, idom: &[Option<BodyBlockId>]| -> BodyBlockId {
         while b1 != b2 {
             while rpo_pos[b1.index()] > rpo_pos[b2.index()] {
                 b1 = idom[b1.index()].unwrap();
@@ -531,9 +440,7 @@ pub(super) fn compute_body_idom(
         for &bb in rpo.iter().skip(1) {
             let mut new_idom: Option<BodyBlockId> = None;
             for &p in &preds[bb.index()] {
-                if rpo_pos[p.index()] == u32::MAX || idom[p.index()].is_none() {
-                    continue;
-                }
+                if rpo_pos[p.index()] == u32::MAX || idom[p.index()].is_none() { continue; }
                 new_idom = match new_idom {
                     None => Some(p),
                     Some(cur) => Some(intersect(p, cur, &idom)),
@@ -605,7 +512,8 @@ pub(super) fn compute_ssa_live_in(
                 StatementKind::Assign(dst, rv) => {
                     match rv {
                         Rvalue::Use(o)
-                        | Rvalue::Expect(o, _) | Rvalue::Opaque(o)
+                        | Rvalue::Expect(o, _)
+                        | Rvalue::Opaque(o)
                         | Rvalue::UnaryOp(_, o)
                         | Rvalue::Cast(_, o, _)
                         | Rvalue::Repeat(o, _) => record_op(body, o, def, ubd),
@@ -622,10 +530,9 @@ pub(super) fn compute_ssa_live_in(
                                 record_op(body, o, def, ubd);
                             }
                         }
-                        Rvalue::Ref(_, p)
-                        | Rvalue::RawPointer(_, p)
-                        | Rvalue::Discriminant(p)
-                        | Rvalue::Len(p) => record_place_reads(body, *p, def, ubd),
+                        Rvalue::Ref(_, p) | Rvalue::RawPointer(_, p) | Rvalue::Discriminant(p) | Rvalue::Len(p) => {
+                            record_place_reads(body, *p, def, ubd)
+                        }
                         Rvalue::ThreadLocalRef { .. } | Rvalue::Unsupported(_) => {}
                     }
                     if dst.is_local() {
@@ -638,28 +545,19 @@ pub(super) fn compute_ssa_live_in(
                     }
                 }
                 StatementKind::Assume(o) => record_op(body, o, def, ubd),
-                StatementKind::CopyNonOverlapping {
-                    src, dst, count, ..
-                } => {
+                StatementKind::CopyNonOverlapping { src, dst, count, .. } => {
                     record_op(body, src, def, ubd);
                     record_op(body, dst, def, ubd);
                     record_op(body, count, def, ubd);
                 }
                 StatementKind::SetDiscriminant(p, _) => record_place_reads(body, *p, def, ubd),
-                StatementKind::StorageLive(_)
-                | StatementKind::StorageDead(_)
-                | StatementKind::Nop => {}
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
             }
         }
         match &body.block(bb).terminator {
             BodyTerm::Return => record_use(LocalId::RETURN, def, ubd),
             BodyTerm::SwitchInt { discriminant, .. } => record_op(body, discriminant, def, ubd),
-            BodyTerm::Call {
-                callee,
-                args,
-                destination,
-                ..
-            } => {
+            BodyTerm::Call { callee, args, destination, .. } => {
                 record_op(body, callee, def, ubd);
                 for a in args {
                     record_op(body, a, def, ubd);
@@ -670,12 +568,7 @@ pub(super) fn compute_ssa_live_in(
                     record_place_reads(body, *destination, def, ubd);
                 }
             }
-            BodyTerm::CallIndirect {
-                function,
-                args,
-                destination,
-                ..
-            } => {
+            BodyTerm::CallIndirect { function, args, destination, .. } => {
                 record_op(body, function, def, ubd);
                 for a in args {
                     record_op(body, a, def, ubd);

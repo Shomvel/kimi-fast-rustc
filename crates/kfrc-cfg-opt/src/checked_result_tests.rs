@@ -1,6 +1,6 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign};
-use kfrc_cfg_ir::ir::{ConstData, JumpTarget, RangeU32, StackSlotDecl, encode_binop};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
+use kfrc_cfg_ir::ir::{ConstData, JumpTarget, StackSlotDecl, encode_binop};
 
 #[test]
 fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
@@ -11,22 +11,13 @@ fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
     });
     let flag = t.intern_shape(TypeShape::Bool);
     let pair = t.intern_shape(TypeShape::Tuple(vec![word, flag]));
-    let result = t.intern(
-        TypeShape::Adt {
-            name: "checked".into(),
-        },
-        Some(SizeAlign { size: 32, align: 8 }),
-    );
+    let result = t.intern_adt("checked", 32, 8);
     t.record_result_err(result, 1);
     let addr = t.intern_shape(TypeShape::PlaceAddress { pointee: result });
     let unit = t.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "produce",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 3],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         addr,
         t,
     );
@@ -34,17 +25,9 @@ fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
     let x = f.add_param(word, ValueFact::Unknown, 0);
     let y = f.add_param(word, ValueFact::Unknown, 0);
     let [entry, ok, err, join] = [(); 4].map(|_| f.new_block());
-    let to = |block| JumpTarget {
-        block,
-        args: RangeU32::EMPTY,
-    };
+    let to = |block| JumpTarget::empty(block);
     let emit = |f: &mut Function, b, ty, op, aux, a, c| {
-        f.append_inst(
-            b,
-            InstRec::new(op, AliasDomain::NONE, aux, a, c),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit(b, InstRec::new(op, AliasDomain::NONE, aux, a, c), ty)
     };
     let op = encode_binop(BinaryOp::MulWithOverflow);
     let v = emit(&mut f, entry, pair, Opcode::CheckedBinOp, op, x.0, y.0);
@@ -54,22 +37,9 @@ fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
         let c = f.add_const(ConstData::Scalar(n));
         emit(&mut f, entry, word, Opcode::Const, c.0, 0, 0)
     });
-    let slot = f.add_slot(StackSlotDecl {
-        ty: result,
-        size: 32,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(result, 32, 8, AliasDomain::local(0)));
     let tmp = emit(&mut f, entry, addr, Opcode::SlotAddr, slot.0, 0, 0);
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: to(err),
-            else_target: to(ok),
-        },
-    );
+    f.set_term(entry, Terminator::branch(cond, to(err), to(ok)));
     let write = emit(&mut f, ok, unit, Opcode::Store, 8, out.0, value.0);
     emit(&mut f, ok, unit, Opcode::Store, 0, out.0, yes.0);
     let tag = emit(&mut f, err, unit, Opcode::Store, 0, tmp.0, no.0);
@@ -90,13 +60,7 @@ fn producer_requires_distinct_tags_exact_payload_and_no_effects() {
     assert!(prove(&mut caller, &payload).unwrap().tag_only.is_none());
     // The same store is redundant only when it copies an unwritten word
     // from a different, private slot.
-    let fresh = payload.add_slot(StackSlotDecl {
-        ty: result,
-        size: 32,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let fresh = payload.add_slot(StackSlotDecl::new(result, 32, 8, AliasDomain::local(1)));
     let src = emit(&mut payload, entry, addr, Opcode::SlotAddr, fresh.0, 0, 0);
     let load = emit(&mut payload, err, word, Opcode::Load, 8, src.0, 0);
     payload.blocks[err.index()].insts[1..].rotate_right(1);

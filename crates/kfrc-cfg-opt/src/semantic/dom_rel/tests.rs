@@ -1,6 +1,6 @@
 use super::*;
 use crate::forward::{NoCallees, fused_forward_reduce};
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, TyId};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, TyId};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
     eval::{EvalValue, eval_function},
@@ -20,11 +20,7 @@ fn pair(a: IntegerWidth, b: IntegerWidth) -> (Function, BlockId, ValueId, ValueI
     let [x, y] = [a, b].map(|width| int(&mut types, width));
     let mut f = Function::new(
         "bound",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         x,
         types,
     );
@@ -35,12 +31,7 @@ fn pair(a: IntegerWidth, b: IntegerWidth) -> (Function, BlockId, ValueId, ValueI
 
 fn literal(f: &mut Function, bb: BlockId, t: TyId, n: u64) -> ValueId {
     let c = f.add_const(ConstData::Scalar(n.into()));
-    f.append_inst(
-        bb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-        t,
-        ValueFact::Const(n),
-    )
+    f.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), t, ValueFact::Const(n))
 }
 
 #[test]
@@ -48,12 +39,7 @@ fn wide_literals_never_alias_their_low_word_in_constant_queries() {
     let (mut f, bb, x, y) = pair(IntegerWidth::W128, IntegerWidth::W64);
     let bits = (1u128 << 100) | 7;
     let id = f.add_const(ConstData::Scalar(bits));
-    let wide = f.append_inst(
-        bb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-        f.ty(x),
-        ValueFact::Unknown,
-    );
+    let wide = f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), f.ty(x));
     assert_eq!(ValueFact::from_scalar(bits), ValueFact::Unknown);
     f.set_fact(x, ValueFact::Const(7));
     f.set_fact(y, ValueFact::Const(7));
@@ -121,17 +107,11 @@ fn high_mask_bits_participate_in_comparisons_before_and_after_reduction() {
         let (mut f, bb, x, limit) = pair(IntegerWidth::W128, IntegerWidth::W128);
         let boolean = f.types.intern_shape(TypeShape::Bool);
         let id = f.add_const(ConstData::Scalar(high | 7));
-        let mask = f.append_inst(
-            bb, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-            f.ty(x), ValueFact::Unknown,
-        );
+        let mask = f.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), f.ty(x));
         let masked = bin(&mut f, bb, BinaryOp::BitAnd, x, mask);
         let ty = f.ty(limit);
         let eight = literal(&mut f, bb, ty, 8);
-        let cmp = f.append_inst(
-            bb, InstRec::binop(BinaryOp::Lt, false, masked.0, eight.0),
-            boolean, ValueFact::Unknown,
-        );
+        let cmp = f.emit_binop(bb, BinaryOp::Lt, masked, eight, boolean);
         f.return_ty = boolean;
         let after = reduced(f, bb, cmp);
         for n in [0, 7, high, high | 5, u128::MAX] {
@@ -150,18 +130,8 @@ fn equality_propagates_through_promoted_words_but_not_truncations() {
         let (mut f, bb, x, y) = pair(IntegerWidth::W64, IntegerWidth::W64);
         let t = int(&mut f.types, width);
         let one = literal(&mut f, bb, t, 1);
-        let diff = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Sub, false, x.0, y.0),
-            t,
-            ValueFact::Unknown,
-        );
-        let guard = f.append_inst(
-            bb,
-            InstRec::binop(BinaryOp::Ne, false, y.0, x.0),
-            t,
-            ValueFact::Unknown,
-        );
+        let diff = f.emit_binop(bb, BinaryOp::Sub, x, y, t);
+        let guard = f.emit_binop(bb, BinaryOp::Ne, y, x, t);
         let mut rel = BlockRelations::default();
         rel.ingest_true_cond(&f, guard);
         let q = SemanticQuery::with_block_rel(&f, &[], Some(&rel));
@@ -184,10 +154,7 @@ fn checked_region_reuses_the_increment_in_either_order() {
         let [inside, outside] = [(); 2].map(|_| f.new_block());
         let t = f.ty(x);
         let one = literal(&mut f, entry, t, 1);
-        let edge = |block| JumpTarget {
-            block,
-            args: Default::default(),
-        };
+        let edge = |block| JumpTarget::new(block, Default::default());
         let (cmp, yes, no, first, last) = if invert {
             (
                 BinaryOp::Ge,
@@ -205,20 +172,8 @@ fn checked_region_reuses_the_increment_in_either_order() {
                 BinaryOp::Add,
             )
         };
-        let cond = f.append_inst(
-            entry,
-            InstRec::binop(cmp, false, x.0, y.0),
-            t,
-            ValueFact::Unknown,
-        );
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond,
-                then_target: edge(yes),
-                else_target: edge(no),
-            },
-        );
+        let cond = f.emit_binop(entry, cmp, x, y, t);
+        f.set_term(entry, Terminator::branch(cond, edge(yes), edge(no)));
         let [a, b] = [first, last].map(|op| {
             f.append_inst(
                 inside,
@@ -231,19 +186,9 @@ fn checked_region_reuses_the_increment_in_either_order() {
                 },
             )
         });
-        let square = f.append_inst(
-            inside,
-            InstRec::binop(BinaryOp::Mul, false, a.0, b.0),
-            t,
-            ValueFact::Unknown,
-        );
+        let square = f.emit_binop(inside, BinaryOp::Mul, a, b, t);
         f.set_term(inside, Terminator::Return(Some(square)));
-        let wrap = f.append_inst(
-            outside,
-            InstRec::binop(BinaryOp::Add, false, x.0, one.0),
-            t,
-            ValueFact::Unknown,
-        );
+        let wrap = f.emit_binop(outside, BinaryOp::Add, x, one, t);
         f.set_term(outside, Terminator::Return(Some(wrap)));
         f.analyze_cfg_and_uses();
         let (after, _) = fused_forward_reduce(f.clone(), None, &NoCallees, false);
@@ -298,39 +243,12 @@ fn strict_bounds_exclude_only_the_correct_endpoints() {
         let [mid, safe, alt] = [(); 3].map(|_| f.new_block());
         let t = f.ty(x);
         let max = literal(&mut f, entry, t, 255);
-        let edge = |block| JumpTarget {
-            block,
-            args: Default::default(),
-        };
-        let cond = f.append_inst(
-            entry,
-            InstRec::binop(op, false, x.0, y.0),
-            t,
-            ValueFact::Unknown,
-        );
+        let edge = |block| JumpTarget::new(block, Default::default());
+        let cond = f.emit_binop(entry, op, x, y, t);
         let (yes, no) = if inverted { (alt, mid) } else { (mid, alt) };
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond,
-                then_target: edge(yes),
-                else_target: edge(no),
-            },
-        );
-        let test = f.append_inst(
-            mid,
-            InstRec::binop(BinaryOp::Eq, false, x.0, max.0),
-            t,
-            ValueFact::Unknown,
-        );
-        f.set_term(
-            mid,
-            Terminator::Branch {
-                cond: test,
-                then_target: edge(alt),
-                else_target: edge(safe),
-            },
-        );
+        f.set_term(entry, Terminator::branch(cond, edge(yes), edge(no)));
+        let test = f.emit_binop(mid, BinaryOp::Eq, x, max, t);
+        f.set_term(mid, Terminator::branch(test, edge(alt), edge(safe)));
         f.set_term(alt, Terminator::Return(Some(y)));
         f.set_term(safe, Terminator::Return(Some(x)));
         f.analyze_cfg_and_uses();
@@ -359,7 +277,7 @@ fn strict_bounds_exclude_only_the_correct_endpoints() {
 }
 
 fn bin(f: &mut Function, bb: BlockId, op: BinaryOp, l: ValueId, r: ValueId) -> ValueId {
-    f.append_inst(bb, InstRec::binop(op, false, l.0, r.0), f.ty(l), ValueFact::Unknown)
+    f.emit_binop(bb, op, l, r, f.ty(l))
 }
 
 fn reduced(mut f: Function, bb: BlockId, result: ValueId) -> Function {
@@ -490,15 +408,14 @@ fn removing_the_shift_mask_must_not_introduce_an_unchecked_count() {
 
 #[test]
 fn wrapping_shift_chains_survive_truncation() {
-    use kfrc_cfg_ir::ir::encode_cast;
     for count in [15, 16, 17, 33, u64::MAX] {
         let (mut f, bb, x, y) = pair(IntegerWidth::W8, IntegerWidth::W8);
         let byte = f.ty(x);
         let word = int(&mut f.types, IntegerWidth::W16);
         let wide = int(&mut f.types, IntegerWidth::W64);
         let cast = |f: &mut Function, v: ValueId, ty| {
-            let rec = InstRec::new(Opcode::Cast, AliasDomain::NONE, encode_cast(CastKind::IntToInt), v.0, 0);
-            f.append_inst(bb, rec, ty, ValueFact::Unknown)
+            let rec = InstRec::cast(CastKind::IntToInt, v);
+            f.emit(bb, rec, ty)
         };
         let a = cast(&mut f, x, word);
         let b = cast(&mut f, y, word);
@@ -515,6 +432,30 @@ fn wrapping_shift_chains_survive_truncation() {
         for y in [1u16, 3, 128, 255] {
             check(&merged, 4, y.into(), (4 | y.wrapping_shl(count as u32) as u8).into());
             check(&chain, 4, y.into(), ((y * 2).wrapping_shr(count as u32) as u8).into());
+        }
+    }
+}
+
+#[test]
+fn shifted_bound_preserves_strictness_in_both_directions() {
+    let (mut f, bb, i, len) = pair(IntegerWidth::W64, IntegerWidth::W64);
+    let ty = f.ty(i);
+    let limit = f.emit_scalar(bb, 9, ty);
+    let end = bin(&mut f, bb, BinaryOp::Sub, len, limit);
+    let offset = bin(&mut f, bb, BinaryOp::Add, i, limit);
+    for op in [BinaryOp::Lt, BinaryOp::Le] {
+        let cond = bin(&mut f, bb, op, i, end);
+        let mut facts = BlockRelations::default();
+        facts.ingest_true_cond(&f, cond);
+        let before = SemanticQuery::with_block_rel(&f, &[], Some(&facts));
+        assert_eq!(before.eval_cmp(BinaryOp::Le, false, offset, len, None), None);
+        facts.record_u_ge_const(len, 9);
+        let q = SemanticQuery::with_block_rel(&f, &[], Some(&facts));
+        for (a, b, pred) in [(offset, len, op), (len, offset, op.swapped_predicate())] {
+            assert_eq!(q.eval_cmp(pred, false, a, b, None), Some(true));
+            assert_eq!(q.eval_cmp(pred.inverted_predicate().unwrap(), false, a, b, None), Some(false));
+            let equal = (op == BinaryOp::Lt).then_some(false);
+            assert_eq!(q.eval_cmp(BinaryOp::Eq, false, a, b, None), equal);
         }
     }
 }

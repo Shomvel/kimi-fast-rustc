@@ -26,19 +26,13 @@ enum Case {
 // The extra low byte of each word is unused; neighboring reads overlap.
 fn fixture(case: Case) -> Function {
     let mut types = RecordedTypes::new();
-    let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let unit = types.intern_unit();
     let mut f = Function::new(
         "fields",
-        FunctionAbi {
-            args: vec![
-                PassMode::Pair,
-                PassMode::Pair,
-                PassMode::Direct,
-                PassMode::Direct,
-            ],
-            ret: PassMode::Ignore,
-            c_variadic: false,
-        },
+        FunctionAbi::fixed(
+        vec![ PassMode::Pair, PassMode::Pair, PassMode::Direct, PassMode::Direct, ],
+        PassMode::Ignore,
+    ),
         unit,
         types,
     );
@@ -81,18 +75,8 @@ fn fixture(case: Case) -> Function {
     let shared = AliasDomain::SHARED_UNKNOWN;
     let zero = emit_scalar_const(&mut f, entry, 0, word);
     let mut base = |p: ValueId| {
-        let v = f.append_inst(
-            entry,
-            InstRec::new(Opcode::ExtractWord, none, 0, p.0, 0),
-            ptr,
-            ValueFact::Unknown,
-        );
-        f.append_inst(
-            entry,
-            InstRec::new(Opcode::IndexAddr, none, 1, v.0, zero.0),
-            ptr,
-            ValueFact::Unknown,
-        )
+        let v = f.emit(entry, InstRec::new(Opcode::ExtractWord, none, 0, p.0, 0), ptr);
+        f.emit(entry, InstRec::index_addr(none, v, zero, 1), ptr)
     };
     let input = base(src);
     let output = base(if case == Case::SameInput { src } else { dst });
@@ -103,11 +87,11 @@ fn fixture(case: Case) -> Function {
         if case == Case::WrongMask { 31 } else { 63 },
         key,
     );
-    let inst = |f: &mut Function, r, t| f.append_inst(body, r, t, ValueFact::Unknown);
+    let inst = |f: &mut Function, r, t| f.emit(body, r, t);
     for group in 0..8 {
         let load = inst(
             &mut f,
-            InstRec::new(Opcode::Load, shared, group * 3, input.0, 0),
+            InstRec::load(shared, input, group * 3),
             key,
         );
         if case == Case::Pinned && group == 1 {
@@ -148,39 +132,27 @@ fn fixture(case: Case) -> Function {
             );
             let at = inst(
                 &mut f,
-                InstRec::new(Opcode::IndexAddr, none, 1, table.0, idx.0),
+                InstRec::index_addr(none, table, idx, 1),
                 ptr,
             );
-            let value = inst(&mut f, InstRec::new(Opcode::Load, shared, 0, at.0, 0), byte);
+            let value = inst(&mut f, InstRec::load(shared, at, 0), byte);
             let off = i + u32::from(i == 21 && case == Case::Gap);
             let store = inst(
                 &mut f,
-                InstRec::new(Opcode::Store, shared, off, output.0, value.0),
+                InstRec::store(shared, output, off, value),
                 unit,
             );
             if i == 0 && matches!(case, Case::DeadStore | Case::DeadWithLiveOut) {
                 f.inst_mut(store).mark_dead();
             }
             if i == 0 && matches!(case, Case::LiveOut | Case::DeadWithLiveOut) {
-                f.append_inst(
-                    exit,
-                    InstRec::new(Opcode::Store, shared, 1, output.0, value.0),
-                    unit,
-                    ValueFact::Unknown,
-                );
+                f.emit_store(exit, shared, output, 1, value, unit);
             }
         }
     }
     f.set_term(entry, Terminator::Goto(plain_target(body)));
     f.set_term(body, Terminator::Goto(plain_target(latch)));
-    f.set_term(
-        latch,
-        Terminator::Branch {
-            cond: repeat,
-            then_target: plain_target(body),
-            else_target: plain_target(exit),
-        },
-    );
+    f.set_term(latch, Terminator::branch(repeat, plain_target(body), plain_target(exit)));
     f.set_term(exit, Terminator::Return(None));
     f.analyze_cfg_and_uses();
     f.compile_tier = CompileTier::Tier2Hot;

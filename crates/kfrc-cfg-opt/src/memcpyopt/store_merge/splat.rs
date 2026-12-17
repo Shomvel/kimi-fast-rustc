@@ -15,42 +15,28 @@ pub(super) enum ByteSplatSrc {
 // unbounded integer to u64 do not prove this.
 fn byte_source(f: &Function, x: ValueId) -> Option<ValueId> {
     let r = f.inst(x);
-    if r.is_dead()
-        || !matches!(f.types.shape(f.ty(x)), TypeShape::Int { width, .. } if width.bits(64) == 64)
-    {
+    if r.is_dead() || !matches!(f.types.shape(f.ty(x)), TypeShape::Int { width, .. } if width.bits(64) == 64) {
         return None;
     }
-    if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt {
+    if r.cast_kind() == Some(CastKind::IntToInt) {
         let v = ValueId(r.a);
-        if matches!(
-            f.types.shape(f.ty(v)),
-            TypeShape::Int {
-                width: IntegerWidth::W8,
-                signed: false
-            }
-        ) {
+        if matches!(f.types.shape(f.ty(v)), TypeShape::Int { width: IntegerWidth::W8, signed: false }) {
             return Some(v);
         }
     }
-    if r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::BitAnd {
+    if r.binary_op() == Some(BinaryOp::BitAnd) {
         for (mask, value) in [(r.b, r.a), (r.a, r.b)] {
             if scalar_const_u64(f, ValueId(mask)) == Some(255) {
                 return Some(ValueId(value));
             }
         }
     }
-    matches!(
-        f.fact(x),
-        ValueFact::UnsignedRange { max: 0..=255, .. } | ValueFact::Const(0..=255)
-    )
-    .then_some(x)
+    matches!(f.fact(x), ValueFact::UnsignedRange { max: 0..=255, .. } | ValueFact::Const(0..=255)).then_some(x)
 }
 
 pub(super) fn word_splat(f: &Function, mut v: ValueId) -> Option<ByteSplatSrc> {
     for _ in 0..4 {
-        if !matches!(f.types.shape(f.ty(v)), TypeShape::Int { width, .. } if width.bits(64) == 64) {
-            return None;
-        }
+        if !matches!(f.types.shape(f.ty(v)), TypeShape::Int { width, .. } if width.bits(64) == 64) { return None; }
         if let Some(c) = scalar_const_u64(f, v) {
             let b = c as u8;
             return if c == 0 {
@@ -60,14 +46,10 @@ pub(super) fn word_splat(f: &Function, mut v: ValueId) -> Option<ByteSplatSrc> {
             };
         }
         let r = f.inst(v);
-        if r.is_dead() {
-            return None;
-        }
+        if r.is_dead() { return None; }
         match r.op {
             Opcode::Copy => v = ValueId(r.a),
-            Opcode::BinOp
-                if matches!(decode_binop(r.aux), BinaryOp::Mul | BinaryOp::MulUnchecked) =>
-            {
+            Opcode::BinOp if matches!(decode_binop(r.aux), BinaryOp::Mul | BinaryOp::MulUnchecked) => {
                 for (factor, value) in [(r.b, r.a), (r.a, r.b)] {
                     if scalar_const_u64(f, ValueId(factor)) == Some(REPEATED_ONE) {
                         return byte_source(f, ValueId(value)).map(ByteSplatSrc::DynamicByte);
@@ -113,9 +95,7 @@ impl Run<'_> {
                 let mut take = 0;
                 for i in 0..max {
                     let expected = u64::from(offset) + u64::from(i) * self.stride;
-                    if end == rest.len() || rest[end].off != expected {
-                        break;
-                    }
+                    if end == rest.len() || rest[end].off != expected { break; }
                     while end < rest.len() && rest[end].off == expected {
                         end += 1;
                     }
@@ -150,39 +130,19 @@ pub(super) fn splat_runs<S: Copy + Eq>(
     mut visit: impl FnMut(ValueId, S, AliasDomain, Run<'_>),
 ) {
     let min = if bytes == 1 { 8 } else { 2 };
-    if insts.len() < min
-        || insts
-            .iter()
-            .filter(|&&v| f.inst(v).op == Opcode::Store)
-            .nth(min - 1)
-            .is_none()
-    {
-        return;
-    }
+    if insts.len() < min || insts.iter().filter(|&&v| f.inst(v).op == Opcode::Store).nth(min - 1).is_none() { return; }
     let mut run = Vec::new();
     let mut active = None;
     let mut flush = |key: Option<(ValueId, S, AliasDomain)>, run: &mut Vec<Store>| {
         if run.len() >= min
             && let Some((base, val, alias)) = key
         {
-            visit(
-                base,
-                val,
-                alias,
-                Run {
-                    stores: run,
-                    stride: u64::from(bytes),
-                },
-            );
+            visit(base, val, alias, Run { stores: run, stride: u64::from(bytes) });
         }
         run.clear();
     };
 
-    for (pos, &id) in insts.iter().enumerate() {
-        let r = f.inst(id);
-        if r.is_dead() {
-            continue;
-        }
+    for (pos, id, r) in f.live_positions(&insts) {
         match r.op {
             Opcode::Store => {
                 let v = ValueId(r.b);
@@ -201,18 +161,7 @@ pub(super) fn splat_runs<S: Copy + Eq>(
                     }
                 }
             }
-            Opcode::Const
-            | Opcode::SlotAddr
-            | Opcode::FieldAddr
-            | Opcode::Copy
-            | Opcode::Cast
-            | Opcode::UnaryOp
-            | Opcode::SymbolAddr
-            | Opcode::VecUnary
-            | Opcode::VecBinOp
-            | Opcode::VecOp3
-            | Opcode::Assume => continue,
-            Opcode::BinOp if !r.is_pinned() && !decode_binop(r.aux).may_trap() => continue,
+            _ if transparent(r, Mode::Vector) => continue,
             _ => {}
         }
         flush(active.take(), &mut run);

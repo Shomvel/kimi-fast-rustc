@@ -1,12 +1,9 @@
 use super::*;
 
-
 /// Permute whole, already-colored slots within each width class. This preserves
 /// physical alignment, frame size and any sharing chosen by the allocator.
 pub(super) fn prioritize_spills(ra: &RaFunc, blocks: &[MBlock], out: &mut RaOutput, base: u32) {
-    if base >= 128 || base + out.num_spill_slots * 8 <= 128 {
-        return;
-    }
+    if base >= 128 || base + out.num_spill_slots * 8 <= 128 { return; }
     let n = out.num_spill_slots as usize;
     let mut heat = vec![0u64; n];
     let mut widths = vec![0u32; n];
@@ -64,10 +61,7 @@ pub(super) fn needs_stack_to_stack_scratch(edits: &[Edit]) -> bool {
                 r11_live = true;
             } else if e.from.uses_scratch() {
                 // Keep conservative until end of gap unless no later edit in gap reads scratch.
-                let still_read = edits[i + 1..]
-                    .iter()
-                    .take_while(|x| x.gap == gap)
-                    .any(|x| x.from.uses_scratch());
+                let still_read = edits[i + 1..].iter().take_while(|x| x.gap == gap).any(|x| x.from.uses_scratch());
                 if !still_read {
                     r11_live = false;
                 }
@@ -79,115 +73,42 @@ pub(super) fn needs_stack_to_stack_scratch(edits: &[Edit]) -> bool {
 }
 
 pub(super) fn rewrite_neg_rbp_to_rsp(inst: &mut MInst, local_top: i32) {
-    let rw_mem = |mem: &mut MemOp| {
-        if mem.base == Reg::Phys(PReg::Rbp) && mem.disp < 0 {
-            mem.base = Reg::Phys(PReg::Rsp);
-            mem.disp += local_top;
-        }
-    };
-    match inst {
-        MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset += local_top,
-        MInst::Load { mem, .. }
-        | MInst::LoadSx { mem, .. }
-        | MInst::AtomicLoad { mem, .. }
-        | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::Store { mem, .. }
-        | MInst::AtomicStore { mem, .. }
-        | MInst::StoreFloat { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::StoreVecWide { mem, .. }
-        | MInst::StoreImm { mem, .. }
-        | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
-        | MInst::AluRM { mem, .. }
-        | MInst::AluMI { mem, .. }
-        | MInst::AluMR { mem, .. } => rw_mem(mem),
-        MInst::SimdWideXmm {
-            rhs_mem: Some(mem), ..
-        }
-        | MInst::Vpternlogq512 {
-            src3_mem: Some(mem),
-            ..
-        } => rw_mem(mem),
-        _ => {}
+    if let MInst::SlotAddr { slot_offset, .. } = inst
+        && *slot_offset < 0
+    {
+        *slot_offset += local_top;
+    } else if let Some(mem) = inst.mem_op_mut()
+        && mem.base == Reg::Phys(PReg::Rbp)
+        && mem.disp < 0
+    {
+        mem.base = Reg::Phys(PReg::Rsp);
+        mem.disp += local_top;
     }
 }
 
 pub(super) fn finalize_local_rsp_frame(inst: &mut MInst, local_top: i32) {
-    let rw_mem = |mem: &mut MemOp| {
-        if mem.base == Reg::Phys(PReg::Rsp) && mem.disp < 0 {
-            mem.disp += local_top;
-        }
-    };
-    match inst {
-        MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset += local_top,
-        MInst::Load { mem, .. }
-        | MInst::LoadSx { mem, .. }
-        | MInst::AtomicLoad { mem, .. }
-        | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::Store { mem, .. }
-        | MInst::AtomicStore { mem, .. }
-        | MInst::StoreFloat { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::StoreVecWide { mem, .. }
-        | MInst::StoreImm { mem, .. }
-        | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
-        | MInst::AluRM { mem, .. }
-        | MInst::AluMI { mem, .. }
-        | MInst::AluMR { mem, .. } => rw_mem(mem),
-        MInst::SimdWideXmm {
-            rhs_mem: Some(mem), ..
-        }
-        | MInst::Vpternlogq512 {
-            src3_mem: Some(mem),
-            ..
-        } => rw_mem(mem),
-        _ => {}
+    if let MInst::SlotAddr { slot_offset, .. } = inst
+        && *slot_offset < 0
+    {
+        *slot_offset += local_top;
+    } else if let Some(mem) = inst.mem_op_mut()
+        && mem.base == Reg::Phys(PReg::Rsp)
+        && mem.disp < 0
+    {
+        mem.disp += local_top;
     }
 }
 
 pub(super) fn restore_local_rsp_to_rbp(inst: &mut MInst, local_shift: i32) {
-    let rw_mem = |mem: &mut MemOp| {
-        if mem.base == Reg::Phys(PReg::Rsp) && mem.disp < 0 {
-            mem.base = Reg::Phys(PReg::Rbp);
-            mem.disp -= local_shift;
-        }
-    };
-    match inst {
-        MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset -= local_shift,
-        MInst::Load { mem, .. }
-        | MInst::LoadSx { mem, .. }
-        | MInst::AtomicLoad { mem, .. }
-        | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::Store { mem, .. }
-        | MInst::AtomicStore { mem, .. }
-        | MInst::StoreFloat { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::StoreVecWide { mem, .. }
-        | MInst::StoreImm { mem, .. }
-        | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
-        | MInst::AluRM { mem, .. }
-        | MInst::AluMI { mem, .. }
-        | MInst::AluMR { mem, .. } => rw_mem(mem),
-        MInst::SimdWideXmm {
-            rhs_mem: Some(mem), ..
-        }
-        | MInst::Vpternlogq512 {
-            src3_mem: Some(mem),
-            ..
-        } => rw_mem(mem),
-        _ => {}
+    if let MInst::SlotAddr { slot_offset, .. } = inst
+        && *slot_offset < 0
+    {
+        *slot_offset -= local_shift;
+    } else if let Some(mem) = inst.mem_op_mut()
+        && mem.base == Reg::Phys(PReg::Rsp)
+        && mem.disp < 0
+    {
+        mem.base = Reg::Phys(PReg::Rbp);
+        mem.disp -= local_shift;
     }
 }
-

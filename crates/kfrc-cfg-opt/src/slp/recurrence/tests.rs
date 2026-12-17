@@ -1,9 +1,9 @@
 //! Exercise arbitrary parameter order, distinct incoming lanes, unsigned widening,
 //! overlapping reads/writes, and scalar uses that cannot move to the exit.
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
-use kfrc_cfg_ir::ir::{RangeU32, encode_cast};
+use kfrc_cfg_ir::ir::{RangeU32, ValueFact};
 use kfrc_cfg_ir::verify::verify_function;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -29,21 +29,11 @@ fn fixture(case: Case) -> Function {
     let byte = int(IntegerWidth::W8, false, 1);
     let sbyte = int(IntegerWidth::W8, true, 1);
     let word = int(IntegerWidth::W32, false, 4);
-    let flag = t.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let ptr = t.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: byte,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let flag = t.intern_bool();
+    let ptr = t.intern_thin_ptr(byte, Mutability::Mut);
     let mut f = Function::new(
         "loop_carries",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 3],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         word,
         t,
     );
@@ -72,12 +62,7 @@ fn fixture(case: Case) -> Function {
     let cursor = if case == Case::Countdown {
         let p = f.add_block_param(head, ptr);
         seeds.push(base);
-        let inc = f.append_inst(
-            head,
-            InstRec::new(Opcode::FieldAddr, AliasDomain::NONE, 4, p.0, 0),
-            ptr,
-            ValueFact::Unknown,
-        );
+        let inc = f.emit(head, InstRec::field_addr(AliasDomain::NONE, p, 4), ptr);
         feedback.push(inc);
         p
     } else {
@@ -101,51 +86,15 @@ fn fixture(case: Case) -> Function {
         } else {
             cursor
         };
-        let v = f.append_inst(
-            head,
-            InstRec::new(Opcode::Load, AliasDomain::SHARED_UNKNOWN, off, root.0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
-        let x = f.append_inst(
-            head,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                v.0,
-                0,
-            ),
-            word,
-            ValueFact::Unknown,
-        );
-        let x = f.append_inst(
-            head,
-            InstRec::binop(BinaryOp::Add, false, x.0, a.0),
-            word,
-            ValueFact::Unknown,
-        );
-        let y = f.append_inst(
-            head,
-            InstRec::binop(BinaryOp::Add, false, b.0, x.0),
-            word,
-            ValueFact::Unknown,
-        );
+        let v = f.emit_load(head, AliasDomain::SHARED_UNKNOWN, root, off, ty);
+        let x = f.emit_cast(head, CastKind::IntToInt, v, word);
+        let x = f.emit_binop(head, BinaryOp::Add, x, a, word);
+        let y = f.emit_binop(head, BinaryOp::Add, b, x, word);
         if i == 0 && case == Case::Store {
-            f.append_inst(
-                head,
-                InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, 1, base.0, v.0),
-                byte,
-                ValueFact::Unknown,
-            );
+            f.emit_store(head, AliasDomain::SHARED_UNKNOWN, base, 1, v, byte);
         }
         if i == 0 && case == Case::ExtraUse {
-            f.append_inst(
-                head,
-                InstRec::binop(BinaryOp::Add, false, x.0, y.0),
-                word,
-                ValueFact::Unknown,
-            );
+            f.emit_binop(head, BinaryOp::Add, x, y, word);
         }
         accum[i as usize] = x;
         sum[i as usize] = y;
@@ -158,22 +107,12 @@ fn fixture(case: Case) -> Function {
     } else {
         (BinaryOp::Add, one, BinaryOp::Ge, limit)
     };
-    let n = f.append_inst(
-        head,
-        InstRec::binop(op, false, count.0, inc.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let cond = f.append_inst(
-        head,
-        InstRec::binop(test, false, n.0, bound.0),
-        flag,
-        ValueFact::Unknown,
-    );
+    let n = f.emit_binop(head, op, count, inc, word);
+    let cond = f.emit_binop(head, test, n, bound, flag);
     feedback.push(n);
     seeds.push(if case == Case::Countdown { limit } else { zero });
     let args = f.push_edge_args(&seeds);
-    f.set_term(entry, Terminator::Goto(JumpTarget { block: head, args }));
+    f.set_term(entry, Terminator::Goto(JumpTarget::new(head, args)));
     let args = f.push_edge_args(&feedback);
     let exit_args = if case == Case::ExitPhi {
         f.add_block_param(exit, word);
@@ -183,29 +122,12 @@ fn fixture(case: Case) -> Function {
     };
     f.set_term(
         head,
-        Terminator::Branch {
-            cond,
-            then_target: JumpTarget {
-                block: exit,
-                args: exit_args,
-            },
-            else_target: JumpTarget { block: head, args },
-        },
+        Terminator::branch(cond, JumpTarget::new(exit, exit_args), JumpTarget::new(head, args)),
     );
     let mut result = zero;
     for v in accum.into_iter().chain(sum) {
-        result = f.append_inst(
-            exit,
-            InstRec::binop(BinaryOp::Mul, false, result.0, prime.0),
-            word,
-            ValueFact::Unknown,
-        );
-        result = f.append_inst(
-            exit,
-            InstRec::binop(BinaryOp::Add, false, result.0, v.0),
-            word,
-            ValueFact::Unknown,
-        );
+        result = f.emit_binop(exit, BinaryOp::Mul, result, prime, word);
+        result = f.emit_binop(exit, BinaryOp::Add, result, v, word);
     }
     f.set_term(exit, Terminator::Return(Some(result)));
     f.analyze_cfg_and_escapes();

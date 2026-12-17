@@ -62,9 +62,7 @@ pub(super) fn trace(
         }
         for &p in &preds[bb.index()] {
             let i = p.index();
-            if !reachable[i] {
-                continue;
-            }
+            if !reachable[i] { continue; }
             if resets[i] {
                 used_reset = true;
             } else if stores[i].is_none() && !live[i] {

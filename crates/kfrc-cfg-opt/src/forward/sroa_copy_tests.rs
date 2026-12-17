@@ -1,5 +1,5 @@
 use super::*;
-use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, SizeAlign};
+use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
 use kfrc_cfg_ir::eval::{EvalValue, Memory, eval_function_with_memory};
 use kfrc_cfg_ir::ir::{ConstData, StackSlotDecl};
 use kfrc_cfg_ir::verify::verify_function;
@@ -8,29 +8,11 @@ use kfrc_cfg_ir::verify::verify_function;
 /// is observable including bytes that have no separate field access.
 fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (Function, ValueId) {
     let mut tys = RecordedTypes::new();
-    let byte = tys.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let word = tys.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let byte = tys.intern_int(IntegerWidth::W8, false);
+    let word = tys.intern_int(IntegerWidth::W64, false);
     let tag = if byte_tag { byte } else { word };
-    let unit = tys.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let ptr = tys.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: byte,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit = tys.intern_unit();
+    let ptr = tys.intern_thin_ptr(byte, Mutability::Mut);
     let record = tys.intern(
         TypeShape::Array {
             element: byte,
@@ -43,11 +25,7 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (
     );
     let mut f = Function::new(
         "copy_through_tagged_slot",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         tag,
         tys,
     );
@@ -55,19 +33,8 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (
     let dst = f.add_param(ptr, ValueFact::Unknown, 0);
     let bb = f.new_block();
     let alias = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: record,
-        size: bytes,
-        align: 1,
-        alias,
-        is_indirect_ret: false,
-    });
-    let tmp = f.append_inst(
-        bb,
-        InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-        ptr,
-        ValueFact::Unknown,
-    );
+    let slot = f.add_slot(StackSlotDecl::new(record, bytes, 1, alias));
+    let tmp = f.emit(bb, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
     let c = f.add_const(ConstData::Scalar(bytes.into()));
     let n = f.append_inst(
         bb,
@@ -77,32 +44,17 @@ fn copy_through_tagged_slot(bytes: u32, byte_tag: bool, write_fields: bool) -> (
     );
     let copy = |f: &mut Function, d: ValueId, s: ValueId| {
         let (start, len) = f.push_extra(&[d.0, s.0, n.0]);
-        f.append_inst(
-            bb,
-            InstRec::new(Opcode::CopyBytes, AliasDomain::NONE, 1, start, len),
-            unit,
-            ValueFact::Unknown,
-        )
+        f.emit(bb, InstRec::new(Opcode::CopyBytes, AliasDomain::NONE, 1, start, len), unit)
     };
     let first = copy(&mut f, tmp, src);
     if write_fields {
         // Two live word fields plus a byte tag leave less than half the
         // copy unobserved, even though its word fields start at odd offsets.
         for off in [1, 9] {
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, alias, off, tmp.0, n.0),
-                word,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb, alias, tmp, off, n, word);
         }
     }
-    let value = f.append_inst(
-        bb,
-        InstRec::new(Opcode::Load, alias, 0, tmp.0, 0),
-        tag,
-        ValueFact::Unknown,
-    );
+    let value = f.emit_load(bb, alias, tmp, 0, tag);
     copy(&mut f, dst, tmp);
     f.set_term(bb, Terminator::Return(Some(value)));
     f.recompute_uses();
@@ -172,20 +124,8 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
         for read_high in [false, true] {
             let mut tys = RecordedTypes::new();
             let size = 16;
-            let lane = tys.intern(
-                TypeShape::Int {
-                    width: IntegerWidth::W64,
-                    signed: false,
-                },
-                Some(SizeAlign { size: 8, align: 8 }),
-            );
-            let reference = tys.intern(
-                TypeShape::Reference {
-                    mutability: Mutability::Not,
-                    pointee: lane,
-                },
-                Some(SizeAlign { size: 8, align: 8 }),
-            );
+            let lane = tys.intern_int(IntegerWidth::W64, false);
+            let reference = tys.intern_thin_ref(lane, Mutability::Not);
             let aggregate = tys.intern(
                 TypeShape::Tuple(vec![reference, lane]),
                 Some(SizeAlign {
@@ -213,14 +153,10 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
                 TypeShape::PlaceAddress { pointee: aggregate },
                 Some(SizeAlign { size: 8, align: 8 }),
             );
-            let unit = tys.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+            let unit = tys.intern_unit();
             let mut f = Function::new(
                 "mixed_width",
-                FunctionAbi {
-                    args: vec![PassMode::Direct; 2],
-                    ret: PassMode::Direct,
-                    c_variadic: false,
-                },
+                FunctionAbi::direct(2),
                 lane,
                 tys,
             );
@@ -228,45 +164,18 @@ fn reordered_word_fields_are_promoted_in_physical_order() {
             let b = f.add_param(lane, ValueFact::Unknown, 0);
             let bb = f.new_block();
             let alias = AliasDomain::local(0);
-            let slot = f.add_slot(StackSlotDecl {
-                ty: aggregate,
-                size: size as u32,
-                align: (size / 2) as u32,
-                alias,
-                is_indirect_ret: false,
-            });
-            let addr = f.append_inst(
-                bb,
-                InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                ptr,
-                ValueFact::Unknown,
-            );
+            let slot = f.add_slot(StackSlotDecl::new(aggregate, size as u32, (size / 2) as u32, alias));
+            let addr = f.emit(bb, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
             let (start, len) = f.push_extra(&[a.0, b.0]);
-            let init = f.append_inst(
+            let init = f.emit(
                 bb,
                 InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, start, len),
                 aggregate,
-                ValueFact::Unknown,
             );
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, alias, 0, addr.0, init.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb, alias, addr, 0, init, unit);
             let offset = if read_high { size as u32 / 2 } else { 0 };
-            f.append_inst(
-                bb,
-                InstRec::new(Opcode::Store, alias, size as u32 / 2 - offset, addr.0, a.0),
-                unit,
-                ValueFact::Unknown,
-            );
-            let r = f.append_inst(
-                bb,
-                InstRec::new(Opcode::Load, alias, offset, addr.0, 0),
-                lane,
-                ValueFact::Unknown,
-            );
+            f.emit_store(bb, alias, addr, size as u32 / 2 - offset, a, unit);
+            let r = f.emit_load(bb, alias, addr, offset, lane);
             f.set_term(bb, Terminator::Return(Some(r)));
             f.recompute_uses();
             promote_local_slots(&mut f, &mut ForwardStats::default());
@@ -339,7 +248,7 @@ fn a_move_reader_stops_at_source_reinitialization() {
         let mut slot=f.slots[0].clone();slot.alias=AliasDomain::local(1);
         let id=f.add_slot(slot);
         let addr=f.alloc_inst(InstRec::new(Opcode::SlotAddr,AliasDomain::local(1),id.0,0,0),f.ty(tmp),ValueFact::NonNull);
-        let write=|f:&mut Function| f.alloc_inst(InstRec::new(Opcode::Store,AliasDomain::local(1),0,addr.0,size.0),f.ty(site),ValueFact::Unknown);
+        let write=|f:&mut Function| f.alloc_value(InstRec::store(AliasDomain::local(1), addr, 0, size), f.ty(site));
         let put=write(&mut f);
         let i=f.blocks[0].insts.iter().position(|v|*v==site).unwrap();
         f.blocks[0].insts.splice(i..i,[addr,put]);
@@ -350,7 +259,7 @@ fn a_move_reader_stops_at_source_reinitialization() {
             let val=if boundary==1 {write(&mut f)} else {
                 let op=if boundary%2==0 {Opcode::StorageDead} else {Opcode::StorageLive};
                 let slot=if boundary<4 {id.0} else {0};
-                f.alloc_inst(InstRec::new(op,AliasDomain::local(slot),slot,0,0),f.ty(site),ValueFact::Unknown)
+                f.alloc_value(InstRec::new(op,AliasDomain::local(slot),slot,0,0), f.ty(site))
             };
             f.blocks[0].insts.insert(i+3,val);
         }
@@ -367,7 +276,7 @@ fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
         f.slots[0].size=off+32;
         let r=f.inst(site);
         let root=ValueId(f.extra_slice(r.a,r.b)[0]);
-        let field=f.alloc_inst(InstRec::new(Opcode::FieldAddr,AliasDomain::local(0),off,root.0,0),f.ty(root),ValueFact::Unknown);
+        let field=f.alloc_value(InstRec::field_addr(AliasDomain::local(0), root, off), f.ty(root));
         let pos=f.blocks[0].insts.iter().position(|&v| v==site).unwrap();
         f.blocks[0].insts.insert(pos,field);
         f.extra[r.a as usize]=field.0;
@@ -382,29 +291,16 @@ fn typed_subcopies_beyond_the_64_byte_bitmap_remain_complete() {
 fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
     for signed in [false, true] {
         let mut types = RecordedTypes::new();
-        let ty = types.intern(
-            TypeShape::Int {
-                width: IntegerWidth::W128,
-                signed,
-            },
-            Some(SizeAlign {
-                size: 16,
-                align: 16,
-            }),
-        );
-        let flag = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
+        let ty = types.intern_int(IntegerWidth::W128, signed);
+        let flag = types.intern_bool();
         let ptr = types.intern(
             TypeShape::PlaceAddress { pointee: ty },
             Some(SizeAlign { size: 8, align: 8 }),
         );
-        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let unit = types.intern_unit();
         let mut f = Function::new(
             "wide_payload",
-            FunctionAbi {
-                args: vec![PassMode::Direct; 2],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(2),
             ty,
             types,
         );
@@ -412,60 +308,17 @@ fn partly_initialized_wide_payload_keeps_both_words_at_a_join() {
         let payload = f.add_param(ty, ValueFact::Unknown, 0);
         let [entry, initialize, join, read, empty] = std::array::from_fn(|_| f.new_block());
         let alias = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty,
-            size: 16,
-            align: 16,
-            alias,
-            is_indirect_ret: false,
-        });
-        let addr = f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            ptr,
-            ValueFact::Unknown,
-        );
-        let edge = |block| JumpTarget {
-            block,
-            args: RangeU32::EMPTY,
-        };
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond,
-                then_target: edge(initialize),
-                else_target: edge(join),
-            },
-        );
-        f.append_inst(
-            initialize,
-            InstRec::new(Opcode::Store, alias, 0, addr.0, payload.0),
-            unit,
-            ValueFact::Unknown,
-        );
+        let slot = f.add_slot(StackSlotDecl::new(ty, 16, 16, alias));
+        let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
+        let edge = |block| JumpTarget::empty(block);
+        f.set_term(entry, Terminator::branch(cond, edge(initialize), edge(join)));
+        f.emit_store(initialize, alias, addr, 0, payload, unit);
         f.set_term(initialize, Terminator::Goto(edge(join)));
-        f.set_term(
-            join,
-            Terminator::Branch {
-                cond,
-                then_target: edge(read),
-                else_target: edge(empty),
-            },
-        );
-        let loaded = f.append_inst(
-            read,
-            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        f.set_term(join, Terminator::branch(cond, edge(read), edge(empty)));
+        let loaded = f.emit_load(read, alias, addr, 0, ty);
         f.set_term(read, Terminator::Return(Some(loaded)));
         let zero = f.add_const(ConstData::Scalar(0));
-        let zero = f.append_inst(
-            empty,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let zero = f.emit(empty, InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0), ty);
         f.set_term(empty, Terminator::Return(Some(zero)));
         f.analyze_cfg_and_escapes();
         verify_function(&f).unwrap();
@@ -515,7 +368,7 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
             },
             sa,
         );
-        let unit = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+        let unit = types.intern_unit();
         let signed = types.intern(
             TypeShape::Int {
                 width,
@@ -567,30 +420,15 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
         );
         let mut f = Function::new(
             "enum_join",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             outer,
             types,
         );
         let input = f.add_param(word, ValueFact::Unknown, 0);
         let [entry, left, right, other, join] = std::array::from_fn(|_| f.new_block());
         let alias = AliasDomain::local(0);
-        let slot = f.add_slot(StackSlotDecl {
-            ty: outer,
-            size: size as u32,
-            align: size as u32,
-            alias,
-            is_indirect_ret: false,
-        });
-        let addr = f.append_inst(
-            entry,
-            InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-            ptr,
-            ValueFact::Unknown,
-        );
+        let slot = f.add_slot(StackSlotDecl::new(outer, size as u32, size as u32, alias));
+        let addr = f.emit(entry, InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0), ptr);
         f.set_term(
             entry,
             Terminator::Switch {
@@ -615,20 +453,10 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
                     ValueFact::KnownVariant(idx as u32),
                 )
             };
-            f.append_inst(
-                b,
-                InstRec::new(Opcode::Store, alias, 0, addr.0, v.0),
-                unit,
-                ValueFact::Unknown,
-            );
+            f.emit_store(b, alias, addr, 0, v, unit);
             f.set_term(b, Terminator::Goto(edge(join)));
         }
-        let read = f.append_inst(
-            join,
-            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-            outer,
-            ValueFact::Unknown,
-        );
+        let read = f.emit_load(join, alias, addr, 0, outer);
         f.set_term(join, Terminator::Return(Some(read)));
         f.analyze_cfg_and_escapes();
         verify_function(&f).unwrap();
@@ -659,16 +487,95 @@ fn promote_whole_enum_tags_only_with_initialized_inputs() {
         pinned.inst_mut(read).flags |= inst_flags::PINNED;
         refuse(pinned);
         let mut reset = f.clone();
-        reset.append_inst(
-            other,
-            InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0),
-            unit,
-            ValueFact::Unknown,
-        );
+        reset.emit(other, InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0), unit);
         refuse(reset);
         let mut missing = f;
         let store = missing.blocks[other.index()].insts.pop().unwrap();
         missing.inst_mut(store).mark_dead();
         refuse(missing);
     }
+}
+
+#[test]
+fn conflicting_copy_layouts_prefer_more_fields_then_source_types() {
+    let (mut f, _) = copy_through_tagged_slot(16, true, false);
+    let byte = f.types.intern_int(IntegerWidth::W8, false);
+    let word = f.types.intern_int(IntegerWidth::W64, false);
+    let float = f.types.intern_float(64);
+    let coarse = vec![(0, 8, word), (8, 8, float)];
+    let other = vec![(8, 8, word), (0, 1, byte)];
+    let fine = vec![(0, 1, byte), (1, 1, byte), (8, 8, word)];
+    let conflict = vec![(0, 1, byte), (0, 8, float)];
+    assert_eq!(copy_fields(coarse.clone(), other, false), Some(coarse.clone()));
+    assert_eq!(copy_fields(coarse, fine.clone(), false), Some(fine));
+    assert!(copy_fields(conflict, vec![], true).is_none());
+
+    let mut policy = SplitPolicy::new(&mut f);
+    policy.aligned_gaps = true;
+    let plan = policy.fill_gaps(vec![(0, 1, byte)], 16, 8);
+    let spans: Vec<_> = plan.iter().map(|&(off, n, _)| (off, n)).collect();
+    assert_eq!(spans, [(0, 1), (1, 1), (2, 2), (4, 4), (8, 8)]);
+}
+
+#[test]
+fn a_cold_address_use_materializes_before_the_first_load() {
+    let mut types = RecordedTypes::new();
+    let ty = types.intern_int(IntegerWidth::W64, false);
+    let ptr = types.intern_thin_ptr(ty, Mutability::Mut);
+    let flag = types.intern_bool();
+    let unit = types.intern_unit();
+    let mut f = Function::new("cold_slot", FunctionAbi::direct(2), ty, types);
+    let value = f.add_param(ty, ValueFact::Unknown, 0);
+    let cond = f.add_param(flag, ValueFact::Unknown, 1);
+    let [entry, hot, cold] = std::array::from_fn(|_| f.new_block());
+    let local = AliasDomain::local(0);
+    let slot = f.add_slot(StackSlotDecl::new(ty, 8, 8, local));
+    let addr = f.emit_slot_addr(entry, slot, local, ptr);
+    let store = f.emit_store(entry, local, addr, 0, value, unit);
+    f.set_term(entry, Terminator::branch(cond, JumpTarget::empty(hot), JumpTarget::empty(cold)));
+    let forwarded = f.emit_load(hot, local, addr, 0, ty);
+    f.set_term(hot, Terminator::Return(Some(forwarded)));
+    let selected = f.emit(cold, InstRec::select(cond, addr, addr), ptr);
+    let loaded = f.emit_load(cold, local, selected, 0, ty);
+    f.set_term(cold, Terminator::Return(Some(loaded)));
+    f.blocks[cold.index()].is_cold = true;
+    let graph = SlotGraph::new(&f);
+    assert!(promote_local_slots_once(&mut f, &mut ForwardStats::default(), &graph));
+    verify_function(&f).unwrap();
+    assert!(f.inst(store).is_dead());
+    assert_eq!(f.inst(forwarded).op, Opcode::Copy);
+    let head = &f.blocks[cold.index()].insts[..2];
+    assert_eq!(f.inst(head[0]).op, Opcode::SlotAddr);
+    assert_eq!(f.inst(head[1]).op, Opcode::Store);
+    assert_eq!(f.inst(head[1]).b, value.0);
+    for take_hot in [0, 1] {
+        let args = [EvalValue::Scalar(0x8080), EvalValue::Scalar(take_hot)];
+        let result = eval_function_with_memory(&f, &args, &HashMap::default(), &mut Memory::new()).unwrap();
+        assert_eq!(result.value, args[0]);
+    }
+}
+
+#[test]
+fn retire_only_the_markers_of_the_promoted_slot() {
+    let mut types = RecordedTypes::new();
+    let ty = types.intern_int(IntegerWidth::W64, false);
+    let unit = types.intern_unit();
+    let ptr = types.intern_thin_ptr(ty, Mutability::Mut);
+    let mut f = Function::new("slot_markers", FunctionAbi::direct(0), unit, types);
+    let bb = f.new_block();
+    let [gone, keep] = [0, 1].map(|i| {
+        let alias = AliasDomain::local(i);
+        let slot = f.add_slot(StackSlotDecl::new(ty, 8, 8, alias));
+        f.slots[slot.index()].is_indirect_ret = i == 1;
+        let live = f.emit(bb, InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0), unit);
+        let addr = f.emit_slot_addr(bb, slot, alias, ptr);
+        let escape = f.emit(bb, InstRec::new(Opcode::Escape, alias, 0, addr.0, 0), unit);
+        let dead = f.emit(bb, InstRec::new(Opcode::StorageDead, alias, slot.0, 0, 0), unit);
+        [live, escape, dead]
+    });
+    f.set_term(bb, Terminator::Return(None));
+    let graph = SlotGraph::new(&f);
+    assert!(promote_local_slots_once(&mut f, &mut ForwardStats::default(), &graph));
+    assert!(gone.iter().all(|&v| f.inst(v).is_dead()));
+    assert!(keep.iter().all(|&v| !f.inst(v).is_dead()));
 }

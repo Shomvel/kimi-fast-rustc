@@ -21,13 +21,8 @@ impl<'a> BlockLowerCtx<'a> {
     fn checked_elem_stride(&self, elem_ty: TyId, ctx: &str) -> Result<u64, BuildError> {
         self.func
             .types
-            .size_align(elem_ty)
-            .map(|sa| sa.size)
-            .ok_or_else(|| {
-                BuildError::new(format!(
-                    "L48: unknown element layout for {elem_ty:?} in {ctx}"
-                ))
-            })
+            .size_of(elem_ty)
+            .ok_or_else(|| BuildError::new(format!("L48: unknown element layout for {elem_ty:?} in {ctx}")))
     }
 
     fn classify_meta(&self, pointee: TyId, val: ValueId) -> PlaceMeta {
@@ -51,61 +46,37 @@ impl<'a> BlockLowerCtx<'a> {
     }
 
     pub(super) fn can_place_address(&self, place: Place) -> bool {
-        if self.local_slots[place.local.index()].is_some() {
-            return true;
-        }
-        matches!(
-            self.body.projection(place.projection).first(),
-            Some(ProjectionElem::Deref)
-        )
+        if self.local_slots[place.local.index()].is_some() { return true; }
+        matches!(self.body.projection(place.projection).first(), Some(ProjectionElem::Deref))
     }
 
     pub(super) fn field_addr(&mut self, base: ValueId, alias: AliasDomain, offset: u64, pointee: TyId) -> ValueId {
         if offset == 0 {
             return base;
         }
-        let addr_ty = self
-            .func
-            .types
-            
-            .intern_shape(TypeShape::PlaceAddress { pointee });
-        self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::FieldAddr, alias, offset as u32, base.0, 0),
-            addr_ty,
-            ValueFact::NonNull,
-        )
+        let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee });
+        self.func.append_inst(self.bb, InstRec::field_addr(alias, base, offset as u32), addr_ty, ValueFact::NonNull)
     }
 
     pub(super) fn emit_copy_bytes(&mut self, dst: ValueId, src: ValueId, byte_len: u64, dst_alias: AliasDomain) {
         self.emit_copy_bytes_with_flags(dst, src, byte_len, dst_alias, 0);
     }
 
-    fn emit_copy_bytes_with_flags(&mut self, dst: ValueId, src: ValueId, byte_len: u64, dst_alias: AliasDomain, flags: u8) {
-        if byte_len == 0 {
-            return;
-        }
-        let cid = self.func.add_const(ConstData::Scalar(u128::from(byte_len)));
-        let cnt = self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            self.usize_ty,
-            ValueFact::Const(byte_len),
-        );
+    fn emit_copy_bytes_with_flags(
+        &mut self,
+        dst: ValueId,
+        src: ValueId,
+        byte_len: u64,
+        dst_alias: AliasDomain,
+        flags: u8,
+    ) {
+        if byte_len == 0 { return; }
+        let cnt = self.func.emit_scalar(self.bb, u128::from(byte_len), self.usize_ty);
         let (start, len) = self.func.push_extra(&[dst.0, src.0, cnt.0]);
-        let dom = if dst_alias.is_none() {
-            AliasDomain::SHARED_UNKNOWN
-        } else {
-            dst_alias
-        };
+        let dom = if dst_alias.is_none() { AliasDomain::SHARED_UNKNOWN } else { dst_alias };
         let mut copy = InstRec::new(Opcode::CopyBytes, dom, 1, start, len);
         copy.flags |= flags;
-        self.func.append_inst(
-            self.bb,
-            copy,
-            self.unit_ty,
-            ValueFact::Unknown,
-        );
+        self.func.emit(self.bb, copy, self.unit_ty);
     }
 
     pub(super) fn store_operand_to_addr(
@@ -115,29 +86,26 @@ impl<'a> BlockLowerCtx<'a> {
         dst_ty: TyId,
         dst_alias: AliasDomain,
     ) -> Result<(), BuildError> {
-        let sz = self.func.types.size_align(dst_ty).map_or(8, |sa| sa.size);
-        if sz == 0 {
-            return Ok(());
-        }
+        let sz = self.func.types.size_of(dst_ty).unwrap_or(8);
+        if sz == 0 { return Ok(()); }
         if !can_be_pure_ssa(&self.func.types, dst_ty)
             && let Operand::Copy(p) | Operand::Move(p) = op
             && self.can_place_address(*p)
         {
             let (src_addr, _) = self.place_address(*p)?;
             use crate::ir::inst_flags::{MOVED_SOURCE, TYPED_COPY};
-            let flags = if self.place_ty(*p) != dst_ty { 0 }
-                else if matches!(op, Operand::Move(_)) { TYPED_COPY | MOVED_SOURCE }
-                else { TYPED_COPY };
+            let flags = if self.place_ty(*p) != dst_ty {
+                0
+            } else if matches!(op, Operand::Move(_)) {
+                TYPED_COPY | MOVED_SOURCE
+            } else {
+                TYPED_COPY
+            };
             self.emit_copy_bytes_with_flags(dst_addr, src_addr, sz, dst_alias, flags);
             return Ok(());
         }
         let val = self.lower_operand(op)?;
-        self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Store, dst_alias, 0, dst_addr.0, val.0),
-            self.unit_ty,
-            ValueFact::Unknown,
-        );
+        self.func.emit_store(self.bb, dst_alias, dst_addr, 0, val, self.unit_ty);
         Ok(())
     }
 
@@ -148,44 +116,22 @@ impl<'a> BlockLowerCtx<'a> {
         variant: u32,
         alias: AliasDomain,
     ) {
-        let Some(el) = self.func.types.enum_layout(enum_ty).cloned() else {
-            return;
-        };
-        let Some(tag) = el.tag else {
-            return;
-        };
+        let Some(el) = self.func.types.enum_layout(enum_ty).cloned() else { return; };
+        let Some(tag) = el.tag else { return; };
         let tag_bits = match &el.encoding {
             TagEncoding::Empty | TagEncoding::Single { .. } => return,
             TagEncoding::Direct { discriminants } => {
                 discriminants.get(variant as usize).copied().unwrap_or(u128::from(variant))
             }
-            TagEncoding::Niche {
-                untagged_variant, ..
-            } => {
-                if variant == *untagged_variant {
-                    return;
-                }
-                let Some(bits) = crate::abi::encode_niche_tag(&self.func.types, enum_ty, variant)
-                else {
-                    return;
-                };
+            TagEncoding::Niche { untagged_variant, .. } => {
+                if variant == *untagged_variant { return; }
+                let Some(bits) = crate::abi::encode_niche_tag(&self.func.types, enum_ty, variant) else { return; };
                 bits
             }
         };
         let tag_addr = self.field_addr(addr, alias, tag.offset, tag.ty);
-        let cid = self.func.add_const(ConstData::Scalar(tag_bits));
-        let tag_val = self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            tag.ty,
-            ValueFact::from_scalar(tag_bits),
-        );
-        self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Store, alias, 0, tag_addr.0, tag_val.0),
-            self.unit_ty,
-            ValueFact::Unknown,
-        );
+        let tag_val = self.func.emit_scalar(self.bb, tag_bits, tag.ty);
+        self.func.emit_store(self.bb, alias, tag_addr, 0, tag_val, self.unit_ty);
     }
 
     pub(super) fn read_discriminant_from_addr(
@@ -196,71 +142,29 @@ impl<'a> BlockLowerCtx<'a> {
         alias: AliasDomain,
     ) -> ValueId {
         let Some(el) = self.func.types.enum_layout(enum_ty).cloned() else {
-            let cid = self.func.add_const(ConstData::Scalar(0));
-            return self.func.append_inst(
-                self.bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                dst_ty,
-                ValueFact::Const(0),
-            );
+            return self.func.emit_scalar(self.bb, 0, dst_ty);
         };
         match &el.encoding {
-            TagEncoding::Empty => {
-                let cid = self.func.add_const(ConstData::Scalar(0));
-                self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                    dst_ty,
-                    ValueFact::Const(0),
-                )
-            }
+            TagEncoding::Empty => self.func.emit_scalar(self.bb, 0, dst_ty),
             TagEncoding::Single { discriminant, .. } => {
                 let dval = crate::abi::normalize_disc_for_ty(self.func, dst_ty, *discriminant);
-                let cid = self.func.add_const(ConstData::Scalar(u128::from(dval)));
-                self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                    dst_ty,
-                    ValueFact::Const(dval),
-                )
+                self.func.emit_scalar(self.bb, u128::from(dval), dst_ty)
             }
             TagEncoding::Direct { .. } => {
                 let Some(tag) = el.tag else {
-                    let cid = self.func.add_const(ConstData::Scalar(0));
-                    return self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        dst_ty,
-                        ValueFact::Const(0),
-                    );
+                    return self.func.emit_scalar(self.bb, 0, dst_ty);
                 };
                 let tag_addr = self.field_addr(addr, alias, tag.offset, tag.ty);
-                let raw = self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Load, alias, 0, tag_addr.0, 0),
-                    tag.ty,
-                    ValueFact::Unknown,
-                );
+                let raw = self.func.emit_load(self.bb, alias, tag_addr, 0, tag.ty);
                 if tag.ty == dst_ty {
                     raw
                 } else {
                     // L30: `Opcode::Cast` leaves `inst_flags::SIGNED` cleared.
-                    let rec = InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        encode_cast(kfrc_body::CastKind::IntToInt),
-                        raw.0,
-                        0,
-                    );
-                    self.func
-                        .append_inst(self.bb, rec, dst_ty, ValueFact::Unknown)
+                    let rec = InstRec::cast(kfrc_body::CastKind::IntToInt, raw);
+                    self.func.emit(self.bb, rec, dst_ty)
                 }
             }
-            TagEncoding::Niche {
-                untagged_variant,
-                niche_variants,
-                niche_start,
-            } => {
+            TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
                 let Some(tag) = el.tag else {
                     let disc = self
                         .func
@@ -268,37 +172,26 @@ impl<'a> BlockLowerCtx<'a> {
                         .semantic()
                         .discriminant(enum_ty, *untagged_variant)
                         .unwrap_or(u128::from(*untagged_variant));
-                    let cid = self.func.add_const(ConstData::Scalar(disc));
-                    return self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        dst_ty,
-                        ValueFact::from_scalar(disc),
-                    );
+                    return self.func.emit_scalar(self.bb, disc, dst_ty);
                 };
-                let tag_sz = self.func.types.size_align(tag.ty).map_or(8, |sa| sa.size);
+                let tag_sz = self.func.types.size_of(tag.ty).unwrap_or(8);
                 let tag_unsigned_ty = match tag_sz {
-                    1 => self.func.types.intern_shape(TypeShape::Int {
-                        width: kfrc_body::IntegerWidth::W8,
-                        signed: false,
-                    }),
-                    2 => self.func.types.intern_shape(TypeShape::Int {
-                        width: kfrc_body::IntegerWidth::W16,
-                        signed: false,
-                    }),
-                    4 => self.func.types.intern_shape(TypeShape::Int {
-                        width: kfrc_body::IntegerWidth::W32,
-                        signed: false,
-                    }),
+                    1 => self
+                        .func
+                        .types
+                        .intern_shape(TypeShape::Int { width: kfrc_body::IntegerWidth::W8, signed: false }),
+                    2 => self
+                        .func
+                        .types
+                        .intern_shape(TypeShape::Int { width: kfrc_body::IntegerWidth::W16, signed: false }),
+                    4 => self
+                        .func
+                        .types
+                        .intern_shape(TypeShape::Int { width: kfrc_body::IntegerWidth::W32, signed: false }),
                     _ => self.usize_ty,
                 };
                 let tag_addr = self.field_addr(addr, alias, tag.offset, tag_unsigned_ty);
-                let raw = self.func.append_inst(
-                    self.bb,
-                    InstRec::new(Opcode::Load, alias, 0, tag_addr.0, 0),
-                    tag_unsigned_ty,
-                    ValueFact::Unknown,
-                );
+                let raw = self.func.emit_load(self.bb, alias, tag_addr, 0, tag_unsigned_ty);
                 let tag_mask = crate::abi::niche_tag_mask(&self.func.types, enum_ty);
                 let bool_ty = self.func.types.intern_shape(TypeShape::Bool);
                 let types_snapshot = std::mem::take(&mut self.func.types);
@@ -324,31 +217,15 @@ impl<'a> BlockLowerCtx<'a> {
         }
     }
 
-
     pub(super) fn read_local_value(&mut self, local: LocalId) -> Result<ValueId, BuildError> {
         let ty = self.body.locals[local.index()].ty;
         if let Some(slot) = self.local_slots[local.index()] {
             let alias = self.func.slots[slot.index()].alias;
-            let addr_ty = self
-                .func
-                .types
-                
-                .intern_shape(TypeShape::PlaceAddress { pointee: ty });
-            let addr = self.func.append_inst(
-                self.bb,
-                InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                addr_ty,
-                ValueFact::NonNull,
-            );
-            Ok(self.func.append_inst(
-                self.bb,
-                InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-                ty,
-                ValueFact::Unknown,
-            ))
+            let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: ty });
+            let addr = self.func.emit_slot_addr(self.bb, slot, alias, addr_ty);
+            Ok(self.func.emit_load(self.bb, alias, addr, 0, ty))
         } else {
-            Ok(self.env[local.index()]
-                .unwrap_or_else(|| emit_undef_or_zero(self.func, self.bb, ty)))
+            Ok(self.env[local.index()].unwrap_or_else(|| emit_undef_or_zero(self.func, self.bb, ty)))
         }
     }
 
@@ -371,50 +248,32 @@ impl<'a> BlockLowerCtx<'a> {
                     }
                     ProjectionElem::Field(f, fty) => {
                         if let Some(var) = active_variant.take() {
-                            val = self.func.append_inst(
+                            val = self.func.emit(
                                 self.bb,
-                                InstRec::new(
-                                    Opcode::VariantPayload,
-                                    AliasDomain::NONE,
-                                    var,
-                                    val.0,
-                                    f.0,
-                                ),
+                                InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, var, val.0, f.0),
                                 *fty,
-                                ValueFact::Unknown,
                             );
                         } else {
-                            val = self.func.append_inst(
+                            val = self.func.emit(
                                 self.bb,
                                 InstRec::new(Opcode::Field, AliasDomain::NONE, f.0, val.0, 0),
                                 *fty,
-                                ValueFact::Unknown,
                             );
                         }
                     }
                     ProjectionElem::ConstantIndex { offset, .. } => {
                         let elem_ty = match self.func.types.shape(self.func.ty(val)) {
-                            TypeShape::Array { element, .. }
-                            | TypeShape::Simd { element, .. } => *element,
+                            TypeShape::Array { element, .. } | TypeShape::Simd { element, .. } => *element,
                             _ => self.usize_ty,
                         };
-                        val = self.func.append_inst(
+                        val = self.func.emit(
                             self.bb,
-                            InstRec::new(
-                                Opcode::Field,
-                                AliasDomain::NONE,
-                                *offset as u32,
-                                val.0,
-                                0,
-                            ),
+                            InstRec::new(Opcode::Field, AliasDomain::NONE, *offset as u32, val.0, 0),
                             elem_ty,
-                            ValueFact::Unknown,
                         );
                     }
                     _ => {
-                        return Err(BuildError::new(format!(
-                            "unexpected projection {elem:?} on pure SSA local"
-                        )));
+                        return Err(BuildError::new(format!("unexpected projection {elem:?} on pure SSA local")));
                     }
                 }
             }
@@ -423,12 +282,7 @@ impl<'a> BlockLowerCtx<'a> {
 
         let (addr, alias) = self.place_address(place)?;
         let ty = self.place_ty(place);
-        Ok(self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-            ty,
-            ValueFact::Unknown,
-        ))
+        Ok(self.func.emit_load(self.bb, alias, addr, 0, ty))
     }
 
     pub(super) fn write_place(&mut self, place: Place, val: ValueId) -> Result<(), BuildError> {
@@ -445,23 +299,14 @@ impl<'a> BlockLowerCtx<'a> {
         {
             let base = self.read_local_value(place.local)?;
             let ty = self.body.locals[place.local.index()].ty;
-            let updated = self.func.append_inst(
-                self.bb,
-                InstRec::new(Opcode::UpdateField, AliasDomain::NONE, f.0, base.0, val.0),
-                ty,
-                ValueFact::Unknown,
-            );
+            let updated =
+                self.func.emit(self.bb, InstRec::new(Opcode::UpdateField, AliasDomain::NONE, f.0, base.0, val.0), ty);
             self.env[place.local.index()] = Some(updated);
             return Ok(());
         }
 
         let (addr, alias) = self.place_address(place)?;
-        self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Store, alias, 0, addr.0, val.0),
-            self.unit_ty,
-            ValueFact::Unknown,
-        );
+        self.func.emit_store(self.bb, alias, addr, 0, val, self.unit_ty);
         Ok(())
     }
 
@@ -477,72 +322,46 @@ impl<'a> BlockLowerCtx<'a> {
         let proj = self.body.projection(place.projection);
         let mut cur_ty = self.body.locals[place.local.index()].ty;
         let mut entry_shared_ref = false;
-        let (mut addr, mut meta, mut alias, start_idx) =
-            if let Some(slot) = self.local_slots[place.local.index()] {
-                let alias = self.func.slots[slot.index()].alias;
-                let addr_ty = self
-                    .func
-                    .types
-                    .intern_shape(TypeShape::PlaceAddress { pointee: cur_ty });
-                let a = self.func.append_inst(
+        let (mut addr, mut meta, mut alias, start_idx) = if let Some(slot) = self.local_slots[place.local.index()] {
+            let alias = self.func.slots[slot.index()].alias;
+            let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: cur_ty });
+            let a = self.func.emit_slot_addr(self.bb, slot, alias, addr_ty);
+            (a, PlaceMeta::Thin, alias, 0usize)
+        } else if matches!(proj.first(), Some(ProjectionElem::Deref)) {
+            let ptr = self.read_local_value(place.local)?;
+            let dom = self.func.ptr_access_alias(ptr);
+            entry_shared_ref = !crate::PassEnv::get().is_disabled("field_level_freeze")
+                && self.func.inst(ptr).op == Opcode::Param
+                && self.func.types.shape(self.func.ty(ptr)).is_shared_ref();
+            let is_wide = self.func.types.is_wider_than_word(cur_ty);
+            let pointee = match self.func.types.shape(cur_ty) {
+                TypeShape::Reference { pointee, .. }
+                | TypeShape::RawPointer { pointee, .. }
+                | TypeShape::PlaceAddress { pointee } => *pointee,
+                _ => cur_ty,
+            };
+            let (thin_ptr, m) = if is_wide {
+                let p_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee });
+                let tp = self.func.append_inst(
                     self.bb,
-                    InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0),
-                    addr_ty,
+                    InstRec::new(Opcode::SlicePtr, dom, 0, ptr.0, 0),
+                    p_ty,
                     ValueFact::NonNull,
                 );
-                (a, PlaceMeta::Thin, alias, 0usize)
-            } else if matches!(proj.first(), Some(ProjectionElem::Deref)) {
-                let ptr = self.read_local_value(place.local)?;
-                let dom = self.func.ptr_access_alias(ptr);
-                entry_shared_ref = !crate::PassEnv::get().is_disabled("field_level_freeze")
-                    && self.func.inst(ptr).op == Opcode::Param
-                    && matches!(
-                        self.func.types.shape(self.func.ty(ptr)),
-                        TypeShape::Reference {
-                            mutability: kfrc_body::Mutability::Not,
-                            ..
-                        }
-                    );
-                let is_wide = self
-                    .func
-                    .types
-                    .size_align(cur_ty)
-                    .is_some_and(|sa| sa.size > 8);
-                let pointee = match self.func.types.shape(cur_ty) {
-                    TypeShape::Reference { pointee, .. }
-                    | TypeShape::RawPointer { pointee, .. }
-                    | TypeShape::PlaceAddress { pointee } => *pointee,
-                    _ => cur_ty,
-                };
-                let (thin_ptr, m) = if is_wide {
-                    let p_ty = self
-                        .func
-                        .types
-                        .intern_shape(TypeShape::PlaceAddress { pointee });
-                    let tp = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::SlicePtr, dom, 0, ptr.0, 0),
-                        p_ty,
-                        ValueFact::NonNull,
-                    );
-                    let ml = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, ptr.0, 0),
-                        self.usize_ty,
-                        ValueFact::Unknown,
-                    );
-                    (tp, self.classify_meta(pointee, ml))
-                } else {
-                    (ptr, PlaceMeta::Thin)
-                };
-                cur_ty = pointee;
-                (thin_ptr, m, dom, 1usize)
+                let ml = self.func.emit(
+                    self.bb,
+                    InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, ptr.0, 0),
+                    self.usize_ty,
+                );
+                (tp, self.classify_meta(pointee, ml))
             } else {
-                return Err(BuildError::new(format!(
-                    "cannot take address of pure SSA local _{}",
-                    place.local.0
-                )));
+                (ptr, PlaceMeta::Thin)
             };
+            cur_ty = pointee;
+            (thin_ptr, m, dom, 1usize)
+        } else {
+            return Err(BuildError::new(format!("cannot take address of pure SSA local _{}", place.local.0)));
+        };
 
         let mut active_variant: Option<u32> = None;
         let mut pending_field_perm = kfrc_body::FieldPerm::None;
@@ -550,12 +369,7 @@ impl<'a> BlockLowerCtx<'a> {
         for (step, elem) in proj[start_idx..].iter().enumerate() {
             match elem {
                 ProjectionElem::Deref => {
-                    let ptr_val = self.func.append_inst(
-                        self.bb,
-                        InstRec::new(Opcode::Load, alias, 0, addr.0, 0),
-                        cur_ty,
-                        ValueFact::Unknown,
-                    );
+                    let ptr_val = self.func.emit_load(self.bb, alias, addr, 0, cur_ty);
                     // B1 (`rust-semantics.md`): Apply producer-certified `FieldPerm` when
                     // dereferencing a struct's `&T` (`T: Freeze`) or `&mut T`/`Box<T, Global>` (`T: Unpin`).
                     let deref_alias = match pending_field_perm {
@@ -579,23 +393,12 @@ impl<'a> BlockLowerCtx<'a> {
                         }
                         _ => AliasDomain::SHARED_UNKNOWN,
                     };
-                    let keep_entry_shared_ref = entry_shared_ref
-                        && alias.is_frozen_or_const()
-                        && matches!(
-                            self.func.types.shape(cur_ty),
-                            TypeShape::Reference {
-                                mutability: kfrc_body::Mutability::Not,
-                                ..
-                            }
-                        );
+                    let keep_entry_shared_ref =
+                        entry_shared_ref && alias.is_frozen_or_const() && self.func.types.shape(cur_ty).is_shared_ref();
                     pending_field_perm = kfrc_body::FieldPerm::None;
                     pending_field_key = None;
                     entry_shared_ref = keep_entry_shared_ref;
-                    let is_wide = self
-                        .func
-                        .types
-                        .size_align(cur_ty)
-                        .is_some_and(|sa| sa.size > 8);
+                    let is_wide = self.func.types.is_wider_than_word(cur_ty);
                     cur_ty = match self.func.types.shape(cur_ty) {
                         TypeShape::Reference { pointee, .. }
                         | TypeShape::RawPointer { pointee, .. }
@@ -603,21 +406,17 @@ impl<'a> BlockLowerCtx<'a> {
                         _ => cur_ty,
                     };
                     if is_wide {
-                        let p_ty = self
-                            .func
-                            .types
-                            .intern_shape(TypeShape::PlaceAddress { pointee: cur_ty });
+                        let p_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: cur_ty });
                         addr = self.func.append_inst(
                             self.bb,
                             InstRec::new(Opcode::SlicePtr, deref_alias, 0, ptr_val.0, 0),
                             p_ty,
                             ValueFact::NonNull,
                         );
-                        let ml = self.func.append_inst(
+                        let ml = self.func.emit(
                             self.bb,
                             InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, ptr_val.0, 0),
                             self.usize_ty,
-                            ValueFact::Unknown,
                         );
                         meta = self.classify_meta(cur_ty, ml);
                     } else {
@@ -639,11 +438,7 @@ impl<'a> BlockLowerCtx<'a> {
                     }
                     if var.is_none() && !self.func.types.is_union(cur_ty) {
                         pending_field_perm = self.func.types.field_perm(cur_ty, f.0 as usize);
-                        pending_field_key = if step == 0 {
-                            Some((place.local.0, f.0))
-                        } else {
-                            None
-                        };
+                        pending_field_key = if step == 0 { Some((place.local.0, f.0)) } else { None };
                         // L2-1 (`rust_semantic_lattice_plan.md`): Field-level `Freeze` on entry
                         // Protector `&T` params (e.g. `regex_syntax::ast::Parser` which has a
                         // `Cell<Position>` field making `Parser: !Freeze`, while `pattern` /
@@ -657,9 +452,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 let id = *self.frozen_counter;
                                 *self.frozen_counter = self.frozen_counter.saturating_add(1);
                                 let d = AliasDomain::frozen(id);
-                                if !crate::PassEnv::get().is_disabled("entry_protector_domains")
-                                    && id < 64
-                                {
+                                if !crate::PassEnv::get().is_disabled("entry_protector_domains") && id < 64 {
                                     self.func.protected_frozen_mask |= 1u64 << id;
                                 }
                                 d
@@ -671,14 +464,11 @@ impl<'a> BlockLowerCtx<'a> {
                         pending_field_key = None;
                     }
                     let offset = self.field_byte_offset(cur_ty, var, f.0);
-                    let addr_ty = self
-                        .func
-                        .types
-                        .intern_shape(TypeShape::PlaceAddress { pointee: *fty });
+                    let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: *fty });
                     if offset != 0 {
                         addr = self.func.append_inst(
                             self.bb,
-                            InstRec::new(Opcode::FieldAddr, alias, offset as u32, addr.0, 0),
+                            InstRec::field_addr(alias, addr, offset as u32),
                             addr_ty,
                             ValueFact::NonNull,
                         );
@@ -702,13 +492,10 @@ impl<'a> BlockLowerCtx<'a> {
                     };
                     let stride = self.checked_elem_stride(elem_ty, "Index")?;
                     if stride != 0 {
-                        let addr_ty = self
-                            .func
-                            .types
-                            .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
+                        let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                         addr = self.func.append_inst(
                             self.bb,
-                            InstRec::new(Opcode::IndexAddr, alias, stride as u32, addr.0, idx_val.0),
+                            InstRec::index_addr(alias, addr, idx_val, stride as u32),
                             addr_ty,
                             ValueFact::NonNull,
                         );
@@ -716,9 +503,7 @@ impl<'a> BlockLowerCtx<'a> {
                     meta = PlaceMeta::Thin;
                     cur_ty = elem_ty;
                 }
-                ProjectionElem::ConstantIndex {
-                    offset, from_end, ..
-                } => {
+                ProjectionElem::ConstantIndex { offset, from_end, .. } => {
                     let elem_ty = match self.func.types.shape(cur_ty) {
                         TypeShape::Array { element, .. }
                         | TypeShape::Slice { element }
@@ -736,46 +521,32 @@ impl<'a> BlockLowerCtx<'a> {
                                 let idx = length.saturating_sub(*offset);
                                 let byte_off = (idx * stride) as u32;
                                 if byte_off != 0 {
-                                    let addr_ty = self
-                                        .func
-                                        .types
-                                        .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
+                                    let addr_ty =
+                                        self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                                     addr = self.func.append_inst(
                                         self.bb,
-                                        InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                                        InstRec::field_addr(alias, addr, byte_off),
                                         addr_ty,
                                         ValueFact::NonNull,
                                     );
                                 }
                             } else {
                                 let slen = meta.value().ok_or_else(|| {
-                                    BuildError::new(
-                                        "L48: ConstantIndex(from_end) on slice missing metadata",
-                                    )
+                                    BuildError::new("L48: ConstantIndex(from_end) on slice missing metadata")
                                 })?;
-                                let ocid =
-                                    self.func.add_const(ConstData::Scalar(u128::from(*offset)));
+                                let ocid = self.func.add_const(ConstData::Scalar(u128::from(*offset)));
                                 let oc = self.func.append_inst(
                                     self.bb,
                                     InstRec::new(Opcode::Const, AliasDomain::NONE, ocid.0, 0, 0),
                                     self.usize_ty,
                                     ValueFact::Const(*offset),
                                 );
-                                let idx_val =
-                                    self.emit_binop(BinaryOp::Sub, slen, oc, self.usize_ty);
-                                let addr_ty = self
-                                    .func
-                                    .types
-                                    .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
+                                let idx_val = self.emit_binop(BinaryOp::Sub, slen, oc, self.usize_ty);
+                                let addr_ty =
+                                    self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                                 addr = self.func.append_inst(
                                     self.bb,
-                                    InstRec::new(
-                                        Opcode::IndexAddr,
-                                        alias,
-                                        stride as u32,
-                                        addr.0,
-                                        idx_val.0,
-                                    ),
+                                    InstRec::index_addr(alias, addr, idx_val, stride as u32),
                                     addr_ty,
                                     ValueFact::NonNull,
                                 );
@@ -783,13 +554,11 @@ impl<'a> BlockLowerCtx<'a> {
                         } else {
                             let byte_off = (*offset * stride) as u32;
                             if byte_off != 0 {
-                                let addr_ty = self
-                                    .func
-                                    .types
-                                    .intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
+                                let addr_ty =
+                                    self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: elem_ty });
                                 addr = self.func.append_inst(
                                     self.bb,
-                                    InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                                    InstRec::field_addr(alias, addr, byte_off),
                                     addr_ty,
                                     ValueFact::NonNull,
                                 );
@@ -799,12 +568,7 @@ impl<'a> BlockLowerCtx<'a> {
                     meta = PlaceMeta::Thin;
                     cur_ty = elem_ty;
                 }
-                ProjectionElem::Subslice {
-                    from,
-                    to,
-                    from_end,
-                    result_ty,
-                } => {
+                ProjectionElem::Subslice { from, to, from_end, result_ty } => {
                     let elem_ty = match self.func.types.shape(cur_ty) {
                         TypeShape::Array { element, .. } | TypeShape::Slice { element } => *element,
                         _ => {
@@ -816,63 +580,38 @@ impl<'a> BlockLowerCtx<'a> {
                     let stride = self.checked_elem_stride(elem_ty, "Subslice")?;
                     let byte_off = (*from * stride) as u32;
                     if byte_off != 0 {
-                        let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress {
-                            pointee: *result_ty,
-                        });
+                        let addr_ty = self.func.types.intern_shape(TypeShape::PlaceAddress { pointee: *result_ty });
                         addr = self.func.append_inst(
                             self.bb,
-                            InstRec::new(Opcode::FieldAddr, alias, byte_off, addr.0, 0),
+                            InstRec::field_addr(alias, addr, byte_off),
                             addr_ty,
                             ValueFact::NonNull,
                         );
                     }
                     if self.func.types.semantic().requires_pointer_metadata(*result_ty) {
                         let new_len = if *from_end {
-                            let arr_len = if let TypeShape::Array { length, .. } =
-                                self.func.types.shape(cur_ty)
-                            {
+                            let arr_len = if let TypeShape::Array { length, .. } = self.func.types.shape(cur_ty) {
                                 Some(*length)
                             } else {
                                 None
                             };
                             let orig_len = if let Some(length) = arr_len {
-                                let cid =
-                                    self.func.add_const(ConstData::Scalar(u128::from(length)));
-                                self.func.append_inst(
-                                    self.bb,
-                                    InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                                    self.usize_ty,
-                                    ValueFact::Const(length),
-                                )
+                                self.func.emit_scalar(self.bb, u128::from(length), self.usize_ty)
                             } else {
                                 meta.value().ok_or_else(|| {
-                                    BuildError::new(
-                                        "L48: Subslice(from_end) on slice missing metadata",
-                                    )
+                                    BuildError::new("L48: Subslice(from_end) on slice missing metadata")
                                 })?
                             };
                             let trim = from.saturating_add(*to);
                             if trim == 0 {
                                 orig_len
                             } else {
-                                let tcid = self.func.add_const(ConstData::Scalar(u128::from(trim)));
-                                let tc = self.func.append_inst(
-                                    self.bb,
-                                    InstRec::new(Opcode::Const, AliasDomain::NONE, tcid.0, 0, 0),
-                                    self.usize_ty,
-                                    ValueFact::Const(trim),
-                                );
+                                let tc = self.func.emit_scalar(self.bb, u128::from(trim), self.usize_ty);
                                 self.emit_binop(BinaryOp::Sub, orig_len, tc, self.usize_ty)
                             }
                         } else {
                             let fixed = to.saturating_sub(*from);
-                            let cid = self.func.add_const(ConstData::Scalar(u128::from(fixed)));
-                            self.func.append_inst(
-                                self.bb,
-                                InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                                self.usize_ty,
-                                ValueFact::Const(fixed),
-                            )
+                            self.func.emit_scalar(self.bb, u128::from(fixed), self.usize_ty)
                         };
                         meta = PlaceMeta::SliceLen(new_len);
                     } else {
@@ -899,10 +638,7 @@ impl<'a> BlockLowerCtx<'a> {
             || total_bytes < 8
             || total_bytes > 64
             || !total_bytes.is_multiple_of(8)
-            || !matches!(
-                self.func.types.shape(elem_ty),
-                TypeShape::Int { .. } | TypeShape::Bool
-            )
+            || !matches!(self.func.types.shape(elem_ty), TypeShape::Int { .. } | TypeShape::Bool)
         {
             return Ok(false);
         }
@@ -927,55 +663,21 @@ impl<'a> BlockLowerCtx<'a> {
         dst_addr: ValueId,
         dst_alias: AliasDomain,
     ) {
-        let u64_ty = self.func.types.intern(
-            TypeShape::Int {
-                width: kfrc_body::IntegerWidth::W64,
-                signed: false,
-            },
-            Some(kfrc_body::SizeAlign { size: 8, align: 8 }),
-        );
-        let widened = self.func.append_inst(
-            self.bb,
-            InstRec::new(
-                Opcode::Cast,
-                AliasDomain::NONE,
-                encode_cast(CastKind::IntToInt),
-                elem_val.0,
-                0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let u64_ty = self.func.types.intern_int(kfrc_body::IntegerWidth::W64, false);
+        let widened = self.func.emit_cast(self.bb, CastKind::IntToInt, elem_val, u64_ty);
         let (mask_val, mult_val) = match stride {
             1 => (0xffu64, 0x0101_0101_0101_0101u64),
             2 => (0xffffu64, 0x0001_0001_0001_0001u64),
             _ => (0xffff_ffffu64, 0x0000_0001_0000_0001u64),
         };
-        let mcid = self.func.add_const(ConstData::Scalar(u128::from(mask_val)));
-        let mask_c = self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, mcid.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(mask_val),
-        );
+        let mask_c = self.func.emit_scalar(self.bb, u128::from(mask_val), u64_ty);
         let masked = self.emit_binop(BinaryOp::BitAnd, widened, mask_c, u64_ty);
-        let kcid = self.func.add_const(ConstData::Scalar(u128::from(mult_val)));
-        let mult_c = self.func.append_inst(
-            self.bb,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, kcid.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(mult_val),
-        );
+        let mult_c = self.func.emit_scalar(self.bb, u128::from(mult_val), u64_ty);
         let word = self.emit_binop(BinaryOp::Mul, masked, mult_c, u64_ty);
         let mut off = 0u64;
         while off < total_bytes {
             let faddr = self.field_addr(dst_addr, dst_alias, off, u64_ty);
-            self.func.append_inst(
-                self.bb,
-                InstRec::new(Opcode::Store, dst_alias, 0, faddr.0, word.0),
-                self.unit_ty,
-                ValueFact::Unknown,
-            );
+            self.func.emit_store(self.bb, dst_alias, faddr, 0, word, self.unit_ty);
             off += 8;
         }
     }
@@ -1006,12 +708,10 @@ impl<'a> BlockLowerCtx<'a> {
                     _ => ty,
                 },
                 ProjectionElem::Field(_, fty) => *fty,
-                ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. } => {
-                    match self.func.types.shape(ty) {
-                        TypeShape::Array { element, .. } | TypeShape::Slice { element } => *element,
-                        _ => ty,
-                    }
-                }
+                ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. } => match self.func.types.shape(ty) {
+                    TypeShape::Array { element, .. } | TypeShape::Slice { element } => *element,
+                    _ => ty,
+                },
                 ProjectionElem::Subslice { result_ty, .. } => *result_ty,
                 ProjectionElem::Downcast(_) => ty,
             };

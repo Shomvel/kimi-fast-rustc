@@ -35,14 +35,9 @@ impl LtoScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChaResolution {
     /// Zero live concrete implementations exist: the indirect call site is unreachable.
-    Uninhabited {
-        crate_private: bool,
-    },
+    Uninhabited { crate_private: bool },
     /// Exactly one live concrete implementation exists: statically devirtualize to `Call`.
-    SingleImpl {
-        method_symbol: String,
-        crate_private: bool,
-    },
+    SingleImpl { method_symbol: String, crate_private: bool },
     /// 2..=3 concrete implementations exist: eligible for Tier 2 hot-loop speculative
     /// pointer/vtable comparison guard + direct fast-path call with indirect fallback.
     SmallImplSet {
@@ -69,14 +64,8 @@ impl ChaResolution {
         }
         match self {
             Self::Uninhabited { crate_private: true }
-            | Self::SingleImpl {
-                crate_private: true,
-                ..
-            }
-            | Self::SmallImplSet {
-                crate_private: true,
-                ..
-            } => self,
+            | Self::SingleImpl { crate_private: true, .. }
+            | Self::SmallImplSet { crate_private: true, .. } => self,
             _ => &Self::Open,
         }
     }
@@ -98,11 +87,7 @@ pub struct ClosedChaTable {
 impl ClosedChaTable {
     #[inline]
     pub fn with_scope(scope: LtoScope) -> Self {
-        Self {
-            scope,
-            by_callsite: HashMap::default(),
-            by_vtable_slot: HashMap::default(),
-        }
+        Self { scope, by_callsite: HashMap::default(), by_vtable_slot: HashMap::default() }
     }
 
     #[inline]
@@ -117,8 +102,7 @@ impl ClosedChaTable {
         indirect_ordinal: u32,
         resolution: ChaResolution,
     ) {
-        self.by_callsite
-            .insert((caller_symbol.into(), indirect_ordinal), resolution);
+        self.by_callsite.insert((caller_symbol.into(), indirect_ordinal), resolution);
     }
 
     /// Insert a vtable-slot-keyed CHA resolution.
@@ -128,8 +112,7 @@ impl ClosedChaTable {
         slot_byte_offset: u32,
         resolution: ChaResolution,
     ) {
-        self.by_vtable_slot
-            .insert((vtable_symbol.into(), slot_byte_offset), resolution);
+        self.by_vtable_slot.insert((vtable_symbol.into(), slot_byte_offset), resolution);
     }
 
     /// Resolve a `CallIndirect` site respecting `self.scope` (Fat / Thin / SingleCrate).
@@ -139,10 +122,7 @@ impl ClosedChaTable {
         indirect_ordinal: u32,
         vtable_slot: Option<(&str, u32)>,
     ) -> &'a ChaResolution {
-        if let Some(res) = self
-            .by_callsite
-            .get(&(caller_symbol.to_owned(), indirect_ordinal))
-        {
+        if let Some(res) = self.by_callsite.get(&(caller_symbol.to_owned(), indirect_ordinal)) {
             let eff = res.effective(self.scope);
             if !matches!(eff, ChaResolution::Open) {
                 return eff;

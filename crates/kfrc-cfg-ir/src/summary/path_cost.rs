@@ -23,9 +23,7 @@ pub(super) fn residual_cost(func: &Function, v: ValueId, rec: InstRec) -> u32 {
                 crate::ir::decode_cast(rec.aux),
                 kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
             ) =>
-        {
-            0
-        }
+        0,
         Opcode::Load => {
             let sz = mem_access_bytes(func, func.ty(v));
             sz.div_ceil(8).clamp(1, 4)
@@ -37,11 +35,7 @@ pub(super) fn residual_cost(func: &Function, v: ValueId, rec: InstRec) -> u32 {
         Opcode::CopyBytes => 4,
         Opcode::Call => {
             let callee = &func.callees[rec.aux as usize];
-            if callee.atomic_kind.is_some() {
-                2
-            } else {
-                4 + rec.b.min(6)
-            }
+            if callee.atomic_kind.is_some() { 2 } else { 4 + rec.b.min(6) }
         }
         Opcode::CallIndirect => 6 + rec.b.min(6),
         Opcode::InlineAsm => 4 + rec.b.min(6),
@@ -75,9 +69,7 @@ pub fn mean_hot_path(func: &Function) -> Option<f64> {
                 cycle = true;
             }
         });
-        if cycle {
-            return None;
-        }
+        if cycle { return None; }
         let mut cost = total / f64::from(count.max(1));
         if !block.infrequent() {
             for &v in &block.insts {
@@ -95,7 +87,7 @@ pub fn mean_hot_path(func: &Function) -> Option<f64> {
 #[test]
 fn separate_alternatives_from_shared_work_and_reject_backedges() {
     use crate::ir::{JumpTarget, Terminator, ValueFact};
-    use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, TypeShape};
+    use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, TypeShape};
     let mut types = RecordedTypes::new();
     let ty = types.intern_shape(TypeShape::Int {
         width: IntegerWidth::W64,
@@ -104,52 +96,23 @@ fn separate_alternatives_from_shared_work_and_reject_backedges() {
     let bit = types.intern_shape(TypeShape::Bool);
     let mut f = Function::new(
         "dispatch",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 2],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         ty,
         types,
     );
     let x = f.add_param(ty, ValueFact::Unknown, 0);
     let y = f.add_param(ty, ValueFact::Unknown, 0);
     let [entry, left, right, tail] = std::array::from_fn(|_| f.new_block());
-    let edge = |block| JumpTarget {
-        block,
-        args: Default::default(),
-    };
-    let cond = f.append_inst(
-        entry,
-        InstRec::binop(BinaryOp::Lt, false, x.0, y.0),
-        bit,
-        ValueFact::Unknown,
-    );
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond,
-            then_target: edge(left),
-            else_target: edge(right),
-        },
-    );
+    let edge = |block| JumpTarget::new(block, Default::default());
+    let cond = f.emit_binop(entry, BinaryOp::Lt, x, y, bit);
+    f.set_term(entry, Terminator::branch(cond, edge(left), edge(right)));
     let val = f.add_block_param(tail, ty);
     for (bb, op) in [(left, BinaryOp::Add), (right, BinaryOp::Div)] {
-        let result = f.append_inst(
-            bb,
-            InstRec::binop(op, false, x.0, y.0),
-            ty,
-            ValueFact::Unknown,
-        );
+        let result = f.emit_binop(bb, op, x, y, ty);
         let args = f.push_edge_args(&[result]);
-        f.set_term(bb, Terminator::Goto(JumpTarget { block: tail, args }));
+        f.set_term(bb, Terminator::Goto(JumpTarget::new(tail, args)));
     }
-    let ret = f.append_inst(
-        tail,
-        InstRec::binop(BinaryOp::Sub, false, val.0, x.0),
-        ty,
-        ValueFact::Unknown,
-    );
+    let ret = f.emit_binop(tail, BinaryOp::Sub, val, x, ty);
     f.set_term(tail, Terminator::Return(Some(ret)));
     assert_eq!(mean_hot_path(&f), Some(4.0)); // cmp + (add or divide) + sub
     f.blocks[right.index()].cold_path_hint = true;

@@ -16,8 +16,8 @@ use kfrc_body::{
 use kfrc_cfg_ir::SirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    CalleeDecl, CallingConv, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32,
-    StackSlotDecl, Terminator, ValueFact, ValueId, encode_binop, encode_cast, inst_flags,
+    CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
+    StackSlotDecl, Terminator, ValueFact, ValueId, encode_cast, inst_flags,
 };
 use kfrc_cfg_ir::target_features::TargetFeatureSet;
 use kfrc_cfg_ir::verify::verify_function;
@@ -42,58 +42,21 @@ fn std_types() -> (
     kfrc_body::TyId,
 ) {
     let mut types = RecordedTypes::new();
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let i32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: true,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let i64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: true,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let f64_ty = types.intern(
-        TypeShape::Float { bits: 64 },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let ptr_u8 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u8_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let i32_ty = types.intern_int(IntegerWidth::W32, true);
+    let i64_ty = types.intern_int(IntegerWidth::W64, true);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let f64_ty = types.intern_float(64);
+    let bool_ty = types.intern_bool();
+    let unit_ty = types.intern_unit();
+    let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
     (types, u8_ty, i32_ty, i64_ty, u64_ty, f64_ty, bool_ty, unit_ty, ptr_u8)
 }
 
 #[test]
 fn test_c2_bce_rejects_signed_and_float_lt() {
     let (types, _u8, _i32, i64_ty, u64_ty, f64_ty, bool_ty, unit_ty, _ptr) = std_types();
-    let abi_int = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_int = FunctionAbi::direct(2);
 
     let build_and_run = |signed_cmp: bool, use_float: bool| -> u32 {
         let cmp_ty = if use_float {
@@ -110,49 +73,17 @@ fn test_c2_bce_rejects_signed_and_float_lt() {
         let bb_hdr = f.new_block();
         let bb_then = f.new_block();
         let bb_else = f.new_block();
-        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget {
-            block: bb_hdr,
-            args: RangeU32::EMPTY,
-        });
-        let mut cmp_rec = InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            idx.0,
-            len.0,
-        );
+        f.blocks[bb0.index()].term = Terminator::Goto(JumpTarget::empty(bb_hdr));
+        let mut cmp_rec = InstRec::binop(BinaryOp::Lt, false, idx.0, len.0);
         if signed_cmp {
             cmp_rec.flags |= inst_flags::SIGNED;
         }
-        let cond = f.append_inst(bb_hdr, cmp_rec, bool_ty, ValueFact::Unknown);
-        f.blocks[bb_hdr.index()].term = Terminator::Branch {
-            cond,
-            then_target: JumpTarget {
-                block: bb_then,
-                args: RangeU32::EMPTY,
-            },
-            else_target: JumpTarget {
-                block: bb_else,
-                args: RangeU32::EMPTY,
-            },
-        };
-        f.append_inst(
-            bb_then,
-            InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, idx.0, len.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
-        f.blocks[bb_then.index()].term = Terminator::Goto(JumpTarget {
-            block: bb_hdr,
-            args: RangeU32::EMPTY,
-        });
-        let z0 = f.add_const(ConstData::Scalar(0));
-        let zero = f.append_inst(
-            bb_else,
-            InstRec::new(Opcode::Const, AliasDomain::NONE, z0.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(0),
-        );
+        let cond = f.emit(bb_hdr, cmp_rec, bool_ty);
+        f.blocks[bb_hdr.index()].term =
+            Terminator::branch(cond, JumpTarget::empty(bb_then), JumpTarget::empty(bb_else));
+        f.emit(bb_then, InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, idx.0, len.0), unit_ty);
+        f.blocks[bb_then.index()].term = Terminator::Goto(JumpTarget::empty(bb_hdr));
+        let zero = f.emit_scalar(bb_else, 0, u64_ty);
         f.blocks[bb_else.index()].term = Terminator::Return(Some(zero));
         f.analyze_cfg_and_escapes();
         let st = optimize_loops_and_heap_with_callees(&mut f, &NoCallees);
@@ -186,64 +117,23 @@ fn test_c3_post_fsched_slot_lifetime_erases_markers_and_tracks_transmute() {
         },
         Some(SizeAlign { size: 64, align: 8 }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new("test_c3", abi, u64_ty, types);
     let p = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: arr64_ty,
-        size: 64,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(arr64_ty, 64, 8, AliasDomain::local(0)));
     let bb0 = f.new_block();
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageLive, AliasDomain::local(0), s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a0 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
+    f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), s0.0, 0, 0), unit_ty);
+    let a0 = f.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_u8);
     // Transmute pointer and access AFTER StorageDead -> must invalidate single-block lifetime!
     let t0 = f.append_inst(
         bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::local(0),
-            encode_cast(CastKind::Transmute),
-            a0.0,
-            0,
-        ),
+        InstRec::new(Opcode::Cast, AliasDomain::local(0), encode_cast(CastKind::Transmute), a0.0, 0),
         ptr_u8,
         ValueFact::NonNull,
     );
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, t0.0, p.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageDead, AliasDomain::local(0), s0.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let ld = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, t0.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    f.emit_store(bb0, AliasDomain::local(0), t0, 0, p, unit_ty);
+    f.emit(bb0, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), s0.0, 0, 0), unit_ty);
+    let ld = f.emit_load(bb0, AliasDomain::local(0), t0, 0, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(ld));
     f.analyze_cfg_and_escapes();
 
@@ -275,87 +165,31 @@ fn test_c5_copy_fwd_erases_stale_storage_dead() {
             align: 8,
         }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("test_c5", abi, u64_ty, types);
     let x = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let dst_p = f.add_param(ptr_u8, ValueFact::NonNull, 1);
-    let src_s = f.add_slot(StackSlotDecl {
-        ty: arr128_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let mid_s = f.add_slot(StackSlotDecl {
-        ty: arr128_ty,
-        size: 128,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let src_s = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 8, AliasDomain::local(0)));
+    let mid_s = f.add_slot(StackSlotDecl::new(arr128_ty, 128, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageLive, AliasDomain::local(0), src_s.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let a_src = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), src_s.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
+    f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::local(0), src_s.0, 0, 0), unit_ty);
+    let a_src = f.emit_slot_addr(bb0, src_s, AliasDomain::local(0), ptr_u8);
     // Write 16 words so narrow-copy doesn't scalarize `src_s` (mirrors `Split<char>` 72B copy).
     let mut st_src = ValueId::NONE;
     for i in 0..16u32 {
-        let st = f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Store, AliasDomain::local(0), i * 8, a_src.0, x.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        let st = f.emit_store(bb0, AliasDomain::local(0), a_src, i * 8, x, unit_ty);
         if i == 15 {
             st_src = st;
         }
     }
-    let a_mid = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), mid_s.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
-    let c128 = f.add_const(ConstData::Scalar(128));
-    let n128 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c128.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(128),
-    );
+    let a_mid = f.emit_slot_addr(bb0, mid_s, AliasDomain::local(1), ptr_u8);
+    let n128 = f.emit_scalar(bb0, 128, u64_ty);
     let (e1, l1) = f.push_extra(&[a_mid.0, a_src.0, n128.0]);
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, e1, l1),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let sd_src = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageDead, AliasDomain::local(0), src_s.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    f.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::local(1), 1, e1, l1), unit_ty);
+    let sd_src =
+        f.emit(bb0, InstRec::new(Opcode::StorageDead, AliasDomain::local(0), src_s.0, 0, 0), unit_ty);
     let (e2, l2) = f.push_extra(&[dst_p.0, a_mid.0, n128.0]);
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, e2, l2),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    f.emit(bb0, InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, e2, l2), unit_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(x));
     f.analyze_cfg_and_escapes();
 
@@ -380,11 +214,7 @@ fn test_c6_and_p1_post_lir_const_fold_and_l41_guards() {
         TypeShape::Tuple(vec![u64_ty, u64_ty]),
         Some(SizeAlign { size: 16, align: 8 }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new("test_c6_p1", abi, u64_ty, types);
     let _p = f.add_param(u64_ty, ValueFact::Unknown, 0);
     // C6: u8 vs 16B tuple must NOT pass same_bank_and_scalar_width!
@@ -424,50 +254,16 @@ fn test_c6_and_p1_post_lir_const_fold_and_l41_guards() {
         ValueFact::Const(u64::MAX),
     );
     // `0 | u64::MAX` -> `u64::MAX`, then `0 > u64::MAX` -> `false` (P1 fastrand pattern)
-    let or_v = f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::BitOr, false, v0.0, vmax.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let cmp_u = f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::Gt, false, v0.0, or_v.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let or_v = f.emit_binop(bb0, BinaryOp::BitOr, v0, vmax, u64_ty);
+    let cmp_u = f.emit_binop(bb0, BinaryOp::Gt, v0, or_v, bool_ty);
     // `1i64 < 0i64` -> `false`
-    let cmp_s = f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::Lt, true, v1.0, v0_i64.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    let combined = f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::BitOr, false, cmp_u.0, cmp_s.0),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb0.index()].term = Terminator::Branch {
-        cond: combined,
-        then_target: JumpTarget {
-            block: bb_t,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: bb_e,
-            args: RangeU32::EMPTY,
-        },
-    };
+    let cmp_s = f.emit(bb0, InstRec::binop(BinaryOp::Lt, true, v1.0, v0_i64.0), bool_ty);
+    let combined = f.emit_binop(bb0, BinaryOp::BitOr, cmp_u, cmp_s, bool_ty);
+    f.blocks[bb0.index()].term =
+        Terminator::branch(combined, JumpTarget::empty(bb_t), JumpTarget::empty(bb_e));
     // Verify `bb_t` (dead branch) using `or_v` / `v0` does not cause DCE to kill live `v0`
     // that is still returned on the surviving `bb_e` branch!
-    let dead_use = f.append_inst(
-        bb_t,
-        InstRec::binop(BinaryOp::Add, false, v0.0, v0.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let dead_use = f.emit_binop(bb_t, BinaryOp::Add, v0, v0, u64_ty);
     f.blocks[bb_t.index()].term = Terminator::Return(Some(dead_use));
     f.blocks[bb_e.index()].term = Terminator::Return(Some(v0));
     f.analyze_cfg_and_escapes();
@@ -484,29 +280,16 @@ fn test_c6_and_p1_post_lir_const_fold_and_l41_guards() {
 #[test]
 fn test_p3_slice_cmp_len1_returns_zero_without_memcmp() {
     let (types, _u8, i32_ty, _i64, u64_ty, _f64, _bool, _unit, ptr_u8) = std_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(3);
     let mut f = Function::new("test_p3", abi.clone(), i32_ty, types);
     let a = f.add_param(ptr_u8, ValueFact::NonNull, 0);
     let b = f.add_param(ptr_u8, ValueFact::NonNull, 1);
     let len = f.add_param(u64_ty, ValueFact::Unknown, 2);
     let bb0 = f.new_block();
-    let cid = f.add_callee(CalleeDecl {
-        symbol: "memcmp".to_owned(),
-        abi,
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid = f.add_callee(CalleeDecl::sysv("memcmp".to_owned(), abi));
     let (es, el) = f.push_extra(&[a.0, b.0, len.0]);
-    let call_v = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el),
-        i32_ty,
-        ValueFact::Unknown,
-    );
+    let call_v =
+        f.emit(bb0, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), i32_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(call_v));
     f.analyze_cfg_and_escapes();
 
@@ -536,90 +319,26 @@ fn test_p4_u64_splat_stores_promoted_to_avx2_vec256() {
         },
         Some(SizeAlign { size: 32, align: 32 }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Ignore,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::fixed(vec![PassMode::Direct], PassMode::Ignore);
     let mut f = Function::new("test_p4", abi, unit_ty, types);
     f.target_features = TargetFeatureSet::from_cpu_and_features(None, "+avx2");
     let b = f.add_param(u8_ty, ValueFact::Unknown, 0);
-    let s0 = f.add_slot(StackSlotDecl {
-        ty: arr32_ty,
-        size: 32,
-        align: 32,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s1 = f.add_slot(StackSlotDecl {
-        ty: arr32_ty,
-        size: 32,
-        align: 32,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s0 = f.add_slot(StackSlotDecl::new(arr32_ty, 32, 32, AliasDomain::local(0)));
+    let s1 = f.add_slot(StackSlotDecl::new(arr32_ty, 32, 32, AliasDomain::local(1)));
     let bb0 = f.new_block();
     // 1. Dynamic byte splat `Mul(Cast(b), 0x0101_0101_0101_0101)` stored 4x 8B into s0
-    let a0 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s0.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
-    let w = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            b.0,
-            0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let cm = f.add_const(ConstData::Scalar(0x0101_0101_0101_0101));
-    let mult = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cm.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0x0101_0101_0101_0101),
-    );
-    let word = f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::Mul, false, w.0, mult.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let a0 = f.emit_slot_addr(bb0, s0, AliasDomain::local(0), ptr_u8);
+    let w = f.emit_cast(bb0, CastKind::IntToInt, b, u64_ty);
+    let mult = f.emit_scalar(bb0, 0x0101_0101_0101_0101, u64_ty);
+    let word = f.emit_binop(bb0, BinaryOp::Mul, w, mult, u64_ty);
     for off in [0u32, 8, 16, 24] {
-        f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Store, AliasDomain::local(0), off, a0.0, word.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        f.emit_store(bb0, AliasDomain::local(0), a0, off, word, unit_ty);
     }
     // 2. Repeated-byte constant `0x0f0f0f0f0f0f0f0f` stored 4x 8B into s1
-    let a1 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s1.0, 0, 0),
-        ptr_u8,
-        ValueFact::NonNull,
-    );
-    let c0f = f.add_const(ConstData::Scalar(0x0f0f_0f0f_0f0f_0f0f));
-    let w0f = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0f.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0x0f0f_0f0f_0f0f_0f0f),
-    );
+    let a1 = f.emit_slot_addr(bb0, s1, AliasDomain::local(1), ptr_u8);
+    let w0f = f.emit_scalar(bb0, 0x0f0f_0f0f_0f0f_0f0f, u64_ty);
     for off in [0u32, 8, 16, 24] {
-        f.append_inst(
-            bb0,
-            InstRec::new(Opcode::Store, AliasDomain::local(1), off, a1.0, w0f.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        f.emit_store(bb0, AliasDomain::local(1), a1, off, w0f, unit_ty);
     }
     f.blocks[bb0.index()].term = Terminator::Return(None);
     f.analyze_cfg_and_escapes();
@@ -641,45 +360,14 @@ fn test_p4_u64_splat_stores_promoted_to_avx2_vec256() {
 #[test]
 fn test_p6_redundant_bitand_mask_folded() {
     let (types, u8_ty, _i32, _i64, u64_ty, _f64, _bool, _unit, _ptr) = std_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
     let mut f = Function::new("test_p6", abi, u64_ty, types);
     let b = f.add_param(u8_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
-    let w = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            b.0,
-            0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let cff = f.add_const(ConstData::Scalar(0xff));
-    let m = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, cff.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0xff),
-    );
-    let and1 = f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::BitAnd, false, w.0, m.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let and2 = f.append_inst(
-        bb0,
-        InstRec::binop(BinaryOp::BitAnd, false, and1.0, m.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let w = f.emit_cast(bb0, CastKind::IntToInt, b, u64_ty);
+    let m = f.emit_scalar(bb0, 0xff, u64_ty);
+    let and1 = f.emit_binop(bb0, BinaryOp::BitAnd, w, m, u64_ty);
+    let and2 = f.emit_binop(bb0, BinaryOp::BitAnd, and1, m, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(and2));
     f.analyze_cfg_and_escapes();
 

@@ -3,14 +3,12 @@
 //! All register allocation runs exclusively through the Wimmer multi-bank SSA
 //! live-range splitting allocator (`crate::ra_bridge::allocate_registers_wimmer`).
 
-pub(crate) use crate::post_ra::{
-    eliminate_dead_spill_stores, peephole_phys_block, post_alloc_cfg_cleanup,
-};
+pub(crate) use crate::post_ra::{eliminate_dead_spill_stores, peephole_phys_block, post_alloc_cfg_cleanup};
 
 use kfrc_body::fx_hash::HashMap;
 
 use crate::IpraClobberMask;
-use crate::isel::{MFunc, MInst, MemOp, PReg, Reg};
+use crate::isel::{MFunc, MInst, PReg, Reg};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegAllocStats {
@@ -33,50 +31,13 @@ pub fn allocate_registers_with_ipra(
     mfunc: &mut MFunc,
     callee_ipra: Option<&HashMap<String, IpraClobberMask>>,
 ) -> RegAllocStats {
-    crate::wimmer::bridge::allocate_registers_wimmer_with_ipra(mfunc, callee_ipra).unwrap_or_else(
-        |err| {
-            panic!(
-                "kfrc-cfg-x64: Wimmer regalloc failed on `{}`: {err}",
-                mfunc.symbol
-            )
-        },
-    )
-}
-
-fn shift_mem_if_local(mem: &mut MemOp, shift: i32) {
-    if mem.base == Reg::Phys(PReg::Rbp) && mem.disp < 0 {
-        mem.disp -= shift;
-    }
+    crate::wimmer::bridge::allocate_registers_wimmer_with_ipra(mfunc, callee_ipra)
+        .unwrap_or_else(|err| panic!("kfrc-cfg-x64: Wimmer regalloc failed on `{}`: {err}", mfunc.symbol))
 }
 
 pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
     match inst {
         MInst::SlotAddr { slot_offset, .. } if *slot_offset < 0 => *slot_offset -= shift,
-        MInst::Load { mem, .. }
-        | MInst::LoadSx { mem, .. }
-        | MInst::AtomicLoad { mem, .. }
-        | MInst::LoadFloat { mem, .. }
-        | MInst::LoadXmm128 { mem, .. } | MInst::LoadXmmInt { mem, .. }
-        | MInst::LoadVecWide { mem, .. }
-        | MInst::Store { mem, .. }
-        | MInst::AtomicStore { mem, .. }
-        | MInst::StoreFloat { mem, .. }
-        | MInst::StoreXmm128 { mem, .. }
-        | MInst::StoreVecWide { mem, .. }
-        | MInst::StoreImm { mem, .. }
-        | MInst::Lea { mem, .. }
-        | MInst::CmpRM { mem, .. } | MInst::TestRM { mem, .. }
-        | MInst::CmpMI { mem, .. } | MInst::TestMI { mem, .. }
-        | MInst::AluRM { mem, .. }
-        | MInst::AluMI { mem, .. }
-        | MInst::AluMR { mem, .. } => shift_mem_if_local(mem, shift),
-        MInst::SimdWideXmm {
-            rhs_mem: Some(mem), ..
-        }
-        | MInst::Vpternlogq512 {
-            src3_mem: Some(mem),
-            ..
-        } => shift_mem_if_local(mem, shift),
         MInst::InlineAsmRendered(asm) => {
             for xmm_in in &mut asm.in_xmms {
                 if let crate::mir::MAsmXmmIn::FromSlot { slot_offset, .. } = xmm_in
@@ -96,6 +57,13 @@ pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
                 }
             }
         }
-        _ => {}
+        _ => {
+            if let Some(mem) = inst.mem_op_mut()
+                && mem.base == Reg::Phys(PReg::Rbp)
+                && mem.disp < 0
+            {
+                mem.disp -= shift;
+            }
+        }
     }
 }

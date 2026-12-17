@@ -25,8 +25,7 @@ use kfrc_cfg::codegen::isel::{MInst, PReg, select_instructions};
 use kfrc_cfg::codegen::regalloc::allocate_registers;
 use kfrc_cfg::codegen::{fast_lower_cold, lower_to_x86_64};
 use kfrc_cfg::ir::{
-    CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, JumpTarget, Opcode,
-    RangeU32, StackSlotDecl, Terminator, ValueFact, encode_binop,
+    CalleeDecl, CallingConv, CompileTier, ConstData, Function, InstRec, JumpTarget, Opcode, StackSlotDecl, Terminator, ValueFact,
 };
 use kfrc_cfg::opt::forward::NoCallees;
 use kfrc_cfg::opt::lowering::lower_sir_to_lir;
@@ -41,37 +40,21 @@ use kfrc_object::{ObjectFunction, SymbolBinding, write_object};
 
 fn make_u64_types() -> (RecordedTypes, kfrc_body::TyId, kfrc_body::TyId, kfrc_body::TyId) {
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let bool_ty = types.intern_bool();
+    let unit_ty = types.intern_unit();
     (types, u64_ty, bool_ty, unit_ty)
 }
 
 fn make_simple_fn(symbol: &str, n_params: usize, ret_const: u64) -> Function {
     let (types, u64_ty, _, _) = make_u64_types();
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; n_params],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(n_params);
     let mut f = Function::new(symbol, abi, u64_ty, types);
     for _ in 0..n_params {
         f.add_param(u64_ty, ValueFact::Unknown, 0);
     }
     let bb0 = f.new_block();
-    let c = f.add_const(ConstData::Scalar(u128::from(ret_const)));
-    let cv = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(ret_const),
-    );
+    let cv = f.emit_scalar(bb0, u128::from(ret_const), u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(cv));
     f.analyze_cfg_and_escapes();
     f.recompute_uses();
@@ -127,11 +110,7 @@ fn test_v3_m1_prefixed_elf_sections_preserve_gc_sections() {
 #[test]
 fn test_v3_m1_compile_tier_call_graph_propagation() {
     let (types, u64_ty, bool_ty, _) = make_u64_types();
-    let abi_1 = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_1 = FunctionAbi::direct(1);
 
     // hot_root: loop calling `hot_helper` in hot loop, and calling `cold_leaf` in a cold block.
     let mut hot_root = Function::new("hot_root", abi_1.clone(), u64_ty, types.clone());
@@ -142,76 +121,32 @@ fn test_v3_m1_compile_tier_call_graph_propagation() {
     let bb_exit = hot_root.new_block();
     hot_root.blocks[bb_cold.index()].is_cold = true;
 
-    let c0 = hot_root.add_const(ConstData::Scalar(0));
-    let zero = hot_root.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
+    let zero = hot_root.emit_scalar(bb0, 0, u64_ty);
     let init_args = hot_root.push_edge_args(&[zero]);
-    hot_root.blocks[bb0.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_loop,
-        args: init_args,
-    });
+    hot_root.blocks[bb0.index()].term = Terminator::Goto(JumpTarget::new(bb_loop, init_args));
 
     let i_param = hot_root.add_block_param(bb_loop, u64_ty);
-    let cid_hot = hot_root.add_callee(CalleeDecl {
-        symbol: "hot_helper".into(),
-        abi: abi_1.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid_hot = hot_root.add_callee(CalleeDecl::sysv("hot_helper".into(), abi_1.clone()));
     let (as1, al1) = hot_root.push_extra(&[i_param.0]);
-    let next_i = hot_root.append_inst(
+    let next_i = hot_root.emit(
         bb_loop,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid_hot.0, as1, al1),
         u64_ty,
-        ValueFact::Unknown,
     );
-    let cond = hot_root.append_inst(
-        bb_loop,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Lt),
-            next_i.0,
-            n.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
+    let cond = hot_root.emit_binop(bb_loop, BinaryOp::Lt, next_i, n, bool_ty);
     let back_args = hot_root.push_edge_args(&[next_i]);
-    hot_root.blocks[bb_loop.index()].term = Terminator::Branch {
-        cond,
-        then_target: JumpTarget {
-            block: bb_loop,
-            args: back_args,
-        },
-        else_target: JumpTarget {
-            block: bb_cold,
-            args: RangeU32::EMPTY,
-        },
-    };
+    hot_root.blocks[bb_loop.index()].term =
+        Terminator::branch(cond, JumpTarget::new(bb_loop, back_args), JumpTarget::empty(bb_cold));
 
-    let cid_cold = hot_root.add_callee(CalleeDecl {
-        symbol: "cold_leaf".into(),
-        abi: abi_1.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid_cold = hot_root.add_callee(CalleeDecl::sysv("cold_leaf".into(), abi_1.clone()));
     let (as2, al2) = hot_root.push_extra(&[n.0]);
-    let cold_res = hot_root.append_inst(
+    let cold_res = hot_root.emit(
         bb_cold,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid_cold.0, as2, al2),
         u64_ty,
-        ValueFact::Unknown,
     );
     let exit_args = hot_root.push_edge_args(&[cold_res]);
-    hot_root.blocks[bb_cold.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_exit,
-        args: exit_args,
-    });
+    hot_root.blocks[bb_cold.index()].term = Terminator::Goto(JumpTarget::new(bb_exit, exit_args));
     let ret_p = hot_root.add_block_param(bb_exit, u64_ty);
     hot_root.blocks[bb_exit.index()].term = Terminator::Return(Some(ret_p));
     hot_root.analyze_cfg_and_escapes();
@@ -222,18 +157,12 @@ fn test_v3_m1_compile_tier_call_graph_propagation() {
     let mut cold_leaf = Function::new("cold_leaf", abi_1.clone(), u64_ty, types.clone());
     let cp = cold_leaf.add_param(u64_ty, ValueFact::Unknown, 0);
     let cbb = cold_leaf.new_block();
-    let cid_sub = cold_leaf.add_callee(CalleeDecl {
-        symbol: "cold_sub_helper".into(),
-        abi: abi_1.clone(),
-        calling_conv: CallingConv::SysV,
-        atomic_kind: None,
-    });
+    let cid_sub = cold_leaf.add_callee(CalleeDecl::sysv("cold_sub_helper".into(), abi_1.clone()));
     let (as3, al3) = cold_leaf.push_extra(&[cp.0]);
-    let sub_r = cold_leaf.append_inst(
+    let sub_r = cold_leaf.emit(
         cbb,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid_sub.0, as3, al3),
         u64_ty,
-        ValueFact::Unknown,
     );
     cold_leaf.blocks[cbb.index()].term = Terminator::Return(Some(sub_r));
     cold_leaf.analyze_cfg_and_escapes();
@@ -294,18 +223,8 @@ fn test_v3_m1_compile_tier_call_graph_propagation() {
 #[test]
 fn test_v3_m1_tier0_bypass_and_fast_lower_cold_bit_exact() {
     let (mut types, u64_ty, bool_ty, _) = make_u64_types();
-    let ptr_u64 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u64_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let ptr_u64 = types.intern_thin_ptr(u64_ty, Mutability::Mut);
+    let abi = FunctionAbi::direct(3);
 
     // Build a function with: Copy chains, dead pure insts, stack slot store/load,
     // conditional branch with swapped block-argument parallel copies, and arithmetic.
@@ -313,13 +232,7 @@ fn test_v3_m1_tier0_bypass_and_fast_lower_cold_bit_exact() {
     let a = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let b = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let flag = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
 
     let bb0 = f.new_block();
     let bb_then = f.new_block();
@@ -327,127 +240,31 @@ fn test_v3_m1_tier0_bypass_and_fast_lower_cold_bit_exact() {
     let bb_join = f.new_block();
 
     // Redundant copy chain + dead pure instruction (must be cleaned by tier0_cold_cleanup).
-    let a_copy1 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, a.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let a_copy2 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, a_copy1.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let _dead_add = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            a.0,
-            b.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let saddr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0),
-        ptr_u64,
-        ValueFact::NonNull,
-    );
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, saddr.0, a_copy2.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let c0 = f.add_const(ConstData::Scalar(0));
-    let zero = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let is_nz = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Ne),
-            flag.0,
-            zero.0,
-        ),
-        bool_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb0.index()].term = Terminator::Branch {
-        cond: is_nz,
-        then_target: JumpTarget {
-            block: bb_then,
-            args: RangeU32::EMPTY,
-        },
-        else_target: JumpTarget {
-            block: bb_else,
-            args: RangeU32::EMPTY,
-        },
-    };
+    let a_copy1 = f.emit(bb0, InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, a.0, 0), u64_ty);
+    let a_copy2 = f.emit(bb0, InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, a_copy1.0, 0), u64_ty);
+    let _dead_add = f.emit_binop(bb0, BinaryOp::Add, a, b, u64_ty);
+    let saddr = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_u64);
+    f.emit_store(bb0, AliasDomain::local(0), saddr, 0, a_copy2, u64_ty);
+    let zero = f.emit_scalar(bb0, 0, u64_ty);
+    let is_nz = f.emit_binop(bb0, BinaryOp::Ne, flag, zero, bool_ty);
+    f.blocks[bb0.index()].term =
+        Terminator::branch(is_nz, JumpTarget::empty(bb_then), JumpTarget::empty(bb_else));
 
     // bb_then: passes (b, loaded_a) into bb_join (swapped order)
-    let loaded_a = f.append_inst(
-        bb_then,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, saddr.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let loaded_a = f.emit_load(bb_then, AliasDomain::local(0), saddr, 0, u64_ty);
     let then_args = f.push_edge_args(&[b, loaded_a]);
-    f.blocks[bb_then.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_join,
-        args: then_args,
-    });
+    f.blocks[bb_then.index()].term = Terminator::Goto(JumpTarget::new(bb_join, then_args));
 
     // bb_else: passes (a_copy2, b) into bb_join
     let else_args = f.push_edge_args(&[a_copy2, b]);
-    f.blocks[bb_else.index()].term = Terminator::Goto(JumpTarget {
-        block: bb_join,
-        args: else_args,
-    });
+    f.blocks[bb_else.index()].term = Terminator::Goto(JumpTarget::new(bb_join, else_args));
 
     // bb_join(x, y): returns (x * 3) + y
     let x = f.add_block_param(bb_join, u64_ty);
     let y = f.add_block_param(bb_join, u64_ty);
-    let c3 = f.add_const(ConstData::Scalar(3));
-    let three = f.append_inst(
-        bb_join,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c3.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(3),
-    );
-    let mul = f.append_inst(
-        bb_join,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Mul),
-            x.0,
-            three.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let sum = f.append_inst(
-        bb_join,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            mul.0,
-            y.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let three = f.emit_scalar(bb_join, 3, u64_ty);
+    let mul = f.emit_binop(bb_join, BinaryOp::Mul, x, three, u64_ty);
+    let sum = f.emit_binop(bb_join, BinaryOp::Add, mul, y, u64_ty);
     f.blocks[bb_join.index()].term = Terminator::Return(Some(sum));
     f.analyze_cfg_and_escapes();
     f.recompute_uses();
@@ -495,11 +312,7 @@ fn test_v3_m1_pillar2_cold_preserve_most_abi_and_verifier() {
 
     // 2. Verifier accepts ColdPreserveMost when is_nounwind == true.
     let (types, u64_ty, _, _) = make_u64_types();
-    let abi_2 = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_2 = FunctionAbi::direct(2);
     let mut cold_callee = Function::new("cold_slow", abi_2.clone(), u64_ty, types.clone());
     cold_callee.calling_conv = CallingConv::ColdPreserveMost;
     cold_callee.is_nounwind = true;
@@ -507,18 +320,7 @@ fn test_v3_m1_pillar2_cold_preserve_most_abi_and_verifier() {
     let p0 = cold_callee.add_param(u64_ty, ValueFact::Unknown, 0);
     let p1 = cold_callee.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = cold_callee.new_block();
-    let sum = cold_callee.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            p0.0,
-            p1.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let sum = cold_callee.emit_binop(bb0, BinaryOp::Add, p0, p1, u64_ty);
     cold_callee.blocks[bb0.index()].term = Terminator::Return(Some(sum));
     cold_callee.analyze_cfg_and_escapes();
     cold_callee.recompute_uses();
@@ -538,11 +340,7 @@ fn test_v3_m1_pillar2_cold_preserve_most_abi_and_verifier() {
     );
 
     // 3. Hot caller calling ColdPreserveMost keeps live caller-saved GPRs across the call with 0 spills!
-    let abi_4 = FunctionAbi {
-        args: vec![PassMode::Direct; 4],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi_4 = FunctionAbi::direct(4);
     let mut hot_caller = Function::new("hot_caller", abi_4, u64_ty, types);
     hot_caller.compile_tier = CompileTier::Tier2Hot;
     let a0 = hot_caller.add_param(u64_ty, ValueFact::Unknown, 0);
@@ -557,36 +355,13 @@ fn test_v3_m1_pillar2_cold_preserve_most_abi_and_verifier() {
         atomic_kind: None,
     });
     let (es, el) = hot_caller.push_extra(&[a0.0, a1.0]);
-    let cr = hot_caller.append_inst(
+    let cr = hot_caller.emit(
         hbb,
         InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el),
         u64_ty,
-        ValueFact::Unknown,
     );
-    let s1 = hot_caller.append_inst(
-        hbb,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            cr.0,
-            a2.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let s2 = hot_caller.append_inst(
-        hbb,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            s1.0,
-            a3.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let s1 = hot_caller.emit_binop(hbb, BinaryOp::Add, cr, a2, u64_ty);
+    let s2 = hot_caller.emit_binop(hbb, BinaryOp::Add, s1, a3, u64_ty);
     hot_caller.blocks[hbb.index()].term = Terminator::Return(Some(s2));
     hot_caller.analyze_cfg_and_escapes();
     hot_caller.recompute_uses();
@@ -621,13 +396,7 @@ fn test_v3_m1_pillar2_wide_multi_reg_return_abi_and_verifier() {
             align: 8,
         }),
     );
-    let ptr_wide = types.intern(
-        TypeShape::RawPointer {
-            pointee: wide32_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let ptr_wide = types.intern_thin_ptr(wide32_ty, Mutability::Mut);
 
     // 1. Verifier rejects out-of-bounds register budgets.
     let mut bad_wide = make_simple_fn("bad_wide", 1, 0);
@@ -637,11 +406,10 @@ fn test_v3_m1_pillar2_wide_multi_reg_return_abi_and_verifier() {
     assert!(verify_function(&bad_wide).is_err());
 
     // 2. Internal 32B (4-GPR) WideMultiRegReturn callee + caller.
-    let callee_abi = FunctionAbi {
-        args: vec![PassMode::Indirect, PassMode::Direct],
-        ret: PassMode::Indirect,
-        c_variadic: false,
-    };
+    let callee_abi = FunctionAbi::fixed(
+        vec![PassMode::Indirect, PassMode::Direct],
+        PassMode::Indirect,
+    );
     let mut callee = Function::new("make_wide32", callee_abi.clone(), wide32_ty, types.clone());
     callee.calling_conv = CallingConv::WideMultiRegReturn { gprs: 4, xmms: 0 };
     let sret_p = callee.add_param(ptr_wide, ValueFact::NonNull, 32);
@@ -655,24 +423,8 @@ fn test_v3_m1_pillar2_wide_multi_reg_return_abi_and_verifier() {
             u64_ty,
             ValueFact::Const(u64::from(k + 1)),
         );
-        let val = callee.append_inst(
-            bb0,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Add),
-                x.0,
-                kv.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
-        callee.append_inst(
-            bb0,
-            InstRec::new(Opcode::Store, AliasDomain::SHARED_UNKNOWN, k * 8, sret_p.0, val.0),
-            unit_ty,
-            ValueFact::Unknown,
-        );
+        let val = callee.emit_binop(bb0, BinaryOp::Add, x, kv, u64_ty);
+        callee.emit_store(bb0, AliasDomain::SHARED_UNKNOWN, sret_p, k * 8, val, unit_ty);
     }
     callee.blocks[bb0.index()].term = Terminator::Return(None);
     callee.analyze_cfg_and_escapes();
@@ -698,27 +450,12 @@ fn test_v3_m1_pillar2_wide_multi_reg_return_abi_and_verifier() {
     );
 
     // Caller allocates a 32B stack slot and calls `make_wide32` using WideMultiRegReturn.
-    let caller_abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let caller_abi = FunctionAbi::direct(1);
     let mut caller = Function::new("call_wide32", caller_abi, u64_ty, types);
     let arg_x = caller.add_param(u64_ty, ValueFact::Unknown, 0);
-    let slot = caller.add_slot(StackSlotDecl {
-        ty: wide32_ty,
-        size: 32,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
+    let slot = caller.add_slot(StackSlotDecl::new(wide32_ty, 32, 8, AliasDomain::local(0)));
     let cbb = caller.new_block();
-    let saddr = caller.append_inst(
-        cbb,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), slot.0, 0, 0),
-        ptr_wide,
-        ValueFact::NonNull,
-    );
+    let saddr = caller.emit_slot_addr(cbb, slot, AliasDomain::local(0), ptr_wide);
     let cid = caller.add_callee(CalleeDecl {
         symbol: "make_wide32".into(),
         abi: callee_abi,
@@ -726,18 +463,8 @@ fn test_v3_m1_pillar2_wide_multi_reg_return_abi_and_verifier() {
         atomic_kind: None,
     });
     let (es, el) = caller.push_extra(&[saddr.0, arg_x.0]);
-    caller.append_inst(
-        cbb,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let w3 = caller.append_inst(
-        cbb,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 24, saddr.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    caller.emit(cbb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), unit_ty);
+    let w3 = caller.emit_load(cbb, AliasDomain::local(0), saddr, 24, u64_ty);
     caller.blocks[cbb.index()].term = Terminator::Return(Some(w3));
     caller.analyze_cfg_and_escapes();
     caller.recompute_uses();
@@ -770,11 +497,7 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
     // 1. Two Tier0Cold functions with 14 live insts differing only in `Location` symbol,
     //    one encoded as `Opcode::SymbolAddr` and the other as `Opcode::Const(SymbolAddress)`.
     let build_cold_loc = |sym: &str, loc_sym: &str, use_const_sym: bool| -> Function {
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::direct(1);
         let mut f = Function::new(sym, abi.clone(), u64_ty, types.clone());
         f.compile_tier = CompileTier::Tier0Cold;
         f.calling_conv = CallingConv::ColdPreserveMost;
@@ -802,38 +525,10 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
             )
         };
         for k in 1..=12u64 {
-            let ck = f.add_const(ConstData::Scalar(u128::from(k)));
-            let kv = f.append_inst(
-                bb,
-                InstRec::new(Opcode::Const, AliasDomain::NONE, ck.0, 0, 0),
-                u64_ty,
-                ValueFact::Const(k),
-            );
-            acc = f.append_inst(
-                bb,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Add),
-                    acc.0,
-                    kv.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            let kv = f.emit_scalar(bb, u128::from(k), u64_ty);
+            acc = f.emit_binop(bb, BinaryOp::Add, acc, kv, u64_ty);
         }
-        let out = f.append_inst(
-            bb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::BitXor),
-                acc.0,
-                loc_v.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        let out = f.emit_binop(bb, BinaryOp::BitXor, acc, loc_v, u64_ty);
         f.blocks[bb.index()].term = Terminator::Return(Some(out));
         f.analyze_cfg_and_escapes();
         f.recompute_uses();
@@ -864,11 +559,7 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
 
     // 2. Two functions with 7 ABI GPR args (`abi_arg_regs == 7 > 6`) that are exact 0-diff duplicates.
     let build_7arg = |sym: &str| -> Function {
-        let abi = FunctionAbi {
-            args: vec![PassMode::Direct; 7],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        };
+        let abi = FunctionAbi::direct(7);
         let mut f = Function::new(sym, abi, u64_ty, types.clone());
         f.compile_tier = CompileTier::Tier0Cold;
         let mut ps = Vec::new();
@@ -877,19 +568,8 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
         }
         let bb = f.new_block();
         let mut acc = ps[0];
-        for p in &ps[1..] {
-            acc = f.append_inst(
-                bb,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::Add),
-                    acc.0,
-                    p.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+        for &p in &ps[1..] {
+            acc = f.emit_binop(bb, BinaryOp::Add, acc, p, u64_ty);
         }
         for k in 0..6u64 {
             let ck = f.add_const(ConstData::Scalar(u128::from(k + 1)));
@@ -899,18 +579,7 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
                 u64_ty,
                 ValueFact::Const(k + 1),
             );
-            acc = f.append_inst(
-                bb,
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::BitXor),
-                    acc.0,
-                    kv.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            acc = f.emit_binop(bb, BinaryOp::BitXor, acc, kv, u64_ty);
         }
         f.blocks[bb.index()].term = Terminator::Return(Some(acc));
         f.analyze_cfg_and_escapes();
@@ -933,11 +602,7 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
     let mut summaries = HashMap::default();
     let mut callee = Function::new(
         "internal_cold_helper",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types.clone(),
     );
@@ -945,35 +610,14 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
     callee.is_nounwind = true;
     let cp = callee.add_param(u64_ty, ValueFact::Unknown, 0);
     let cbb = callee.new_block();
-    let c77 = callee.add_const(ConstData::Scalar(77));
-    let v77 = callee.append_inst(
-        cbb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c77.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(77),
-    );
-    let cres = callee.append_inst(
-        cbb,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            cp.0,
-            v77.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let v77 = callee.emit_scalar(cbb, 77, u64_ty);
+    let cres = callee.emit_binop(cbb, BinaryOp::Add, cp, v77, u64_ty);
     callee.blocks[cbb.index()].term = Terminator::Return(Some(cres));
     callee.analyze_cfg_and_escapes();
     callee.recompute_uses();
     let mut caller = Function::new(
         "root_main",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
@@ -986,12 +630,8 @@ fn test_v3_m1_summary_merge_cold_location_and_six_plus_args() {
         atomic_kind: None,
     });
     let (es, el) = caller.push_extra(&[rp.0]);
-    let res = caller.append_inst(
-        rbb,
-        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let res =
+        caller.emit(rbb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), u64_ty);
     caller.blocks[rbb.index()].term = Terminator::Return(Some(res));
     caller.analyze_cfg_and_escapes();
     caller.recompute_uses();
@@ -1052,100 +692,28 @@ fn test_v3_m1_fast_lower_cold_slot_addr_materialization() {
     // `MInst::SlotAddr`, which `fast_lower_cold` must lower to `Lea [rbp + off]`
     // rather than leaving raw `SlotAddr` for the encoder to drop!
     let (mut types, u64_ty, _, unit_ty) = make_u64_types();
-    let ptr_u64 = types.intern(
-        TypeShape::RawPointer {
-            pointee: u64_ty,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_ptr_u64 = types.intern(
-        TypeShape::RawPointer {
-            pointee: ptr_u64,
-            mutability: Mutability::Mut,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct, PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let ptr_u64 = types.intern_thin_ptr(u64_ty, Mutability::Mut);
+    let ptr_ptr_u64 = types.intern_thin_ptr(ptr_u64, Mutability::Mut);
+    let abi = FunctionAbi::direct(2);
 
     let mut f = Function::new("cold_slot_addr_indirect", abi, u64_ty, types);
     let x = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let y = f.add_param(u64_ty, ValueFact::Unknown, 0);
-    let val_slot = f.add_slot(StackSlotDecl {
-        ty: u64_ty,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let ptr_slot = f.add_slot(StackSlotDecl {
-        ty: ptr_u64,
-        size: 8,
-        align: 8,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let val_slot = f.add_slot(StackSlotDecl::new(u64_ty, 8, 8, AliasDomain::local(0)));
+    let ptr_slot = f.add_slot(StackSlotDecl::new(ptr_u64, 8, 8, AliasDomain::local(1)));
     let bb0 = f.new_block();
 
     // sum = x + y; *val_slot = sum; *ptr_slot = &val_slot; p = *ptr_slot; ret *p ^ x
-    let sum = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(BinaryOp::Add), x.0, y.0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let val_addr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, val_slot.0, 0, 0),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
-    let _st1 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, val_addr.0, sum.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let ptr_addr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, ptr_slot.0, 0, 0),
-        ptr_ptr_u64,
-        ValueFact::Unknown,
-    );
-    let _st2 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Store, AliasDomain::local(1), 0, ptr_addr.0, val_addr.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let loaded_ptr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 0, ptr_addr.0, 0),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
-    let loaded_val = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Load, AliasDomain::local(0), 0, loaded_ptr.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let out = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::BitXor),
-            loaded_val.0,
-            x.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let sum = f.emit_binop(bb0, BinaryOp::Add, x, y, u64_ty);
+    let val_addr =
+        f.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, val_slot.0, 0, 0), ptr_u64);
+    let _st1 = f.emit_store(bb0, AliasDomain::local(0), val_addr, 0, sum, unit_ty);
+    let ptr_addr =
+        f.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::NONE, ptr_slot.0, 0, 0), ptr_ptr_u64);
+    let _st2 = f.emit_store(bb0, AliasDomain::local(1), ptr_addr, 0, val_addr, unit_ty);
+    let loaded_ptr = f.emit_load(bb0, AliasDomain::local(1), ptr_addr, 0, ptr_u64);
+    let loaded_val = f.emit_load(bb0, AliasDomain::local(0), loaded_ptr, 0, u64_ty);
+    let out = f.emit_binop(bb0, BinaryOp::BitXor, loaded_val, x, u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(out));
     f.compile_tier = CompileTier::Tier0Cold;
     f.analyze_cfg_and_escapes();
@@ -1175,16 +743,9 @@ fn test_v3_m1_fast_lower_cold_slot_addr_materialization() {
 #[test]
 fn test_v3_m1_fast_lower_cold_simd128_unary_and_bitmask() {
     use kfrc_body::Simd128Op;
-    use kfrc_cfg_ir::ir::encode_simd128;
 
     let (mut types, u64_ty, _, _) = make_u64_types();
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
     let v16u8_ty = types.intern(
         TypeShape::Simd {
             element: u8_ty,
@@ -1196,41 +757,15 @@ fn test_v3_m1_fast_lower_cold_simd128_unary_and_bitmask() {
             align: 16,
         }),
     );
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let abi = FunctionAbi::direct(1);
 
     let mut f = Function::new("cold_simd_bitmask", abi, u64_ty, types);
     let byte = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let bb0 = f.new_block();
 
     // Unary `Splat8` (`rhs` is dummy `lhs`) followed by `Bitmask8` (`dst`/`rhs` are dummy `lhs`).
-    let vec = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd128(Simd128Op::Splat8),
-            byte.0,
-            0,
-        ),
-        v16u8_ty,
-        ValueFact::Unknown,
-    );
-    let mask = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd128(Simd128Op::Bitmask8),
-            vec.0,
-            0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let vec = f.emit(bb0, InstRec::vec_unary(Simd128Op::Splat8, byte), v16u8_ty);
+    let mask = f.emit(bb0, InstRec::vec_unary(Simd128Op::Bitmask8, vec), u64_ty);
     f.blocks[bb0.index()].term = Terminator::Return(Some(mask));
     f.compile_tier = CompileTier::Tier0Cold;
     f.analyze_cfg_and_escapes();

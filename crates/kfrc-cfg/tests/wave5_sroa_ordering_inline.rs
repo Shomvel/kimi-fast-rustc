@@ -6,14 +6,14 @@
 //! - 5D: `inherited_hot` callers do not starve small loop-free helpers in `in_rare_arm`.
 
 use kfrc_body::{
-    BinaryOp, CastKind, EnumLayout, FieldLayout, FunctionAbi, IntegerWidth, Mutability, PassMode,
-    RecordedTypes, SizeAlign, TagEncoding, TypeShape,
+    BinaryOp, CastKind, EnumLayout, FieldLayout, FunctionAbi, IntegerWidth, Mutability,
+    RecordedTypes, TagEncoding,
 };
 use kfrc_cfg_ir::SirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, StackSlotDecl, Terminator,
-    ValueFact, decode_binop, encode_binop, encode_cast,
+    BlockId, Function, InstRec, JumpTarget, Opcode, RangeU32, StackSlotDecl, Terminator,
+    ValueFact, decode_binop,
 };
 use kfrc_cfg_ir::summary::FunctionSummary;
 use kfrc_cfg_opt::forward::{CalleeProvider, IncomingCalls, NoCallees};
@@ -24,10 +24,7 @@ use kfrc_cfg_x64::eval::eval_machine;
 use kfrc_cfg_x64::lower_to_x86_64;
 
 fn jt(block: BlockId) -> JumpTarget {
-    JumpTarget {
-        block,
-        args: RangeU32::default(),
-    }
+    JumpTarget::new(block, RangeU32::default())
 }
 
 #[test]
@@ -38,56 +35,17 @@ fn wave5a_aligned_copy_bytes_gaps_promote_24byte_result_to_registers() {
     // Previously `fill_gaps` emitted misaligned 8B@1, 8B@9, 4B@17, straddling +8/+16 and
     // keeping BOTH 24B slots on the stack!
     let mut types = RecordedTypes::new();
-    let unit_ty = types.intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let res24_ty = types.intern(
-        TypeShape::Adt {
-            name: "ResultPairU64".into(),
-        },
-        Some(SizeAlign { size: 24, align: 8 }),
-    );
-    let ptr_res = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: res24_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_u8 = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: u8_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ptr_u64 = types.intern(
-        TypeShape::RawPointer {
-            mutability: Mutability::Mut,
-            pointee: u64_ty,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let unit_ty = types.intern_unit();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let res24_ty = types.intern_adt("ResultPairU64", 24, 8);
+    let ptr_res = types.intern_thin_ptr(res24_ty, Mutability::Mut);
+    let ptr_u8 = types.intern_thin_ptr(u8_ty, Mutability::Mut);
+    let ptr_u64 = types.intern_thin_ptr(u64_ty, Mutability::Mut);
 
     let mut f = Function::new(
         "wave5a_result24_copy",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         u64_ty,
         types,
     );
@@ -99,186 +57,50 @@ fn wave5a_aligned_copy_bytes_gaps_promote_24byte_result_to_registers() {
     let bb_err = f.new_block();
     let bb_join = f.new_block();
 
-    let s_src = f.add_slot(StackSlotDecl {
-        size: 24,
-        align: 8,
-        ty: res24_ty,
-        alias: AliasDomain::local(0),
-        is_indirect_ret: false,
-    });
-    let s_dst = f.add_slot(StackSlotDecl {
-        size: 24,
-        align: 8,
-        ty: res24_ty,
-        alias: AliasDomain::local(1),
-        is_indirect_ret: false,
-    });
+    let s_src = f.add_slot(StackSlotDecl::new(res24_ty, 24, 8, AliasDomain::local(0)));
+    let s_dst = f.add_slot(StackSlotDecl::new(res24_ty, 24, 8, AliasDomain::local(1)));
 
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s_src.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb0,
-        InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s_dst.0, 0, 0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let src_addr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_src.0, 0, 0),
-        ptr_res,
-        ValueFact::Unknown,
-    );
-    let dst_addr = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_dst.0, 0, 0),
-        ptr_res,
-        ValueFact::Unknown,
-    );
-    let c0_64_id = f.add_const(ConstData::Scalar(0));
-    let c0_64 = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_64_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(0),
-    );
-    let is_ok = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Ne),
-            p_flag.0,
-            c0_64.0,
-        ),
-        u8_ty,
-        ValueFact::Unknown,
-    );
-    f.blocks[bb0.index()].term = Terminator::Branch {
-        cond: is_ok,
-        then_target: jt(bb_ok),
-        else_target: jt(bb_err),
-    };
+    f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s_src.0, 0, 0), unit_ty);
+    f.emit(bb0, InstRec::new(Opcode::StorageLive, AliasDomain::NONE, s_dst.0, 0, 0), unit_ty);
+    let src_addr =
+        f.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(0), s_src.0, 0, 0), ptr_res);
+    let dst_addr =
+        f.emit(bb0, InstRec::new(Opcode::SlotAddr, AliasDomain::local(1), s_dst.0, 0, 0), ptr_res);
+    let c0_64 = f.emit_scalar(bb0, 0, u64_ty);
+    let is_ok = f.emit_binop(bb0, BinaryOp::Ne, p_flag, c0_64, u8_ty);
+    f.blocks[bb0.index()].term = Terminator::branch(is_ok, jt(bb_ok), jt(bb_err));
 
     // bb_ok: tag = 0, payload0 @ 8 = p_a, payload1 @ 16 = p_b
-    let c0_8_id = f.add_const(ConstData::Scalar(0));
-    let c0_8 = f.append_inst(
-        bb_ok,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c0_8_id.0, 0, 0),
-        u8_ty,
-        ValueFact::Const(0),
-    );
-    let src_tag_ok = f.append_inst(
-        bb_ok,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 0, src_addr.0, 0),
-        ptr_u8,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb_ok,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, src_tag_ok.0, c0_8.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let src_f1 = f.append_inst(
-        bb_ok,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 8, src_addr.0, 0),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb_ok,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, src_f1.0, p_a.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let src_f2 = f.append_inst(
-        bb_ok,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 16, src_addr.0, 0),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb_ok,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, src_f2.0, p_b.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let c0_8 = f.emit_scalar(bb_ok, 0, u8_ty);
+    let src_tag_ok = f.emit(bb_ok, InstRec::field_addr(AliasDomain::local(0), src_addr, 0), ptr_u8);
+    f.emit_store(bb_ok, AliasDomain::local(0), src_tag_ok, 0, c0_8, unit_ty);
+    let src_f1 = f.emit(bb_ok, InstRec::field_addr(AliasDomain::local(0), src_addr, 8), ptr_u64);
+    f.emit_store(bb_ok, AliasDomain::local(0), src_f1, 0, p_a, unit_ty);
+    let src_f2 = f.emit(bb_ok, InstRec::field_addr(AliasDomain::local(0), src_addr, 16), ptr_u64);
+    f.emit_store(bb_ok, AliasDomain::local(0), src_f2, 0, p_b, unit_ty);
     f.blocks[bb_ok.index()].term = Terminator::Goto(jt(bb_join));
 
     // bb_err: tag = 1, err byte @ 1 = 42
-    let c1_8_id = f.add_const(ConstData::Scalar(1));
-    let c1_8 = f.append_inst(
-        bb_err,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1_8_id.0, 0, 0),
-        u8_ty,
-        ValueFact::Const(1),
-    );
-    let c42_8_id = f.add_const(ConstData::Scalar(42));
-    let c42_8 = f.append_inst(
-        bb_err,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c42_8_id.0, 0, 0),
-        u8_ty,
-        ValueFact::Const(42),
-    );
-    let src_tag_err = f.append_inst(
-        bb_err,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 0, src_addr.0, 0),
-        ptr_u8,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb_err,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, src_tag_err.0, c1_8.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
-    let src_err_b = f.append_inst(
-        bb_err,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 1, src_addr.0, 0),
-        ptr_u8,
-        ValueFact::Unknown,
-    );
-    f.append_inst(
-        bb_err,
-        InstRec::new(Opcode::Store, AliasDomain::local(0), 0, src_err_b.0, c42_8.0),
-        unit_ty,
-        ValueFact::Unknown,
-    );
+    let c1_8 = f.emit_scalar(bb_err, 1, u8_ty);
+    let c42_8 = f.emit_scalar(bb_err, 42, u8_ty);
+    let src_tag_err = f.emit(bb_err, InstRec::field_addr(AliasDomain::local(0), src_addr, 0), ptr_u8);
+    f.emit_store(bb_err, AliasDomain::local(0), src_tag_err, 0, c1_8, unit_ty);
+    let src_err_b = f.emit(bb_err, InstRec::field_addr(AliasDomain::local(0), src_addr, 1), ptr_u8);
+    f.emit_store(bb_err, AliasDomain::local(0), src_err_b, 0, c42_8, unit_ty);
     f.blocks[bb_err.index()].term = Terminator::Goto(jt(bb_join));
 
     // bb_join: CopyBytes(dst, src, 24), then branch on dst.tag:
     // if tag == 0 return dst@8 + dst@16 else return dst@1 as u64
-    let c24_id = f.add_const(ConstData::Scalar(24));
-    let c24 = f.append_inst(
-        bb_join,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c24_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(24),
-    );
+    let c24 = f.emit_scalar(bb_join, 24, u64_ty);
     let cb_range = f.push_extra(&[dst_addr.0, src_addr.0, c24.0]);
-    f.append_inst(
+    f.emit(
         bb_join,
         InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, cb_range.0, cb_range.1),
         unit_ty,
-        ValueFact::Unknown,
     );
 
-    let dst_tag_p = f.append_inst(
-        bb_join,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(1), 0, dst_addr.0, 0),
-        ptr_u8,
-        ValueFact::Unknown,
-    );
-    let dst_tag = f.append_inst(
-        bb_join,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 0, dst_tag_p.0, 0),
-        u8_ty,
-        ValueFact::Unknown,
-    );
+    let dst_tag_p = f.emit(bb_join, InstRec::field_addr(AliasDomain::local(1), dst_addr, 0), ptr_u8);
+    let dst_tag = f.emit_load(bb_join, AliasDomain::local(1), dst_tag_p, 0, u8_ty);
     let bb_ret_ok = f.new_block();
     let bb_ret_err = f.new_block();
     f.blocks[bb_join.index()].term = Terminator::Switch {
@@ -287,68 +109,16 @@ fn wave5a_aligned_copy_bytes_gaps_promote_24byte_result_to_registers() {
         otherwise: jt(bb_ret_err),
     };
 
-    let d1_p = f.append_inst(
-        bb_ret_ok,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(1), 8, dst_addr.0, 0),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
-    let d1 = f.append_inst(
-        bb_ret_ok,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 0, d1_p.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let d2_p = f.append_inst(
-        bb_ret_ok,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(1), 16, dst_addr.0, 0),
-        ptr_u64,
-        ValueFact::Unknown,
-    );
-    let d2 = f.append_inst(
-        bb_ret_ok,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 0, d2_p.0, 0),
-        u64_ty,
-        ValueFact::Unknown,
-    );
-    let sum = f.append_inst(
-        bb_ret_ok,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Add),
-            d1.0,
-            d2.0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let d1_p = f.emit(bb_ret_ok, InstRec::field_addr(AliasDomain::local(1), dst_addr, 8), ptr_u64);
+    let d1 = f.emit_load(bb_ret_ok, AliasDomain::local(1), d1_p, 0, u64_ty);
+    let d2_p = f.emit(bb_ret_ok, InstRec::field_addr(AliasDomain::local(1), dst_addr, 16), ptr_u64);
+    let d2 = f.emit_load(bb_ret_ok, AliasDomain::local(1), d2_p, 0, u64_ty);
+    let sum = f.emit_binop(bb_ret_ok, BinaryOp::Add, d1, d2, u64_ty);
     f.blocks[bb_ret_ok.index()].term = Terminator::Return(Some(sum));
 
-    let de_p = f.append_inst(
-        bb_ret_err,
-        InstRec::new(Opcode::FieldAddr, AliasDomain::local(1), 1, dst_addr.0, 0),
-        ptr_u8,
-        ValueFact::Unknown,
-    );
-    let de = f.append_inst(
-        bb_ret_err,
-        InstRec::new(Opcode::Load, AliasDomain::local(1), 0, de_p.0, 0),
-        u8_ty,
-        ValueFact::Unknown,
-    );
-    let de64 = f.append_inst(
-        bb_ret_err,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::IntToInt),
-            de.0,
-            0,
-        ),
-        u64_ty,
-        ValueFact::Unknown,
-    );
+    let de_p = f.emit(bb_ret_err, InstRec::field_addr(AliasDomain::local(1), dst_addr, 1), ptr_u8);
+    let de = f.emit_load(bb_ret_err, AliasDomain::local(1), de_p, 0, u8_ty);
+    let de64 = f.emit_cast(bb_ret_err, CastKind::IntToInt, de, u64_ty);
     f.blocks[bb_ret_err.index()].term = Terminator::Return(Some(de64));
 
     let (opt, _stats) = optimize_function(f, &NoCallees, OptConfig::default());
@@ -370,47 +140,12 @@ fn wave5b_option_ordering_niche_and_switch_collapse_to_direct_cmp() {
     // -> `VariantPayload(opt, 1)` -> `Discriminant(inner)` -> `Switch(0 => eq, otherwise => ne)`.
     // Result: ZERO `BinaryOp::Cmp` left in optimized IR, bit-exact on <, ==, >.
     let mut types = RecordedTypes::new();
-    let u8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: false,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let i8_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W8,
-            signed: true,
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
-    let i64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: true,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let u32_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W32,
-            signed: false,
-        },
-        Some(SizeAlign { size: 4, align: 4 }),
-    );
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let ord_ty = types.intern(
-        TypeShape::Adt {
-            name: "core::cmp::Ordering".into(),
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let i8_ty = types.intern_int(IntegerWidth::W8, true);
+    let i64_ty = types.intern_int(IntegerWidth::W64, true);
+    let u32_ty = types.intern_int(IntegerWidth::W32, false);
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let ord_ty = types.intern_adt("core::cmp::Ordering", 1, 1);
     types.enums.insert(
         ord_ty,
         EnumLayout {
@@ -425,12 +160,7 @@ fn wave5b_option_ordering_niche_and_switch_collapse_to_direct_cmp() {
     );
     types.record_semantic_enum(ord_ty, vec![u128::from(0xffu8), 0, 1]);
 
-    let opt_ord_ty = types.intern(
-        TypeShape::Adt {
-            name: "Option<Ordering>".into(),
-        },
-        Some(SizeAlign { size: 1, align: 1 }),
-    );
+    let opt_ord_ty = types.intern_adt("Option<Ordering>", 1, 1);
     types.enums.insert(
         opt_ord_ty,
         EnumLayout {
@@ -449,11 +179,7 @@ fn wave5b_option_ordering_niche_and_switch_collapse_to_direct_cmp() {
 
     let mut f = Function::new(
         "wave5b_option_ordering",
-        FunctionAbi {
-            args: vec![PassMode::Direct, PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(2),
         u64_ty,
         types,
     );
@@ -465,63 +191,23 @@ fn wave5b_option_ordering_niche_and_switch_collapse_to_direct_cmp() {
     let bb_le = f.new_block();
     let bb_gt = f.new_block();
 
-    let ord = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::BinOp,
-            AliasDomain::NONE,
-            encode_binop(BinaryOp::Cmp),
-            p_a.0,
-            p_b.0,
-        ),
-        ord_ty,
-        ValueFact::Unknown,
-    );
-    let opt = f.append_inst(
-        bb0,
-        InstRec::new(
-            Opcode::Cast,
-            AliasDomain::NONE,
-            encode_cast(CastKind::Transmute),
-            ord.0,
-            0,
-        ),
-        opt_ord_ty,
-        ValueFact::Unknown,
-    );
-    let opt_disc = f.append_inst(
-        bb0,
-        InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, opt.0, 0),
-        i64_ty,
-        ValueFact::Unknown,
-    );
+    let ord = f.emit_binop(bb0, BinaryOp::Cmp, p_a, p_b, ord_ty);
+    let opt = f.emit_cast(bb0, CastKind::Transmute, ord, opt_ord_ty);
+    let opt_disc =
+        f.emit(bb0, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, opt.0, 0), i64_ty);
     f.blocks[bb0.index()].term = Terminator::Switch {
         discriminant: opt_disc,
         cases: vec![(0, jt(bb_none)), (1, jt(bb_some))],
         otherwise: jt(bb_none),
     };
 
-    let c999_id = f.add_const(ConstData::Scalar(999));
-    let c999 = f.append_inst(
-        bb_none,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c999_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(999),
-    );
+    let c999 = f.emit_scalar(bb_none, 999, u64_ty);
     f.blocks[bb_none.index()].term = Terminator::Return(Some(c999));
 
-    let inner = f.append_inst(
-        bb_some,
-        InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 1, opt.0, 0),
-        ord_ty,
-        ValueFact::Unknown,
-    );
-    let ord_disc = f.append_inst(
-        bb_some,
-        InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, inner.0, 0),
-        i64_ty,
-        ValueFact::Unknown,
-    );
+    let inner =
+        f.emit(bb_some, InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, 1, opt.0, 0), ord_ty);
+    let ord_disc =
+        f.emit(bb_some, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, inner.0, 0), i64_ty);
     // Match `Less | Equal => bb_le, Greater => bb_gt` (two cases sharing the same target!)
     f.blocks[bb_some.index()].term = Terminator::Switch {
         discriminant: ord_disc,
@@ -529,22 +215,10 @@ fn wave5b_option_ordering_niche_and_switch_collapse_to_direct_cmp() {
         otherwise: jt(bb_gt),
     };
 
-    let c10_id = f.add_const(ConstData::Scalar(10));
-    let c10 = f.append_inst(
-        bb_le,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c10_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(10),
-    );
+    let c10 = f.emit_scalar(bb_le, 10, u64_ty);
     f.blocks[bb_le.index()].term = Terminator::Return(Some(c10));
 
-    let c20_id = f.add_const(ConstData::Scalar(20));
-    let c20 = f.append_inst(
-        bb_gt,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c20_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(20),
-    );
+    let c20 = f.emit_scalar(bb_gt, 20, u64_ty);
     f.blocks[bb_gt.index()].term = Terminator::Return(Some(c20));
 
     let (opt_f, _stats) = optimize_function(f, &NoCallees, OptConfig::default());
@@ -597,20 +271,10 @@ fn wave5d_inherited_hot_rare_arm_allows_small_helper_and_expanded_budget() {
     }
 
     let mut types = RecordedTypes::new();
-    let u64_ty = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
     let mut caller = Function::new(
         "hot_dispatcher",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types.clone(),
     );
@@ -621,37 +285,16 @@ fn wave5d_inherited_hot_rare_arm_allows_small_helper_and_expanded_budget() {
     // Small 20-inst loop-free leaf helper
     let mut callee = Function::new(
         "matches_exact_helper",
-        FunctionAbi {
-            args: vec![PassMode::Direct],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(1),
         u64_ty,
         types,
     );
     let hp0 = callee.add_param(u64_ty, ValueFact::Unknown, 0);
     let hbb = callee.new_block();
-    let c1_id = callee.add_const(ConstData::Scalar(1));
-    let c1 = callee.append_inst(
-        hbb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c1_id.0, 0, 0),
-        u64_ty,
-        ValueFact::Const(1),
-    );
+    let c1 = callee.emit_scalar(hbb, 1, u64_ty);
     let mut acc = hp0;
     for _ in 0..18 {
-        acc = callee.append_inst(
-            hbb,
-            InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(BinaryOp::Add),
-                acc.0,
-                c1.0,
-            ),
-            u64_ty,
-            ValueFact::Unknown,
-        );
+        acc = callee.emit_binop(hbb, BinaryOp::Add, acc, c1, u64_ty);
     }
     callee.blocks[hbb.index()].term = Terminator::Return(Some(acc));
     let summary = FunctionSummary::compute(&callee);

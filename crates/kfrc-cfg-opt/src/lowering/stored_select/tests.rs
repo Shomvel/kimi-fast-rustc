@@ -1,7 +1,7 @@
 use super::*;
 use crate::lowering::post_lir::lir_cleanup;
 use crate::reducers::{emit_scalar_const, plain_target};
-use kfrc_body::{FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape};
+use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TypeShape};
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
 use kfrc_cfg_ir::ir::{StackSlotDecl, inst_flags};
 use kfrc_cfg_ir::verify::verify_function;
@@ -9,13 +9,7 @@ use kfrc_cfg_ir::verify::verify_function;
 #[test]
 fn initialized_pair_word_or_default() {
     let mut types = RecordedTypes::new();
-    let w = types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
+    let w = types.intern_int(IntegerWidth::W64, false);
     let pair = types.intern(
         TypeShape::Tuple(vec![w, w]),
         Some(SizeAlign { size: 16, align: 8 }),
@@ -23,24 +17,14 @@ fn initialized_pair_word_or_default() {
     let unit = types.intern_shape(TypeShape::Unit);
     let mut f = Function::new(
         "interval",
-        FunctionAbi {
-            args: vec![PassMode::Direct; 3],
-            ret: PassMode::Direct,
-            c_variadic: false,
-        },
+        FunctionAbi::direct(3),
         w,
         types,
     );
     let [x, y, z] = [(); 3].map(|_| f.add_param(w, ValueFact::Unknown, 0));
     let [entry, some, none, join] = std::array::from_fn(|_| f.new_block());
     let local = AliasDomain::local(0);
-    let slot = f.add_slot(StackSlotDecl {
-        ty: w,
-        size: 24,
-        align: 8,
-        alias: local,
-        is_indirect_ret: false,
-    });
+    let slot = f.add_slot(StackSlotDecl::new(w, 24, 8, local));
     let zero = emit_scalar_const(&mut f, entry, 0, w);
     let one = emit_scalar_const(&mut f, entry, 1, w);
     let mut push = |b, op, aux, a, d, ty| {
@@ -48,12 +32,7 @@ fn initialized_pair_word_or_default() {
             Opcode::PackWords | Opcode::Select => AliasDomain::NONE,
             _ => local,
         };
-        f.append_inst(
-            b,
-            InstRec::new(op, domain, aux, a, d),
-            ty,
-            ValueFact::Unknown,
-        )
+        f.emit(b, InstRec::new(op, domain, aux, a, d), ty)
     };
     let base = push(entry, Opcode::SlotAddr, slot.0, 0, 0, w);
     let packed = push(some, Opcode::PackWords, 0, x.0, y.0, pair);
@@ -65,14 +44,7 @@ fn initialized_pair_word_or_default() {
     let at = push(join, Opcode::FieldAddr, 8, base.0, 0, w);
     let value = push(join, Opcode::Load, 0, at.0, 0, w);
     let selected = push(join, Opcode::Select, tag.0, value.0, z.0, w);
-    f.set_term(
-        entry,
-        Terminator::Branch {
-            cond: x,
-            then_target: plain_target(some),
-            else_target: plain_target(none),
-        },
-    );
+    f.set_term(entry, Terminator::branch(x, plain_target(some), plain_target(none)));
     for b in [some, none] {
         f.set_term(b, Terminator::Goto(plain_target(join)));
     }
@@ -88,12 +60,7 @@ fn initialized_pair_word_or_default() {
     // A surviving observer still requires the stores, even after the
     // selected value itself no longer depends on the slot.
     let mut observed = before.clone();
-    let observe = observed.append_inst(
-        join,
-        InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, base.0, 0),
-        w,
-        ValueFact::Unknown,
-    );
+    let observe = observed.emit(join, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, base.0, 0), w);
     observed.inst_mut(observe).flags |= inst_flags::PINNED;
     observed.analyze_cfg_and_uses();
     assert!(fold(&mut observed));
@@ -119,21 +86,11 @@ fn initialized_pair_word_or_default() {
             1 => bad.inst_mut(addr).aux = 4,
             2 => bad.inst_mut(value).flags |= inst_flags::PINNED,
             3 => {
-                bad.append_inst(
-                    some,
-                    InstRec::new(Opcode::Store, local, 8, base.0, y.0),
-                    unit,
-                    ValueFact::Unknown,
-                );
+                bad.emit_store(some, local, base, 8, y, unit);
             }
             4 => bad.inst_mut(packed).aux = 1,
             _ => {
-                bad.append_inst(
-                    join,
-                    InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, value.0, 0),
-                    w,
-                    ValueFact::Unknown,
-                );
+                bad.emit(join, InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, value.0, 0), w);
             }
         }
         bad.analyze_cfg_and_uses();

@@ -1,8 +1,8 @@
 use super::*;
-use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes};
+use kfrc_body::{BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-use kfrc_cfg_ir::ir::{ConstData, InstRec, JumpTarget, ValueFact, encode_cast};
+use kfrc_cfg_ir::ir::{ConstData, InstRec, JumpTarget, ValueFact};
 use kfrc_cfg_ir::verify::verify_function;
 
 #[test]
@@ -17,11 +17,7 @@ fn guard_polarity_and_payload_lifetime() {
             let bit = types.intern_shape(TypeShape::Bool);
             let mut f = Function::new(
                 "guarded_payload",
-                FunctionAbi {
-                    args: vec![PassMode::Direct],
-                    ret: PassMode::Direct,
-                    c_variadic: false,
-                },
+                FunctionAbi::direct(1),
                 ty,
                 types,
             );
@@ -37,71 +33,26 @@ fn guard_polarity_and_payload_lifetime() {
                     ValueFact::Const(k),
                 )
             });
-            let cmp = f.append_inst(
-                entry,
-                InstRec::binop(BinaryOp::Lt, false, x.0, limit.0),
-                bit,
-                ValueFact::Unknown,
-            );
+            let cmp = f.emit_binop(entry, BinaryOp::Lt, x, limit, bit);
             let cond = if wide_bool {
-                f.append_inst(
-                    entry,
-                    InstRec::new(
-                        Opcode::Cast,
-                        AliasDomain::NONE,
-                        encode_cast(CastKind::IntToInt),
-                        cmp.0,
-                        0,
-                    ),
-                    ty,
-                    ValueFact::Unknown,
-                )
+                f.emit_cast(entry, CastKind::IntToInt, cmp, ty)
             } else {
                 cmp
             };
             let (a, b) = if direct { (one, zero) } else { (zero, one) };
-            let tag = f.append_inst(
-                entry,
-                InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, a.0, b.0),
-                ty,
-                ValueFact::Unknown,
-            );
-            let payload = f.append_inst(
-                entry,
-                InstRec::new(Opcode::Select, AliasDomain::NONE, cmp.0, x.0, error.0),
-                ty,
-                ValueFact::Unknown,
-            );
-            let edge = |block| JumpTarget {
-                block,
-                args: Default::default(),
-            };
+            let tag =
+                f.emit(entry, InstRec::select(cond, a, b), ty);
+            let payload = f.emit(entry, InstRec::select(cmp, x, error), ty);
+            let edge = |block| JumpTarget::new(block, Default::default());
             let (t, e) = if direct { (yes, no) } else { (no, yes) };
-            f.set_term(
-                entry,
-                Terminator::Branch {
-                    cond: tag,
-                    then_target: edge(t),
-                    else_target: edge(e),
-                },
-            );
+            f.set_term(entry, Terminator::branch(tag, edge(t), edge(e)));
             for (bb, k) in [(yes, limit), (no, one)] {
-                let val = f.append_inst(
-                    bb,
-                    InstRec::binop(BinaryOp::Add, false, payload.0, k.0),
-                    ty,
-                    ValueFact::Unknown,
-                );
+                let val = f.emit_binop(bb, BinaryOp::Add, payload, k, ty);
                 let args = f.push_edge_args(&[val]);
-                f.set_term(bb, Terminator::Goto(JumpTarget { block: join, args }));
+                f.set_term(bb, Terminator::Goto(JumpTarget::new(join, args)));
             }
             // At the confluence the payload may come from either side.
-            let result = f.append_inst(
-                join,
-                InstRec::binop(BinaryOp::Add, false, phi.0, payload.0),
-                ty,
-                ValueFact::Unknown,
-            );
+            let result = f.emit_binop(join, BinaryOp::Add, phi, payload, ty);
             f.set_term(join, Terminator::Return(Some(result)));
             let before = f.clone();
             fold(&mut f);
@@ -142,11 +93,7 @@ fn selected_integer_is_nonzero_only_under_the_proven_comparison() {
         let bit = types.intern_shape(TypeShape::Bool);
         let mut f = Function::new(
             "branch_on_select",
-            FunctionAbi {
-                args: vec![PassMode::Direct],
-                ret: PassMode::Direct,
-                c_variadic: false,
-            },
+            FunctionAbi::direct(1),
             ty,
             types,
         );
@@ -161,31 +108,11 @@ fn selected_integer_is_nonzero_only_under_the_proven_comparison() {
                 ValueFact::Const(n),
             )
         });
-        let guard = f.append_inst(
-            entry,
-            InstRec::binop(op, false, x.0, k.0),
-            bit,
-            ValueFact::Unknown,
-        );
+        let guard = f.emit_binop(entry, op, x, k, bit);
         let (t, e) = if swapped { (zero, x) } else { (x, zero) };
-        let v = f.append_inst(
-            entry,
-            InstRec::new(Opcode::Select, AliasDomain::NONE, guard.0, t.0, e.0),
-            ty,
-            ValueFact::Unknown,
-        );
-        let edge = |block| JumpTarget {
-            block,
-            args: Default::default(),
-        };
-        f.set_term(
-            entry,
-            Terminator::Branch {
-                cond: v,
-                then_target: edge(yes),
-                else_target: edge(no),
-            },
-        );
+        let v = f.emit(entry, InstRec::select(guard, t, e), ty);
+        let edge = |block| JumpTarget::new(block, Default::default());
+        f.set_term(entry, Terminator::branch(v, edge(yes), edge(no)));
         f.set_term(yes, Terminator::Return(Some(v)));
         f.set_term(no, Terminator::Return(Some(k)));
         let original = f.clone();
@@ -219,11 +146,7 @@ fn sentinel_payload_only_on_the_proven_edge() {
                 let bit = types.intern_shape(TypeShape::Bool);
                 let mut f = Function::new(
                     "maybe_byte",
-                    FunctionAbi {
-                        args: vec![PassMode::Direct; 2],
-                        ret: PassMode::Direct,
-                        c_variadic: false,
-                    },
+                    FunctionAbi::direct(2),
                     ty,
                     types,
                 );
@@ -248,12 +171,7 @@ fn sentinel_payload_only_on_the_proven_edge() {
                     )
                 });
                 let select = |f: &mut Function, cond: ValueId, a: ValueId, b: ValueId| {
-                    f.append_inst(
-                        entry,
-                        InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, a.0, b.0),
-                        ty,
-                        ValueFact::Unknown,
-                    )
+                    f.emit(entry, InstRec::select(cond, a, b), ty)
                 };
                 let (tag, n) = if flipped {
                     (
@@ -266,47 +184,15 @@ fn sentinel_payload_only_on_the_proven_edge() {
                         select(&mut f, guard, len, zero),
                     )
                 };
-                let nonempty = f.append_inst(
-                    entry,
-                    InstRec::binop(BinaryOp::Ne, false, tag.0, k.0),
-                    bit,
-                    ValueFact::Unknown,
-                );
+                let nonempty = f.emit_binop(entry, BinaryOp::Ne, tag, k, bit);
                 let actual = select(&mut f, nonempty, n, zero);
                 let op = if equal { BinaryOp::Eq } else { BinaryOp::Ne };
-                let cmp = f.append_inst(
-                    entry,
-                    InstRec::binop(op, false, k.0, tag.0),
-                    bit,
-                    ValueFact::Unknown,
-                );
-                let edge = |block| JumpTarget {
-                    block,
-                    args: Default::default(),
-                };
+                let cmp = f.emit_binop(entry, op, k, tag, bit);
+                let edge = |block| JumpTarget::new(block, Default::default());
                 let (t, e) = if equal { (no, yes) } else { (yes, no) };
-                f.set_term(
-                    entry,
-                    Terminator::Branch {
-                        cond: cmp,
-                        then_target: edge(t),
-                        else_target: edge(e),
-                    },
-                );
-                let check = f.append_inst(
-                    yes,
-                    InstRec::binop(BinaryOp::Eq, false, actual.0, len.0),
-                    bit,
-                    ValueFact::Unknown,
-                );
-                f.set_term(
-                    yes,
-                    Terminator::Branch {
-                        cond: check,
-                        then_target: edge(good),
-                        else_target: edge(bad),
-                    },
-                );
+                f.set_term(entry, Terminator::branch(cmp, edge(t), edge(e)));
+                let check = f.emit_binop(yes, BinaryOp::Eq, actual, len, bit);
+                f.set_term(yes, Terminator::branch(check, edge(good), edge(bad)));
                 f.set_term(no, Terminator::Return(Some(actual)));
                 f.set_term(good, Terminator::Return(Some(len)));
                 f.set_term(bad, Terminator::Return(Some(k)));

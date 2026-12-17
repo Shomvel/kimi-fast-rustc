@@ -37,16 +37,11 @@ pub struct PassEnv {
 }
 
 fn env_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| !v.is_empty() && v != "0")
+    std::env::var(name).ok().is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 fn env_u32(name: &str, default: u32) -> u32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(default)
+    std::env::var(name).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(default)
 }
 
 impl PassEnv {
@@ -54,8 +49,7 @@ impl PassEnv {
         static ENV: OnceLock<PassEnv> = OnceLock::new();
         ENV.get_or_init(|| {
             let verify = env_truthy("KFRC_VERIFY");
-            let verify_each_pass =
-                env_truthy("KFRC_VERIFY_EACH_PASS") || env_truthy("KFRC_VERIFY_PASSES");
+            let verify_each_pass = env_truthy("KFRC_VERIFY_EACH_PASS") || env_truthy("KFRC_VERIFY_PASSES");
             let mut disabled = HashSet::default();
             if let Ok(raw) = std::env::var("KFRC_OPT_DISABLE") {
                 for tok in raw.split(',') {
@@ -65,10 +59,8 @@ impl PassEnv {
                     }
                 }
             }
-            let print_after = std::env::var("KFRC_PRINT_AFTER")
-                .ok()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
+            let print_after =
+                std::env::var("KFRC_PRINT_AFTER").ok().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
             let fn_align = std::env::var("KFRC_FN_ALIGN")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
@@ -105,18 +97,11 @@ impl PassEnv {
     pub fn post_pass(&self, func: &Function, pass_name: &str) {
         if self.verify_each_pass {
             if let Err(e) = crate::verify::verify_function_strict(func) {
-                panic!(
-                    "KFRC_VERIFY_EACH_PASS failed after `{pass_name}` in `{}`: {e}",
-                    func.symbol
-                );
+                panic!("KFRC_VERIFY_EACH_PASS failed after `{pass_name}` in `{}`: {e}", func.symbol);
             }
         }
         if self.print_after.as_deref() == Some(pass_name) {
-            eprintln!(
-                "=== KFRC_PRINT_AFTER={pass_name} `{}` ===\n{}",
-                func.symbol,
-                crate::dump::dump_function(func)
-            );
+            eprintln!("=== KFRC_PRINT_AFTER={pass_name} `{}` ===\n{}", func.symbol, crate::dump::dump_function(func));
         }
     }
 }

@@ -1,10 +1,10 @@
 use kfrc_body::{
-    BinaryOp, FunctionAbi, IntegerWidth, PassMode, RecordedTypes, SizeAlign, TypeShape,
+    BinaryOp, FunctionAbi, IntegerWidth, RecordedTypes, SizeAlign, TypeShape,
 };
 use kfrc_cfg_ir::{
     LirFunction,
     alias::AliasDomain,
-    ir::{ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator, ValueFact},
+    ir::{ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact},
 };
 use kfrc_cfg_x64::{
     encode::{encode_x86_64, eval_machine},
@@ -34,12 +34,8 @@ fn lower(width: IntegerWidth, form: Form, index_mask: Option<u64>) -> MFunc {
             align: size.into(),
         }),
     );
-    let boolean = types.intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let abi = FunctionAbi {
-        args: vec![PassMode::Direct; 2],
-        ret: PassMode::Direct,
-        c_variadic: false,
-    };
+    let boolean = types.intern_bool();
+    let abi = FunctionAbi::direct(2);
     let mut f = Function::new("word_bt", abi, word, types);
     let bits = f.add_param(word, ValueFact::Unknown, size);
     let index = f.add_param(word, ValueFact::Unknown, size);
@@ -56,12 +52,7 @@ fn lower(width: IntegerWidth, form: Form, index_mask: Option<u64>) -> MFunc {
     let index = match index_mask {
         Some(mask) => {
             let k = literal(&mut f, mask);
-            f.append_inst(
-                b,
-                InstRec::binop(BinaryOp::BitAnd, false, index.0, k.0),
-                word,
-                ValueFact::Unknown,
-            )
+            f.emit_binop(b, BinaryOp::BitAnd, index, k, word)
         }
         None => index,
     };
@@ -70,18 +61,8 @@ fn lower(width: IntegerWidth, form: Form, index_mask: Option<u64>) -> MFunc {
         Form::Extract => (BinaryOp::Shr, bits, one),
         _ => (BinaryOp::Shl, one, bits),
     };
-    let shifted = f.append_inst(
-        b,
-        InstRec::binop(op, false, lhs.0, index.0),
-        word,
-        ValueFact::Unknown,
-    );
-    let and = f.append_inst(
-        b,
-        InstRec::binop(BinaryOp::BitAnd, false, other.0, shifted.0),
-        word,
-        ValueFact::Unknown,
-    );
+    let shifted = f.emit_binop(b, op, lhs, index, word);
+    let and = f.emit_binop(b, BinaryOp::BitAnd, other, shifted, word);
     if matches!(form, Form::Extract | Form::RawMask) {
         f.set_term(b, Terminator::Return(Some(and)));
     } else {
@@ -91,41 +72,14 @@ fn lower(width: IntegerWidth, form: Form, index_mask: Option<u64>) -> MFunc {
         if matches!(form, Form::Branch) {
             let t = f.new_block();
             let e = f.new_block();
-            let cond = f.append_inst(
-                b,
-                InstRec::binop(BinaryOp::Ne, false, and.0, zero.0),
-                boolean,
-                ValueFact::Unknown,
-            );
-            f.set_term(
-                b,
-                Terminator::Branch {
-                    cond,
-                    then_target: JumpTarget {
-                        block: t,
-                        args: RangeU32::EMPTY,
-                    },
-                    else_target: JumpTarget {
-                        block: e,
-                        args: RangeU32::EMPTY,
-                    },
-                },
-            );
+            let cond = f.emit_binop(b, BinaryOp::Ne, and, zero, boolean);
+            f.set_term(b, Terminator::branch(cond, JumpTarget::empty(t), JumpTarget::empty(e)));
             f.set_term(t, Terminator::Return(Some(yes)));
             f.set_term(e, Terminator::Return(Some(no)));
         } else {
-            let cond = f.append_inst(
-                b,
-                InstRec::binop(BinaryOp::Eq, false, zero.0, and.0),
-                boolean,
-                ValueFact::Unknown,
-            );
-            let choice = f.append_inst(
-                b,
-                InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, no.0, yes.0),
-                word,
-                ValueFact::Unknown,
-            );
+            let cond = f.emit_binop(b, BinaryOp::Eq, zero, and, boolean);
+            let choice =
+                f.emit(b, InstRec::select(cond, no, yes), word);
             f.set_term(b, Terminator::Return(Some(choice)));
         }
     }

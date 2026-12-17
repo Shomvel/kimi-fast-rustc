@@ -13,46 +13,14 @@ struct Test {
 }
 
 fn test(f: &Function, bb: BlockId) -> Option<Test> {
-    let Terminator::Branch {
-        cond,
-        then_target,
-        else_target,
-    } = f.blocks[bb.index()].term
-    else {
-        return None;
-    };
-    let cmp = f.inst(cond);
-    if cmp.op != Opcode::BinOp || cmp.is_pinned() || then_target.block == else_target.block {
-        return None;
-    }
-    let (equal, other) = match decode_binop(cmp.aux) {
-        BinaryOp::Eq => (then_target, else_target),
-        BinaryOp::Ne => (else_target, then_target),
-        _ => return None,
-    };
+    let branch = crate::util::EqualityBranch::read(f, bb)?;
+    let (cond, equal, other) = (branch.cond, branch.equal, branch.other);
+    if f.inst(cond).is_pinned() || equal.block == other.block { return None; }
     // Physical tags and literals may be u64 and usize respectively.
-    let (mut tag, mut literal) = (ValueId(cmp.a), ValueId(cmp.b));
-    if f.inst(tag).op == Opcode::Const {
-        std::mem::swap(&mut tag, &mut literal);
-    }
-    let width = |v| match f.types.shape(f.ty(v)) {
-        TypeShape::Int {
-            width,
-            signed: false,
-        } => Some(width.bits(64)),
-        _ => None,
-    };
-    let bits = width(tag)?;
-    if bits > 64 || width(literal)? != bits || f.inst(literal).op != Opcode::Const {
-        return None;
-    }
-    Some(Test {
-        tag,
-        key: const_scalar_of(f, literal)?,
-        cond,
-        equal,
-        other,
-    })
+    let (tag, literal) = branch.with_literal(f)?;
+    let (bits, false) = crate::util::integer(f, tag)? else { return None };
+    if crate::util::integer(f, literal) != Some((bits, false)) { return None; }
+    Some(Test { tag, key: const_scalar_of(f, literal)?, cond, equal, other })
 }
 
 // All uses must stay dominated after splitting. Count both private targets
@@ -74,18 +42,10 @@ fn confined(f: &Function, params: &[ValueId], again: &Test) -> bool {
                 f.for_each_operand(v, &mut count);
             }
         }
-        match b.term {
-            Terminator::Branch { cond, .. } => count(cond),
-            Terminator::Switch { discriminant, .. } => count(discriminant),
-            Terminator::Return(Some(v)) => count(v),
-            _ => {}
-        }
         if target == again.equal {
-            b.term.for_each_target(|t| {
-                for &v in f.edge_arg_slice(t.args) {
-                    count(v);
-                }
-            });
+            f.for_each_term_operand(&b.term, &mut count);
+        } else if let Some(v) = b.term.operand() {
+            count(v);
         }
     }
     params.iter().zip(counts).all(|(&p, n)| {
@@ -97,20 +57,14 @@ fn confined(f: &Function, params: &[ValueId], again: &Test) -> bool {
 fn bypass(f: &mut Function, head: BlockId, first: Test, preds: &[Vec<BlockId>]) -> Option<()> {
     let eq = first.equal.block;
     let ne = first.other.block;
-    let Terminator::Goto(a) = f.blocks[eq.index()].term else {
-        return None;
-    };
+    let Terminator::Goto(a) = f.blocks[eq.index()].term else { return None; };
     let join = a.block;
     let again = test(f, join)?;
     let (prev, b) = if ne == join {
         (head, first.other)
     } else {
-        let Terminator::Goto(b) = f.blocks[ne.index()].term else {
-            return None;
-        };
-        if b.block != join || preds[ne.index()] != [head] {
-            return None;
-        }
+        let Terminator::Goto(b) = f.blocks[ne.index()].term else { return None; };
+        if b.block != join || preds[ne.index()] != [head] { return None; }
         (ne, b)
     };
     let yes = again.equal.block;
@@ -142,27 +96,17 @@ fn bypass(f: &mut Function, head: BlockId, first: Test, preds: &[Vec<BlockId>]) 
         || const_scalar_of(f, literal)? != first.key
         || f.ty(literal) != f.ty(first.tag)
         || *args.get(i)? != first.tag
-        || block
-            .params
-            .iter()
-            .zip(args)
-            .any(|(&p, &v)| f.ty(p) != f.ty(v))
+        || block.params.iter().zip(args).any(|(&p, &v)| f.ty(p) != f.ty(v))
     {
         return None;
     }
     let mut dead = None;
     for &v in &block.insts {
         let r = f.inst(v);
-        if v == again.cond || r.is_dead() {
-            continue;
-        }
-        if r.op != Opcode::StorageDead || r.uses != 0 || dead.replace(v).is_some() {
-            return None;
-        }
+        if v == again.cond || r.is_dead() { continue; }
+        if r.op != Opcode::StorageDead || r.uses != 0 || dead.replace(v).is_some() { return None; }
     }
-    if !confined(f, &block.params, &again) {
-        return None;
-    }
+    if !confined(f, &block.params, &again) { return None; }
 
     let params = block.params.clone();
     let args = args.to_vec();
@@ -179,11 +123,7 @@ fn bypass(f: &mut Function, head: BlockId, first: Test, preds: &[Vec<BlockId>]) 
         let marker = f.alloc_inst(f.inst(v), f.ty(v), f.fact(v));
         f.blocks[no.index()].insts.insert(0, marker);
     }
-    f.blocks[prev.index()].term.for_each_target_mut(|t| {
-        if t.block == join {
-            *t = again.other;
-        }
-    });
+    f.blocks[prev.index()].term.retarget(join, again.other);
     f.set_term(join, Terminator::Goto(again.equal));
     f.mark_dead(again.cond);
     f.bump_mem_epoch();
@@ -193,9 +133,7 @@ fn bypass(f: &mut Function, head: BlockId, first: Test, preds: &[Vec<BlockId>]) 
 pub(super) fn thread(f: &mut Function) {
     let mut preds = None;
     for head in f.compute_rpo() {
-        if f.blocks[head.index()].is_feature_guard {
-            continue;
-        }
+        if f.blocks[head.index()].is_feature_guard { continue; }
         let Some(first) = test(f, head) else { continue };
         if f.inst(first.tag).op != Opcode::Load
             || !snapshot(f, head).is_some_and(|(_, loads)| loads.contains(&first.tag))

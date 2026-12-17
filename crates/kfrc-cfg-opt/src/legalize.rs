@@ -7,13 +7,12 @@
 //! shift instructions and directly uses the high word `hi`!).
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeShape, UnaryOp};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape, UnaryOp};
 
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, FuncFlags, Function, InstRec, Opcode, Terminator,
-    ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop, encode_cast,
-    encode_unop, inst_flags,
+    BlockId, ConstData, DomTree, FuncFlags, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    decode_cast, decode_unop, encode_binop, inst_flags,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,31 +27,13 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
         return stats;
     }
 
-    let u64_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: false,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let i64_ty = func.types.intern(
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            signed: true,
-        },
-        Some(SizeAlign { size: 8, align: 8 }),
-    );
-    let bool_ty = func
-        .types
-        .intern(TypeShape::Bool, Some(SizeAlign { size: 1, align: 1 }));
-    let unit_ty = func
-        .types
-        .intern(TypeShape::Unit, Some(SizeAlign { size: 0, align: 1 }));
+    let u64_ty = func.types.intern_int(IntegerWidth::W64, false);
+    let i64_ty = func.types.intern_int(IntegerWidth::W64, true);
+    let bool_ty = func.types.intern_bool();
+    let unit_ty = func.types.intern_unit();
 
     let is_128 = |f: &Function, v: ValueId| -> bool {
-        v.is_valid()
-            && v.index() < f.tys().len()
-            && matches!(f.scalar_int_info(f.ty(v)), Some((128, _)))
+        v.is_valid() && v.index() < f.tys().len() && matches!(f.scalar_int_info(f.ty(v)), Some((128, _)))
     };
 
     let dom = DomTree::build(func);
@@ -75,13 +56,9 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
     let mut needs_split: HashSet<ValueId> = HashSet::default();
     let mut needs_packed: HashSet<ValueId> = HashSet::default();
     for &bb in &dom.rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+        for (v, rec) in func.live_insts(&func.blocks[bb.index()].insts) {
             let legalized_user = will_legalize.contains(&v);
-            func.for_each_operand(v, |op| {
+            func.for_each_rec_operand(rec, |op| {
                 if is_128(func, op) {
                     if legalized_user {
                         needs_split.insert(op);
@@ -129,32 +106,18 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
     let mut val_remap: HashMap<ValueId, ValueId> = HashMap::default();
 
     let alloc_const_u64 = |f: &mut Function, c: u64, out_insts: &mut Vec<ValueId>| -> ValueId {
-        let cid = f.add_const(ConstData::Scalar(u128::from(c)));
-        let v = f.alloc_inst(
-            InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-            u64_ty,
-            ValueFact::Const(c),
-        );
+        let v = f.alloc_scalar(u128::from(c), u64_ty);
         out_insts.push(v);
         v
     };
 
-    let emit_extract_pair =
-        |f: &mut Function, src: ValueId, out_insts: &mut Vec<ValueId>| -> (ValueId, ValueId) {
-            let lo = f.alloc_inst(
-                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 0, src.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            let hi = f.alloc_inst(
-                InstRec::new(Opcode::ExtractWord, AliasDomain::NONE, 1, src.0, 0),
-                u64_ty,
-                ValueFact::Unknown,
-            );
-            out_insts.push(lo);
-            out_insts.push(hi);
-            (lo, hi)
-        };
+    let emit_extract_pair = |f: &mut Function, src: ValueId, out_insts: &mut Vec<ValueId>| -> (ValueId, ValueId) {
+        let lo = f.alloc_value(InstRec::extract_word(src, 0), u64_ty);
+        let hi = f.alloc_value(InstRec::extract_word(src, 1), u64_ty);
+        out_insts.push(lo);
+        out_insts.push(hi);
+        (lo, hi)
+    };
 
     // 2. Rewrite each reachable block in RPO order, preserving SSA dominance everywhere.
     let rpo = dom.rpo.clone();
@@ -183,9 +146,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
 
         for v in old_insts {
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             if !will_legalize.contains(&v) {
                 // Remap operands of non-legalized instructions using `val_remap`.
                 remap_single_inst(func, v, &val_remap);
@@ -242,29 +203,15 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                         // Narrowing `u128/i128 -> <=64-bit`: only depends on `lo`!
                         (Some((128, _)), Some((dbits, _))) if dbits <= 64 => {
                             if let Some(&(lo, _)) = pair_map.get(&src) {
-                                let res = if dbits == 64 && matches!(func.types.shape(ty), TypeShape::Int { width, .. } if width.bits(64) == 64) {
+                                let res = if dbits == 64
+                                    && matches!(func.types.shape(ty), TypeShape::Int { width, .. } if width.bits(64) == 64)
+                                {
                                     // Direct u64/i64 truncation: cast lo (or zero-cost Copy).
-                                    let c = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::Cast,
-                                            AliasDomain::NONE,
-                                            encode_cast(CastKind::IntToInt),
-                                            lo.0,
-                                            0,
-                                        ),
-                                        ty,
-                                        ValueFact::Unknown,
-                                    );
+                                    let c = func.alloc_value(InstRec::cast(CastKind::IntToInt, lo), ty);
                                     new_insts.push(c);
                                     c
                                 } else {
-                                    let crec = InstRec::new(
-                                        Opcode::Cast,
-                                        AliasDomain::NONE,
-                                        encode_cast(CastKind::IntToInt),
-                                        lo.0,
-                                        0,
-                                    );
+                                    let crec = InstRec::cast(CastKind::IntToInt, lo);
                                     let c = func.alloc_inst(crec, ty, ValueFact::Unknown);
                                     new_insts.push(c);
                                     c
@@ -283,30 +230,15 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                             let lo = if sbits == 64 {
                                 src_mapped
                             } else {
-                                let crec = InstRec::new(
-                                    Opcode::Cast,
-                                    AliasDomain::NONE,
-                                    encode_cast(CastKind::IntToInt),
-                                    src_mapped.0,
-                                    0,
-                                );
-                                let lo_v = func.alloc_inst(
-                                    crec,
-                                    if signed_ext { i64_ty } else { u64_ty },
-                                    ValueFact::Unknown,
-                                );
+                                let crec = InstRec::cast(CastKind::IntToInt, src_mapped);
+                                let lo_v =
+                                    func.alloc_inst(crec, if signed_ext { i64_ty } else { u64_ty }, ValueFact::Unknown);
                                 new_insts.push(lo_v);
                                 lo_v
                             };
                             let hi = if signed_ext {
                                 let c63 = alloc_const_u64(func, 63, &mut new_insts);
-                                let mut srec = InstRec::new(
-                                    Opcode::BinOp,
-                                    AliasDomain::NONE,
-                                    encode_binop(BinaryOp::Shr),
-                                    lo.0,
-                                    c63.0,
-                                );
+                                let mut srec = InstRec::binop(BinaryOp::Shr, false, lo.0, c63.0);
                                 srec.flags |= inst_flags::SIGNED;
                                 let hv = func.alloc_inst(srec, i64_ty, ValueFact::Unknown);
                                 new_insts.push(hv);
@@ -318,38 +250,16 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                             Some((lo, hi))
                         }
                         // 128-bit signedness transmute (`u128 as i128` / `i128 as u128`).
-                        (Some((128, _)), Some((128, _))) => {
-                            pair_map.get(&src).copied().inspect(|_| {
-                                stats.ops_legalized += 1;
-                            })
-                        }
+                        (Some((128, _)), Some((128, _))) => pair_map.get(&src).copied().inspect(|_| {
+                            stats.ops_legalized += 1;
+                        }),
                         _ => None,
                     }
                 }
                 Opcode::UnaryOp if decode_unop(rec.aux) == UnaryOp::Not => {
                     if let Some(&(lo, hi)) = pair_map.get(&ValueId(rec.a)) {
-                        let nlo = func.alloc_inst(
-                            InstRec::new(
-                                Opcode::UnaryOp,
-                                AliasDomain::NONE,
-                                encode_unop(UnaryOp::Not),
-                                lo.0,
-                                0,
-                            ),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
-                        let nhi = func.alloc_inst(
-                            InstRec::new(
-                                Opcode::UnaryOp,
-                                AliasDomain::NONE,
-                                encode_unop(UnaryOp::Not),
-                                hi.0,
-                                0,
-                            ),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
+                        let nlo = func.alloc_value(InstRec::unary(UnaryOp::Not, lo), u64_ty);
+                        let nhi = func.alloc_value(InstRec::unary(UnaryOp::Not, hi), u64_ty);
                         new_insts.push(nlo);
                         new_insts.push(nhi);
                         stats.ops_legalized += 1;
@@ -360,20 +270,11 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                 }
                 Opcode::Select => {
                     let cond = sub(ValueId(rec.aux));
-                    if let (Some((tlo, thi)), Some((elo, ehi))) = (
-                        pair_map.get(&ValueId(rec.a)).copied(),
-                        pair_map.get(&ValueId(rec.b)).copied(),
-                    ) {
-                        let lo = func.alloc_inst(
-                            InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, tlo.0, elo.0),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
-                        let hi = func.alloc_inst(
-                            InstRec::new(Opcode::Select, AliasDomain::NONE, cond.0, thi.0, ehi.0),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
+                    if let (Some((tlo, thi)), Some((elo, ehi))) =
+                        (pair_map.get(&ValueId(rec.a)).copied(), pair_map.get(&ValueId(rec.b)).copied())
+                    {
+                        let lo = func.alloc_value(InstRec::select(cond, tlo, elo), u64_ty);
+                        let hi = func.alloc_value(InstRec::select(cond, thi, ehi), u64_ty);
                         new_insts.push(lo);
                         new_insts.push(hi);
                         stats.ops_legalized += 1;
@@ -385,16 +286,8 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                 Opcode::Load => {
                     let addr = sub(ValueId(rec.a));
                     if let Some(off_hi) = rec.aux.checked_add(8) {
-                        let lo = func.alloc_inst(
-                            InstRec::new(Opcode::Load, rec.alias, rec.aux, addr.0, 0),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
-                        let hi = func.alloc_inst(
-                            InstRec::new(Opcode::Load, rec.alias, off_hi, addr.0, 0),
-                            u64_ty,
-                            ValueFact::Unknown,
-                        );
+                        let lo = func.alloc_value(InstRec::load(rec.alias, addr, rec.aux), u64_ty);
+                        let hi = func.alloc_value(InstRec::load(rec.alias, addr, off_hi), u64_ty);
                         new_insts.push(lo);
                         new_insts.push(hi);
                         stats.ops_legalized += 1;
@@ -406,19 +299,9 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                 Opcode::Store => {
                     let addr = sub(ValueId(rec.a));
                     let val = ValueId(rec.b);
-                    if let (Some((lo, hi)), Some(off_hi)) =
-                        (pair_map.get(&val).copied(), rec.aux.checked_add(8))
-                    {
-                        let s0 = func.alloc_inst(
-                            InstRec::new(Opcode::Store, rec.alias, rec.aux, addr.0, lo.0),
-                            unit_ty,
-                            ValueFact::Unknown,
-                        );
-                        let s1 = func.alloc_inst(
-                            InstRec::new(Opcode::Store, rec.alias, off_hi, addr.0, hi.0),
-                            unit_ty,
-                            ValueFact::Unknown,
-                        );
+                    if let (Some((lo, hi)), Some(off_hi)) = (pair_map.get(&val).copied(), rec.aux.checked_add(8)) {
+                        let s0 = func.alloc_value(InstRec::store(rec.alias, addr, rec.aux, lo), unit_ty);
+                        let s1 = func.alloc_value(InstRec::store(rec.alias, addr, off_hi, hi), unit_ty);
                         new_insts.push(s0);
                         new_insts.push(s1);
                         func.insts_mut()[v.index()].mark_dead();
@@ -432,23 +315,18 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                     let lhs = ValueId(rec.a);
                     let rhs = ValueId(rec.b);
                     match op {
-                        BinaryOp::BitAnd
-                        | BinaryOp::BitOr
-                        | BinaryOp::BitOrDisjoint
-                        | BinaryOp::BitXor => {
+                        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor => {
                             if let (Some((alo, ahi)), Some((blo, bhi))) =
                                 (pair_map.get(&lhs).copied(), pair_map.get(&rhs).copied())
                             {
                                 let enc = encode_binop(op);
-                                let lo = func.alloc_inst(
+                                let lo = func.alloc_value(
                                     InstRec::new(Opcode::BinOp, AliasDomain::NONE, enc, alo.0, blo.0),
                                     u64_ty,
-                                    ValueFact::Unknown,
                                 );
-                                let hi = func.alloc_inst(
+                                let hi = func.alloc_value(
                                     InstRec::new(Opcode::BinOp, AliasDomain::NONE, enc, ahi.0, bhi.0),
                                     u64_ty,
-                                    ValueFact::Unknown,
                                 );
                                 new_insts.push(lo);
                                 new_insts.push(hi);
@@ -462,53 +340,18 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                             if let (Some((alo, ahi)), Some((blo, bhi))) =
                                 (pair_map.get(&lhs).copied(), pair_map.get(&rhs).copied())
                             {
-                                let x0 = func.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(BinaryOp::BitXor),
-                                        alo.0,
-                                        blo.0,
-                                    ),
-                                    u64_ty,
-                                    ValueFact::Unknown,
-                                );
-                                let x1 = func.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(BinaryOp::BitXor),
-                                        ahi.0,
-                                        bhi.0,
-                                    ),
-                                    u64_ty,
-                                    ValueFact::Unknown,
-                                );
-                                let orv = func.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(BinaryOp::BitOr),
-                                        x0.0,
-                                        x1.0,
-                                    ),
-                                    u64_ty,
-                                    ValueFact::Unknown,
-                                );
+                                let x0 =
+                                    func.alloc_value(InstRec::binop(BinaryOp::BitXor, false, alo.0, blo.0), u64_ty);
+                                let x1 =
+                                    func.alloc_value(InstRec::binop(BinaryOp::BitXor, false, ahi.0, bhi.0), u64_ty);
+                                let orv = func.alloc_value(InstRec::binop(BinaryOp::BitOr, false, x0.0, x1.0), u64_ty);
                                 new_insts.push(x0);
                                 new_insts.push(x1);
                                 new_insts.push(orv);
                                 let zero = alloc_const_u64(func, 0, &mut new_insts);
-                                let cmp = func.alloc_inst(
-                                    InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(op),
-                                        orv.0,
-                                        zero.0,
-                                    ),
+                                let cmp = func.alloc_value(
+                                    InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), orv.0, zero.0),
                                     bool_ty,
-                                    ValueFact::Unknown,
                                 );
                                 new_insts.push(cmp);
                                 val_remap.insert(v, cmp);
@@ -530,13 +373,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                 } else if k == 64 {
                                     let new_hi = if signed {
                                         let c63 = alloc_const_u64(func, 63, &mut new_insts);
-                                        let mut r = InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shr),
-                                            ahi.0,
-                                            c63.0,
-                                        );
+                                        let mut r = InstRec::binop(BinaryOp::Shr, false, ahi.0, c63.0);
                                         r.flags |= inst_flags::SIGNED;
                                         let hv = func.alloc_inst(r, i64_ty, ValueFact::Unknown);
                                         new_insts.push(hv);
@@ -548,46 +385,15 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                 } else if k < 64 {
                                     let ck = alloc_const_u64(func, k, &mut new_insts);
                                     let c64mk = alloc_const_u64(func, 64 - k, &mut new_insts);
-                                    let lo_part = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shr),
-                                            alo.0,
-                                            ck.0,
-                                        ),
+                                    let lo_part =
+                                        func.alloc_value(InstRec::binop(BinaryOp::Shr, false, alo.0, ck.0), u64_ty);
+                                    let hi_carry =
+                                        func.alloc_value(InstRec::binop(BinaryOp::Shl, false, ahi.0, c64mk.0), u64_ty);
+                                    let new_lo = func.alloc_value(
+                                        InstRec::binop(BinaryOp::BitOr, false, lo_part.0, hi_carry.0),
                                         u64_ty,
-                                        ValueFact::Unknown,
                                     );
-                                    let hi_carry = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shl),
-                                            ahi.0,
-                                            c64mk.0,
-                                        ),
-                                        u64_ty,
-                                        ValueFact::Unknown,
-                                    );
-                                    let new_lo = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::BitOr),
-                                            lo_part.0,
-                                            hi_carry.0,
-                                        ),
-                                        u64_ty,
-                                        ValueFact::Unknown,
-                                    );
-                                    let mut hrec = InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(BinaryOp::Shr),
-                                        ahi.0,
-                                        ck.0,
-                                    );
+                                    let mut hrec = InstRec::binop(BinaryOp::Shr, false, ahi.0, ck.0);
                                     if signed {
                                         hrec.flags |= inst_flags::SIGNED;
                                     }
@@ -599,13 +405,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                     (new_lo, new_hi)
                                 } else {
                                     let ck = alloc_const_u64(func, k - 64, &mut new_insts);
-                                    let mut lrec = InstRec::new(
-                                        Opcode::BinOp,
-                                        AliasDomain::NONE,
-                                        encode_binop(BinaryOp::Shr),
-                                        ahi.0,
-                                        ck.0,
-                                    );
+                                    let mut lrec = InstRec::binop(BinaryOp::Shr, false, ahi.0, ck.0);
                                     if signed {
                                         lrec.flags |= inst_flags::SIGNED;
                                     }
@@ -613,13 +413,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                     new_insts.push(new_lo);
                                     let new_hi = if signed {
                                         let c63 = alloc_const_u64(func, 63, &mut new_insts);
-                                        let mut r = InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shr),
-                                            ahi.0,
-                                            c63.0,
-                                        );
+                                        let mut r = InstRec::binop(BinaryOp::Shr, false, ahi.0, c63.0);
                                         r.flags |= inst_flags::SIGNED;
                                         let hv = func.alloc_inst(r, i64_ty, ValueFact::Unknown);
                                         new_insts.push(hv);
@@ -648,49 +442,15 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                 } else if k < 64 {
                                     let ck = alloc_const_u64(func, k, &mut new_insts);
                                     let c64mk = alloc_const_u64(func, 64 - k, &mut new_insts);
-                                    let new_lo = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shl),
-                                            alo.0,
-                                            ck.0,
-                                        ),
+                                    let new_lo =
+                                        func.alloc_value(InstRec::binop(BinaryOp::Shl, false, alo.0, ck.0), u64_ty);
+                                    let hi_part =
+                                        func.alloc_value(InstRec::binop(BinaryOp::Shl, false, ahi.0, ck.0), u64_ty);
+                                    let lo_carry =
+                                        func.alloc_value(InstRec::binop(BinaryOp::Shr, false, alo.0, c64mk.0), u64_ty);
+                                    let new_hi = func.alloc_value(
+                                        InstRec::binop(BinaryOp::BitOr, false, hi_part.0, lo_carry.0),
                                         u64_ty,
-                                        ValueFact::Unknown,
-                                    );
-                                    let hi_part = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shl),
-                                            ahi.0,
-                                            ck.0,
-                                        ),
-                                        u64_ty,
-                                        ValueFact::Unknown,
-                                    );
-                                    let lo_carry = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shr),
-                                            alo.0,
-                                            c64mk.0,
-                                        ),
-                                        u64_ty,
-                                        ValueFact::Unknown,
-                                    );
-                                    let new_hi = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::BitOr),
-                                            hi_part.0,
-                                            lo_carry.0,
-                                        ),
-                                        u64_ty,
-                                        ValueFact::Unknown,
                                     );
                                     new_insts.push(new_lo);
                                     new_insts.push(hi_part);
@@ -700,17 +460,8 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                                 } else {
                                     let ck = alloc_const_u64(func, k - 64, &mut new_insts);
                                     let z = alloc_const_u64(func, 0, &mut new_insts);
-                                    let new_hi = func.alloc_inst(
-                                        InstRec::new(
-                                            Opcode::BinOp,
-                                            AliasDomain::NONE,
-                                            encode_binop(BinaryOp::Shl),
-                                            alo.0,
-                                            ck.0,
-                                        ),
-                                        u64_ty,
-                                        ValueFact::Unknown,
-                                    );
+                                    let new_hi =
+                                        func.alloc_value(InstRec::binop(BinaryOp::Shl, false, alo.0, ck.0), u64_ty);
                                     new_insts.push(new_hi);
                                     (z, new_hi)
                                 };
@@ -730,11 +481,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
                 pair_map.insert(v, (lo, hi));
                 func.insts_mut()[v.index()].mark_dead();
                 if needs_packed.contains(&v) {
-                    let packed = func.alloc_inst(
-                        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, lo.0, hi.0),
-                        ty,
-                        ValueFact::Unknown,
-                    );
+                    let packed = func.alloc_value(InstRec::pack_words(lo, hi), ty);
                     new_insts.push(packed);
                     val_remap.insert(v, packed);
                 }
@@ -754,17 +501,7 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
         if let Terminator::Branch { cond, .. } = func.blocks[bb.index()].term
             && let Some(&(lo, hi)) = pair_map.get(&cond)
         {
-            let orv = func.alloc_inst(
-                InstRec::new(
-                    Opcode::BinOp,
-                    AliasDomain::NONE,
-                    encode_binop(BinaryOp::BitOr),
-                    lo.0,
-                    hi.0,
-                ),
-                u64_ty,
-                ValueFact::Unknown,
-            );
+            let orv = func.alloc_value(InstRec::binop(BinaryOp::BitOr, false, lo.0, hi.0), u64_ty);
             new_insts.push(orv);
             if let Terminator::Branch { cond: c_mut, .. } = &mut func.blocks[bb.index()].term {
                 *c_mut = orv;
@@ -783,35 +520,25 @@ pub fn legalize_i128(func: &mut Function) -> LegalizeStats {
 
 fn can_legalize_inst(func: &Function, v: ValueId) -> bool {
     let rec = func.inst(v);
-    if rec.is_dead() {
-        return false;
-    }
+    if rec.is_dead() { return false; }
     let dst_128 = matches!(func.scalar_int_info(func.ty(v)), Some((128, _)));
     match rec.op {
         Opcode::Const => dst_128 && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_)),
         Opcode::Copy | Opcode::PackWords | Opcode::Select => dst_128,
-        Opcode::ExtractWord => {
-            matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _)))
-        }
+        Opcode::ExtractWord => matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _))),
         Opcode::Cast if decode_cast(rec.aux) == CastKind::IntToInt => {
             let src_info = func.scalar_int_info(func.ty(ValueId(rec.a)));
             let dst_info = func.scalar_int_info(func.ty(v));
-            matches!(
-                (src_info, dst_info),
-                (Some((128, _)), Some((1..=128, _))) | (Some((1..=64, _)), Some((128, _)))
-            )
+            matches!((src_info, dst_info), (Some((128, _)), Some((1..=128, _))) | (Some((1..=64, _)), Some((128, _))))
         }
         Opcode::UnaryOp => dst_128 && decode_unop(rec.aux) == UnaryOp::Not,
         Opcode::Load => dst_128 && rec.aux.checked_add(8).is_some(),
         Opcode::Store => {
-            matches!(func.scalar_int_info(func.ty(ValueId(rec.b))), Some((128, _)))
-                && rec.aux.checked_add(8).is_some()
+            matches!(func.scalar_int_info(func.ty(ValueId(rec.b))), Some((128, _))) && rec.aux.checked_add(8).is_some()
         }
         Opcode::BinOp => {
             let lhs_128 = matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _)));
-            if !lhs_128 {
-                return false;
-            }
+            if !lhs_128 { return false; }
             match decode_binop(rec.aux) {
                 BinaryOp::BitAnd
                 | BinaryOp::BitOr
@@ -819,10 +546,9 @@ fn can_legalize_inst(func: &Function, v: ValueId) -> bool {
                 | BinaryOp::BitXor
                 | BinaryOp::Eq
                 | BinaryOp::Ne => true,
-                BinaryOp::Shl
-                | BinaryOp::ShlUnchecked
-                | BinaryOp::Shr
-                | BinaryOp::ShrUnchecked => const_shift_amt(func, ValueId(rec.b)).is_some(),
+                BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+                    const_shift_amt(func, ValueId(rec.b)).is_some()
+                }
                 _ => false,
             }
         }
@@ -844,15 +570,11 @@ fn const_shift_amt(func: &Function, v: ValueId) -> Option<u128> {
 }
 
 fn remap_single_inst(func: &mut Function, v: ValueId, map: &HashMap<ValueId, ValueId>) {
-    if map.is_empty() {
-        return;
-    }
+    if map.is_empty() { return; }
     func.remap_inst_operands(v, |op| crate::util::resolve_remap_chain(map, op));
 }
 
 fn remap_term(func: &mut Function, bb: BlockId, map: &HashMap<ValueId, ValueId>) {
-    if map.is_empty() {
-        return;
-    }
+    if map.is_empty() { return; }
     func.remap_term_operands(bb, |op| crate::util::resolve_remap_chain(map, op));
 }

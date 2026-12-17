@@ -6,16 +6,16 @@
 //! pointer/reference provenance (`non_null`, `align_log2`, `deref_bytes`) in a
 //! **single sparse optimistic fixpoint** directly over [`SemanticVal`].
 
+use kfrc_cfg_ir::eval::low_mask;
+use crate::semantic::facts::{compare_ranges, signed_limits};
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-    decode_cast, decode_unop,
+    JumpTarget, ConstData, Function, Opcode, Terminator, ValueFact, ValueId, decode_binop, decode_cast, decode_unop,
 };
 
 use crate::semantic::{
-    SemanticFacts, SemanticVal, guaranteed_ref_align, is_unsigned_valid_range_ty, seed_from_ty,
-    seed_value_facts,
+    SemanticFacts, SemanticVal, guaranteed_ref_align, is_unsigned_valid_range_ty, seed_from_ty, seed_value_facts,
 };
 
 /// Single-source-of-truth abstract domain element for one SSA value.
@@ -39,9 +39,7 @@ fn val_from_type(func: &Function, ty: kfrc_body::TyId) -> SemanticVal {
 
 #[inline]
 fn val_from_fact(func: &Function, ty: kfrc_body::TyId, fact: ValueFact) -> SemanticVal {
-    if matches!(func.types.shape(ty), TypeShape::Float { .. })
-        || func.scalar_int_info(ty).is_some_and(|(bits, _)| bits > 64)
-    {
+    if func.types.shape(ty).is_float() || func.scalar_int_info(ty).is_some_and(|(bits, _)| bits > 64) {
         return SemanticVal::Bottom;
     }
     match fact {
@@ -109,57 +107,47 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         let widen_to_type = iterations >= 4;
         let widen_to_bottom = iterations >= MAX_ROUNDS - 2;
 
+        // Instructions and block arguments advance through the same widening rounds.
+        let merge = |v: ValueId, slot: &mut SemanticVal, incoming: SemanticVal| {
+            let cur = *slot;
+            if cur == SemanticVal::Bottom || cur == incoming { return false; }
+            let joined = cur.join(incoming);
+            if joined == cur { return false; }
+            *slot = if cur == SemanticVal::Top {
+                incoming
+            } else if widen_to_bottom {
+                SemanticVal::Bottom
+            } else if widen_to_type && semantic_v2 {
+                cur.widen(incoming, seed_from_ty(func, func.ty(v)))
+            } else {
+                joined
+            };
+            *slot != cur
+        };
+
         for &bb in &rpo {
             if iterations == 1 {
                 visited[bb.index()] = true;
             }
-            if !reachable[bb.index()] {
-                continue;
-            }
+            if !reachable[bb.index()] { continue; }
             let block = &func.blocks[bb.index()];
 
             let mut assumed_false = false;
-            for &v in &block.insts {
-                let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+            for (v, rec) in func.live_insts(&block.insts) {
                 if rec.op == Opcode::Assume {
                     let cond = ValueId(rec.a);
                     if vals[cond.index()].as_const() == Some(0) {
                         assumed_false = true;
                         break;
                     }
-                    if let Some((x, narrower)) =
-                        assumed_integer_range(func, cond, &vals, semantic_v2)
-                    {
+                    if let Some((x, narrower)) = assumed_integer_range(func, cond, &vals, semantic_v2) {
                         scoped_inputs.push((x, std::mem::replace(&mut vals[x.index()], narrower)));
                     }
                 }
                 let cur = vals[v.index()];
-                if cur == SemanticVal::Bottom {
-                    continue;
-                }
+                if cur == SemanticVal::Bottom { continue; }
                 let next = eval_inst_lattice(func, v, &vals, semantic_v2);
-                if cur == next {
-                    continue;
-                }
-                let joined = cur.join(next);
-                let merged = if joined == cur {
-                    cur
-                } else if cur == SemanticVal::Top {
-                    next
-                } else if widen_to_bottom {
-                    SemanticVal::Bottom
-                } else if widen_to_type && semantic_v2 {
-                    cur.widen(next, seed_from_ty(func, func.ty(v)))
-                } else {
-                    joined
-                };
-                if merged != cur {
-                    vals[v.index()] = merged;
-                    changed = true;
-                }
+                changed |= merge(v, &mut vals[v.index()], next);
             }
             if assumed_false {
                 for (x, original) in scoped_inputs.drain(..).rev() {
@@ -169,118 +157,37 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
             }
 
             // Propagate reachability and block-argument values along feasible outgoing edges only.
-            let mut propagate_edge = |target_bb: BlockId,
-                                  args: &[ValueId],
-                                  reachable: &mut [bool],
-                                  vals: &mut [SemanticVal],
-                                  changed: &mut bool| {
-                if iterations == 1 && visited[target_bb.index()] {
-                    back_edge = true;
-                }
-                if !reachable[target_bb.index()] {
-                    reachable[target_bb.index()] = true;
-                    *changed = true;
-                }
-                let dst_params = &func.blocks[target_bb.index()].params;
-                for (&pid, &aid) in dst_params.iter().zip(args.iter()) {
-                    let incoming = vals[aid.index()];
-                    let cur = vals[pid.index()];
-                    if cur == SemanticVal::Bottom || cur == incoming {
-                        continue;
-                    }
-                    let joined = cur.join(incoming);
-                    let merged = if joined == cur {
-                        cur
-                    } else if cur == SemanticVal::Top {
-                        incoming
-                    } else if widen_to_bottom {
-                        SemanticVal::Bottom
-                    } else if widen_to_type && semantic_v2 {
-                        cur.widen(incoming, seed_from_ty(func, func.ty(pid)))
-                    } else {
-                        joined
-                    };
-                    if merged != cur {
-                        vals[pid.index()] = merged;
-                        *changed = true;
-                    }
+            let mut propagate = |edge: &JumpTarget, vals: &mut [SemanticVal]| {
+                let dst = edge.block.index();
+                back_edge |= iterations == 1 && visited[dst];
+                changed |= !reachable[dst];
+                reachable[dst] = true;
+                let args = func.edge_arg_slice(edge.args);
+                for (&param, &arg) in func.blocks[dst].params.iter().zip(args) {
+                    let incoming = vals[arg.index()];
+                    changed |= merge(param, &mut vals[param.index()], incoming);
                 }
             };
 
             match &block.term {
-                Terminator::Goto(t) => {
-                    propagate_edge(
-                        t.block,
-                        func.edge_arg_slice(t.args),
-                        &mut reachable,
-                        &mut vals,
-                        &mut changed,
-                    );
-                }
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => {
+                Terminator::Goto(t) => propagate(t, &mut vals),
+                Terminator::Branch { cond, then_target, else_target } => {
                     let cv = vals[cond.index()];
                     match cv.as_const() {
-                        Some(0) => propagate_edge(
-                            else_target.block,
-                            func.edge_arg_slice(else_target.args),
-                            &mut reachable,
-                            &mut vals,
-                            &mut changed,
-                        ),
-                        Some(_) => propagate_edge(
-                            then_target.block,
-                            func.edge_arg_slice(then_target.args),
-                            &mut reachable,
-                            &mut vals,
-                            &mut changed,
-                        ),
+                        Some(0) => propagate(else_target, &mut vals),
+                        Some(_) => propagate(then_target, &mut vals),
                         None if cv != SemanticVal::Top => {
-                            propagate_edge(
-                                then_target.block,
-                                func.edge_arg_slice(then_target.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
-                            propagate_edge(
-                                else_target.block,
-                                func.edge_arg_slice(else_target.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
+                            propagate(then_target, &mut vals);
+                            propagate(else_target, &mut vals);
                         }
                         None => {}
                     }
                 }
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
+                Terminator::Switch { discriminant, cases, otherwise } => {
                     let dv = vals[discriminant.index()];
                     if let Some(d) = dv.as_const() {
-                        if let Some(&(_, t)) = cases.iter().find(|&&(k, _)| k == d) {
-                            propagate_edge(
-                                t.block,
-                                func.edge_arg_slice(t.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
-                        } else {
-                            propagate_edge(
-                                otherwise.block,
-                                func.edge_arg_slice(otherwise.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
-                        }
+                        let edge = cases.iter().find(|(k, _)| *k == d).map_or(otherwise, |(_, t)| t);
+                        propagate(edge, &mut vals);
                     } else if dv != SemanticVal::Top {
                         // Prune unreachable enum `Switch` arms using producer-certified
                         // `inhabited_variants` (e.g. `Result<T, Infallible>`).
@@ -297,9 +204,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                                                 .semantic()
                                                 .discriminant(base_ty, vi)
                                                 .unwrap_or(u128::from(vi));
-                                            kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                                                func, disc_ty, disc,
-                                            )
+                                            kfrc_cfg_ir::abi::normalize_disc_for_ty(func, disc_ty, disc)
                                         })
                                         .collect()
                                 })
@@ -309,10 +214,8 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                         };
                         let disc_ty = func.ty(*discriminant);
                         let disc_int_info = func.scalar_int_info(disc_ty);
-                        let disc_is_signed_int = matches!(
-                            func.types.shape(disc_ty),
-                            TypeShape::Int { signed: true, .. }
-                        );
+                        let disc_is_signed_int =
+                            matches!(func.types.shape(disc_ty), TypeShape::Int { signed: true, .. });
                         let key_feasible = |k: u64| -> bool {
                             if let Some(ref inh) = inhabited_discs
                                 && !inh.contains(&k)
@@ -322,21 +225,13 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                             match dv {
                                 SemanticVal::Known(f) => {
                                     if disc_is_signed_int {
-                                        if !semantic_v2 {
-                                            return true;
-                                        }
-                                        let Some((bits, _)) = disc_int_info else {
-                                            return true;
-                                        };
+                                        if !semantic_v2 { return true; }
+                                        let Some((bits, _)) = disc_int_info else { return true; };
                                         let (smin, smax) = f.signed_bounds(bits);
                                         let shift = 64 - bits;
                                         let sk = ((k << shift) as i64) >> shift;
-                                        if sk < smin || sk > smax {
-                                            return false;
-                                        }
-                                        if k < 8 && (f.excluded_small & (1u8 << (k as u8))) != 0 {
-                                            return false;
-                                        }
+                                        if sk < smin || sk > smax { return false; }
+                                        if k < 8 && (f.excluded_small & (1u8 << (k as u8))) != 0 { return false; }
                                         true
                                     } else {
                                         !f.excludes_const(k)
@@ -346,45 +241,26 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                             }
                         };
                         for &(k, t) in cases {
-                            if !key_feasible(k) {
-                                continue;
-                            }
-                            propagate_edge(
-                                t.block,
-                                func.edge_arg_slice(t.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
+                            if !key_feasible(k) { continue; }
+                            propagate(&t, &mut vals);
                         }
                         let otherwise_reachable = match inhabited_discs {
-                            Some(ref inh) => inh
-                                .iter()
-                                .any(|&d| key_feasible(d) && !cases.iter().any(|&(k, _)| k == d)),
+                            Some(ref inh) => {
+                                inh.iter().any(|&d| key_feasible(d) && !cases.iter().any(|&(k, _)| k == d))
+                            }
                             None if !disc_is_signed_int => match dv {
-                                SemanticVal::Known(f)
-                                    if f.umax >= f.umin && f.umax - f.umin <= 64 =>
-                                {
-                                    (f.umin..=f.umax).any(|v| {
-                                        !f.excludes_const(v)
-                                            && !cases.iter().any(|&(k, _)| k == v)
-                                    })
-                                }
+                                SemanticVal::Known(f) if f.umax >= f.umin && f.umax - f.umin <= 64 => (f.umin..=f.umax)
+                                    .any(|v| !f.excludes_const(v) && !cases.iter().any(|&(k, _)| k == v)),
                                 _ => true,
                             },
                             None if semantic_v2 => match (dv, disc_int_info) {
                                 (SemanticVal::Known(f), Some((bits, true))) => {
                                     let (smin, smax) = f.signed_bounds(bits);
                                     if smax >= smin && (smax as i128 - smin as i128) <= 64 {
-                                        let mask = if bits == 64 {
-                                            u64::MAX
-                                        } else {
-                                            (1u64 << bits) - 1
-                                        };
+                                        let mask = low_mask(bits);
                                         (smin..=smax).any(|sv| {
                                             let k = (sv as u64) & mask;
-                                            key_feasible(k)
-                                                && !cases.iter().any(|&(ck, _)| ck == k)
+                                            key_feasible(k) && !cases.iter().any(|&(ck, _)| ck == k)
                                         })
                                     } else {
                                         true
@@ -395,13 +271,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                             None => true,
                         };
                         if otherwise_reachable {
-                            propagate_edge(
-                                otherwise.block,
-                                func.edge_arg_slice(otherwise.args),
-                                &mut reachable,
-                                &mut vals,
-                                &mut changed,
-                            );
+                            propagate(otherwise, &mut vals);
                         }
                     }
                 }
@@ -466,11 +336,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
         }
     }
 
-    LatticeResult {
-        values: vals,
-        reachable_blocks: reachable,
-        iterations,
-    }
+    LatticeResult { values: vals, reachable_blocks: reachable, iterations }
 }
 
 /// Intersect a scalar operand with an explicit comparison in `Assume`. Only a literal RHS
@@ -483,45 +349,24 @@ fn assumed_integer_range(
     semantic_v2: bool,
 ) -> Option<(ValueId, SemanticVal)> {
     let cmp = func.inst(cond);
-    if cmp.op != Opcode::BinOp {
-        return None;
-    }
+    if cmp.op != Opcode::BinOp { return None; }
     let (x, rhs) = (ValueId(cmp.a), ValueId(cmp.b));
     let (bits, signed) = func.scalar_int_info(func.ty(x))?;
-    if !(1..=64).contains(&bits) || func.ty(rhs) != func.ty(x) {
-        return None;
-    }
+    if !(1..=64).contains(&bits) || func.ty(rhs) != func.ty(x) { return None; }
     let literal = func.inst(rhs);
-    if literal.op != Opcode::Const {
-        return None;
-    }
-    let ConstData::Scalar(c) = func.consts[literal.aux as usize] else {
-        return None;
-    };
+    if literal.op != Opcode::Const { return None; }
+    let ConstData::Scalar(c) = func.consts[literal.aux as usize] else { return None; };
     let old = vals[x.index()];
-    if old == SemanticVal::Top {
-        return None;
-    }
+    if old == SemanticVal::Top { return None; }
     let mask = u64::MAX >> (64 - bits);
     let bound = c as u64 & mask;
     let op = decode_binop(cmp.aux);
 
     if cmp.is_signed() || signed {
-        if !semantic_v2 {
-            return None;
-        }
+        if !semantic_v2 { return None; }
         let shift = 64 - bits;
         let sb = ((bound << shift) as i64) >> shift;
-        let ty_min = if bits == 64 {
-            i64::MIN
-        } else {
-            -(1i64 << (bits - 1))
-        };
-        let ty_max = if bits == 64 {
-            i64::MAX
-        } else {
-            (1i64 << (bits - 1)) - 1
-        };
+        let (ty_min, ty_max) = signed_limits(bits);
         let refined = match op {
             BinaryOp::Lt => SemanticFacts::signed_range(ty_min, sb.checked_sub(1)?, bits),
             BinaryOp::Le => SemanticFacts::signed_range(ty_min, sb, bits),
@@ -557,23 +402,13 @@ fn assumed_integer_range(
     (new != old).then_some((x, new))
 }
 
-fn eval_inst_lattice(
-    func: &Function,
-    v: ValueId,
-    vals: &[SemanticVal],
-    semantic_v2: bool,
-) -> SemanticVal {
+fn eval_inst_lattice(func: &Function, v: ValueId, vals: &[SemanticVal], semantic_v2: bool) -> SemanticVal {
     let rec = func.inst(v);
     match rec.op {
         Opcode::Const => match &func.consts[rec.aux as usize] {
             ConstData::Scalar(c) => {
                 // L13: Never attach integer Const/UnsignedRange/NonNull lattice facts to IEEE-754 floats.
-                if matches!(func.types.shape(func.ty(v)), TypeShape::Float { .. })
-                    || func
-                        .types
-                        .size_align(func.ty(v))
-                        .is_some_and(|sa| sa.size > 8)
-                {
+                if func.types.shape(func.ty(v)).is_float() || func.types.is_wider_than_word(func.ty(v)) {
                     SemanticVal::Bottom
                 } else {
                     u64::try_from(*c).map_or(SemanticVal::Bottom, SemanticVal::constant)
@@ -603,47 +438,27 @@ fn eval_inst_lattice(
                 }
                 if inh.len() == 1 {
                     let only_v = inh[0];
-                    let disc = func
-                        .types
-                        .semantic()
-                        .discriminant(base_ty, only_v)
-                        .unwrap_or(u128::from(only_v));
-                    return SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                        func, dst_ty, disc,
-                    ));
+                    let disc = func.types.semantic().discriminant(base_ty, only_v).unwrap_or(u128::from(only_v));
+                    return SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc));
                 }
             }
             let src = vals[rec.a as usize];
             if let Some(var) = src.as_single_variant() {
-                let disc = func
-                    .types
-                    .semantic()
-                    .discriminant(base_ty, var)
-                    .unwrap_or(u128::from(var));
+                let disc = func.types.semantic().discriminant(base_ty, var).unwrap_or(u128::from(var));
                 SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc))
             } else if let Some(c) = src.as_const() {
                 if let Some(el) = func.types.enum_layout(base_ty) {
                     match &el.encoding {
                         kfrc_body::TagEncoding::Single { discriminant, .. } => {
-                            SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                                func,
-                                dst_ty,
-                                *discriminant,
-                            ))
+                            SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, *discriminant))
                         }
                         kfrc_body::TagEncoding::Direct { .. } => {
-                            SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                                func,
-                                dst_ty,
-                                u128::from(c),
-                            ))
+                            SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(c)))
                         }
                         kfrc_body::TagEncoding::Niche { .. } => {
-                            if let Some((_, disc)) = kfrc_cfg_ir::abi::decode_niche_variant(
-                                &func.types,
-                                base_ty,
-                                u128::from(c),
-                            ) {
+                            if let Some((_, disc)) =
+                                kfrc_cfg_ir::abi::decode_niche_variant(&func.types, base_ty, u128::from(c))
+                            {
                                 SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
                                     func,
                                     dst_ty,
@@ -659,14 +474,11 @@ fn eval_inst_lattice(
                     SemanticVal::constant(c)
                 }
             } else if src.is_non_null() {
-                if func.types.size_align(base_ty).is_some_and(|sa| sa.size == 8)
+                if func.types.size_of(base_ty) == Some(8)
                     && let Some(el) = func.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
-                    && let kfrc_body::TagEncoding::Niche {
-                        untagged_variant,
-                        niche_variants,
-                        niche_start,
-                    } = &el.encoding
+                    && let kfrc_body::TagEncoding::Niche { untagged_variant, niche_variants, niche_start } =
+                        &el.encoding
                     && *niche_start == 0
                     && niche_variants.start() == niche_variants.end()
                 {
@@ -675,9 +487,7 @@ fn eval_inst_lattice(
                         .semantic()
                         .discriminant(base_ty, *untagged_variant)
                         .unwrap_or(u128::from(*untagged_variant));
-                    SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                        func, dst_ty, disc,
-                    ))
+                    SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc))
                 } else {
                     val_from_type(func, dst_ty)
                 }
@@ -685,11 +495,8 @@ fn eval_inst_lattice(
                 let base_v = ValueId(rec.a);
                 if kfrc_cfg_ir::summary::mem_access_bytes(func, base_ty) == 1
                     && let Some(el) = func.types.enum_layout(base_ty)
-                    && let kfrc_body::TagEncoding::Niche {
-                        untagged_variant,
-                        niche_variants,
-                        niche_start,
-                    } = &el.encoding
+                    && let kfrc_body::TagEncoding::Niche { untagged_variant, niche_variants, niche_start } =
+                        &el.encoding
                 {
                     let n_niches = (*niche_variants.end() - *niche_variants.start()) as u128;
                     // Phase U1: Check 5D `SemanticFacts::excludes_const` first (handles
@@ -707,18 +514,12 @@ fn eval_inst_lattice(
                             .semantic()
                             .discriminant(base_ty, *untagged_variant)
                             .unwrap_or(u128::from(*untagged_variant));
-                        return SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                            func, dst_ty, disc,
-                        ));
+                        return SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc));
                     }
                     let inner_vr = func.types.scalar_valid_range(base_ty).or_else(|| {
                         let br = func.inst(base_v);
-                        if br.op == Opcode::Cast
-                            && decode_cast(br.aux) == CastKind::Transmute
-                            && kfrc_cfg_ir::summary::mem_access_bytes(
-                                func,
-                                func.ty(ValueId(br.a)),
-                            ) == 1
+                        if br.cast_kind() == Some(CastKind::Transmute)
+                            && kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(ValueId(br.a))) == 1
                         {
                             func.types.scalar_valid_range(func.ty(ValueId(br.a)))
                         } else {
@@ -739,9 +540,7 @@ fn eval_inst_lattice(
                                 .semantic()
                                 .discriminant(base_ty, *untagged_variant)
                                 .unwrap_or(u128::from(*untagged_variant));
-                            return SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(
-                                func, dst_ty, disc,
-                            ));
+                            return SemanticVal::constant(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, disc));
                         }
                     }
                 }
@@ -756,8 +555,7 @@ fn eval_inst_lattice(
             if let Some([_, len]) = crate::semantic::pair_words(func, base) {
                 vals[len.index()]
             } else {
-                crate::semantic::slice_len_facts(func, src)
-                    .map_or(SemanticVal::Bottom, SemanticVal::from_facts)
+                crate::semantic::slice_len_facts(func, src).map_or(SemanticVal::Bottom, SemanticVal::from_facts)
             }
         }
         Opcode::SlicePtr => {
@@ -777,11 +575,7 @@ fn eval_inst_lattice(
             }
             let op = decode_binop(rec.aux);
             if op == BinaryOp::Offset {
-                return if l.is_non_null() {
-                    SemanticVal::non_null()
-                } else {
-                    SemanticVal::Bottom
-                };
+                return if l.is_non_null() { SemanticVal::non_null() } else { SemanticVal::Bottom };
             }
             let lhs_ty = func.ty(ValueId(rec.a));
             let Some((bits, ty_signed)) = func.scalar_int_info(lhs_ty) else {
@@ -797,11 +591,7 @@ fn eval_inst_lattice(
                 return SemanticVal::constant(res);
             }
             if op == BinaryOp::Cmp {
-                return if semantic_v2 {
-                    SemanticVal::ordering()
-                } else {
-                    SemanticVal::Bottom
-                };
+                return if semantic_v2 { SemanticVal::ordering() } else { SemanticVal::Bottom };
             }
             if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
                 && !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts")
@@ -809,11 +599,7 @@ fn eval_inst_lattice(
                 let check_vr = |val_v: ValueId, c: u64| -> Option<SemanticVal> {
                     let vr = func.types.scalar_valid_range(func.ty(val_v))?;
                     if vr.bits() == bits && !vr.is_full() {
-                        let mask = if bits == 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
+                        let mask = low_mask(bits);
                         if !vr.contains(u128::from(c & mask)) {
                             return Some(SemanticVal::constant(u64::from(op == BinaryOp::Ne)));
                         }
@@ -834,8 +620,7 @@ fn eval_inst_lattice(
             // x - x % k is floor(x / k) * k.
             if op == BinaryOp::Sub && !signed {
                 let rem = func.inst(ValueId(rec.b));
-                if rem.op == Opcode::BinOp
-                    && decode_binop(rem.aux) == BinaryOp::Rem
+                if rem.binary_op() == Some(BinaryOp::Rem)
                     && rem.a == rec.a
                     && !rem.is_signed()
                     && func.ty(ValueId(rec.b)) == lhs_ty
@@ -869,11 +654,7 @@ fn eval_inst_lattice(
                     && bits <= 64
                     && let SemanticVal::Known(xf) = x
                 {
-                    let mask = if bits == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << bits) - 1
-                    };
+                    let mask = low_mask(bits);
                     let mut f = SemanticFacts::UNCONSTRAINED;
                     f.known_zero = (xf.known_one & mask) | !mask;
                     f.known_one = xf.known_zero & mask;
@@ -897,11 +678,7 @@ fn eval_inst_lattice(
             {
                 let src_info = func.scalar_int_info(func.ty(ValueId(rec.a)));
                 let is_signed_widen = src_info.is_some_and(|(sb, ss)| ss && bits > sb);
-                let mask = if bits >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << bits) - 1
-                };
+                let mask = low_mask(bits);
                 if !dst_signed && !is_signed_widen {
                     if let Some(xc) = x.as_const() {
                         return SemanticVal::constant(xc & mask);
@@ -963,9 +740,8 @@ fn eval_inst_lattice(
                 }
             }
             if matches!(ckind, CastKind::PtrToPtr | CastKind::Transmute)
-                && !matches!(func.types.shape(dst_ty), TypeShape::Float { .. })
-                && func.types.size_align(func.ty(ValueId(rec.a))).map(|s| s.size)
-                    == func.types.size_align(dst_ty).map(|s| s.size)
+                && !func.types.shape(dst_ty).is_float()
+                && func.types.size_of(func.ty(ValueId(rec.a))) == func.types.size_of(dst_ty)
             {
                 if semantic_v2
                     && ckind == CastKind::Transmute
@@ -977,19 +753,11 @@ fn eval_inst_lattice(
                     && let SemanticVal::Known(xf) = x
                 {
                     if let Some(xc) = x.as_const() {
-                        let mask = if bits >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
+                        let mask = low_mask(bits);
                         return SemanticVal::constant(xc & mask);
                     }
                     if !src_signed && !dst_signed {
-                        let mask = if bits >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
+                        let mask = low_mask(bits);
                         let mut f = SemanticFacts::UNCONSTRAINED;
                         f.known_zero = (xf.known_zero & mask) | !mask;
                         f.known_one = xf.known_one & mask;
@@ -1020,9 +788,7 @@ fn eval_inst_lattice(
                 let xf = x.facts();
                 let src_non_null = x.is_non_null();
                 if !matches!(ty_sv, SemanticVal::Bottom) {
-                    if semantic_v2
-                        && let SemanticVal::Known(mut tf) = ty_sv
-                    {
+                    if semantic_v2 && let SemanticVal::Known(mut tf) = ty_sv {
                         if src_non_null {
                             tf.non_null = true;
                         }
@@ -1047,11 +813,7 @@ fn eval_inst_lattice(
                     if is_unsigned_dst {
                         f.known_zero = xf.known_zero;
                         f.known_one = xf.known_one;
-                        f.umin = if src_non_null {
-                            1u64.max(xf.known_one)
-                        } else {
-                            xf.known_one
-                        };
+                        f.umin = if src_non_null { 1u64.max(xf.known_one) } else { xf.known_one };
                         f.umax = !xf.known_zero;
                     }
                     f.non_null = src_non_null;
@@ -1071,26 +833,16 @@ fn eval_inst_lattice(
         }
         Opcode::MakeAggregate if rec.b == 1 => {
             let f0 = ValueId(func.extra_slice(rec.a, rec.b)[0]);
-            if func.types.size_align(func.ty(v)).map(|s| s.size)
-                == func.types.size_align(func.ty(f0)).map(|s| s.size)
-            {
+            if func.types.size_of(func.ty(v)) == func.types.size_of(func.ty(f0)) {
                 let ty_sv = val_from_type(func, func.ty(v));
-                if !matches!(ty_sv, SemanticVal::Bottom) {
-                    ty_sv
-                } else {
-                    vals[f0.index()]
-                }
+                if !matches!(ty_sv, SemanticVal::Bottom) { ty_sv } else { vals[f0.index()] }
             } else {
                 val_from_type(func, func.ty(v))
             }
         }
         Opcode::FieldAddr | Opcode::IndexAddr => {
             let base = vals[rec.a as usize];
-            if base.is_non_null() {
-                SemanticVal::non_null()
-            } else {
-                SemanticVal::Bottom
-            }
+            if base.is_non_null() { SemanticVal::non_null() } else { SemanticVal::Bottom }
         }
         Opcode::Field => {
             let brec = func.inst(ValueId(rec.a));
@@ -1114,23 +866,11 @@ fn eval_inst_lattice(
             seed_value_facts(func, v).map_or(base_sv, |f| base_sv.meet(SemanticVal::from_facts(f)))
         }
         Opcode::VecUnary => {
-            let src_bits = func
-                .vec_width_bits(func.ty(ValueId(rec.a)))
-                .unwrap_or(128);
-            let mask_max = |lane_bits: u16| -> u64 {
-                let lanes = src_bits / lane_bits;
-                if lanes >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << lanes) - 1
-                }
-            };
-            match kfrc_cfg_ir::ir::decode_simd_op(rec.aux) {
-                kfrc_body::Simd128Op::Bitmask8 => SemanticVal::range(0, mask_max(8)),
-                kfrc_body::Simd128Op::Bitmask16 => SemanticVal::range(0, mask_max(16)),
-                kfrc_body::Simd128Op::Bitmask32 => SemanticVal::range(0, mask_max(32)),
-                kfrc_body::Simd128Op::Bitmask64 => SemanticVal::range(0, mask_max(64)),
-                _ => SemanticVal::Bottom,
+            let src_bits = func.vec_width_bits(func.ty(ValueId(rec.a))).unwrap_or(128);
+            let op = kfrc_cfg_ir::ir::decode_simd_op(rec.aux);
+            match op.bitmask_lane_bits() {
+                Some(bits) => SemanticVal::range(0, low_mask((src_bits / bits).min(64) as u8)),
+                None => SemanticVal::Bottom,
             }
         }
         Opcode::ExtractWord => {
@@ -1155,11 +895,7 @@ fn eval_inst_lattice(
             let fact_sv = val_from_fact(func, ty, func.fact(v));
             type_sv.meet(fact_sv)
         }
-        Opcode::Load
-        | Opcode::CallIndirect
-        | Opcode::InlineAsm
-        | Opcode::HeapAlloc
-        | Opcode::VariantPayload => {
+        Opcode::Load | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::HeapAlloc | Opcode::VariantPayload => {
             // L46: `HeapAlloc` (`GlobalAlloc`) is fallible and may return null; `seed_from_ty`
             // never fabricates `NonNull` for raw pointers.
             val_from_type(func, func.ty(v))
@@ -1170,11 +906,8 @@ fn eval_inst_lattice(
                 vals[rec.b as usize]
             } else if c.as_const().is_some() {
                 vals[rec.a as usize]
-            } else if matches!(
-                func.types.shape(func.ty(v)),
-                TypeShape::Int { signed: false, .. }
-            ) && let Some((x, bounded)) =
-                assumed_integer_range(func, ValueId(rec.aux), vals, semantic_v2)
+            } else if func.types.shape(func.ty(v)).is_unsigned_int()
+                && let Some((x, bounded)) = assumed_integer_range(func, ValueId(rec.aux), vals, semantic_v2)
                 && x.0 == rec.a
             {
                 bounded.join(vals[rec.b as usize])
@@ -1183,10 +916,7 @@ fn eval_inst_lattice(
             }
         }
         Opcode::SlotAddr => {
-            let align = func
-                .slots
-                .get(rec.aux as usize)
-                .map_or(1u64, |s| u64::from(s.align));
+            let align = func.slots.get(rec.aux as usize).map_or(1u64, |s| u64::from(s.align));
             let size = func.slots.get(rec.aux as usize).map_or(0u32, |s| s.size);
             SemanticVal::non_null_ref(align, size)
         }
@@ -1195,8 +925,7 @@ fn eval_inst_lattice(
             if let Some(intr) = func.intrinsics.get(rec.aux as usize)
                 && matches!(
                     intr,
-                    kfrc_body::IntegerIntrinsic::SaturatingAdd
-                        | kfrc_body::IntegerIntrinsic::SaturatingSub
+                    kfrc_body::IntegerIntrinsic::SaturatingAdd | kfrc_body::IntegerIntrinsic::SaturatingSub
                 )
                 && let Some((bits, false)) = func.scalar_int_info(func.ty(v))
                 && bits > 0
@@ -1209,7 +938,7 @@ fn eval_inst_lattice(
                     if l == SemanticVal::Top || r == SemanticVal::Top {
                         return SemanticVal::Top;
                     }
-                    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                    let mask = low_mask(bits);
                     let lf = l.facts();
                     let rf = r.facts();
                     let lmin = lf.umin.min(mask);
@@ -1221,20 +950,12 @@ fn eval_inst_lattice(
                             kfrc_body::IntegerIntrinsic::SaturatingAdd => {
                                 let lo = (u128::from(lmin) + u128::from(rmin)).min(u128::from(mask)) as u64;
                                 let hi = (u128::from(lmax) + u128::from(rmax)).min(u128::from(mask)) as u64;
-                                if lo == hi {
-                                    SemanticVal::constant(lo)
-                                } else {
-                                    SemanticVal::range(lo, hi)
-                                }
+                                if lo == hi { SemanticVal::constant(lo) } else { SemanticVal::range(lo, hi) }
                             }
                             kfrc_body::IntegerIntrinsic::SaturatingSub => {
                                 let lo = lmin.saturating_sub(rmax);
                                 let hi = lmax.saturating_sub(rmin);
-                                if lo == hi {
-                                    SemanticVal::constant(lo)
-                                } else {
-                                    SemanticVal::range(lo, hi)
-                                }
+                                if lo == hi { SemanticVal::constant(lo) } else { SemanticVal::range(lo, hi) }
                             }
                             _ => val_from_type(func, func.ty(v)),
                         };
@@ -1265,17 +986,12 @@ fn eval_binop_abstract(
     if matches!(l, SemanticVal::Bottom) && matches!(r, SemanticVal::Bottom) {
         return SemanticVal::Bottom;
     }
-    let type_max = if bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
+    let type_max = low_mask(bits);
     let narrow_default = || {
         if !signed && bits < 64 {
             SemanticVal::range(0, type_max)
         } else if signed && bits < 64 {
-            let ty_min = -(1i64 << (bits - 1));
-            let ty_max = (1i64 << (bits - 1)) - 1;
+            let (ty_min, ty_max) = signed_limits(bits);
             SemanticVal::signed_range(ty_min, ty_max, bits)
         } else {
             SemanticVal::Bottom
@@ -1311,8 +1027,9 @@ fn eval_binop_abstract(
             f.umax = !f.known_zero;
             SemanticVal::from_facts(f)
         }
-        BinaryOp::Add if !signed => {
-            if let (Some(min), Some(max)) = (lmin.checked_add(rmin), lmax.checked_add(rmax))
+        BinaryOp::Add | BinaryOp::Mul if !signed => {
+            let checked = if op == BinaryOp::Add { u64::checked_add } else { u64::checked_mul };
+            if let (Some(min), Some(max)) = (checked(lmin, rmin), checked(lmax, rmax))
                 && max <= type_max
             {
                 SemanticVal::range(min, max)
@@ -1320,82 +1037,30 @@ fn eval_binop_abstract(
                 narrow_default()
             }
         }
-        BinaryOp::AddUnchecked if !signed => {
-            let min = lmin.saturating_add(rmin).min(type_max);
-            let max = lmax.saturating_add(rmax).min(type_max);
-            if min <= max {
-                SemanticVal::range(min, max)
-            } else {
-                narrow_default()
-            }
+        BinaryOp::AddUnchecked | BinaryOp::MulUnchecked if !signed => {
+            let saturate = if op == BinaryOp::AddUnchecked { u64::saturating_add } else { u64::saturating_mul };
+            let min = saturate(lmin, rmin).min(type_max);
+            let max = saturate(lmax, rmax).min(type_max);
+            if min <= max { SemanticVal::range(min, max) } else { narrow_default() }
         }
-        BinaryOp::AddUnchecked if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            let ty_min = if bits == 64 {
-                i64::MIN
+        BinaryOp::AddUnchecked | BinaryOp::SubUnchecked if signed && semantic_v2 => {
+            let (lo, hi) = lf.signed_bounds(bits);
+            let (blo, bhi) = rf.signed_bounds(bits);
+            let (ty_min, ty_max) = signed_limits(bits);
+            let (min, max) = if op == BinaryOp::AddUnchecked {
+                (lo.saturating_add(blo), hi.saturating_add(bhi))
             } else {
-                -(1i64 << (bits - 1))
+                (lo.saturating_sub(bhi), hi.saturating_sub(blo))
             };
-            let ty_max = if bits == 64 {
-                i64::MAX
-            } else {
-                (1i64 << (bits - 1)) - 1
-            };
-            let min = lsmin.saturating_add(rsmin).clamp(ty_min, ty_max);
-            let max = lsmax.saturating_add(rsmax).clamp(ty_min, ty_max);
-            if min <= max {
-                SemanticVal::signed_range(min, max, bits)
-            } else {
-                narrow_default()
-            }
+            let min = min.clamp(ty_min, ty_max);
+            let max = max.clamp(ty_min, ty_max);
+            if min <= max { SemanticVal::signed_range(min, max, bits) } else { narrow_default() }
         }
-        BinaryOp::Sub if !signed && lmin >= rmax && lmax <= type_max => {
-            SemanticVal::range(lmin - rmax, lmax - rmin)
-        }
+        BinaryOp::Sub if !signed && lmin >= rmax && lmax <= type_max => SemanticVal::range(lmin - rmax, lmax - rmin),
         BinaryOp::SubUnchecked if !signed => {
             let max = lmax.min(type_max).saturating_sub(rmin);
             let min = lmin.saturating_sub(rmax).min(max);
             SemanticVal::range(min, max)
-        }
-        BinaryOp::SubUnchecked if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            let ty_min = if bits == 64 {
-                i64::MIN
-            } else {
-                -(1i64 << (bits - 1))
-            };
-            let ty_max = if bits == 64 {
-                i64::MAX
-            } else {
-                (1i64 << (bits - 1)) - 1
-            };
-            let min = lsmin.saturating_sub(rsmax).clamp(ty_min, ty_max);
-            let max = lsmax.saturating_sub(rsmin).clamp(ty_min, ty_max);
-            if min <= max {
-                SemanticVal::signed_range(min, max, bits)
-            } else {
-                narrow_default()
-            }
-        }
-        BinaryOp::Mul if !signed => {
-            if let (Some(min), Some(max)) = (lmin.checked_mul(rmin), lmax.checked_mul(rmax))
-                && max <= type_max
-            {
-                SemanticVal::range(min, max)
-            } else {
-                narrow_default()
-            }
-        }
-        BinaryOp::MulUnchecked if !signed => {
-            let min = lmin.saturating_mul(rmin).min(type_max);
-            let max = lmax.saturating_mul(rmax).min(type_max);
-            if min <= max {
-                SemanticVal::range(min, max)
-            } else {
-                narrow_default()
-            }
         }
         BinaryOp::Shr if !signed && rmax < u64::from(bits) && lmax <= type_max => {
             SemanticVal::range(lmin >> rmax, lmax >> rmin)
@@ -1404,10 +1069,7 @@ fn eval_binop_abstract(
             let max_shift = u64::from(bits).saturating_sub(1);
             let eff_rmax = rmax.min(max_shift);
             let eff_rmin = rmin.min(eff_rmax);
-            SemanticVal::range(
-                lmin.min(type_max) >> eff_rmax,
-                lmax.min(type_max) >> eff_rmin,
-            )
+            SemanticVal::range(lmin.min(type_max) >> eff_rmax, lmax.min(type_max) >> eff_rmin)
         }
         BinaryOp::Shl | BinaryOp::ShlUnchecked if !signed => {
             if rmin == rmax && rmin < u64::from(bits) {
@@ -1431,87 +1093,16 @@ fn eval_binop_abstract(
         BinaryOp::Div | BinaryOp::DivExact if !signed && rmin > 0 && lmax <= type_max => {
             SemanticVal::range(lmin / rmax, lmax / rmin)
         }
-        BinaryOp::Rem if !signed && rmin > 0 && lmax <= type_max => {
-            SemanticVal::range(0, lmax.min(rmax - 1))
-        }
-        BinaryOp::Lt if !signed => {
-            if lmax < rmin {
-                SemanticVal::constant(1)
-            } else if lmin >= rmax {
-                SemanticVal::constant(0)
+        BinaryOp::Rem if !signed && rmin > 0 && lmax <= type_max => SemanticVal::range(0, lmax.min(rmax - 1)),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge if !signed || semantic_v2 => {
+            let result = if signed {
+                compare_ranges(op, lf.signed_bounds(bits), rf.signed_bounds(bits))
             } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Le if !signed => {
-            if lmax <= rmin {
-                SemanticVal::constant(1)
-            } else if lmin > rmax {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Gt if !signed => {
-            if lmin > rmax {
-                SemanticVal::constant(1)
-            } else if lmax <= rmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Ge if !signed => {
-            if lmin >= rmax {
-                SemanticVal::constant(1)
-            } else if lmax < rmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Lt if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmax < rsmin {
-                SemanticVal::constant(1)
-            } else if lsmin >= rsmax {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Le if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmax <= rsmin {
-                SemanticVal::constant(1)
-            } else if lsmin > rsmax {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Gt if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmin > rsmax {
-                SemanticVal::constant(1)
-            } else if lsmax <= rsmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Ge if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmin >= rsmax {
-                SemanticVal::constant(1)
-            } else if lsmax < rsmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
+                compare_ranges(op, (lmin, lmax), (rmin, rmax))
+            };
+            match result {
+                Some(value) => SemanticVal::constant(u64::from(value)),
+                None => SemanticVal::range(0, 1),
             }
         }
         BinaryOp::Eq | BinaryOp::Ne => {
@@ -1527,18 +1118,12 @@ fn eval_binop_abstract(
                 let (rsmin, rsmax) = rf.signed_bounds(bits);
                 lsmax < rsmin
                     || rsmax < lsmin
-                    || r.as_const()
-                        .is_some_and(|rc| rc < 8 && (lf.excluded_small & (1u8 << (rc as u8))) != 0)
-                    || l.as_const()
-                        .is_some_and(|lc| lc < 8 && (rf.excluded_small & (1u8 << (lc as u8))) != 0)
+                    || r.as_const().is_some_and(|rc| rc < 8 && (lf.excluded_small & (1u8 << (rc as u8))) != 0)
+                    || l.as_const().is_some_and(|lc| lc < 8 && (rf.excluded_small & (1u8 << (lc as u8))) != 0)
             } else {
                 false
             };
-            if eq_disjoint {
-                SemanticVal::constant(u64::from(op == BinaryOp::Ne))
-            } else {
-                SemanticVal::range(0, 1)
-            }
+            if eq_disjoint { SemanticVal::constant(u64::from(op == BinaryOp::Ne)) } else { SemanticVal::range(0, 1) }
         }
         _ => SemanticVal::Bottom,
     }
@@ -1553,142 +1138,24 @@ fn eval_checked_binop_field_lattice(
     field_idx: u32,
     vals: &[SemanticVal],
 ) -> Option<SemanticVal> {
-    if cb_rec.op != Opcode::CheckedBinOp || field_idx > 1 {
-        return None;
-    }
+    if cb_rec.op != Opcode::CheckedBinOp || field_idx > 1 { return None; }
     let l = vals[cb_rec.a as usize];
     let r = vals[cb_rec.b as usize];
     if l == SemanticVal::Top || r == SemanticVal::Top {
         return Some(SemanticVal::Top);
     }
-    let op = decode_binop(cb_rec.aux);
-    let (bits, ty_signed) = func.scalar_int_info(func.ty(ValueId(cb_rec.a)))?;
-    if !matches!(bits, 8 | 16 | 32 | 64) {
-        return None;
-    }
-    let signed = cb_rec.is_signed() || ty_signed;
-
-    if let (Some(lc), Some(rc)) = (l.as_const(), r.as_const())
-        && let Some((res, ovf)) =
-            kfrc_cfg_ir::eval::eval_checked_binop_typed(op, lc, rc, bits, signed)
-    {
-        return Some(SemanticVal::constant(if field_idx == 0 {
-            res
-        } else {
-            u64::from(ovf)
-        }));
-    }
-
-    match op {
-        BinaryOp::AddWithOverflow => {
-            if r.as_const() == Some(0) {
-                return Some(if field_idx == 0 {
-                    l
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if l.as_const() == Some(0) {
-                return Some(if field_idx == 0 {
-                    r
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-        }
-        BinaryOp::SubWithOverflow => {
-            if r.as_const() == Some(0) {
-                return Some(if field_idx == 0 {
-                    l
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if cb_rec.a == cb_rec.b {
-                return Some(SemanticVal::constant(0));
-            }
-        }
-        BinaryOp::MulWithOverflow => {
-            if r.as_const() == Some(1) {
-                return Some(if field_idx == 0 {
-                    l
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if l.as_const() == Some(1) {
-                return Some(if field_idx == 0 {
-                    r
-                } else {
-                    SemanticVal::constant(0)
-                });
-            }
-            if r.as_const() == Some(0) || l.as_const() == Some(0) {
-                return Some(SemanticVal::constant(0));
-            }
-        }
-        _ => return None,
-    }
-
-    if !signed {
-        let max_val = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        let lf = l.facts();
-        let rf = r.facts();
-        let lmin = lf.umin;
-        let lmax = lf.umax.min(max_val);
-        let rmin = rf.umin;
-        let rmax = rf.umax.min(max_val);
-        if lmin <= lmax && rmin <= rmax {
-            match op {
-                BinaryOp::AddWithOverflow => {
-                    let sum_max = u128::from(lmax) + u128::from(rmax);
-                    let sum_min = u128::from(lmin) + u128::from(rmin);
-                    if sum_max <= u128::from(max_val) {
-                        return Some(if field_idx == 1 {
-                            SemanticVal::constant(0)
-                        } else {
-                            SemanticVal::range(sum_min as u64, sum_max as u64)
-                        });
-                    }
-                    if field_idx == 1 && sum_min > u128::from(max_val) {
-                        return Some(SemanticVal::constant(1));
-                    }
-                }
-                BinaryOp::SubWithOverflow => {
-                    if lmin >= rmax {
-                        return Some(if field_idx == 1 {
-                            SemanticVal::constant(0)
-                        } else {
-                            SemanticVal::range(lmin - rmax, lmax - rmin)
-                        });
-                    }
-                    if field_idx == 1 && lmax < rmin {
-                        return Some(SemanticVal::constant(1));
-                    }
-                }
-                BinaryOp::MulWithOverflow => {
-                    let prod_max = u128::from(lmax) * u128::from(rmax);
-                    let prod_min = u128::from(lmin) * u128::from(rmin);
-                    if prod_max <= u128::from(max_val) {
-                        return Some(if field_idx == 1 {
-                            SemanticVal::constant(0)
-                        } else {
-                            SemanticVal::range(prod_min as u64, prod_max as u64)
-                        });
-                    }
-                    if field_idx == 1 && prod_min > u128::from(max_val) {
-                        return Some(SemanticVal::constant(1));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
+    use crate::checked_fold::{self, Field};
+    let folded = checked_fold::fold(func, cb_rec, field_idx, [l.as_const(), r.as_const()], |max| {
+        Some([l, r].map(|val| {
+            let facts = val.facts();
+            (facts.umin, facts.umax.min(max))
+        }))
+    })?;
+    Some(match folded {
+        Field::Constant(c) => SemanticVal::constant(c),
+        Field::Identity(v) => vals[v.index()],
+        Field::Range(min, max) => SemanticVal::range(min, max),
+    })
 }
 
 #[test]

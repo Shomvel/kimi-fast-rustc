@@ -6,6 +6,7 @@
 
 use crate::artifact::{self, ArtifactMetadata};
 use crate::benchmark::{self, BenchmarkConfig, BenchmarkResult, Redirect};
+use crate::json::{push_finite_f64 as push_f64, push_json_string};
 use crate::llvm::LlvmConfig;
 use crate::rustc;
 use crate::tuning::{
@@ -927,14 +928,6 @@ fn push_optional_f64(json: &mut String, value: Option<f64>) {
     }
 }
 
-fn push_f64(json: &mut String, value: f64) {
-    if value.is_finite() {
-        write!(json, "{value}").unwrap();
-    } else {
-        json.push_str("null");
-    }
-}
-
 fn push_path(json: &mut String, path: &Path) {
     push_os_string(json, path.as_os_str());
 }
@@ -961,26 +954,6 @@ fn push_hex_object(json: &mut String, value: &[u8]) {
         json.push(HEX[(byte & 0x0f) as usize] as char);
     }
     json.push_str("\"}");
-}
-
-fn push_json_string(json: &mut String, value: &str) {
-    json.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => json.push_str("\\\""),
-            '\\' => json.push_str("\\\\"),
-            '\u{08}' => json.push_str("\\b"),
-            '\u{0c}' => json.push_str("\\f"),
-            '\n' => json.push_str("\\n"),
-            '\r' => json.push_str("\\r"),
-            '\t' => json.push_str("\\t"),
-            '\u{00}'..='\u{1f}' => {
-                write!(json, "\\u{:04x}", character as u32).unwrap();
-            }
-            _ => json.push(character),
-        }
-    }
-    json.push('"');
 }
 
 #[derive(Debug)]

@@ -46,29 +46,17 @@ impl AliasDomain {
 
     #[inline]
     pub const fn local(slot: u32) -> Self {
-        if slot < Self::MAX_TRACKED_LOCALS {
-            Self(Self::LOCAL_BASE + slot as u8)
-        } else {
-            Self::LOCAL_OVERFLOW
-        }
+        if slot < Self::MAX_TRACKED_LOCALS { Self(Self::LOCAL_BASE + slot as u8) } else { Self::LOCAL_OVERFLOW }
     }
 
     #[inline]
     pub const fn unique(id: u32) -> Self {
-        if id < Self::MAX_TRACKED_UNIQUES {
-            Self(Self::UNIQUE_BASE + id as u8)
-        } else {
-            Self::SHARED_UNKNOWN
-        }
+        if id < Self::MAX_TRACKED_UNIQUES { Self(Self::UNIQUE_BASE + id as u8) } else { Self::SHARED_UNKNOWN }
     }
 
     #[inline]
     pub const fn frozen(id: u32) -> Self {
-        if id < Self::MAX_TRACKED_FROZENS {
-            Self(Self::FROZEN_BASE + id as u8)
-        } else {
-            Self::READONLY_CONST
-        }
+        if id < Self::MAX_TRACKED_FROZENS { Self(Self::FROZEN_BASE + id as u8) } else { Self::READONLY_CONST }
     }
 
     #[inline]
@@ -92,11 +80,7 @@ impl AliasDomain {
 
     #[inline]
     pub const fn unique_index(self) -> Option<u8> {
-        if self.0 >= Self::UNIQUE_BASE && self.0 < Self::FROZEN_BASE {
-            Some(self.0 - Self::UNIQUE_BASE)
-        } else {
-            None
-        }
+        if self.0 >= Self::UNIQUE_BASE && self.0 < Self::FROZEN_BASE { Some(self.0 - Self::UNIQUE_BASE) } else { None }
     }
 
     #[inline]
@@ -207,12 +191,7 @@ pub struct EscapeState {
 }
 
 impl EscapeState {
-    pub const EMPTY: Self = Self {
-        locals: 0,
-        ro_locals: 0,
-        uniques: 0,
-        local_overflow: false,
-    };
+    pub const EMPTY: Self = Self { locals: 0, ro_locals: 0, uniques: 0, local_overflow: false };
 
     #[inline]
     pub const fn mark_escaped(&mut self, domain: AliasDomain) {
@@ -256,32 +235,20 @@ impl EscapeState {
 /// accesses refer to disjoint memory (or at least one is pure).
 #[inline]
 pub const fn may_alias(a: AliasDomain, b: AliasDomain, escape: EscapeState) -> bool {
-    if a.is_none() || b.is_none() {
-        return false;
-    }
+    if a.is_none() || b.is_none() { return false; }
     // Same exact domain always aliases (unless pure, already filtered).
-    if a.0 == b.0 {
-        return true;
-    }
+    if a.0 == b.0 { return true; }
     let a_esc = a.is_escaped(escape);
     let b_esc = b.is_escaped(escape);
 
     // Unescaped locals only alias themselves (already handled by `a.0 == b.0`).
-    if a.is_local() && !a_esc {
-        return false;
-    }
-    if b.is_local() && !b_esc {
-        return false;
-    }
+    if a.is_local() && !a_esc { return false; }
+    if b.is_local() && !b_esc { return false; }
 
     // Unescaped Unique borrows are mutually disjoint from all other domains,
     // including Frozen borrows and SharedUnknown.
-    if a.unique_index().is_some() && !a_esc {
-        return false;
-    }
-    if b.unique_index().is_some() && !b_esc {
-        return false;
-    }
+    if a.unique_index().is_some() && !a_esc { return false; }
+    if b.unique_index().is_some() && !b_esc { return false; }
 
     // Frozen/Const domains can alias each other or SharedUnknown for reads,
     // never unescaped Local or unescaped Unique (already ruled out above).
@@ -290,26 +257,14 @@ pub const fn may_alias(a: AliasDomain, b: AliasDomain, escape: EscapeState) -> b
 
 /// Returns `true` if a store to `writer` can clobber a load from `reader`.
 #[inline]
-pub const fn write_may_clobber_read(
-    writer: AliasDomain,
-    reader: AliasDomain,
-    escape: EscapeState,
-) -> bool {
-    if writer.is_none() || reader.is_none() {
-        return false;
-    }
+pub const fn write_may_clobber_read(writer: AliasDomain, reader: AliasDomain, escape: EscapeState) -> bool {
+    if writer.is_none() || reader.is_none() { return false; }
     // Read-only domains can never be legally written through any valid alias.
-    if reader.is_frozen_or_const() || writer.is_frozen_or_const() {
-        return false;
-    }
-    if writer.0 == reader.0 {
-        return true;
-    }
+    if reader.is_frozen_or_const() || writer.is_frozen_or_const() { return false; }
+    if writer.0 == reader.0 { return true; }
     // B1 (`ReadOnlyEscaped`): a `Local(k)` that only escaped via `&T` (`T: Freeze`) has
     // no escaped mutable alias, so no distinct writer (including `SHARED_UNKNOWN`) can clobber it!
-    if reader.is_local() && !reader.is_mut_escaped(escape) {
-        return false;
-    }
+    if reader.is_local() && !reader.is_mut_escaped(escape) { return false; }
     may_alias(writer, reader, escape)
 }
 

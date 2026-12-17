@@ -13,19 +13,17 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    BinaryOp, BitCountKind, CastKind, FloatIntrinsic, FunctionAbi, FunnelDirection,
-    IntegerIntrinsic, PassMode, ScalarAbi, Simd128Op, TypeOracle, TypeShape, UnaryOp,
+    BinaryOp, BitCountKind, CastKind, FloatIntrinsic, FunctionAbi, FunnelDirection, IntegerIntrinsic, PassMode,
+    ScalarAbi, Simd128Op, TypeOracle, TypeShape, UnaryOp,
 };
 use kfrc_cfg_ir::LirFunction;
 use kfrc_cfg_ir::ir::{
-    BlockId, CallingConv, ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
-    decode_binop, decode_cast, decode_float_intrinsic, decode_simd128, decode_unop,
+    BlockId, CallingConv, ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    decode_cast, decode_float_intrinsic, decode_simd128, decode_unop,
 };
 use kfrc_cfg_regalloc::RegClass;
 
-pub use crate::mir::{
-    AluOp, CallStackArg, CondCode, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, XmmOperand, XmmReg,
-};
+pub use crate::mir::{AluOp, CallStackArg, CondCode, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, XmmOperand, XmmReg};
 
 /// Physical x86-64 System V GPR ABI register sequences.
 pub const SYSV_ARG_REGS: [u8; 6] = [7, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
@@ -71,181 +69,47 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
     // `PlaceAddress` MIR returns and raw `PassMode::Indirect`), allocate a callee-local stack
     // buffer instead of taking an `sret` pointer in `param 0` (`%rdi`), and load
     // `WIDE_RET_REGS[0..gprs]` at every `Terminator::Return`.
-    if let CallingConv::WideMultiRegReturn { gprs, xmms: 0 } = func.calling_conv
-        && (3..=6).contains(&gprs)
-        && kfrc_cfg_ir::abi::sret_return_size(func) == Some(u64::from(gprs) * 8)
-    {
+    if let Some(gprs) = func.wide_return_gprs() {
         // The ABI is known now. The offset depends on which buffers survive.
         isel.wide_sret_slot = Some((0, gprs));
     }
 
-    // Pre-allocate VRegs for all entry parameters and block params so cross-block uses resolve.
-    // Enforce SysV AMD64 psABI §3.2.3 all-or-nothing register allocation for 2-lane args (L17 #2).
-    let mut abi_reg_idx = 0usize;
-    let mut abi_xmm_idx = 0u8;
+    // Allocate entry VRegs before block selection so cross-block uses
+    // resolve. A GPR wrapper transported in XMM gets a move at entry.
+    let mut args = abi::ArgCursor::default();
     for (i, &pv) in func.param_values.iter().enumerate() {
-        if i == 0 && isel.wide_sret_slot.is_some() {
-            let vr = isel.alloc_vreg();
+        let mode = if i == 0 && isel.wide_sret_slot.is_some() {
+            PassMode::Ignore
+        } else {
+            func.abi.args.get(i).copied().unwrap_or(PassMode::Direct)
+        };
+        let locations = isel.assign_param(&mut args, mode, pv);
+        let class = match mode {
+            PassMode::DirectScalar(s) if s.is_float && isel.is_float_val(pv) => Some(RegClass::Float),
+            PassMode::Vector { bytes } => isel.vec_class_of_ty(func.ty(pv)).or_else(|| match bytes {
+                16 => None, // legacy non-SIMD value carried as a pair of GPRs
+                64.. => Some(RegClass::Vec512),
+                32.. => Some(RegClass::Vec256),
+                _ => Some(RegClass::Vec128),
+            }),
+            _ => None,
+        };
+        if let Some(class) = class {
+            let vr = isel.alloc_xmm_vreg(class);
             isel.val_to_vreg[pv.index()] = Some(vr);
+            if let Some(abi::ArgLoc::Xmm(index, _)) = locations[0] {
+                isel.entry_bindings_xmm.insert(vr, XmmReg(index));
+            }
             continue;
         }
-        let mode = func.abi.args.get(i).copied().unwrap_or(PassMode::Direct);
-        match mode {
-            PassMode::Ignore | PassMode::IndirectOnStack => {
-                // `IndirectOnStack` does NOT consume a GPR register; it is materialized via
-                // `Lea [rbp + 16 + off]` at entry.
-                let vr = isel.alloc_vreg();
-                isel.val_to_vreg[pv.index()] = Some(vr);
-            }
-            PassMode::DirectScalar(ScalarAbi { is_float: true, .. }) => {
-                if isel.is_float_val(pv) {
-                    let vr = isel.alloc_xmm_vreg(RegClass::Float);
-                    isel.val_to_vreg[pv.index()] = Some(vr);
-                    if abi_xmm_idx < 8 {
-                        isel.entry_bindings_xmm.insert(vr, XmmReg(abi_xmm_idx));
-                        abi_xmm_idx += 1;
-                    }
-                } else {
-                    // Transparent GPR wrapper (e.g. `struct Meters(f64)`): homed in Bank-0 GPR.
-                    let vr = isel.alloc_vreg();
-                    isel.val_to_vreg[pv.index()] = Some(vr);
-                    if abi_xmm_idx < 8 {
-                        abi_xmm_idx += 1;
-                    }
-                }
-            }
-            PassMode::Vector { bytes } => {
-                if let Some(cls) = isel.vec_class_of_ty(func.ty(pv)) {
-                    let xv = isel.alloc_xmm_vreg(cls);
-                    isel.val_to_vreg[pv.index()] = Some(xv);
-                    if abi_xmm_idx < 8 {
-                        isel.entry_bindings_xmm.insert(xv, XmmReg(abi_xmm_idx));
-                        abi_xmm_idx += 1;
-                    }
-                } else if bytes == 16 {
-                    // Legacy non-`TypeShape::Simd` 16B param passed as `Vector { bytes: 16 }`:
-                    // receives into Bank-0 `(lo, hi)` unpacked from `xmm` at entry.
-                    let vr = isel.alloc_vreg();
-                    let hi = isel.alloc_vreg();
-                    isel.val_to_vreg[pv.index()] = Some(vr);
-                    isel.val_to_vreg_hi[pv.index()] = Some(hi);
-                    if abi_xmm_idx < 8 {
-                        abi_xmm_idx += 1;
-                    }
-                } else {
-                    let cls = if bytes >= 64 {
-                        RegClass::Vec512
-                    } else if bytes >= 32 {
-                        RegClass::Vec256
-                    } else {
-                        RegClass::Vec128
-                    };
-                    let xv = isel.alloc_xmm_vreg(cls);
-                    isel.val_to_vreg[pv.index()] = Some(xv);
-                    if abi_xmm_idx < 8 {
-                        isel.entry_bindings_xmm.insert(xv, XmmReg(abi_xmm_idx));
-                        abi_xmm_idx += 1;
-                    }
-                }
-            }
-            pair @ (PassMode::Pair | PassMode::ScalarPair(_)) => {
-                let lo = isel.alloc_vreg();
-                let hi = isel.alloc_vreg();
-                isel.val_to_vreg[pv.index()] = Some(lo);
-                isel.val_to_vreg_hi[pv.index()] = Some(hi);
-                let locations = abi::pair_arg_locs(pair, &mut abi_reg_idx, &mut abi_xmm_idx);
-                for (v, (_, loc)) in [lo, hi].into_iter().zip(locations) {
-                    if let abi::PairArgLoc::Gpr(preg) = loc {
-                        isel.reg_hints.insert(v, preg);
-                        isel.entry_bindings.insert(v, preg);
-                    }
-                }
-            }
-            PassMode::Cast(cast) => {
-                let vr = isel.alloc_vreg();
-                isel.val_to_vreg[pv.index()] = Some(vr);
-                let hi_opt = cast.lanes[1].map(|_| {
-                    let hi = isel.alloc_vreg();
-                    isel.val_to_vreg_hi[pv.index()] = Some(hi);
-                    hi
-                });
-                let mut need_gpr = 0usize;
-                let mut need_xmm = 0usize;
-                for l in cast.lanes.into_iter().flatten() {
-                    if l.is_float {
-                        need_xmm += 1;
-                    } else {
-                        need_gpr += 1;
-                    }
-                }
-                if abi_reg_idx + need_gpr <= SYSV_ARG_REGS.len()
-                    && usize::from(abi_xmm_idx) + need_xmm <= 8
-                {
-                    if let Some(l0) = cast.lanes[0] {
-                        if l0.is_float {
-                            abi_xmm_idx += 1;
-                        } else {
-                            let preg = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx]);
-                            isel.reg_hints.insert(vr, preg);
-                            isel.entry_bindings.insert(vr, preg);
-                            abi_reg_idx += 1;
-                        }
-                    }
-                    if let Some(l1) = cast.lanes[1] {
-                        if l1.is_float {
-                            abi_xmm_idx += 1;
-                        } else if let Some(hi) = hi_opt {
-                            let preg = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx]);
-                            isel.reg_hints.insert(hi, preg);
-                            isel.entry_bindings.insert(hi, preg);
-                            abi_reg_idx += 1;
-                        }
-                    }
-                }
-            }
-            PassMode::DirectScalar(ScalarAbi {
-                is_float: false,
-                bits: 128,
-                ..
-            }) => {
-                let vr = isel.alloc_vreg();
-                let hi = isel.alloc_vreg();
-                isel.val_to_vreg[pv.index()] = Some(vr);
-                isel.val_to_vreg_hi[pv.index()] = Some(hi);
-                if abi_reg_idx + 2 <= SYSV_ARG_REGS.len() {
-                    let p0 = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx]);
-                    let p1 = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx + 1]);
-                    isel.reg_hints.insert(vr, p0);
-                    isel.entry_bindings.insert(vr, p0);
-                    isel.reg_hints.insert(hi, p1);
-                    isel.entry_bindings.insert(hi, p1);
-                    abi_reg_idx += 2;
-                }
-            }
-            PassMode::Direct if isel.is_128_int(func.ty(pv)).is_some() => {
-                let vr = isel.alloc_vreg();
-                let hi = isel.alloc_vreg();
-                isel.val_to_vreg[pv.index()] = Some(vr);
-                isel.val_to_vreg_hi[pv.index()] = Some(hi);
-                if abi_reg_idx + 2 <= SYSV_ARG_REGS.len() {
-                    let p0 = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx]);
-                    let p1 = PReg::from_u8(SYSV_ARG_REGS[abi_reg_idx + 1]);
-                    isel.reg_hints.insert(vr, p0);
-                    isel.entry_bindings.insert(vr, p0);
-                    isel.reg_hints.insert(hi, p1);
-                    isel.entry_bindings.insert(hi, p1);
-                    abi_reg_idx += 2;
-                }
-            }
-            _ => {
-                let vr = isel.alloc_vreg();
-                isel.val_to_vreg[pv.index()] = Some(vr);
-                if let Some(&pr) = SYSV_ARG_REGS.get(abi_reg_idx) {
-                    let preg = PReg::from_u8(pr);
-                    isel.reg_hints.insert(vr, preg);
-                    isel.entry_bindings.insert(vr, preg);
-                    abi_reg_idx += 1;
-                }
+        let lo = isel.alloc_vreg();
+        isel.val_to_vreg[pv.index()] = Some(lo);
+        let hi = (locations[1].is_some() || matches!(mode, PassMode::Vector { .. })).then(|| isel.alloc_vreg());
+        isel.val_to_vreg_hi[pv.index()] = hi;
+        for (v, loc) in [Some(lo), hi].into_iter().zip(locations) {
+            if let (Some(v), Some(abi::ArgLoc::Gpr(preg))) = (v, loc) {
+                isel.reg_hints.insert(v, preg);
+                isel.entry_bindings.insert(v, preg);
             }
         }
     }
@@ -263,11 +127,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
                 isel.val_to_vreg[bp.index()] = Some(vr);
                 // Allocate a second VReg for 2-word SSA block parameters (`&str`, `&[T]`,
                 // `Option<usize>`, `Result<T, E>`, 16-byte tuples) so high words never drop across merges!
-                if func
-                    .types
-                    .size_align(func.ty(bp))
-                    .is_some_and(|sa| sa.size > 8 && sa.size <= 16)
-                {
+                if func.types.size_of(func.ty(bp)).is_some_and(|size| size > 8 && size <= 16) {
                     let hi = isel.alloc_vreg();
                     isel.val_to_vreg_hi[bp.index()] = Some(hi);
                 }
@@ -285,8 +145,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         &isel.wide_edges.dead_addrs,
         &mut isel.slot_offsets,
         &mut isel.local_frame_bytes,
-        (flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD)
-            || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
+        (flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD) || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
             .then_some(&mut isel.narrow_written_slots),
     );
 
@@ -396,8 +255,10 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
 }
 
 mod abi;
+mod build;
 mod block;
 mod call;
+mod div;
 mod inline_asm;
 mod inst;
 mod int128;

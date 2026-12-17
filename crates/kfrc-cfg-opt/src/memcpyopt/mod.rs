@@ -15,6 +15,7 @@
 //!    - Merges nested wrapper slots (`dst = FieldAddr(outer_slot, base_off)`).
 
 mod copy_fwd;
+mod dead_slots;
 mod discarded;
 pub(crate) use discarded::sink_discarded_copies;
 mod inplace_nrvo;
@@ -29,11 +30,12 @@ mod variant_trim;
 mod word_prefix;
 pub(crate) use word_prefix::forward_word_prefixes;
 
-pub use self::copy_fwd::run_dead_slot_dse;
-pub(crate) use self::copy_fwd::run_dead_slot_dse_in;
+pub use self::dead_slots::run_dead_slot_dse;
+pub(crate) use self::dead_slots::run_dead_slot_dse_in;
 pub use self::inplace_nrvo::run_straight_line_overwrite_dse;
 pub use self::store_merge::run_store_merge;
-use self::copy_fwd::{run_copy_forwarding, run_dead_slot_write_dse};
+use self::copy_fwd::run_copy_forwarding;
+use self::dead_slots::run_dead_slot_write_dse;
 use self::inplace_nrvo::{run_narrow_and_inplace_copies, run_sret_nrvo};
 use self::store_merge::run_splat_store_coalesce;
 
@@ -42,8 +44,8 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeSha
 
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, FuncFlags, Function, InstRec, Opcode, SlotId, Terminator, ValueFact,
-    ValueId, decode_binop, decode_cast, encode_binop, encode_cast,
+    BlockId, ConstData, FuncFlags, Function, InstRec, Opcode, SlotId, Terminator, ValueFact, ValueId, decode_binop,
+    decode_cast, encode_cast,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +63,63 @@ impl std::ops::AddAssign for MemcpyOptStats {
         self.dead_slot_writes_removed += rhs.dead_slot_writes_removed;
         self.tags_threaded += rhs.tags_threaded;
     }
+}
+
+#[inline]
+fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    let a_end = a_off.saturating_add(a_len);
+    let b_end = b_off.saturating_add(b_len);
+    a_off < b_end && b_off < a_end
+}
+
+/// A pointer used only as a memory address does not escape. When requested,
+/// also record escapes that can mutate the slot: a direct call taking a
+/// frozen shared reference may still read it but cannot write through it.
+fn slot_escapes(
+    func: &Function,
+    blocks: impl IntoIterator<Item = BlockId>,
+    offsets: &[Option<(SlotId, u64)>],
+    mut writable: Option<&mut [bool]>,
+) -> Vec<bool> {
+    let mut escaped: Vec<_> = func.slots.iter().map(|s| s.is_indirect_ret).collect();
+    if let Some(bits) = writable.as_deref_mut() {
+        bits.copy_from_slice(&escaped);
+    }
+    let mut mark = |op: ValueId, direct_call: bool| {
+        if let Some(Some((slot, _))) = offsets.get(op.index())
+            && let Some(flag) = escaped.get_mut(slot.index())
+        {
+            *flag = true;
+            if let Some(bits) = writable.as_deref_mut()
+                && !(direct_call && func.is_freeze_shared_ref_val(op))
+            {
+                bits[slot.index()] = true;
+            }
+        }
+    };
+    for bb in blocks {
+        let block = &func.blocks[bb.index()];
+        func.for_each_term_operand(&block.term, |v| mark(v, false));
+        for (v, r) in func.live_insts(&block.insts) {
+            match r.op {
+                Opcode::SlotAddr
+                | Opcode::Copy
+                | Opcode::FieldAddr
+                | Opcode::Load
+                | Opcode::StorageLive
+                | Opcode::StorageDead => {}
+                Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => {}
+                Opcode::Store => mark(ValueId(r.b), false),
+                Opcode::CopyBytes => {
+                    for &raw in func.extra_slice(r.a, r.b).iter().skip(2) {
+                        mark(ValueId(raw), false);
+                    }
+                }
+                _ => func.for_each_operand(v, |op| mark(op, r.op == Opcode::Call)),
+            }
+        }
+    }
+    escaped
 }
 
 /// Run the `memcpyopt` suite on `func`.
@@ -173,30 +232,99 @@ fn disjoint_copy_endpoints(
     }
 }
 
-/// Map a projection only after its base has been visited. Inlining can put
-/// the SlotAddr in a higher-numbered dominator than the FieldAddr. Missing
-/// even one such projection can turn a full copy into a partial write.
-fn slot_offsets(func: &Function, rpo: &[BlockId]) -> Vec<Option<(SlotId, u64)>> {
-    let mut offsets: Vec<Option<(SlotId, u64)>> = vec![None; func.num_insts()];
+fn projection_offset(r: InstRec) -> Option<u64> {
+    match r.op {
+        Opcode::Copy => Some(0),
+        Opcode::FieldAddr => Some(u64::from(r.aux)),
+        Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => Some(0),
+        _ => None,
+    }
+}
+
+/// Trace in definition order: inlining can place a dominating SlotAddr in a
+/// higher-numbered block than the FieldAddr. A missed projection can turn
+/// a whole copy into a partial write. Record live SSA uses on request.
+fn projections<T: Copy>(
+    f: &Function,
+    rpo: &[BlockId],
+    local: impl Fn(SlotId) -> T,
+    returned: Option<(ValueId, T)>,
+    mut used: Option<&mut [bool]>,
+) -> Vec<Option<(T, u64)>> {
+    let mut offsets = vec![None; f.num_insts()];
+    if let Some((ptr, root)) = returned {
+        offsets[ptr.index()] = Some((root, 0u64));
+    }
+    let note = |bits: &mut [bool], v: ValueId| {
+        if let Some(bit) = bits.get_mut(v.index()) {
+            *bit = true;
+        }
+    };
     for &bb in rpo {
-        for &v in &func.blocks[bb.index()].insts {
-            let r = func.inst(v);
-            if r.is_dead() {
-                continue;
+        let block = &f.blocks[bb.index()];
+        if let Some(bits) = used.as_deref_mut() {
+            f.for_each_term_operand(&block.term, |v| note(bits, v));
+        }
+        for (v, r) in f.live_insts(&block.insts) {
+            if let Some(bits) = used.as_deref_mut() {
+                f.for_each_rec_operand(r, |op| note(bits, op));
             }
-            offsets[v.index()] = match r.op {
-                Opcode::SlotAddr => Some((SlotId(r.aux), 0)),
-                Opcode::Copy => offsets[r.a as usize],
-                Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
-                    offsets[r.a as usize]
-                }
-                Opcode::FieldAddr => offsets[r.a as usize]
-                    .and_then(|(id, off)| Some((id, off.checked_add(u64::from(r.aux))?))),
-                _ => continue,
-            };
+            if r.op == Opcode::SlotAddr && (r.aux as usize) < f.slots.len() {
+                offsets[v.index()] = Some((local(SlotId(r.aux)), 0));
+            } else if let Some(add) = projection_offset(r)
+                && let Some(&Some((root, off))) = offsets.get(r.a as usize)
+            {
+                offsets[v.index()] = off.checked_add(add).map(|o| (root, o));
+            }
         }
     }
     offsets
+}
+
+fn slot_offsets(f: &Function, rpo: &[BlockId]) -> Vec<Option<(SlotId, u64)>> {
+    projections(f, rpo, |s| s, None, None)
+}
+
+#[derive(Clone, Copy)]
+enum Root {
+    Slot(SlotId),
+    Caller,
+}
+
+struct ReturnOffsets(Vec<Option<(Root, u64)>>);
+
+impl ReturnOffsets {
+    fn trace(f: &Function, rpo: &[BlockId], caller: Option<ValueId>, used: Option<&mut [bool]>) -> Self {
+        Self(projections(f, rpo, Root::Slot, caller.map(|v| (v, Root::Caller)), used))
+    }
+
+    fn slot(&self, v: ValueId) -> Option<(SlotId, u64)> {
+        match *self.0.get(v.index())? {
+            Some((Root::Slot(id), off)) => Some((id, off)),
+            _ => None,
+        }
+    }
+
+    fn caller(&self, v: ValueId) -> Option<u64> {
+        match *self.0.get(v.index())? {
+            Some((Root::Caller, off)) => Some(off),
+            _ => None,
+        }
+    }
+}
+
+fn caller_sret_layout(f: &Function) -> Option<(ValueId, u64, u64)> {
+    let size = kfrc_cfg_ir::abi::sret_return_size(f)?;
+    let ty = match f.types.shape(f.return_ty) {
+        TypeShape::PlaceAddress { pointee } => *pointee,
+        _ => f.return_ty,
+    };
+    Some((f.param_values[0], size, f.types.size_align(ty).map_or(1, |sa| sa.align)))
+}
+
+fn sret_alias(f: &Function, p: ValueId) -> AliasDomain {
+    let alias = f.inst(p).alias;
+    if alias.is_none() { AliasDomain::unique(0) } else { alias }
 }
 
 /// Canonical base pointer for contiguous store/copy-pair merging: either a direct
@@ -222,20 +350,9 @@ impl PtrBase {
 fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64)> {
     let mut off = 0i64;
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
+        let Some(rec) = func.get_inst(v) else { break; };
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => {
                 off = off.checked_add(i64::from(rec.aux))?;
                 v = ValueId(rec.a);
@@ -262,9 +379,7 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                 // (i + k) * stride and i * stride + k * stride agree even when
                 // i + k wraps, but only for address-width integer arithmetic.
                 let mut dyn_idx = idx_v;
-                if irec.op == Opcode::BinOp
-                    && matches!(func.scalar_int_info(func.ty(idx_v)), Some((64, _)))
-                {
+                if irec.op == Opcode::BinOp && matches!(func.scalar_int_info(func.ty(idx_v)), Some((64, _))) {
                     let bop = decode_binop(irec.aux);
                     let lhs = ValueId(irec.a);
                     let rhs = ValueId(irec.b);
@@ -289,11 +404,7 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                             BinaryOp::Sub | BinaryOp::SubUnchecked => Some(-(k as i64)),
                             BinaryOp::BitOr => {
                                 let lrec = func.inst(lhs);
-                                (lrec.op == Opcode::BinOp
-                                    && matches!(
-                                        decode_binop(lrec.aux),
-                                        BinaryOp::Shl | BinaryOp::ShlUnchecked
-                                    )
+                                (matches!(lrec.binary_op(), Some(BinaryOp::Shl | BinaryOp::ShlUnchecked))
                                     && matches!(
                                         func.fact(ValueId(lrec.b)),
                                         ValueFact::Const(s) if s >= 1 && s < 64 && k < (1u64 << s)
@@ -323,10 +434,7 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
 /// `func.data_objects` with `!writable && !thread_local`, or an immutable `&T` static
 /// tagged `AliasDomain::READONLY_CONST` such as crate-level lookup tables).
 fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
-    if !root.is_valid() || root.index() >= func.num_insts() {
-        return false;
-    }
-    let rec = func.inst(root);
+    let Some(rec) = func.get_inst(root) else { return false; };
     let sym_id = match rec.op {
         Opcode::SymbolAddr => Some(rec.aux as usize),
         Opcode::Const => match func.consts.get(rec.aux as usize) {
@@ -335,81 +443,52 @@ fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
         },
         _ => None,
     };
-    let Some(sid) = sym_id else {
-        return false;
-    };
+    let Some(sid) = sym_id else { return false; };
     if rec.alias == AliasDomain::READONLY_CONST
-        && let TypeShape::Reference { mutability: kfrc_body::Mutability::Not, pointee } = func.types.shape(func.ty(root))
+        && let TypeShape::Reference { mutability: kfrc_body::Mutability::Not, pointee } =
+            func.types.shape(func.ty(root))
         && func.types.is_freeze(*pointee)
     {
         return true;
     }
-    let Some(sym) = func.symbols.get(sid) else {
-        return false;
-    };
-    func.data_objects
-        .iter()
-        .any(|o| !o.writable && !o.thread_local && o.symbol == *sym)
+    let Some(sym) = func.symbols.get(sid) else { return false; };
+    func.data_objects.iter().any(|o| !o.writable && !o.thread_local && o.symbol == *sym)
 }
 
 /// Trace a pointer value back to `(root_base_ptr, constant_byte_offset)` through
 /// `Copy` / `PtrToPtr` / `FieldAddr`.
-fn trace_base_offset(func: &Function, mut v: ValueId) -> (ValueId, u64) {
-    let mut off = 0u64;
-    for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
-        match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => v = ValueId(rec.a),
-            Opcode::FieldAddr => {
-                if let Some(next_off) = off.checked_add(u64::from(rec.aux)) {
-                    off = next_off;
-                    v = ValueId(rec.a);
-                } else {
-                    break;
-                }
-            }
+fn trace_base_offset(func: &Function, v: ValueId) -> (ValueId, u64) {
+    field_base(func, v, 8)
+}
+
+/// Only trace copies and pointer casts here. Transmutes and indexing
+/// are admitted by other analyses with different alias proofs.
+fn field_base(f: &Function, mut v: ValueId, depth: usize) -> (ValueId, u64) {
+    let mut off = 0;
+    for _ in 0..depth {
+        let Some(&r) = f.insts().get(v.index()) else { break };
+        match r.op {
+            Opcode::Copy => {}
+            Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => {}
+            Opcode::FieldAddr => off += u64::from(r.aux),
             _ => break,
         }
+        v = ValueId(r.a);
     }
     (v, off)
 }
 
-
-/// Trace a pointer value back to `(base_slot, constant_byte_offset)` if it is purely
-/// derived from a `SlotAddr` via `Copy` / `PtrToPtr` / `FieldAddr`.
-fn trace_slot_offset(func: &Function, mut v: ValueId) -> Option<(SlotId, u64)> {
-    let mut off = 0u64;
-    for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            return None;
-        }
-        let rec = func.inst(v);
-        match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => v = ValueId(rec.a),
-            Opcode::FieldAddr => {
-                off = off.checked_add(u64::from(rec.aux))?;
-                v = ValueId(rec.a);
-            }
-            Opcode::SlotAddr => return Some((SlotId(rec.aux), off)),
-            _ => return None,
-        }
-    }
-    None
+fn trace_slot_offset(f: &Function, v: ValueId) -> Option<(SlotId, u64)> {
+    // The eight-record budget includes the SlotAddr.
+    let (base, off) = field_base(f, v, 7);
+    let r = f.insts().get(base.index())?;
+    (r.op == Opcode::SlotAddr).then_some((SlotId(r.aux), off))
 }
 
 fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
-    if rec.op != Opcode::CopyBytes {
-        return None;
-    }
+    if rec.op != Opcode::CopyBytes { return None; }
     let args = func.extra_slice(rec.a, rec.b);
-    if args.len() < 3 {
-        return None;
-    }
+    if args.len() < 3 { return None; }
     let cnt_v = ValueId(args[2]);
     let cnt = match func.fact(cnt_v) {
         ValueFact::Const(c) => c,
@@ -426,7 +505,6 @@ fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
     };
     cnt.checked_mul(u64::from(rec.aux))
 }
-
 
 #[cfg(test)]
 mod contiguous_tests;

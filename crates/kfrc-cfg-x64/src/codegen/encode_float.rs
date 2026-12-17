@@ -32,9 +32,7 @@ pub(super) fn emit_punpcklqdq(bytes: &mut Vec<u8>, dst_xmm: u8, src_xmm: u8) {
 }
 
 pub(super) fn emit_movdqa_rr(bytes: &mut Vec<u8>, use_vex_128: bool, dst: u8, src: u8) {
-    if dst == src {
-        return;
-    }
+    if dst == src { return; }
     if use_vex_128 {
         emit_vex_rr(bytes, 1, 1, 0, 0, 0x6F, dst, 0, src);
     } else {
@@ -269,11 +267,7 @@ pub(super) fn emit_float_to_int_xmm(
     if dst_bits == 64 && !dst_signed {
         let t1 = tmp_xmm1.expect("u64 FloatToIntXmm requires tmp_xmm1");
         let t2 = tmp_xmm2.expect("u64 FloatToIntXmm requires tmp_xmm2");
-        let two_63: u64 = if src_is_f32 {
-            0x5F00_0000
-        } else {
-            0x43E0_0000_0000_0000
-        };
+        let two_63: u64 = if src_is_f32 { 0x5F00_0000 } else { 0x43E0_0000_0000_0000 };
         emit_mov_r64_imm64(bytes, PReg::R11, two_63);
         if use_vex_128 {
             emit_vex_rr(bytes, 1, 1, u8::from(!src_is_f32), 0, 0x6E, t1, 0, PReg::R11 as u8);
