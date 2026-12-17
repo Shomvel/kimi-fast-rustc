@@ -15,8 +15,8 @@ use kfrc_body::fx_hash::HashMap;
 use crate::constants::ConstantCx;
 use crate::type_identity::in_root_module;
 use kfrc_body::{
-    AggregateKind, Body, BodyBuilder, CalleeHints, FunctionAbi, LocalDecl, LocalId, Mutability,
-    Operand, Place, RecordedTypes, Rvalue, StatementKind, Terminator, TyId,
+    AggregateKind, Body, BodyBuilder, CalleeHints, FunctionAbi, LocalDecl, LocalId, Mutability, Operand, Place,
+    RecordedTypes, Rvalue, StatementKind, Terminator, TyId,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
@@ -40,10 +40,7 @@ mod unsize_adt;
 fn stdarch_intrinsic(tcx: TyCtxt<'_>, id: DefId) -> Option<rustc_span::Symbol> {
     let name = tcx.opt_item_name(id)?;
     (name.as_str().starts_with("_mm")
-        && tcx
-            .lang_items()
-            .sized_trait()
-            .is_some_and(|sized| sized.krate == id.krate)
+        && tcx.lang_items().sized_trait().is_some_and(|sized| sized.krate == id.krate)
         && in_root_module(tcx, id, "core_arch"))
     .then_some(name)
 }
@@ -143,14 +140,7 @@ impl<'tcx> ExtractCache<'tcx> {
             let symbol = tcx.symbol_name(instance).name.to_string();
             let abi = crate::abi::instance_abi(tcx, instance)?;
             let hints = crate::abi::instance_callee_hints(tcx, instance, None);
-            self.instances.insert(
-                instance,
-                CachedInstanceMeta {
-                    symbol,
-                    abi,
-                    hints,
-                },
-            );
+            self.instances.insert(instance, CachedInstanceMeta { symbol, abi, hints });
         }
         Ok(&self.instances[&instance])
     }
@@ -201,24 +191,14 @@ fn convert_instance_inner<'tcx>(
         } else {
             let abi = crate::abi::instance_abi(tcx, instance)?;
             let hints = crate::abi::instance_callee_hints(tcx, instance, None);
-            c.instances.insert(
-                instance,
-                CachedInstanceMeta {
-                    symbol: symbol.clone(),
-                    abi: abi.clone(),
-                    hints,
-                },
-            );
+            c.instances.insert(instance, CachedInstanceMeta { symbol: symbol.clone(), abi: abi.clone(), hints });
             abi
         }
     };
     let definition = crate::abi::definition_args(tcx, instance, mir)?;
     let (init_types, init_ty_ids) = if use_shared_types {
         let mut c = cache.borrow_mut();
-        (
-            std::mem::take(&mut c.shared_types),
-            std::mem::take(&mut c.shared_ty_ids),
-        )
+        (std::mem::take(&mut c.shared_types), std::mem::take(&mut c.shared_ty_ids))
     } else {
         (RecordedTypes::new(), HashMap::default())
     };
@@ -240,9 +220,7 @@ fn convert_instance_inner<'tcx>(
     if let BufferOwner::Typed(element) = converter.buffer {
         let needs_drop = element.needs_drop(tcx, TypingEnv::fully_monomorphized());
         let tid = converter.ty(element);
-        converter
-            .builder
-            .set_container_elem_info(Some((tid, needs_drop)));
+        converter.builder.set_container_elem_info(Some((tid, needs_drop)));
     }
     let ret_ty = converter.ty(converter.monomorphize(mir.local_decls[mir::RETURN_PLACE].ty));
     let ret = converter.builder.add_unnamed(ret_ty, Mutability::Mut);
@@ -266,17 +244,12 @@ fn convert_instance_inner<'tcx>(
     if definition.spread_local.is_none()
         && matches!(definition.parts.len(), 1 | 2)
         && let Some(item_name) = stdarch_intrinsic(tcx, instance.def_id())
-        && let Some(intrinsic) = converter.stdarch_op(
-            instance, item_name.as_str(), definition.parts.len(), stdarch::Site::Definition,
-        )
+        && let Some(intrinsic) =
+            converter.stdarch_op(instance, item_name.as_str(), definition.parts.len(), stdarch::Site::Definition)
     {
-        let args = (1..=definition.parts.len())
-            .map(|i| Operand::Copy(Place::local(LocalId(i as u32))))
-            .collect();
+        let args = (1..=definition.parts.len()).map(|i| Operand::Copy(Place::local(LocalId(i as u32)))).collect();
         let rval = intrinsic.rvalue(args);
-        converter
-            .builder
-            .push_statement(StatementKind::Assign(Place::local(ret), rval));
+        converter.builder.push_statement(StatementKind::Assign(Place::local(ret), rval));
         converter.builder.finish_block(Terminator::Return, false);
         let mut body = converter.builder.finish();
         if use_shared_types {
@@ -288,9 +261,7 @@ fn convert_instance_inner<'tcx>(
     }
     let need_names = crate::config::get().dump_body;
     for (local, declaration) in mir.local_decls.iter_enumerated() {
-        if converter.local_map.contains_key(&local) {
-            continue;
-        }
+        if converter.local_map.contains_key(&local) { continue; }
         let ty = converter.ty(converter.monomorphize(declaration.ty));
         let mutability = convert_mutability(declaration.mutability);
         let name = if need_names {
@@ -300,37 +271,23 @@ fn convert_instance_inner<'tcx>(
         } else {
             None
         };
-        let new_local = converter.builder.add_local(LocalDecl {
-            ty,
-            mutability,
-            name,
-        });
+        let new_local = converter.builder.add_local(LocalDecl { ty, mutability, name });
         converter.local_map.insert(local, new_local);
     }
     if let Some(local) = definition.spread_local {
         spread_parts.sort_by_key(|(field, _)| *field);
-        let operands = spread_parts
-            .into_iter()
-            .map(|(_, part)| Operand::Copy(Place::local(part)))
-            .collect();
-        converter.builder.assign(
-            Place::local(converter.local_id(local)),
-            Rvalue::Aggregate(AggregateKind::Tuple, operands),
-        );
+        let operands = spread_parts.into_iter().map(|(_, part)| Operand::Copy(Place::local(part))).collect();
+        converter
+            .builder
+            .assign(Place::local(converter.local_id(local)), Rvalue::Aggregate(AggregateKind::Tuple, operands));
     }
     // Lazy instance-aware reachability: skip expensive `mono_reachable_as_bitset` on
     // single-block functions or CFGs with no `SwitchInt` (where simple DFS is 100% identical).
     let n_blocks = mir.basic_blocks.len();
     let has_switch_int = n_blocks > 1
-        && mir
-            .basic_blocks
-            .iter()
-            .any(|b| matches!(b.terminator().kind, mir::TerminatorKind::SwitchInt { .. }));
-    let mono_reach = if has_switch_int {
-        Some(mir::traversal::mono_reachable_as_bitset(mir, tcx, instance))
-    } else {
-        None
-    };
+        && mir.basic_blocks.iter().any(|b| matches!(b.terminator().kind, mir::TerminatorKind::SwitchInt { .. }));
+    let mono_reach =
+        if has_switch_int { Some(mir::traversal::mono_reachable_as_bitset(mir, tcx, instance)) } else { None };
     let simple_reach = if !has_switch_int && n_blocks > 1 {
         let mut vis = vec![false; n_blocks];
         let mut stack = vec![mir::START_BLOCK];
@@ -358,9 +315,7 @@ fn convert_instance_inner<'tcx>(
                 true
             };
             if !is_reachable {
-                converter
-                    .builder
-                    .finish_block(Terminator::Unreachable, block.is_cleanup);
+                converter.builder.finish_block(Terminator::Unreachable, block.is_cleanup);
                 continue;
             }
             for statement in &block.statements {
@@ -368,10 +323,7 @@ fn convert_instance_inner<'tcx>(
                     converter.builder.push_statement(statement);
                 }
             }
-            let terminator = if matches!(
-                block.terminator().kind,
-                mir::TerminatorKind::SwitchInt { .. }
-            ) {
+            let terminator = if matches!(block.terminator().kind, mir::TerminatorKind::SwitchInt { .. }) {
                 let mut successors = block.mono_successors(tcx, instance);
                 match (successors.next(), successors.next()) {
                     (Some(target), None) => Terminator::Goto(kfrc_body::BlockId(target.as_u32())),

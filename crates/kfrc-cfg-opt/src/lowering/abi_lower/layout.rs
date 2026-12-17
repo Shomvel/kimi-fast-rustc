@@ -24,18 +24,8 @@ struct Slot {
 }
 
 impl Layout<'_> {
-    pub(super) fn lower(
-        &self,
-        func: &mut Function,
-        v: ValueId,
-        rec: InstRec,
-        out: &mut Vec<ValueId>,
-    ) {
-        let mut b = Builder {
-            func,
-            out,
-            layout: self,
-        };
+    pub(super) fn lower(&self, func: &mut Function, v: ValueId, rec: InstRec, out: &mut Vec<ValueId>) {
+        let mut b = Builder { func, out, layout: self };
         match rec.op {
             Opcode::MakeVariant => b.variant(v, rec),
             Opcode::Discriminant => b.discriminant(v, ValueId(rec.a)),
@@ -51,28 +41,17 @@ impl Layout<'_> {
     /// ABI pair offsets can differ from natural eightbyte boundaries.
     fn words(&self, ty: TyId) -> Option<[FieldLayout; 2]> {
         let size = self.types.size_of(ty)?;
-        if !(9..=16).contains(&size) || Function::vec_width_bits_in(self.types, ty).is_some() {
-            return None;
-        }
-        Some(self.types.abi_pair(ty).unwrap_or([
-            FieldLayout {
-                ty: self.word,
-                offset: 0,
-            },
-            FieldLayout {
-                ty: self.word,
-                offset: 8,
-            },
-        ]))
+        if !(9..=16).contains(&size) || Function::vec_width_bits_in(self.types, ty).is_some() { return None; }
+        Some(
+            self.types
+                .abi_pair(ty)
+                .unwrap_or([FieldLayout { ty: self.word, offset: 0 }, FieldLayout { ty: self.word, offset: 8 }]),
+        )
     }
 
     fn tag_position(&self, ty: TyId, offset: u64) -> (u32, u64) {
         if let Some([lo, hi]) = self.types.abi_pair(ty) {
-            if offset >= hi.offset {
-                (1, (offset - hi.offset) * 8)
-            } else {
-                (0, (offset - lo.offset) * 8)
-            }
+            if offset >= hi.offset { (1, (offset - hi.offset) * 8) } else { (0, (offset - lo.offset) * 8) }
         } else {
             ((offset / 8) as u32, (offset % 8) * 8)
         }
@@ -104,8 +83,7 @@ impl Builder<'_> {
     }
 
     fn copy(&mut self, v: ValueId, src: ValueId) {
-        *self.func.inst_mut(v) =
-            copy_or_bitcast_rec(self.func, self.layout.types, src, self.func.ty(v));
+        *self.func.inst_mut(v) = copy_or_bitcast_rec(self.func, self.layout.types, src, self.func.ty(v));
     }
 
     fn copy_with_fact(&mut self, v: ValueId, src: ValueId) {
@@ -117,29 +95,19 @@ impl Builder<'_> {
 
     fn slot(&mut self, ty: TyId, size: u32, align: u32) -> Slot {
         let alias = AliasDomain::local(self.func.slots.len() as u32);
-        let slot = self
-            .func
-            .add_slot(StackSlotDecl::new(ty, size, align, alias));
+        let slot = self.func.add_slot(StackSlotDecl::new(ty, size, align, alias));
         let rec = InstRec::new(Opcode::SlotAddr, alias, slot.0, 0, 0);
-        let addr = self
-            .func
-            .alloc_inst(rec, self.layout.ptr, ValueFact::NonNull);
+        let addr = self.func.alloc_inst(rec, self.layout.ptr, ValueFact::NonNull);
         self.out.push(addr);
         Slot { addr, alias, size }
     }
 
     fn temp(&mut self, ty: TyId) -> Slot {
         let types = self.layout.types;
-        let sa = types
-            .size_align(ty)
-            .unwrap_or(kfrc_body::SizeAlign { size: 16, align: 8 });
+        let sa = types.size_align(ty).unwrap_or(kfrc_body::SizeAlign { size: 16, align: 8 });
         let vector = Function::vec_width_bits_in(types, ty).is_some();
         // Leave space for a full high word in a 9..15 byte non-vector.
-        let size = if !vector && (9..16).contains(&sa.size) {
-            16
-        } else {
-            sa.size.max(1)
-        };
+        let size = if !vector && (9..16).contains(&sa.size) { 16 } else { sa.size.max(1) };
         let align = sa.align.max(if vector { 16 } else { 8 });
         self.slot(ty, size as u32, align as u32)
     }
@@ -147,10 +115,7 @@ impl Builder<'_> {
     fn clear_words(&mut self, slot: Slot) {
         let zero = self.scalar(0, self.layout.word);
         for i in 0..slot.size / 8 {
-            self.emit(
-                InstRec::store(slot.alias, slot.addr, i * 8, zero),
-                self.layout.unit,
-            );
+            self.emit(InstRec::store(slot.alias, slot.addr, i * 8, zero), self.layout.unit);
         }
     }
 
@@ -160,23 +125,16 @@ impl Builder<'_> {
             for (i, field) in fields.into_iter().enumerate() {
                 let word = self.emit(InstRec::extract_word(value, i as u32), field.ty);
                 let off = offset + field.offset as u32;
-                self.emit(
-                    InstRec::store(slot.alias, slot.addr, off, word),
-                    self.layout.unit,
-                );
+                self.emit(InstRec::store(slot.alias, slot.addr, off, word), self.layout.unit);
             }
         } else if self.layout.types.size_of(ty).is_none_or(|size| size > 0) {
-            self.emit(
-                InstRec::store(slot.alias, slot.addr, offset, value),
-                self.layout.unit,
-            );
+            self.emit(InstRec::store(slot.alias, slot.addr, offset, value), self.layout.unit);
         }
     }
 
     fn load(&mut self, v: ValueId, slot: Slot) {
         let inst = if let Some(fields) = self.layout.words(self.func.ty(v)) {
-            let [lo, hi] = fields
-                .map(|f| self.emit(InstRec::load(slot.alias, slot.addr, f.offset as u32), f.ty));
+            let [lo, hi] = fields.map(|f| self.emit(InstRec::load(slot.alias, slot.addr, f.offset as u32), f.ty));
             InstRec::pack_words(lo, hi)
         } else {
             InstRec::load(slot.alias, slot.addr, 0)
@@ -187,27 +145,15 @@ impl Builder<'_> {
     /// Find the non-empty fields without copying the variable-length operand
     /// array. Keep logical indices for layout lookup and synthetic offsets.
     fn fields(&self, rec: InstRec) -> impl Iterator<Item = (u32, ValueId)> + '_ {
-        self.func
-            .extra_slice(rec.a, rec.b)
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &raw)| {
-                let id = ValueId(raw);
-                self.layout.types.size_of(self.func.ty(id)).is_none_or(|size| size > 0)
-                    .then_some((i as u32, id))
-            })
+        self.func.extra_slice(rec.a, rec.b).iter().enumerate().filter_map(|(i, &raw)| {
+            let id = ValueId(raw);
+            self.layout.types.size_of(self.func.ty(id)).is_none_or(|size| size > 0).then_some((i as u32, id))
+        })
     }
 
     // The input operands stay in extra. Emission below only allocates
     // registers, constants and stores, never new variable-length operands.
-    fn store_fields(
-        &mut self,
-        slot: Slot,
-        ty: TyId,
-        rec: InstRec,
-        variant: Option<u32>,
-        tagged: bool,
-    ) {
+    fn store_fields(&mut self, slot: Slot, ty: TyId, rec: InstRec, variant: Option<u32>, tagged: bool) {
         for i in 0..rec.b {
             let field = ValueId(self.func.extra_slice(rec.a, rec.b)[i as usize]);
             let fallback = (i + u32::from(tagged)) * 8;
@@ -227,8 +173,7 @@ impl Builder<'_> {
             let tv = self.scalar(u128::from(tag), word);
             match self.func.extra_slice(rec.a, rec.b) {
                 [] => {
-                    *self.func.inst_mut(v) =
-                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, tv.0, 0);
+                    *self.func.inst_mut(v) = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, tv.0, 0);
                     self.func.set_fact(v, ValueFact::Const(tag));
                 }
                 &[field] => *self.func.inst_mut(v) = InstRec::pack_words(tv, ValueId(field)),
@@ -248,10 +193,7 @@ impl Builder<'_> {
             self.aggregate(v, rec, Some(variant));
             return;
         }
-        let FieldLayout { ty: tag_ty, offset } = layout.tag.unwrap_or(FieldLayout {
-            ty: word,
-            offset: 0,
-        });
+        let FieldLayout { ty: tag_ty, offset } = layout.tag.unwrap_or(FieldLayout { ty: word, offset: 0 });
         let size = types.size_of(ty);
         let (tag, clear) = match &layout.encoding {
             TagEncoding::Empty => return self.constant(v, ConstData::ZeroSized),
@@ -324,8 +266,7 @@ impl Builder<'_> {
         let offset = |i| field_byte_offset_in(types, ty, variant, i);
         if second.is_none() {
             let field_size = types.size_of(self.func.ty(first));
-            if offset(i).is_none_or(|n| n == 0) && size.zip(field_size).is_none_or(|(a, b)| a == b)
-            {
+            if offset(i).is_none_or(|n| n == 0) && size.zip(field_size).is_none_or(|(a, b)| a == b) {
                 return self.copy_with_fact(v, first);
             }
         } else if third.is_none()
@@ -363,9 +304,7 @@ impl Builder<'_> {
         fields.iter().position(|field| {
             off == field.offset
                 && types.size_align(field.ty).is_none_or(|expected| {
-                    types
-                        .size_align(self.func.ty(value))
-                        .is_some_and(|s| s.size == expected.size)
+                    types.size_align(self.func.ty(value)).is_some_and(|s| s.size == expected.size)
                 })
         })
     }
@@ -383,19 +322,13 @@ impl Builder<'_> {
             return self.copy(v, value);
         }
         let replaced = match self.layout.packable(ty) {
-            Some(Packable::Recorded(fields)) => self
-                .word_at(&fields, off, value)
-                .map(|i| (i, fields[1 - i].ty)),
+            Some(Packable::Recorded(fields)) => self.word_at(&fields, off, value).map(|i| (i, fields[1 - i].ty)),
             Some(Packable::Synthetic) if rec.aux <= 1 => Some((rec.aux as usize, self.layout.word)),
             _ => None,
         };
         if let Some((index, other_ty)) = replaced {
             let other = self.emit(InstRec::extract_word(base, (1 - index) as u32), other_ty);
-            let (lo, hi) = if index == 0 {
-                (value, other)
-            } else {
-                (other, value)
-            };
+            let (lo, hi) = if index == 0 { (value, other) } else { (other, value) };
             *self.func.inst_mut(v) = InstRec::pack_words(lo, hi);
             return;
         }
@@ -447,15 +380,9 @@ impl Builder<'_> {
             TagEncoding::Niche { .. } => None,
         };
         let mask = niche_tag_mask(types, ty);
-        let (index, shift) = self
-            .layout
-            .tag_position(ty, layout.tag.map_or(0, |t| t.offset));
+        let (index, shift) = self.layout.tag_position(ty, layout.tag.map_or(0, |t| t.offset));
         let extract = InstRec::extract_word(src, index);
-        if matches!(layout.encoding, TagEncoding::Direct { .. })
-            && shift == 0
-            && mask == u64::MAX
-            && signed.is_none()
-        {
+        if matches!(layout.encoding, TagEncoding::Direct { .. }) && shift == 0 && mask == u64::MAX && signed.is_none() {
             *self.func.inst_mut(v) = extract;
             return;
         }
@@ -477,12 +404,7 @@ impl Builder<'_> {
             );
             self.out.push(tag);
         }
-        if let TagEncoding::Niche {
-            untagged_variant,
-            niche_variants,
-            niche_start,
-        } = &layout.encoding
-        {
+        if let TagEncoding::Niche { untagged_variant, niche_variants, niche_start } = &layout.encoding {
             let disc = emit_niche_discriminant(
                 self.func,
                 types,
@@ -527,11 +449,7 @@ impl Builder<'_> {
                 }
             }
         }
-        if !dst_vec
-            && src_size.is_some_and(|n| n <= 8)
-            && off + size <= 8
-            && is_gpr_scalar_or_ptr(types, dst_ty)
-        {
+        if !dst_vec && src_size.is_some_and(|n| n <= 8) && off + size <= 8 && is_gpr_scalar_or_ptr(types, dst_ty) {
             let raw = if off == 0 && is_gpr_scalar_or_ptr(types, src_ty) {
                 src
             } else {
@@ -553,16 +471,11 @@ impl Builder<'_> {
         if let Some(off) = field_byte_offset_in(types, ty, Some(rec.aux), rec.b) {
             return self.extract(v, src, off);
         }
-        let untagged = types
-            .enum_layout(ty)
-            .is_some_and(|el| untagged(el, rec.aux));
+        let untagged = types.enum_layout(ty).is_some_and(|el| untagged(el, rec.aux));
         if untagged
             && rec.b == 0
             && (Function::vec_width_bits_in(types, dst).is_some()
-                || types
-                    .size_align(dst)
-                    .zip(types.size_align(ty))
-                    .is_some_and(|(a, b)| a.size == b.size))
+                || types.size_align(dst).zip(types.size_align(ty)).is_some_and(|(a, b)| a.size == b.size))
         {
             return self.copy(v, src);
         }
@@ -590,15 +503,11 @@ impl Builder<'_> {
                 _ => off.unwrap_or(u64::from(rec.aux) * 8),
             };
             let slot = self.slot(ty, bytes, bytes);
-            self.emit(
-                InstRec::store(slot.alias, slot.addr, 0, src),
-                self.layout.unit,
-            );
+            self.emit(InstRec::store(slot.alias, slot.addr, 0, src), self.layout.unit);
             *self.func.inst_mut(v) = InstRec::load(slot.alias, slot.addr, lane_off as u32);
         } else if let Some(off) = off {
             self.extract(v, src, off);
-        } else if dst_vec.is_some() && rec.aux == 0 && types.size_align(dst) == types.size_align(ty)
-        {
+        } else if dst_vec.is_some() && rec.aux == 0 && types.size_align(dst) == types.size_align(ty) {
             self.copy(v, src);
         } else {
             *self.func.inst_mut(v) = InstRec::extract_word(src, rec.aux);
@@ -615,9 +524,7 @@ enum Packable {
 
 impl Layout<'_> {
     fn packable(&self, ty: TyId) -> Option<Packable> {
-        if Function::vec_width_bits_in(self.types, ty).is_some() {
-            return None;
-        }
+        if Function::vec_width_bits_in(self.types, ty).is_some() { return None; }
         if let Some(pair) = self.types.abi_pair(ty)
             && pair[0].offset == 0
             && pair[1].offset == 8
@@ -636,9 +543,7 @@ impl Layout<'_> {
 fn untagged(layout: &EnumLayout, variant: u32) -> bool {
     match layout.encoding {
         TagEncoding::Single { .. } => true,
-        TagEncoding::Niche {
-            untagged_variant, ..
-        } => variant == untagged_variant,
+        TagEncoding::Niche { untagged_variant, .. } => variant == untagged_variant,
         _ => false,
     }
 }

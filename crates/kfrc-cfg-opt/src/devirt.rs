@@ -23,8 +23,8 @@ use kfrc_body::fx_hash::HashMap as FxHashMap;
 use kfrc_body::{BinaryOp, CastKind, DataObject, PassMode, TypeOracle, TypeShape};
 use kfrc_cfg_ir::cha::{ChaResolution, ClosedChaTable};
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, CompileTier, ConstData, Function, InstRec, JumpTarget,
-    Opcode, RangeU32, Terminator, ValueFact, ValueId, decode_binop, decode_cast,
+    BlockId, CalleeDecl, CompileTier, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
+    ValueFact, ValueId, decode_binop, decode_cast,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -73,24 +73,16 @@ pub(crate) fn read_rodata_slot(
         .iter()
         .find(|o| o.symbol == sym && !o.writable && !o.thread_local)
         .or_else(|| module_data?.get(sym).filter(|o| !o.writable && !o.thread_local))?;
-    if off < 0 || size == 0 || size > 8 {
-        return None;
-    }
+    if off < 0 || size == 0 || size > 8 { return None; }
     let start = off as usize;
     let end = start.checked_add(size as usize)?;
-    if end > obj.bytes.len() {
-        return None;
-    }
+    if end > obj.bytes.len() { return None; }
     let mut matched_reloc: Option<RodataSlot> = None;
     for r in &obj.relocations {
         let rs = r.offset as usize;
         let re = rs.saturating_add(8);
         if rs < end && start < re {
-            if matched_reloc.is_some()
-                || rs != start
-                || size != 8
-                || func.weak_extern_symbols.contains(&r.target)
-            {
+            if matched_reloc.is_some() || rs != start || size != 8 || func.weak_extern_symbols.contains(&r.target) {
                 return None;
             }
             matched_reloc = Some(RodataSlot::Addr(r.target.clone(), r.addend));
@@ -106,9 +98,7 @@ pub(crate) fn read_rodata_slot(
 
 fn add_target(set: &mut Vec<Target>, t: Target) -> bool {
     if !set.contains(&t) {
-        if set.len() >= MAX_TARGETS {
-            return false;
-        }
+        if set.len() >= MAX_TARGETS { return false; }
         set.push(t);
     }
     true
@@ -141,15 +131,7 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        Self {
-            func,
-            module_data,
-            incoming,
-            bp_owner,
-            memo: HashMap::default(),
-            open: Vec::new(),
-            visits: 0,
-        }
+        Self { func, module_data, incoming, bp_owner, memo: HashMap::default(), open: Vec::new(), visits: 0 }
     }
 
     fn targets(&mut self, v: ValueId) -> Option<(Vec<Target>, usize)> {
@@ -160,9 +142,7 @@ impl<'a> Walk<'a> {
             return Some((Vec::new(), at));
         }
         self.visits += 1;
-        if self.visits > MAX_VISITS {
-            return None;
-        }
+        if self.visits > MAX_VISITS { return None; }
         let found = self.follow(v);
         match &found {
             Some((set, CLOSED)) => {
@@ -178,21 +158,14 @@ impl<'a> Walk<'a> {
 
     fn follow(&mut self, v: ValueId) -> Option<(Vec<Target>, usize)> {
         let rec = self.func.inst(v);
-        if rec.is_dead() {
-            return None;
-        }
+        if rec.is_dead() { return None; }
         match rec.op {
             Opcode::SymbolAddr | Opcode::Const => {
                 let target = crate::module_opt::symbol_addr_of(self.func, v)?;
                 Some((vec![target], CLOSED))
             }
             Opcode::Copy => self.targets(ValueId(rec.a)),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
+            Opcode::Cast if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
                 self.targets(ValueId(rec.a))
             }
             // Trace fat-pointer (`&dyn Trait` / `(data, vtable)`) extraction through `PackWords`,
@@ -202,9 +175,7 @@ impl<'a> Walk<'a> {
                 let base = ValueId(rec.a);
                 let src = crate::module_opt::peel_copy_cast(self.func, base);
                 let sr = self.func.inst(src);
-                if rec.op == Opcode::Field
-                    && sr.op == Opcode::MakeAggregate
-                    && self.func.ty(base) == self.func.ty(src)
+                if rec.op == Opcode::Field && sr.op == Opcode::MakeAggregate && self.func.ty(base) == self.func.ty(src)
                 {
                     let fields = self.func.extra_slice(sr.a, sr.b);
                     return self.targets(ValueId(*fields.get(rec.aux as usize)?));
@@ -214,9 +185,7 @@ impl<'a> Walk<'a> {
             }
             Opcode::FieldAddr => {
                 let (set, low) = self.targets(ValueId(rec.a))?;
-                if low != CLOSED {
-                    return None;
-                }
+                if low != CLOSED { return None; }
                 let delta = i64::from(rec.aux);
                 let mut out = Vec::with_capacity(set.len());
                 for (sym, off) in set {
@@ -228,9 +197,7 @@ impl<'a> Walk<'a> {
                 let k = scalar_const_i64(self.func, ValueId(rec.b))?;
                 let delta = k.checked_mul(i64::from(rec.aux))?;
                 let (set, low) = self.targets(ValueId(rec.a))?;
-                if low != CLOSED {
-                    return None;
-                }
+                if low != CLOSED { return None; }
                 let mut out = Vec::with_capacity(set.len());
                 for (sym, off) in set {
                     out.push((sym, off.checked_add(delta)?));
@@ -258,9 +225,7 @@ impl<'a> Walk<'a> {
                     _ => return None,
                 };
                 let (set, low) = self.targets(base)?;
-                if low != CLOSED {
-                    return None;
-                }
+                if low != CLOSED { return None; }
                 let mut out = Vec::with_capacity(set.len());
                 for (sym, off) in set {
                     out.push((sym, off.checked_add(delta)?));
@@ -272,18 +237,14 @@ impl<'a> Walk<'a> {
                 let (s2, l2) = self.targets(ValueId(rec.b))?;
                 let mut out = s1;
                 for t in s2 {
-                    if !add_target(&mut out, t) {
-                        return None;
-                    }
+                    if !add_target(&mut out, t) { return None; }
                 }
                 Some((out, l1.min(l2)))
             }
             Opcode::BlockParam => {
                 let &(bb, k) = self.bp_owner.get(&v)?;
                 let edges = self.incoming[bb.index()].clone();
-                if edges.is_empty() {
-                    return None;
-                }
+                if edges.is_empty() { return None; }
                 let depth = self.open.len();
                 self.open.push(v);
                 let mut out = Vec::new();
@@ -302,14 +263,10 @@ impl<'a> Walk<'a> {
                             break;
                         }
                     }
-                    if !ok {
-                        break;
-                    }
+                    if !ok { break; }
                 }
                 self.open.pop();
-                if !ok || out.is_empty() {
-                    return None;
-                }
+                if !ok || out.is_empty() { return None; }
                 if low == depth {
                     low = CLOSED;
                 }
@@ -317,21 +274,15 @@ impl<'a> Walk<'a> {
             }
             Opcode::Load => {
                 let sz = self.func.types.size_of(self.func.ty(v)).unwrap_or(0);
-                if sz != 8 {
-                    return None;
-                }
+                if sz != 8 { return None; }
                 let (bases, low) = self.targets(ValueId(rec.a))?;
-                if low != CLOSED || bases.is_empty() {
-                    return None;
-                }
+                if low != CLOSED || bases.is_empty() { return None; }
                 let mut out = Vec::new();
                 for (sym, off) in bases {
                     let total = off.checked_add(i64::from(rec.aux))?;
                     match read_rodata_slot(self.func, self.module_data, &sym, total, 8)? {
                         RodataSlot::Addr(t_sym, t_add) => {
-                            if !add_target(&mut out, (t_sym, t_add)) {
-                                return None;
-                            }
+                            if !add_target(&mut out, (t_sym, t_add)) { return None; }
                         }
                         RodataSlot::Bits(_) => return None,
                     }
@@ -356,34 +307,26 @@ pub(crate) fn trace_vtable_load(
     mut callee_ptr: ValueId,
     offset: impl Fn(&Function, ValueId) -> Option<i64>,
 ) -> Option<(ValueId, u32)> {
-    let passthrough = |r: InstRec| {
-        r.is_copy_or_pointer_cast()
-    };
+    let passthrough = |r: InstRec| r.is_copy_or_pointer_cast();
     for _ in 0..4 {
         let rec = func.inst(callee_ptr);
-        if rec.is_dead() {
-            return None;
-        }
+        if rec.is_dead() { return None; }
         if passthrough(rec) {
             callee_ptr = ValueId(rec.a);
             continue;
         }
-        if rec.op != Opcode::Load {
-            return None;
-        }
+        if rec.op != Opcode::Load { return None; }
         let mut base = ValueId(rec.a);
         let mut off = i64::from(rec.aux);
         for _ in 0..6 {
             let r = func.inst(base);
-            if r.is_dead() {
-                break;
-            }
+            if r.is_dead() { break; }
             let delta = match r.op {
                 _ if passthrough(r) => 0,
                 Opcode::FieldAddr => i64::from(r.aux),
-                Opcode::BinOp if matches!(
-                    decode_binop(r.aux), BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset
-                ) => {
+                Opcode::BinOp
+                    if matches!(decode_binop(r.aux), BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset) =>
+                {
                     let Some(c) = offset(func, ValueId(r.b)) else { break };
                     c
                 }
@@ -399,10 +342,7 @@ pub(crate) fn trace_vtable_load(
 
 /// Run intra-function devirtualization + uniform vtable load folding.
 /// Pass `module_data = Some(&all_data)` when module-wide `.rodata` objects are available.
-pub fn run_devirt(
-    func: &mut Function,
-    module_data: Option<&FxHashMap<String, DataObject>>,
-) -> DevirtStats {
+pub fn run_devirt(func: &mut Function, module_data: Option<&FxHashMap<String, DataObject>>) -> DevirtStats {
     run_devirt_with_cha(func, module_data, None)
 }
 
@@ -417,8 +357,7 @@ pub fn run_devirt_with_cha(
     cha: Option<&ClosedChaTable>,
 ) -> DevirtStats {
     let mut stats = DevirtStats::default();
-    let has_rodata = !func.data_objects.is_empty()
-        || module_data.is_some_and(|m| !m.is_empty());
+    let has_rodata = !func.data_objects.is_empty() || module_data.is_some_and(|m| !m.is_empty());
     let has_indirect = func
         .blocks
         .iter()
@@ -469,9 +408,7 @@ pub fn run_devirt_with_cha(
                                 }
                             })
                         });
-                        let vt_key = vt_sym_slot
-                            .as_ref()
-                            .map(|(s, off)| (s.as_str(), *off));
+                        let vt_key = vt_sym_slot.as_ref().map(|(s, off)| (s.as_str(), *off));
                         match table.resolve_callsite(&func.symbol, ord, vt_key) {
                             ChaResolution::Uninhabited { .. } => {
                                 uninhabited_sites.push((bb, ii, v));
@@ -481,27 +418,16 @@ pub fn run_devirt_with_cha(
                                 devirt_calls.push((v, method_symbol.clone()));
                                 continue;
                             }
-                            ChaResolution::SmallImplSet {
-                                targets,
-                                compare_vtable,
-                                ..
-                            } if (2..=3).contains(&targets.len())
-                                && !blk.is_cold
-                                && (is_tier2 || blk.loop_depth > 0)
-                                && spec_sites.len() < 8 =>
+                            ChaResolution::SmallImplSet { targets, compare_vtable, .. }
+                                if (2..=3).contains(&targets.len())
+                                    && !blk.is_cold
+                                    && (is_tier2 || blk.loop_depth > 0)
+                                    && spec_sites.len() < 8 =>
                             {
-                                let (cmp_val, pairs) = if *compare_vtable
-                                    && let Some((vt_ptr, _)) = vt_info
-                                {
+                                let (cmp_val, pairs) = if *compare_vtable && let Some((vt_ptr, _)) = vt_info {
                                     (vt_ptr, targets.clone())
                                 } else {
-                                    (
-                                        callee_ptr,
-                                        targets
-                                            .iter()
-                                            .map(|(_, m)| (m.clone(), m.clone()))
-                                            .collect(),
-                                    )
+                                    (callee_ptr, targets.iter().map(|(_, m)| (m.clone(), m.clone())).collect())
                                 };
                                 spec_sites.push((bb, ii, v, cmp_val, pairs));
                                 continue;
@@ -520,10 +446,7 @@ pub fn run_devirt_with_cha(
                         && is_tier2
                         && spec_sites.len() < 8
                     {
-                        let pairs = targets
-                            .into_iter()
-                            .map(|(m, _)| (m.clone(), m))
-                            .collect();
+                        let pairs = targets.into_iter().map(|(m, _)| (m.clone(), m)).collect();
                         spec_sites.push((bb, ii, v, callee_ptr, pairs));
                     }
                 }
@@ -535,19 +458,11 @@ pub fn run_devirt_with_cha(
             for (bi, blk) in func.blocks.iter().enumerate() {
                 let bb = BlockId(bi as u32);
                 for (v, rec) in func.live_insts(&blk.insts) {
-                    if rec.op != Opcode::Load {
-                        continue;
-                    }
+                    if rec.op != Opcode::Load { continue; }
                     let sz = func.types.size_of(func.ty(v)).unwrap_or(0);
-                    if sz == 0 || sz > 8 {
-                        continue;
-                    }
-                    let Some((bases, CLOSED)) = walk.targets(ValueId(rec.a)) else {
-                        continue;
-                    };
-                    if bases.is_empty() {
-                        continue;
-                    }
+                    if sz == 0 || sz > 8 { continue; }
+                    let Some((bases, CLOSED)) = walk.targets(ValueId(rec.a)) else { continue; };
+                    if bases.is_empty() { continue; }
                     let mut agreed: Option<RodataSlot> = None;
                     let mut all_same = true;
                     for (sym, off) in bases {
@@ -568,9 +483,7 @@ pub fn run_devirt_with_cha(
                             agreed = Some(slot);
                         }
                     }
-                    if all_same
-                        && let Some(slot) = agreed
-                    {
+                    if all_same && let Some(slot) = agreed {
                         fold_loads.push((bb, v, slot));
                     }
                 }
@@ -593,17 +506,11 @@ pub fn run_devirt_with_cha(
     // Apply `CallIndirect` -> `Call` rewrites!
     for (v, sym) in devirt_calls {
         let rec = func.inst(v);
-        if rec.is_dead() || rec.op != Opcode::CallIndirect || rec.b < 1 {
-            continue;
-        }
+        if rec.is_dead() || rec.op != Opcode::CallIndirect || rec.b < 1 { continue; }
         let abi = func.indirect_abis[rec.aux as usize].clone();
         let args: Vec<u32> = func.extra_slice(rec.a, rec.b)[1..].to_vec();
         let cid = func.add_callee(CalleeDecl::sysv(sym, abi));
-        let (es, el) = if args.is_empty() {
-            (0, 0)
-        } else {
-            func.push_extra(&args)
-        };
+        let (es, el) = if args.is_empty() { (0, 0) } else { func.push_extra(&args) };
         func.insts_mut()[v.index()] = InstRec::new(Opcode::Call, rec.alias, cid.0, es, el);
         stats.calls_devirtualized += 1;
     }
@@ -613,9 +520,7 @@ pub fn run_devirt_with_cha(
     let mut cfg_mutated = false;
     for (bb, pos, call_v) in uninhabited_sites {
         let bi = bb.index();
-        if pos >= func.blocks[bi].insts.len() || func.blocks[bi].insts[pos] != call_v {
-            continue;
-        }
+        if pos >= func.blocks[bi].insts.len() || func.blocks[bi].insts[pos] != call_v { continue; }
         let dropped = func.blocks[bi].insts.split_off(pos);
         for dv in dropped {
             func.insts_mut()[dv.index()].mark_dead();
@@ -627,15 +532,11 @@ pub fn run_devirt_with_cha(
 
     // Apply agreed `.rodata` `Load` folds!
     for (bb, v, slot) in fold_loads {
-        if func.inst(v).is_dead() {
-            continue;
-        }
+        if func.inst(v).is_dead() { continue; }
         let ty = func.ty(v);
         let replacement = match slot {
             RodataSlot::Addr(sym, addend) => func.alloc_symbol_address(&sym, addend, ty),
-            RodataSlot::Bits(bits) => {
-                func.alloc_scalar(u128::from(bits), ty)
-            }
+            RodataSlot::Bits(bits) => func.alloc_scalar(u128::from(bits), ty),
         };
         if let Some(pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == v) {
             func.blocks[bb.index()].insts[pos] = replacement;
@@ -660,29 +561,18 @@ pub fn run_devirt_with_cha(
         let bool_ty = func.types.intern_bool();
         for (bb, _orig_pos, call_v, cmp_val, pairs) in spec_sites.into_iter().rev() {
             let rec = func.inst(call_v);
-            if rec.is_dead() || rec.op != Opcode::CallIndirect || rec.b < 1 {
-                continue;
-            }
-            let Some(pos) = func.blocks[bb.index()]
-                .insts
-                .iter()
-                .position(|&x| x == call_v)
-            else {
-                continue;
-            };
+            if rec.is_dead() || rec.op != Opcode::CallIndirect || rec.b < 1 { continue; }
+            let Some(pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == call_v) else { continue; };
             let abi = func.indirect_abis[rec.aux as usize].clone();
             let args: Vec<u32> = func.extra_slice(rec.a, rec.b)[1..].to_vec();
             let ret_ty = func.ty(call_v);
             let cmp_ty = func.ty(cmp_val);
-            let has_ret_val = !matches!(abi.ret, PassMode::Ignore)
-                && !matches!(func.types.shape(ret_ty), TypeShape::Unit);
+            let has_ret_val =
+                !matches!(abi.ret, PassMode::Ignore) && !matches!(func.types.shape(ret_ty), TypeShape::Unit);
 
             let tail = func.blocks[bb.index()].insts.split_off(pos + 1);
             func.blocks[bb.index()].insts.pop();
-            let orig_term = std::mem::replace(
-                &mut func.blocks[bb.index()].term,
-                Terminator::Unreachable,
-            );
+            let orig_term = std::mem::replace(&mut func.blocks[bb.index()].term, Terminator::Unreachable);
             let ld = func.blocks[bb.index()].loop_depth;
 
             let bb_cont = func.new_block();
@@ -702,13 +592,8 @@ pub fn run_devirt_with_cha(
             func.blocks[bb_fallback.index()].loop_depth = ld;
             func.blocks[bb_fallback.index()].is_cold = true;
             func.blocks[bb_fallback.index()].insts.push(call_v);
-            let fb_args = if res_param.is_some() {
-                func.push_edge_args(&[call_v])
-            } else {
-                RangeU32::EMPTY
-            };
-            func.blocks[bb_fallback.index()].term =
-                Terminator::Goto(JumpTarget::new(bb_cont, fb_args));
+            let fb_args = if res_param.is_some() { func.push_edge_args(&[call_v]) } else { RangeU32::EMPTY };
+            func.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, fb_args));
 
             // Build check chain: `bb` -> check_0 -> arm_0 / check_1 -> arm_1 / ... -> bb_fallback
             let mut cur_check = bb;
@@ -731,20 +616,10 @@ pub fn run_devirt_with_cha(
                     Terminator::branch(eq, JumpTarget::empty(bb_arm), JumpTarget::empty(bb_next));
 
                 let cid = func.add_callee(CalleeDecl::sysv(method_sym, abi.clone()));
-                let (es, el) = if args.is_empty() {
-                    (0, 0)
-                } else {
-                    func.push_extra(&args)
-                };
-                let direct_v =
-                    func.emit(bb_arm, InstRec::new(Opcode::Call, rec.alias, cid.0, es, el), ret_ty);
-                let arm_args = if res_param.is_some() {
-                    func.push_edge_args(&[direct_v])
-                } else {
-                    RangeU32::EMPTY
-                };
-                func.blocks[bb_arm.index()].term =
-                    Terminator::Goto(JumpTarget::new(bb_cont, arm_args));
+                let (es, el) = if args.is_empty() { (0, 0) } else { func.push_extra(&args) };
+                let direct_v = func.emit(bb_arm, InstRec::new(Opcode::Call, rec.alias, cid.0, es, el), ret_ty);
+                let arm_args = if res_param.is_some() { func.push_edge_args(&[direct_v]) } else { RangeU32::EMPTY };
+                func.blocks[bb_arm.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, arm_args));
 
                 cur_check = bb_next;
             }

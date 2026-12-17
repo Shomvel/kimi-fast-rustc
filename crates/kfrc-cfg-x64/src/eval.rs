@@ -46,19 +46,15 @@ fn div_rem(l: u64, r: u64, signed: bool, is_32: bool) -> Result<(u64, u64), Stri
     })
 }
 
-
 /// Machine-level reference evaluator for register-allocated `MFunc` (differential testing!).
 /// Executes the exact physical x86-64 register/memory semantics including flags, SIB addressing,
 /// spills, and calls, returning `(rax, executed_inst_count)`.
 pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
     let mut regs = [0u64; 16];
     let mut xmms = [[0u8; 64]; 16];
-    let xmm_u64 = |xmms: &[[u8; 64]; 16], idx: usize| -> u64 {
-        u64::from_le_bytes(xmms[idx][..8].try_into().unwrap())
-    };
-    let xmm_u128 = |xmms: &[[u8; 64]; 16], idx: usize| -> u128 {
-        u128::from_le_bytes(xmms[idx][..16].try_into().unwrap())
-    };
+    let xmm_u64 = |xmms: &[[u8; 64]; 16], idx: usize| -> u64 { u64::from_le_bytes(xmms[idx][..8].try_into().unwrap()) };
+    let xmm_u128 =
+        |xmms: &[[u8; 64]; 16], idx: usize| -> u128 { u128::from_le_bytes(xmms[idx][..16].try_into().unwrap()) };
     let set_xmm_u64 = |xmms: &mut [[u8; 64]; 16], idx: usize, v: u64| {
         xmms[idx] = [0u8; 64];
         xmms[idx][..8].copy_from_slice(&v.to_le_bytes());
@@ -112,14 +108,15 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
 
     let calc_addr = |regs: &[u64; 16], m: MemOp| -> u64 {
         let base = regs[phys(m.base) as usize];
-        let idx = m
-            .index
-            .map_or(0, |(ir, sc)| regs[phys(ir) as usize].wrapping_mul(u64::from(sc)));
+        let idx = m.index.map_or(0, |(ir, sc)| regs[phys(ir) as usize].wrapping_mul(u64::from(sc)));
         base.wrapping_add(idx).wrapping_add(m.disp as i64 as u64)
     };
 
-    let cmp_operand = |v:u64, bytes:u8| { let shift = 64 - bytes * 8; (((v << shift) as i64) >> shift) as u64 };
-    let mut table_bases: HashMap<usize,u64> = HashMap::default();
+    let cmp_operand = |v: u64, bytes: u8| {
+        let shift = 64 - bytes * 8;
+        (((v << shift) as i64) >> shift) as u64
+    };
+    let mut table_bases: HashMap<usize, u64> = HashMap::default();
     let eval_cc = |cc: CondCode, (l, r): (u64, u64)| -> bool {
         match cc {
             CondCode::E => l == r,
@@ -181,27 +178,18 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     let l = regs[phys(*lhs) as usize];
                     let res = alu(*op, l, *imm as i64 as u64, *is_32);
                     regs[phys(*dst) as usize] = res;
-                    if *dst == *lhs
-                        && matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
-                    {
+                    if *dst == *lhs && matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor) {
                         last_cmp = (res, 0);
                     }
                 }
                 MInst::UnaryNeg { dst, src, is_32 } => {
                     let v = regs[phys(*src) as usize];
-                    regs[phys(*dst) as usize] = if *is_32 {
-                        u64::from((v as u32).wrapping_neg())
-                    } else {
-                        (v as i64).wrapping_neg() as u64
-                    };
+                    regs[phys(*dst) as usize] =
+                        if *is_32 { u64::from((v as u32).wrapping_neg()) } else { (v as i64).wrapping_neg() as u64 };
                 }
                 MInst::UnaryNot { dst, src, is_32 } => {
                     let v = regs[phys(*src) as usize];
-                    regs[phys(*dst) as usize] = if *is_32 {
-                        u64::from(!(v as u32))
-                    } else {
-                        !v
-                    };
+                    regs[phys(*dst) as usize] = if *is_32 { u64::from(!(v as u32)) } else { !v };
                 }
                 MInst::Div { dst, lhs, rhs, signed, is_rem, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
@@ -216,8 +204,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     regs[phys(*dst_q) as usize] = q;
                     regs[phys(*dst_r) as usize] = rem;
                 }
-                MInst::MulHi { dst: dst_hi, lhs, rhs, signed }
-                | MInst::MulWide { dst_hi, lhs, rhs, signed, .. } => {
+                MInst::MulHi { dst: dst_hi, lhs, rhs, signed } | MInst::MulWide { dst_hi, lhs, rhs, signed, .. } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
                     let product = if *signed {
@@ -235,8 +222,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     }
                     regs[phys(*dst_hi) as usize] = hi;
                 }
-                MInst::RotateImm { dst, src, left, bits, .. }
-                | MInst::RotateCl { dst, src, left, bits, .. } => {
+                MInst::RotateImm { dst, src, left, bits, .. } | MInst::RotateCl { dst, src, left, bits, .. } => {
                     let s = regs[phys(*src) as usize];
                     let amt = match inst {
                         MInst::RotateImm { imm, .. } => u32::from(*imm),
@@ -251,15 +237,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         _ => u64::from((s as u8).rotate_left(shift)),
                     };
                 }
-                MInst::AluOverflow {
-                    is_sub,
-                    signed,
-                    is_32,
-                    dst,
-                    ovf,
-                    lhs,
-                    rhs,
-                } => {
+                MInst::AluOverflow { is_sub, signed, is_32, dst, ovf, lhs, rhs } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
                     let (res, of) = match (*is_32, *is_sub, *signed) {
@@ -302,18 +280,9 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     let l = regs[phys(*lo) as usize];
                     let h = regs[phys(*hi) as usize];
                     let s = (regs[phys(*cnt) as usize] & 63) as u32;
-                    regs[phys(*dst) as usize] = if s == 0 {
-                        l
-                    } else {
-                        (l >> s) | (h << (64 - s))
-                    };
+                    regs[phys(*dst) as usize] = if s == 0 { l } else { (l >> s) | (h << (64 - s)) };
                 }
-                MInst::AddCarry {
-                    dst_lo,
-                    carry,
-                    lhs,
-                    rhs,
-                } => {
+                MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
                     let (sum, cf) = l.overflowing_add(r);
@@ -346,19 +315,9 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     last_cf = c1 || c2;
                     regs[phys(*dst) as usize] = s2;
                 }
-                MInst::BitOp {
-                    kind,
-                    bits,
-                    dst,
-                    src,
-                    ..
-                } => {
+                MInst::BitOp { kind, bits, dst, src, .. } => {
                     let raw = regs[phys(*src) as usize];
-                    let masked = if *bits >= 64 {
-                        raw
-                    } else {
-                        raw & ((1u64 << *bits) - 1)
-                    };
+                    let masked = if *bits >= 64 { raw } else { raw & ((1u64 << *bits) - 1) };
                     regs[phys(*dst) as usize] = match kind {
                         BitCountKind::Ones => u64::from(masked.count_ones()),
                         BitCountKind::TrailingZeros => {
@@ -385,11 +344,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 }
                 MInst::MovToXmm { xmm, src, is_f32 } => {
                     let v = regs[phys(*src) as usize];
-                    set_xmm_u64(
-                        &mut xmms,
-                        xmm.to_phys().0 as usize,
-                        if *is_f32 { u64::from(v as u32) } else { v },
-                    );
+                    set_xmm_u64(&mut xmms, xmm.to_phys().0 as usize, if *is_f32 { u64::from(v as u32) } else { v });
                 }
                 MInst::MovHiToXmm { dst, lo, src, .. } => {
                     let hi = regs[phys(*src) as usize];
@@ -415,12 +370,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     out[..len].copy_from_slice(&xmms[s][..len]);
                     xmms[d] = out;
                 }
-                MInst::BroadcastVecWide {
-                    dst,
-                    src,
-                    elem_bytes,
-                    is_512,
-                } => {
+                MInst::BroadcastVecWide { dst, src, elem_bytes, is_512 } => {
                     let d = dst.to_phys().0 as usize;
                     let v = regs[phys(*src) as usize].to_le_bytes();
                     let eb = usize::from(*elem_bytes);
@@ -450,12 +400,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         }
                     };
                     let addr = calc_addr(&regs, *mem);
-                    write_mem(
-                        &mut stack,
-                        addr,
-                        xmm_u64(&xmms, x as usize),
-                        if *is_f32 { 4 } else { 8 },
-                    )?;
+                    write_mem(&mut stack, addr, xmm_u64(&xmms, x as usize), if *is_f32 { 4 } else { 8 })?;
                 }
                 MInst::LoadXmmInt { xmm, mem, kind } => {
                     let value = read_mem(&stack, calc_addr(&regs, *mem), kind.bytes())?;
@@ -497,13 +442,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     let s = reg.to_phys().0 as usize;
                     stack[addr..addr + len].copy_from_slice(&xmms[s][..len]);
                 }
-                MInst::FloatBinOpXmm {
-                    op,
-                    is_f32,
-                    dst,
-                    lhs,
-                    rhs,
-                } => {
+                MInst::FloatBinOpXmm { op, is_f32, dst, lhs, rhs } => {
                     let d = dst.to_phys().0 as usize;
                     let lv = xmm_u64(&xmms, lhs.to_phys().0 as usize);
                     let rv = xmm_u64(&xmms, rhs.to_phys().0 as usize);
@@ -532,13 +471,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     set_xmm_u64(&mut xmms, d, bits);
                 }
-                MInst::FloatCmpXmm {
-                    op,
-                    is_f32,
-                    dst,
-                    lhs,
-                    rhs,
-                } => {
+                MInst::FloatCmpXmm { op, is_f32, dst, lhs, rhs } => {
                     let lv = xmm_u64(&xmms, lhs.to_phys().0 as usize);
                     let rv = xmm_u64(&xmms, rhs.to_phys().0 as usize);
                     let b = if *is_f32 {
@@ -552,12 +485,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     regs[phys(*dst) as usize] = u64::from(b);
                 }
-                MInst::FloatToFloatXmm {
-                    src_is_f32,
-                    dst_is_f32,
-                    dst,
-                    src,
-                } => {
+                MInst::FloatToFloatXmm { src_is_f32, dst_is_f32, dst, src } => {
                     let sv = xmm_u64(&xmms, src.to_phys().0 as usize);
                     let res = match (*src_is_f32, *dst_is_f32) {
                         (true, false) => (f32::from_bits(sv as u32) as f64).to_bits(),
@@ -566,14 +494,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     set_xmm_u64(&mut xmms, dst.to_phys().0 as usize, res);
                 }
-                MInst::IntToFloatXmm {
-                    src_bits,
-                    src_signed,
-                    dst_is_f32,
-                    dst,
-                    src,
-                    ..
-                } => {
+                MInst::IntToFloatXmm { src_bits, src_signed, dst_is_f32, dst, src, .. } => {
                     let raw = regs[phys(*src) as usize];
                     let res = if *src_signed {
                         let s = if *src_bits < 64 {
@@ -582,32 +503,14 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         } else {
                             raw as i64
                         };
-                        if *dst_is_f32 {
-                            u64::from((s as f32).to_bits())
-                        } else {
-                            (s as f64).to_bits()
-                        }
+                        if *dst_is_f32 { u64::from((s as f32).to_bits()) } else { (s as f64).to_bits() }
                     } else {
-                        let u = if *src_bits < 64 {
-                            raw & ((1u64 << *src_bits) - 1)
-                        } else {
-                            raw
-                        };
-                        if *dst_is_f32 {
-                            u64::from((u as f32).to_bits())
-                        } else {
-                            (u as f64).to_bits()
-                        }
+                        let u = if *src_bits < 64 { raw & ((1u64 << *src_bits) - 1) } else { raw };
+                        if *dst_is_f32 { u64::from((u as f32).to_bits()) } else { (u as f64).to_bits() }
                     };
                     set_xmm_u64(&mut xmms, dst.to_phys().0 as usize, res);
                 }
-                MInst::FloatToIntXmm {
-                    src_is_f32,
-                    dst_signed,
-                    dst,
-                    src,
-                    ..
-                } => {
+                MInst::FloatToIntXmm { src_is_f32, dst_signed, dst, src, .. } => {
                     let sv = xmm_u64(&xmms, src.to_phys().0 as usize);
                     let v = if *src_is_f32 {
                         let f = f32::from_bits(sv as u32);
@@ -618,13 +521,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     regs[phys(*dst) as usize] = v;
                 }
-                MInst::FloatUnaryXmm {
-                    op,
-                    is_f32,
-                    dst,
-                    lhs,
-                    rhs,
-                } => {
+                MInst::FloatUnaryXmm { op, is_f32, dst, lhs, rhs } => {
                     let lv = xmm_u64(&xmms, lhs.to_phys().0 as usize);
                     let rv = rhs.map_or(0, |r| xmm_u64(&xmms, r.to_phys().0 as usize));
                     let d = dst.to_phys().0 as usize;
@@ -679,14 +576,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     };
                     set_xmm_u64(&mut xmms, d, bits);
                 }
-                MInst::Vpternlogq512 {
-                    dst,
-                    src1,
-                    src2,
-                    src3,
-                    src3_mem,
-                    imm8,
-                } => {
+                MInst::Vpternlogq512 { dst, src1, src2, src3, src3_mem, imm8 } => {
                     let a = xmms[src1.to_phys().0 as usize];
                     let b = xmms[src2.to_phys().0 as usize];
                     let c = if let Some(mem) = src3_mem {
@@ -705,9 +595,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     for i in 0..64 {
                         let mut byte = 0u8;
                         for bit in 0..8 {
-                            let idx = (((a[i] >> bit) & 1) << 2)
-                                | (((b[i] >> bit) & 1) << 1)
-                                | ((c[i] >> bit) & 1);
+                            let idx = (((a[i] >> bit) & 1) << 2) | (((b[i] >> bit) & 1) << 1) | ((c[i] >> bit) & 1);
                             if (imm8 >> idx) & 1 != 0 {
                                 byte |= 1u8 << bit;
                             }
@@ -721,16 +609,13 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     use kfrc_body::Simd128Op::*;
                     use kfrc_cfg_ir::eval::simd;
                     let (len, mem) = match inst {
-                        MInst::SimdWideXmm { is_512, rhs_mem, .. } => {
-                            (if *is_512 { 64 } else { 32 }, *rhs_mem)
-                        }
+                        MInst::SimdWideXmm { is_512, rhs_mem, .. } => (if *is_512 { 64 } else { 32 }, *rhs_mem),
                         _ => (16, None),
                     };
                     let a = &xmms[lhs.to_phys().0 as usize][..len];
                     let b = if let Some(m) = mem {
                         let addr = calc_addr(&regs, m) as usize;
-                        stack.get(addr..addr + len)
-                            .ok_or_else(|| format!("machine eval wide rhs_mem OOB at {addr}"))?
+                        stack.get(addr..addr + len).ok_or_else(|| format!("machine eval wide rhs_mem OOB at {addr}"))?
                     } else {
                         &xmms[rhs.to_phys().0 as usize][..len]
                     };
@@ -753,11 +638,8 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::CmpRR { lhs, rhs, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
                     let r = regs[phys(*rhs) as usize];
-                    last_cmp = if *is_32 {
-                        (l as u32 as i32 as i64 as u64, r as u32 as i32 as i64 as u64)
-                    } else {
-                        (l, r)
-                    };
+                    last_cmp =
+                        if *is_32 { (l as u32 as i32 as i64 as u64, r as u32 as i32 as i64 as u64) } else { (l, r) };
                 }
                 MInst::CmpRI { lhs, imm, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
@@ -769,33 +651,29 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 }
                 MInst::TestRI { lhs, imm, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
-                    let masked = if *is_32 {
-                        u64::from((l as u32) & (*imm as u32))
-                    } else {
-                        l & (*imm as i64 as u64)
-                    };
+                    let masked = if *is_32 { u64::from((l as u32) & (*imm as u32)) } else { l & (*imm as i64 as u64) };
                     last_cmp = (masked, 0);
                 }
                 MInst::CmpRM { reg, mem, mem_is_lhs, bytes } => {
-                    let m = read_mem(&stack, calc_addr(&regs,*mem), *bytes)?;
+                    let m = read_mem(&stack, calc_addr(&regs, *mem), *bytes)?;
                     let r = regs[phys(*reg) as usize];
-                    let (m,r) = (cmp_operand(m,*bytes),cmp_operand(r,*bytes));
-                    last_cmp = if *mem_is_lhs { (m,r) } else { (r,m) };
+                    let (m, r) = (cmp_operand(m, *bytes), cmp_operand(r, *bytes));
+                    last_cmp = if *mem_is_lhs { (m, r) } else { (r, m) };
                 }
                 MInst::TestRM { reg, mem, bytes } => {
-                    let m = read_mem(&stack,calc_addr(&regs,*mem),*bytes)?;
-                    last_cmp = (cmp_operand(m & regs[phys(*reg) as usize],*bytes),0);
+                    let m = read_mem(&stack, calc_addr(&regs, *mem), *bytes)?;
+                    last_cmp = (cmp_operand(m & regs[phys(*reg) as usize], *bytes), 0);
                 }
                 MInst::TestMI { mem, imm, bytes } => {
-                    let m = read_mem(&stack,calc_addr(&regs,*mem),*bytes)?;
-                    last_cmp = (cmp_operand(m & (*imm as i64 as u64),*bytes),0);
+                    let m = read_mem(&stack, calc_addr(&regs, *mem), *bytes)?;
+                    last_cmp = (cmp_operand(m & (*imm as i64 as u64), *bytes), 0);
                 }
                 MInst::CmpMI { mem, imm, bytes } => {
-                    let m = read_mem(&stack, calc_addr(&regs,*mem), *bytes)?;
-                    last_cmp = (cmp_operand(m,*bytes),cmp_operand(*imm as i64 as u64,*bytes));
+                    let m = read_mem(&stack, calc_addr(&regs, *mem), *bytes)?;
+                    last_cmp = (cmp_operand(m, *bytes), cmp_operand(*imm as i64 as u64, *bytes));
                 }
                 MInst::AluRM { op, dst, lhs, mem, bytes } => {
-                    let r = read_mem(&stack,calc_addr(&regs,*mem),*bytes)?;
+                    let r = read_mem(&stack, calc_addr(&regs, *mem), *bytes)?;
                     let l = regs[phys(*lhs) as usize];
                     let val = match op {
                         AluOp::Add => l.wrapping_add(r),
@@ -822,9 +700,7 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                         _ => unreachable!(),
                     };
                     let res = match op {
-                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor => {
-                            alu(*op, cur, r, *bytes == 4)
-                        }
+                        AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor => alu(*op, cur, r, *bytes == 4),
                         _ => cur,
                     };
                     write_mem(&mut stack, addr, res, *bytes)?;
@@ -832,29 +708,16 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                 MInst::SetCc { dst, cc } => {
                     regs[phys(*dst) as usize] = u64::from(eval_cc(*cc, last_cmp));
                 }
-                MInst::CMov {
-                    dst,
-                    cc,
-                    src,
-                    fallback,
-                    is_32,
-                } => {
-                    let val = if eval_cc(*cc, last_cmp) {
-                        regs[phys(*src) as usize]
-                    } else {
-                        regs[phys(*fallback) as usize]
-                    };
+                MInst::CMov { dst, cc, src, fallback, is_32 } => {
+                    let val =
+                        if eval_cc(*cc, last_cmp) { regs[phys(*src) as usize] } else { regs[phys(*fallback) as usize] };
                     regs[phys(*dst) as usize] = if *is_32 { u64::from(val as u32) } else { val };
                 }
                 MInst::Load { dst, mem, bytes } | MInst::AtomicLoad { dst, mem, bytes } => {
                     let addr = calc_addr(&regs, *mem);
                     regs[phys(*dst) as usize] = read_mem(&stack, addr, *bytes)?;
                 }
-                MInst::LoadSx {
-                    dst,
-                    mem,
-                    src_bytes,
-                } => {
+                MInst::LoadSx { dst, mem, src_bytes } => {
                     let addr = calc_addr(&regs, *mem);
                     let raw = read_mem(&stack, addr, *src_bytes)?;
                     regs[phys(*dst) as usize] = match *src_bytes {
@@ -875,29 +738,22 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     regs[phys(*dst) as usize] = calc_addr(&regs, *mem);
                 }
                 MInst::Jmp { target } => {
-                    cur_bi = *label_to_idx
-                        .get(target)
-                        .ok_or_else(|| format!("unknown label {target}"))?;
+                    cur_bi = *label_to_idx.get(target).ok_or_else(|| format!("unknown label {target}"))?;
                     jumped = true;
                     break;
                 }
                 MInst::Jcc { cc, target } => {
                     if eval_cc(*cc, last_cmp) {
-                        cur_bi = *label_to_idx
-                            .get(target)
-                            .ok_or_else(|| format!("unknown label {target}"))?;
+                        cur_bi = *label_to_idx.get(target).ok_or_else(|| format!("unknown label {target}"))?;
                         jumped = true;
                         break;
                     }
                 }
                 MInst::JumpTable { idx, targets, .. } => {
                     let i = regs[phys(*idx) as usize] as usize;
-                    let target = *targets
-                        .get(i)
-                        .ok_or_else(|| format!("jump table index {i} OOB (len={})", targets.len()))?;
-                    cur_bi = *label_to_idx
-                        .get(&target)
-                        .ok_or_else(|| format!("unknown jump table label {target}"))?;
+                    let target =
+                        *targets.get(i).ok_or_else(|| format!("jump table index {i} OOB (len={})", targets.len()))?;
+                    cur_bi = *label_to_idx.get(&target).ok_or_else(|| format!("unknown jump table label {target}"))?;
                     jumped = true;
                     break;
                 }
@@ -980,16 +836,8 @@ fn eval_vector(op: kfrc_body::Simd128Op, a: &[u8], b: &[u8], out: &mut [u8]) -> 
             out[start..start + 16].copy_from_slice(&b[..16]);
         }
         Pclmul00 | Pclmul01 | Pclmul10 | Pclmul11 => {
-            let ax = if matches!(op, Pclmul01 | Pclmul11) {
-                8
-            } else {
-                0
-            };
-            let bx = if matches!(op, Pclmul10 | Pclmul11) {
-                8
-            } else {
-                0
-            };
+            let ax = if matches!(op, Pclmul01 | Pclmul11) { 8 } else { 0 };
+            let bx = if matches!(op, Pclmul10 | Pclmul11) { 8 } else { 0 };
             for lane in (0..len).step_by(16) {
                 let read = |src: &[u8], off: usize| {
                     let base = lane + off;
@@ -1011,10 +859,7 @@ fn eval_vector(op: kfrc_body::Simd128Op, a: &[u8], b: &[u8], out: &mut [u8]) -> 
         }
         // The machine evaluator models these ops only on its narrow path
         // (or not at all), although the IR evaluator accepts them.
-        CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 | PsadBw | Splat8 | Splat16 | Splat32
-        | Splat64
-            if len > 16 =>
-        {
+        CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 | PsadBw | Splat8 | Splat16 | Splat32 | Splat64 if len > 16 => {
             return Err(format!("unsupported wide eval op {op:?}"));
         }
         _ if simd::apply(op, a, b, out) => {}

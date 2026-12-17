@@ -56,19 +56,9 @@ struct Projection {
     words: usize,
 }
 
-fn projection(
-    f: &Function,
-    block: &BlockData,
-    preds: &[Vec<BlockId>],
-    addresses: &[u8],
-) -> Option<Projection> {
+fn projection(f: &Function, block: &BlockData, preds: &[Vec<BlockId>], addresses: &[u8]) -> Option<Projection> {
     let (cond, then_target, else_target) = block.term.as_branch()?;
-    let mut it = block
-        .insts
-        .iter()
-        .rev()
-        .copied()
-        .filter(|&v| !f.inst(v).is_dead() && f.inst(v).op != Opcode::Const);
+    let mut it = block.insts.iter().rev().copied().filter(|&v| !f.inst(v).is_dead() && f.inst(v).op != Opcode::Const);
     let cmp = f.inst(cond);
     if it.next()? != cond
         || !matches!(cmp.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
@@ -92,53 +82,32 @@ fn projection(
     let (dst, words) = wide_call(f, call, addresses)?;
     let addr = f.inst(dst);
     let bytes = u32::from(words) * 8;
-    if dst.0 != lr.a || lr.aux >= bytes || addr.uses != 3 || f.slots[addr.aux as usize].size != bytes {
-        return None;
-    }
+    if dst.0 != lr.a || lr.aux >= bytes || addr.uses != 3 || f.slots[addr.aux as usize].size != bytes { return None; }
     for target in [then_target, else_target] {
-        if target.block == BlockId(0) || preds[target.block.index()].len() != 1 {
-            continue;
-        }
+        if target.block == BlockId(0) || preds[target.block.index()].len() != 1 { continue; }
         let Some(copy) = f.blocks[target.block.index()]
             .insts
             .iter()
             .copied()
-            .find(|&v| {
-                !f.inst(v).is_dead() && !matches!(f.inst(v).op, Opcode::Const | Opcode::SlotAddr)
-            })
+            .find(|&v| !f.inst(v).is_dead() && !matches!(f.inst(v).op, Opcode::Const | Opcode::SlotAddr))
         else {
             continue;
         };
         let r = f.inst(copy);
-        if r.op != Opcode::CopyBytes || r.aux != 1 || r.uses != 0 {
-            continue;
-        }
-        let &[dst, src, n] = f.extra_slice(r.a, r.b) else {
-            continue;
-        };
+        if r.op != Opcode::CopyBytes || r.aux != 1 || r.uses != 0 { continue; }
+        let &[dst, src, n] = f.extra_slice(r.a, r.b) else { continue; };
         // Return-place forwarding may already have replaced the final
         // local by the caller's output parameter. It cannot alias the
         // callee-private slot whose only uses we counted above.
         let out = ValueId(dst);
         let dest = f.inst(out);
-        let local = dest.op == Opcode::SlotAddr
-            && dest.aux != addr.aux
-            && f.slots[dest.aux as usize].size >= bytes;
+        let local = dest.op == Opcode::SlotAddr && dest.aux != addr.aux && f.slots[dest.aux as usize].size >= bytes;
         let indirect = f.param_values.first() == Some(&out)
             && f.ty(out) == f.return_ty
             && matches!(f.types.shape(f.ty(out)), TypeShape::PlaceAddress { pointee }
                 if f.types.size_align(*pointee).is_some_and(|l| l.size == u64::from(bytes)));
-        if src == lr.a
-            && scalar_const_u64(f, ValueId(n)) == Some(u64::from(bytes))
-            && (local || indirect)
-        {
-            return Some(Projection {
-                call,
-                load,
-                copy,
-                lane: lr.aux as usize / 8,
-                words: usize::from(words),
-            });
+        if src == lr.a && scalar_const_u64(f, ValueId(n)) == Some(u64::from(bytes)) && (local || indirect) {
+            return Some(Projection { call, load, copy, lane: lr.aux as usize / 8, words: usize::from(words) });
         }
     }
     None
@@ -148,19 +117,13 @@ fn projection(
 /// The legacy projection additionally requires an exact-size slot.
 fn wide_call(f: &Function, call: ValueId, addresses: &[u8]) -> Option<(ValueId, u8)> {
     let r = f.inst(call);
-    if r.is_dead() || r.op != Opcode::Call || r.uses != 0 {
-        return None;
-    }
+    if r.is_dead() || r.op != Opcode::Call || r.uses != 0 { return None; }
     let callee = &f.callees[r.aux as usize];
     let words = callee.wide_return_gprs()?;
-    if callee.atomic_kind.is_some() || callee.symbol.starts_with(crate::asm::X86_ASM_PREFIX) {
-        return None;
-    }
+    if callee.atomic_kind.is_some() || callee.symbol.starts_with(crate::asm::X86_ASM_PREFIX) { return None; }
     let dst = ValueId(*f.extra_slice(r.a, r.b).first()?);
     let addr = f.inst(dst);
-    if addr.op != Opcode::SlotAddr || addresses[addr.aux as usize] != 1 {
-        return None;
-    }
+    if addr.op != Opcode::SlotAddr || addresses[addr.aux as usize] != 1 { return None; }
     let slot = &f.slots[addr.aux as usize];
     (!slot.is_indirect_ret && slot.size >= u32::from(words) * 8).then_some((dst, words))
 }
@@ -189,7 +152,6 @@ fn candidates(f: &Function, rpo: &[BlockId]) -> Vec<Candidate> {
     calls
 }
 
-
 /// Build once even when a function both calls and returns a wide result.
 struct WideUses {
     insts: Vec<Vec<ValueId>>,
@@ -207,14 +169,14 @@ impl WideUses {
         for &bb in rpo {
             let block = &f.blocks[bb.index()];
             for (pos, &v) in block.insts.iter().enumerate() {
-                if f.inst(v).is_dead() {
-                    continue;
-                }
+                if f.inst(v).is_dead() { continue; }
                 if caller {
                     locations[v.index()] = (bb, pos);
                 }
                 f.for_each_operand(v, |op| {
-                    if let Some(users) = insts.get_mut(op.index()) && users.last() != Some(&v) {
+                    if let Some(users) = insts.get_mut(op.index())
+                        && users.last() != Some(&v)
+                    {
                         users.push(v);
                     }
                 });
@@ -234,7 +196,6 @@ impl WideUses {
         Self { insts, locations, exits, returned }
     }
 
-
     /// Follow pure address projections, rejecting conflicting offsets. The
     /// callee may return its own result pointer. A caller must not expose the
     /// destination or discard pinned address computations.
@@ -248,14 +209,16 @@ impl WideUses {
             }
             for &u in &self.insts[p.index()] {
                 let r = f.inst(u);
-                if ValueId(r.a) != p {
-                    continue;
-                }
+                if ValueId(r.a) != p { continue; }
                 let projection = match r.op {
                     Opcode::Copy => Some(off),
-                    Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
-                        && f.types.size_of(f.ty(u)) == Some(8)
-                        && f.types.size_of(f.ty(p)) == Some(8) => Some(off),
+                    Opcode::Cast
+                        if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
+                            && f.types.size_of(f.ty(u)) == Some(8)
+                            && f.types.size_of(f.ty(p)) == Some(8) =>
+                    {
+                        Some(off)
+                    }
                     Opcode::FieldAddr => off.checked_add(r.aux),
                     _ => None,
                 };
@@ -290,9 +253,7 @@ impl IselCtx<'_> {
             }
             return;
         }
-        if !caller || f.has_loops {
-            return;
-        }
+        if !caller || f.has_loops { return; }
         let preds = f.predecessors();
         let addresses = f.slot_address_counts(f.insts());
         // Allocate before block selection: cold ordering can visit a use first.
@@ -302,14 +263,7 @@ impl IselCtx<'_> {
                 self.val_to_vreg[p.load.index()] = Some(regs[p.lane]);
                 self.wide_edges.calls.insert(p.call, regs);
                 self.wide_edges.loads.insert(p.load);
-                self.wide_edges.copies.insert(
-                    p.copy,
-                    WideCopy {
-                        call: p.call,
-                        start_word: 0,
-                        num_words: p.words,
-                    },
-                );
+                self.wide_edges.copies.insert(p.copy, WideCopy { call: p.call, start_word: 0, num_words: p.words });
             }
         }
     }
@@ -323,9 +277,7 @@ impl IselCtx<'_> {
         let dom = kfrc_cfg_ir::ir::DomTree::build(f);
         for cand in calls {
             let bytes = (cand.words as u32) * 8;
-            let Some(addr_offs) = uses.offsets(f, cand.dst_arg, true) else {
-                continue;
-            };
+            let Some(addr_offs) = uses.offsets(f, cand.dst_arg, true) else { continue; };
             let mut valid = true;
             enum Action {
                 Load8 { inst: ValueId, lane: usize },
@@ -337,22 +289,14 @@ impl IselCtx<'_> {
             let mut seen_users: HashSet<ValueId> = HashSet::default();
             for (&p, &base_off) in &addr_offs {
                 for &u in &uses.insts[p.index()] {
-                    if addr_offs.contains_key(&u) || !seen_users.insert(u) {
-                        continue;
-                    }
+                    if addr_offs.contains_key(&u) || !seen_users.insert(u) { continue; }
                     let ur = f.inst(u);
-                    if ur.is_dead()
-                        || matches!(ur.op, Opcode::StorageLive | Opcode::StorageDead)
-                    {
-                        continue;
-                    }
+                    if ur.is_dead() || matches!(ur.op, Opcode::StorageLive | Opcode::StorageDead) { continue; }
                     if u == cand.call {
                         let raw_args = f.extra_slice(ur.a, ur.b);
                         if p != cand.dst_arg
                             || raw_args.first() != Some(&cand.dst_arg.0)
-                            || raw_args[1..]
-                                .iter()
-                                .any(|&a| addr_offs.contains_key(&ValueId(a)))
+                            || raw_args[1..].iter().any(|&a| addr_offs.contains_key(&ValueId(a)))
                         {
                             valid = false;
                             break;
@@ -376,26 +320,15 @@ impl IselCtx<'_> {
                                 break;
                             };
                             let ty = f.ty(u);
-                            if self.float_bits_of_ty(ty).is_some()
-                                || self.vec_class_of_ty(ty).is_some()
-                            {
+                            if self.float_bits_of_ty(ty).is_some() || self.vec_class_of_ty(ty).is_some() {
                                 valid = false;
                                 break;
                             }
                             let sa_size = f.types.size_of(ty).unwrap_or(0);
                             if sa_size == 8 && total_off % 8 == 0 && total_off < bytes {
-                                actions.push(Action::Load8 {
-                                    inst: u,
-                                    lane: (total_off / 8) as usize,
-                                });
-                            } else if sa_size == 16
-                                && total_off % 8 == 0
-                                && total_off <= bytes - 16
-                            {
-                                actions.push(Action::Load16 {
-                                    inst: u,
-                                    lane: (total_off / 8) as usize,
-                                });
+                                actions.push(Action::Load8 { inst: u, lane: (total_off / 8) as usize });
+                            } else if sa_size == 16 && total_off % 8 == 0 && total_off <= bytes - 16 {
+                                actions.push(Action::Load16 { inst: u, lane: (total_off / 8) as usize });
                             } else if matches!(sa_size, 1 | 2 | 4)
                                 && let Some((bits, signed)) = f.scalar_int_info(ty)
                                 && total_off < bytes
@@ -418,10 +351,7 @@ impl IselCtx<'_> {
                                 valid = false;
                                 break;
                             };
-                            if src != p.0
-                                || addr_offs.contains_key(&ValueId(dst))
-                                || base_off % 8 != 0
-                            {
+                            if src != p.0 || addr_offs.contains_key(&ValueId(dst)) || base_off % 8 != 0 {
                                 valid = false;
                                 break;
                             }
@@ -429,10 +359,7 @@ impl IselCtx<'_> {
                                 valid = false;
                                 break;
                             };
-                            if n_bytes == 0
-                                || n_bytes % 8 != 0
-                                || n_bytes > u64::from(bytes.saturating_sub(base_off))
-                            {
+                            if n_bytes == 0 || n_bytes % 8 != 0 || n_bytes > u64::from(bytes.saturating_sub(base_off)) {
                                 valid = false;
                                 break;
                             }
@@ -448,13 +375,9 @@ impl IselCtx<'_> {
                         }
                     }
                 }
-                if !valid {
-                    break;
-                }
+                if !valid { break; }
             }
-            if !valid {
-                continue;
-            }
+            if !valid { continue; }
 
             let regs: Vec<VReg> = (0..cand.words).map(|_| self.alloc_vreg()).collect();
             for act in actions {
@@ -468,36 +391,13 @@ impl IselCtx<'_> {
                         self.val_to_vreg_hi[inst.index()] = Some(regs[lane + 1]);
                         self.wide_edges.loads.insert(inst);
                     }
-                    Action::SubLoad {
-                        inst,
-                        lane,
-                        shift_bits,
-                        bytes,
-                        signed,
-                    } => {
-                        self.wide_edges.sub_loads.insert(
-                            inst,
-                            WideSubLoad {
-                                src_reg: regs[lane],
-                                shift_bits,
-                                bytes,
-                                signed,
-                            },
-                        );
+                    Action::SubLoad { inst, lane, shift_bits, bytes, signed } => {
+                        self.wide_edges
+                            .sub_loads
+                            .insert(inst, WideSubLoad { src_reg: regs[lane], shift_bits, bytes, signed });
                     }
-                    Action::Copy {
-                        inst,
-                        start_word,
-                        num_words,
-                    } => {
-                        self.wide_edges.copies.insert(
-                            inst,
-                            WideCopy {
-                                call: cand.call,
-                                start_word,
-                                num_words,
-                            },
-                        );
+                    Action::Copy { inst, start_word, num_words } => {
+                        self.wide_edges.copies.insert(inst, WideCopy { call: cand.call, start_word, num_words });
                     }
                 }
             }
@@ -513,30 +413,20 @@ impl IselCtx<'_> {
     /// subword on uninitialized words) `Store`s and `CopyBytes` directly into `WIDE_RET_REGS`,
     /// and skip loading provably uninitialized upper words on tag-only return paths.
     fn prepare_wide_callee_ret(&mut self, rpo: &[BlockId], uses: &WideUses) {
-        let Some((_, gprs)) = self.wide_sret_slot else {
-            return;
-        };
+        let Some((_, gprs)) = self.wide_sret_slot else { return; };
         let f = self.func;
-        let Some(&sret_param) = f.param_values.first() else {
-            return;
-        };
+        let Some(&sret_param) = f.param_values.first() else { return; };
         let words_n = usize::from(gprs);
         let bytes = u32::from(gprs) * 8;
 
-        let Some(sret_addrs) = uses.offsets(f, sret_param, false) else {
-            return;
-        };
+        let Some(sret_addrs) = uses.offsets(f, sret_param, false) else { return; };
 
         // Verify no user escapes `sret_addrs` (only Store dst, CopyBytes dst, Load src, Storage*).
         for &p in sret_addrs.keys() {
             for &u in &uses.insts[p.index()] {
-                if sret_addrs.contains_key(&u) {
-                    continue;
-                }
+                if sret_addrs.contains_key(&u) { continue; }
                 let ur = f.inst(u);
-                if ur.is_dead() || matches!(ur.op, Opcode::StorageLive | Opcode::StorageDead) {
-                    continue;
-                }
+                if ur.is_dead() || matches!(ur.op, Opcode::StorageLive | Opcode::StorageDead) { continue; }
                 let ok = match ur.op {
                     Opcode::Store => ValueId(ur.a) == p && !sret_addrs.contains_key(&ValueId(ur.b)),
                     Opcode::Load => ValueId(ur.a) == p,
@@ -549,9 +439,7 @@ impl IselCtx<'_> {
                     }
                     _ => false,
                 };
-                if !ok {
-                    return;
-                }
+                if !ok { return; }
             }
         }
 
@@ -561,10 +449,9 @@ impl IselCtx<'_> {
             for (_, r) in f.live_insts(&f.blocks[bb.index()].insts) {
                 let writes = match r.op {
                     Opcode::Store => sret_addrs.contains_key(&ValueId(r.a)),
-                    Opcode::CopyBytes => f
-                        .extra_slice(r.a, r.b)
-                        .first()
-                        .is_some_and(|&d| sret_addrs.contains_key(&ValueId(d))),
+                    Opcode::CopyBytes => {
+                        f.extra_slice(r.a, r.b).first().is_some_and(|&d| sret_addrs.contains_key(&ValueId(d)))
+                    }
                     _ => false,
                 };
                 if writes {
@@ -579,9 +466,7 @@ impl IselCtx<'_> {
             changed = false;
             for &bb in rpo {
                 let out_written = sret_live_in[bb.index()] || block_writes[bb.index()];
-                if !out_written {
-                    continue;
-                }
+                if !out_written { continue; }
                 for target in f.blocks[bb.index()].term.targets() {
                     let succ = target.block;
                     if !sret_live_in[succ.index()] {
@@ -595,17 +480,13 @@ impl IselCtx<'_> {
         // Analyze each returning block independently.
         for &bb in rpo {
             let block = &f.blocks[bb.index()];
-            if !matches!(block.term, Terminator::Return(_)) {
-                continue;
-            }
+            if !matches!(block.term, Terminator::Return(_)) { continue; }
             // Bail out on this block if it reads back from `sret`.
             let reads_sret = block.insts.iter().any(|&v| {
                 let r = f.inst(v);
                 !r.is_dead() && r.op == Opcode::Load && sret_addrs.contains_key(&ValueId(r.a))
             });
-            if reads_sret {
-                continue;
-            }
+            if reads_sret { continue; }
 
             use WideCalleeWord as Word;
             let initial = if sret_live_in[bb.index()] { Word::Mem } else { Word::Uninit };
@@ -624,12 +505,8 @@ impl IselCtx<'_> {
                     let val = ValueId(r.b);
                     let ty = f.ty(val);
                     let size = f.types.size_of(ty).unwrap_or(8);
-                    if size == 0 {
-                        continue;
-                    }
-                    let Some(end) = u64::from(offset).checked_add(size)
-                        .filter(|&end| end <= u64::from(bytes))
-                    else {
+                    if size == 0 { continue; }
+                    let Some(end) = u64::from(offset).checked_add(size).filter(|&end| end <= u64::from(bytes)) else {
                         words.fill(Word::Mem);
                         break;
                     };
@@ -638,17 +515,10 @@ impl IselCtx<'_> {
                     let whole = matches!(size, 8 | 16) && offset % 8 == 0;
                     // A partial write can supply a whole result register only
                     // if its remaining bytes are uninitialized on this path.
-                    let partial = matches!(size, 1 | 2 | 4) && range.len() == 1
-                        && matches!(words[first], Word::Uninit);
-                    if (whole || partial) && self.float_bits_of_ty(ty).is_none()
-                        && self.vec_class_of_ty(ty).is_none()
-                    {
+                    let partial = matches!(size, 1 | 2 | 4) && range.len() == 1 && matches!(words[first], Word::Uninit);
+                    if (whole || partial) && self.float_bits_of_ty(ty).is_none() && self.vec_class_of_ty(ty).is_none() {
                         for k in range.clone() {
-                            words[k] = Word::Val {
-                                val,
-                                high: k != first,
-                                shift: (offset % 8 * 8) as u8,
-                            };
+                            words[k] = Word::Val { val, high: k != first, shift: (offset % 8 * 8) as u8 };
                         }
                         stores.push((v, range));
                     } else {
@@ -673,11 +543,7 @@ impl IselCtx<'_> {
                             let wn = (n_bytes / 8) as usize;
                             copies.push((v, w0..w0 + wn));
                             for j in 0..wn {
-                                words[w0 + j] = Word::CopyWord {
-                                    src_ptr,
-                                    src_off: (j * 8) as i32,
-                                    copy_inst: v,
-                                };
+                                words[w0 + j] = Word::CopyWord { src_ptr, src_off: (j * 8) as i32, copy_inst: v };
                             }
                             has_copy_word = true;
                         } else {
@@ -730,32 +596,31 @@ impl IselCtx<'_> {
         // independently be planning the source of such a copy.
         let edges = &self.wide_edges;
         let direct = if sret_addrs.len() == 1 {
-            uses.insts[sret_param.index()]
-                .iter()
-                .all(|v| edges.callee_skipped_writes.contains(v))
+            uses.insts[sret_param.index()].iter().all(|v| edges.callee_skipped_writes.contains(v))
         } else {
             !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_dead_fields")
                 && sret_addrs.keys().all(|&p| {
-                    !f.inst(p).is_pinned() && uses.insts[p.index()].iter().all(|u| {
-                        sret_addrs.contains_key(u)
-                            || (f.inst(*u).op == Opcode::Store
-                                && edges.callee_skipped_writes.contains(u))
-                    })
+                    !f.inst(p).is_pinned()
+                        && uses.insts[p.index()].iter().all(|u| {
+                            sret_addrs.contains_key(u)
+                                || (f.inst(*u).op == Opcode::Store && edges.callee_skipped_writes.contains(u))
+                        })
                 })
-                && rpo.iter().all(|&bb| {
-                    !matches!(f.blocks[bb.index()].term, Terminator::Return(ret) if ret != Some(sret_param))
-                })
+                && rpo
+                    .iter()
+                    .all(|&bb| !matches!(f.blocks[bb.index()].term, Terminator::Return(ret) if ret != Some(sret_param)))
         };
-        if direct && rpo.iter().all(|&bb| {
-            !matches!(f.blocks[bb.index()].term, Terminator::Return(_))
-                || edges.callee_rets.get(&bb).is_some_and(|plan| {
-                    plan.iter().all(|w| !matches!(w, WideCalleeWord::Mem))
-                })
-        }) {
+        if direct
+            && rpo.iter().all(|&bb| {
+                !matches!(f.blocks[bb.index()].term, Terminator::Return(_))
+                    || edges
+                        .callee_rets
+                        .get(&bb)
+                        .is_some_and(|plan| plan.iter().all(|w| !matches!(w, WideCalleeWord::Mem)))
+            })
+        {
             self.wide_edges.direct_sret = true;
-            self.wide_edges.dead_addrs.extend(
-                sret_addrs.keys().copied().filter(|&p| p != sret_param),
-            );
+            self.wide_edges.dead_addrs.extend(sret_addrs.keys().copied().filter(|&p| p != sret_param));
         }
     }
 }

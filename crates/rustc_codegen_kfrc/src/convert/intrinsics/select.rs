@@ -19,17 +19,12 @@ impl<'tcx> Converter<'tcx> {
         // The intrinsic itself does not drop either input. The public hint
         // wrapper supplies the unselected value's destructor separately.
         for value in [args[1], args[2]] {
-            self.pending_blocks.push((
-                vec![StatementKind::Assign(destination, Rvalue::Use(value))],
-                Terminator::Goto(target),
-            ));
+            self.pending_blocks
+                .push((vec![StatementKind::Assign(destination, Rvalue::Use(value))], Terminator::Goto(target)));
         }
         Ok(Terminator::SwitchInt {
             discriminant: args[0],
-            targets: SwitchTargets {
-                cases: vec![(1, true_block)],
-                otherwise: false_block,
-            },
+            targets: SwitchTargets { cases: vec![(1, true_block)], otherwise: false_block },
         })
     }
 }

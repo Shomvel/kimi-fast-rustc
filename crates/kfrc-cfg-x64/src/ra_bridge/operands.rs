@@ -98,20 +98,12 @@ pub(super) fn apply_inst_allocs(
     use_vex_128: bool,
 ) {
     let start = allocated.op_start as usize;
-    let mut slots = Assign {
-        regs: allocs,
-        next: start,
-    };
+    let mut slots = Assign { regs: allocs, next: start };
     walk_slots(inst, &mut slots, use_vex_128);
     debug_assert_eq!(slots.next - start, usize::from(allocated.op_len));
 }
 
-fn call_args(
-    slots: &mut impl Slots,
-    args: &mut [Reg],
-    xmm_args: &mut [(u8, XmmOperand)],
-    variadic: bool,
-) {
+fn call_args(slots: &mut impl Slots, args: &mut [Reg], xmm_args: &mut [(u8, XmmOperand)], variadic: bool) {
     for a in args {
         slots.gpr(a, OperandKind::Use);
     }
@@ -158,22 +150,15 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.gpr(cnt, Use);
             0
         }
-        MInst::AluRR {
-            op, dst, lhs, rhs, ..
-        } => {
-            let comm = matches!(
-                op,
-                AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul
-            );
+        MInst::AluRR { op, dst, lhs, rhs, .. } => {
+            let comm = matches!(op, AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor | AluOp::Imul);
             let (kind, flags) = binary_def(false, comm);
             slots.gpr(dst, kind);
             slots.gpr(lhs, Use);
             slots.gpr(rhs, Use);
             flags
         }
-        MInst::AluRI { dst, lhs, .. }
-        | MInst::AddCarryImm { dst, lhs, .. }
-        | MInst::AdcRI { dst, lhs, .. } => {
+        MInst::AluRI { dst, lhs, .. } | MInst::AddCarryImm { dst, lhs, .. } | MInst::AdcRI { dst, lhs, .. } => {
             slots.gpr(dst, Def);
             slots.gpr(lhs, Use);
             INST_REUSE_HINT
@@ -197,12 +182,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.gpr(cnt, Use);
             0
         }
-        MInst::AddCarry {
-            dst_lo,
-            carry,
-            lhs,
-            rhs,
-        } => {
+        MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
             slots.gpr(dst_lo, Def);
             slots.gpr(lhs, Use);
             slots.gpr(rhs, Use);
@@ -211,27 +191,14 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             }
             INST_REUSE_HINT | INST_REUSE_COMMUTES
         }
-        MInst::AluOverflow {
-            is_sub,
-            dst,
-            ovf,
-            lhs,
-            rhs,
-            ..
-        } => {
+        MInst::AluOverflow { is_sub, dst, ovf, lhs, rhs, .. } => {
             slots.gpr(dst, Def);
             slots.gpr(lhs, Use);
             slots.gpr(rhs, Use);
             slots.gpr(ovf, Def);
-            if *is_sub {
-                INST_REUSE_HINT
-            } else {
-                INST_REUSE_HINT | INST_REUSE_COMMUTES
-            }
+            if *is_sub { INST_REUSE_HINT } else { INST_REUSE_HINT | INST_REUSE_COMMUTES }
         }
-        MInst::CMov {
-            dst, src, fallback, ..
-        } => {
+        MInst::CMov { dst, src, fallback, .. } => {
             slots.gpr(dst, Def);
             slots.gpr(fallback, Use);
             slots.gpr(src, Use);
@@ -243,26 +210,14 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.gpr(rhs, Use);
             0
         }
-        MInst::DivRem {
-            dst_q,
-            dst_r,
-            lhs,
-            rhs,
-            ..
-        } => {
+        MInst::DivRem { dst_q, dst_r, lhs, rhs, .. } => {
             slots.gpr(dst_q, Def);
             slots.gpr(dst_r, Def);
             slots.gpr(lhs, Use);
             slots.gpr(rhs, Use);
             0
         }
-        MInst::MulWide {
-            dst_lo,
-            dst_hi,
-            lhs,
-            rhs,
-            ..
-        } => {
+        MInst::MulWide { dst_lo, dst_hi, lhs, rhs, .. } => {
             slots.gpr(dst_lo, Def);
             slots.gpr(dst_hi, Def);
             slots.gpr(lhs, Use);
@@ -306,9 +261,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.xmm(rhs, Use);
             0
         }
-        MInst::FloatBinOpXmm {
-            op, dst, lhs, rhs, ..
-        } => {
+        MInst::FloatBinOpXmm { op, dst, lhs, rhs, .. } => {
             let comm = matches!(op, kfrc_body::BinaryOp::Add | kfrc_body::BinaryOp::Mul);
             let (kind, flags) = binary_def(use_vex_128, comm);
             slots.xmm(dst, kind);
@@ -321,9 +274,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.xmm(src, Use);
             INST_REUSE_HINT
         }
-        MInst::IntToFloatXmm {
-            dst, src, tmp_gpr, ..
-        } => {
+        MInst::IntToFloatXmm { dst, src, tmp_gpr, .. } => {
             slots.xmm(dst, Def);
             slots.gpr(src, Use);
             if let Some(t) = tmp_gpr {
@@ -331,13 +282,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             }
             0
         }
-        MInst::FloatToIntXmm {
-            dst,
-            src,
-            tmp_xmm1,
-            tmp_xmm2,
-            ..
-        } => {
+        MInst::FloatToIntXmm { dst, src, tmp_xmm1, tmp_xmm2, .. } => {
             slots.gpr(dst, Def);
             slots.xmm(src, Use);
             if let Some(t1) = tmp_xmm1 {
@@ -348,9 +293,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             }
             0
         }
-        MInst::FloatUnaryXmm {
-            op, dst, lhs, rhs, ..
-        } => {
+        MInst::FloatUnaryXmm { op, dst, lhs, rhs, .. } => {
             if *op == kfrc_body::FloatIntrinsic::Sqrt {
                 slots.xmm(dst, Def);
                 slots.xmm(lhs, Use);
@@ -373,9 +316,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.mem(mem);
             0
         }
-        MInst::Store { mem, src, .. }
-        | MInst::AtomicStore { mem, src, .. }
-        | MInst::AluMR { mem, src, .. } => {
+        MInst::Store { mem, src, .. } | MInst::AtomicStore { mem, src, .. } | MInst::AluMR { mem, src, .. } => {
             slots.mem(mem);
             slots.gpr(src, Use);
             0
@@ -439,14 +380,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.gpr(src, Use);
             0
         }
-        MInst::Vpternlogq512 {
-            dst,
-            src1,
-            src2,
-            src3,
-            src3_mem,
-            ..
-        } => {
+        MInst::Vpternlogq512 { dst, src1, src2, src3, src3_mem, .. } => {
             slots.xmm(dst, TiedDef(1));
             slots.xmm(src1, Use);
             slots.xmm(src2, Use);
@@ -458,16 +392,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             }
             0
         }
-        MInst::SimdWideXmm {
-            op,
-            dst,
-            lhs,
-            rhs,
-            rhs_mem,
-            bitmask_dst,
-            tmp,
-            ..
-        } => {
+        MInst::SimdWideXmm { op, dst, lhs, rhs, rhs_mem, bitmask_dst, tmp, .. } => {
             if op.is_bitmask() {
                 if let Some(d) = bitmask_dst {
                     slots.gpr(d, Def);
@@ -514,16 +439,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.mem(mem);
             0
         }
-        MInst::Simd128Xmm {
-            op,
-            dst,
-            lhs,
-            rhs,
-            bitmask_dst,
-            tmp1,
-            tmp2,
-            aux_xmm0,
-        } => {
+        MInst::Simd128Xmm { op, dst, lhs, rhs, bitmask_dst, tmp1, tmp2, aux_xmm0 } => {
             if op.is_bitmask() {
                 if let Some(d) = bitmask_dst {
                     slots.gpr(d, Def);
@@ -541,16 +457,17 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
                 slots.unused_xmm(rhs, *lhs);
                 INST_REUSE_HINT
             } else {
-                let (kind, flags) =
-                    if tmp1.is_some() || tmp2.is_some()
-                        || (simd128_scratch(*op) > 0 && *op != kfrc_body::Simd128Op::CmpEq64) {
-                        (EarlyDef, 0)
-                    } else if is_sha_ni_op(*op) {
-                        // SHA-NI stays destructive even in functions with AVX.
-                        (TiedDef(1), 0)
-                    } else {
-                        binary_def(use_vex_128, simd_commutes(*op, false))
-                    };
+                let (kind, flags) = if tmp1.is_some()
+                    || tmp2.is_some()
+                    || (simd128_scratch(*op) > 0 && *op != kfrc_body::Simd128Op::CmpEq64)
+                {
+                    (EarlyDef, 0)
+                } else if is_sha_ni_op(*op) {
+                    // SHA-NI stays destructive even in functions with AVX.
+                    (TiedDef(1), 0)
+                } else {
+                    binary_def(use_vex_128, simd_commutes(*op, false))
+                };
                 slots.xmm(dst, kind);
                 slots.xmm(lhs, Use);
                 slots.xmm(rhs, Use);
@@ -571,16 +488,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.gpr(idx, Use);
             0
         }
-        MInst::CallDirect {
-            args,
-            ret,
-            ret2,
-            xmm_args,
-            xmm_rets,
-            varargs_al,
-            extra_rets,
-            ..
-        } => {
+        MInst::CallDirect { args, ret, ret2, xmm_args, xmm_rets, varargs_al, extra_rets, .. } => {
             call_args(slots, args, xmm_args, varargs_al.is_some());
             if let Some(r) = ret {
                 slots.gpr(r, Def);
@@ -596,16 +504,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             }
             0
         }
-        MInst::CallIndirect {
-            target,
-            args,
-            ret,
-            ret2,
-            xmm_args,
-            xmm_rets,
-            varargs_al,
-            ..
-        } => {
+        MInst::CallIndirect { target, args, ret, ret2, xmm_args, xmm_rets, varargs_al, .. } => {
             slots.gpr(target, Use);
             call_args(slots, args, xmm_args, varargs_al.is_some());
             if let Some(r) = ret {
@@ -619,18 +518,11 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             }
             0
         }
-        MInst::TailCallDirect {
-            args,
-            xmm_args,
-            varargs_al,
-            ..
-        } => {
+        MInst::TailCallDirect { args, xmm_args, varargs_al, .. } => {
             call_args(slots, args, xmm_args, varargs_al.is_some());
             0
         }
-        MInst::InlineAsm {
-            inputs, outputs, ..
-        } => {
+        MInst::InlineAsm { inputs, outputs, .. } => {
             for (_, r) in inputs {
                 slots.gpr(r, Use);
             }
@@ -657,9 +549,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
         MInst::ParallelCopy(_) | MInst::ParallelCopyXmm(_) => {
             unreachable!("ParallelCopy/ParallelCopyXmm must be eliminated before Wimmer")
         }
-        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::MFence | MInst::VZeroUpper | MInst::Trap => {
-            0
-        }
+        MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::MFence | MInst::VZeroUpper | MInst::Trap => 0,
     }
 }
 
@@ -675,32 +565,16 @@ pub(super) fn push_inst_operands(
     rsp_frame_candidate: bool,
     use_vex_128: bool,
 ) -> (u8, u16) {
-    let mut slots = Collect {
-        operands: &mut ra.operands,
-        rsp_frame_candidate,
-    };
+    let mut slots = Collect { operands: &mut ra.operands, rsp_frame_candidate };
     let flags = walk_slots(inst, &mut slots, use_vex_128);
 
     let mut add_mask = |set: PRegSet| {
-        if set.is_empty() {
-            NO_CLOBBER
-        } else {
-            ra.add_clobber_set(set)
-        }
+        if set.is_empty() { NO_CLOBBER } else { ra.add_clobber_set(set) }
     };
     let clobber = match &*inst {
-        MInst::Div { .. } | MInst::MulHi { .. } | MInst::DivRem { .. } | MInst::MulWide { .. } => {
-            div_clobber_id
-        }
-        MInst::CallDirect { .. } | MInst::CallIndirect { .. } if is_final_diverging_call => {
-            NO_CLOBBER
-        }
-        MInst::CallDirect {
-            symbol,
-            has_wide_vec_arg,
-            preserve_most,
-            ..
-        } => {
+        MInst::Div { .. } | MInst::MulHi { .. } | MInst::DivRem { .. } | MInst::MulWide { .. } => div_clobber_id,
+        MInst::CallDirect { .. } | MInst::CallIndirect { .. } if is_final_diverging_call => NO_CLOBBER,
+        MInst::CallDirect { symbol, has_wide_vec_arg, preserve_most, .. } => {
             if let Some(&mask) = callee_ipra.and_then(|m| m.get(symbol)) {
                 let mut mask = mask;
                 // vzeroupper before a non-wide call invalidates all live upper lanes.
@@ -715,11 +589,7 @@ pub(super) fn push_inst_operands(
             }
         }
         MInst::CallIndirect { .. } => call_clobber_id,
-        MInst::InlineAsm {
-            clobbers,
-            xmm_clobber_mask,
-            ..
-        } => {
+        MInst::InlineAsm { clobbers, xmm_clobber_mask, .. } => {
             let mut set = PRegSet::EMPTY;
             for &c in clobbers {
                 set.insert(to_wpreg(c));
@@ -736,9 +606,7 @@ pub(super) fn push_inst_operands(
             for bit in 0..16u8 {
                 if (asm.clobber_mask & (1u16 << bit)) != 0 {
                     let pr = PReg::from_u8(bit);
-                    if !matches!(pr, PReg::Rsp | PReg::R11)
-                        && (rsp_frame_candidate || pr != PReg::Rbp)
-                    {
+                    if !matches!(pr, PReg::Rsp | PReg::R11) && (rsp_frame_candidate || pr != PReg::Rbp) {
                         set.insert(to_wpreg(pr));
                     }
                 }

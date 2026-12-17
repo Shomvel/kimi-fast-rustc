@@ -50,13 +50,7 @@ pub(super) fn parameter(f: &Function, k: usize, p: ValueId) -> bool {
     matches!(f.abi.args.get(k), Some(PassMode::DirectScalar(abi)) if shape(f, p, *abi).is_some())
 }
 
-pub(super) fn literal(
-    caller: &Function,
-    call: InstRec,
-    callee: &Function,
-    k: usize,
-    arg: ValueId,
-) -> Option<u64> {
+pub(super) fn literal(caller: &Function, call: InstRec, callee: &Function, k: usize, arg: ValueId) -> Option<u64> {
     let d = &caller.callees[call.aux as usize];
     if d.atomic_kind.is_some()
         || d.abi != callee.abi
@@ -66,13 +60,9 @@ pub(super) fn literal(
     {
         return None;
     }
-    let PassMode::DirectScalar(abi) = d.abi.args[k] else {
-        return None;
-    };
+    let PassMode::DirectScalar(abi) = d.abi.args[k] else { return None; };
     let signed = shape(callee, callee.param_values[k], abi)?;
-    if shape(caller, arg, abi)? != signed {
-        return None;
-    }
+    if shape(caller, arg, abi)? != signed { return None; }
     let value = u64::try_from(caller.scalar_literal(arg)?).ok()?;
     // The S-IR producer sign-extends signed constants. A different
     // encoding (including a noncanonical bool) is not a usable fact.
@@ -87,13 +77,9 @@ pub(super) fn acyclic(funcs: &FxHashMap<String, Function>, target: &str) -> bool
     let mut todo = vec![&funcs[target]];
     let mut left = 256usize;
     while let Some(f) = todo.pop() {
-        if !visited.insert(f.symbol.as_str()) {
-            continue;
-        }
+        if !visited.insert(f.symbol.as_str()) { continue; }
         for d in &f.callees {
-            if left == 0 || d.symbol == target {
-                return false;
-            }
+            if left == 0 || d.symbol == target { return false; }
             left -= 1;
             if let Some(g) = funcs.get(&d.symbol) {
                 todo.push(g);

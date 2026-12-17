@@ -5,31 +5,17 @@ use super::*;
 use kfrc_cfg_ir::ir::inst_flags::{MOVED_SOURCE, TYPED_COPY};
 
 fn mask(off: u32, width: u32) -> Option<u64> {
-    if width == 0 || off.checked_add(width)? > 64 {
-        return None;
-    }
+    if width == 0 || off.checked_add(width)? > 64 { return None; }
     Some((u64::MAX >> (64 - width)) << off)
 }
 
 pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
-    if !f
-        .insts()
-        .iter()
-        .any(|r| !r.is_dead() && r.op == Opcode::CopyBytes && r.flags & TYPED_COPY != 0)
-    {
-        return;
-    }
+    if !f.insts().iter().any(|r| !r.is_dead() && r.op == Opcode::CopyBytes && r.flags & TYPED_COPY != 0) { return; }
     let mut roots = vec![None; f.num_insts()];
     let mut demand: Vec<u64> = f
         .slots
         .iter()
-        .map(|s| {
-            if s.is_indirect_ret || s.size > 64 || !s.alias.is_local() {
-                u64::MAX
-            } else {
-                0
-            }
-        })
+        .map(|s| if s.is_indirect_ret || s.size > 64 || !s.alias.is_local() { u64::MAX } else { 0 })
         .collect();
     let mut sites = Vec::new();
     for &bb in rpo {
@@ -40,9 +26,7 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                 }
                 Opcode::FieldAddr | Opcode::Copy => {
                     if let Some((slot, off)) = roots[r.a as usize] {
-                        if let Some(offset) =
-                            off.checked_add(if r.op == Opcode::FieldAddr { r.aux } else { 0 })
-                        {
+                        if let Some(offset) = off.checked_add(if r.op == Opcode::FieldAddr { r.aux } else { 0 }) {
                             roots[v.index()] = Some((slot, offset));
                         } else {
                             demand[slot] = u64::MAX;
@@ -55,9 +39,7 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                         demand[slot] |= if r.is_pinned() || f.memory_access_alias(r) != f.slots[slot].alias {
                             u64::MAX
                         } else {
-                            off.checked_add(r.aux)
-                                .and_then(|off| mask(off, bytes?))
-                                .unwrap_or(u64::MAX)
+                            off.checked_add(r.aux).and_then(|off| mask(off, bytes?)).unwrap_or(u64::MAX)
                         };
                     }
                 }
@@ -77,20 +59,9 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                         && f.slots[slot].size <= u64::BITS
                         && let Some(n) = const_scalar_of(f, n)
                         && (2..=64).contains(&n)
-                        && off
-                            .checked_add(n as u32)
-                            .is_some_and(|e| e <= f.slots[slot].size)
+                        && off.checked_add(n as u32).is_some_and(|e| e <= f.slots[slot].size)
                     {
-                        sites.push((
-                            bb,
-                            v,
-                            dst,
-                            src,
-                            slot,
-                            off,
-                            n as u32,
-                            r.flags & MOVED_SOURCE != 0,
-                        ));
+                        sites.push((bb, v, dst, src, slot, off, n as u32, r.flags & MOVED_SOURCE != 0));
                     }
                 }
                 _ => f.for_each_operand(v, |u| {
@@ -110,18 +81,12 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
     for (bb, v, dst, src, slot, off, n, moved) in sites {
         if moved && off == 0 && n == f.slots[slot].size && move_budget > 0 && f.num_insts() <= 256 {
             move_budget -= 1;
-            if forward_last_move(f, &roots, bb, v, src, slot) {
-                continue;
-            }
+            if forward_last_move(f, &roots, bb, v, src, slot) { continue; }
         }
-        if demand[slot] == u64::MAX {
-            continue;
-        }
+        if demand[slot] == u64::MAX { continue; }
         let all = mask(0, n).unwrap();
         let bits = (demand[slot] >> off) & all;
-        if bits == all {
-            continue;
-        }
+        if bits == all { continue; }
         let mut plan = Vec::new();
         let mut left = bits;
         while left != 0 && plan.len() < 5 {
@@ -131,13 +96,10 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
             plan.push((start, w));
             left &= !mask(start, w).unwrap();
         }
-        if left != 0 || plan.len() > 4 {
-            continue;
-        }
+        if left != 0 || plan.len() > 4 { continue; }
         let mut stores = Vec::new();
         let mut insts = Vec::new();
-        let src_alias = roots[src.index()]
-            .map_or_else(|| f.ptr_access_alias(src), |(s, _)| f.slots[s].alias);
+        let src_alias = roots[src.index()].map_or_else(|| f.ptr_access_alias(src), |(s, _)| f.slots[s].alias);
         let dst_alias = f.memory_access_alias(f.inst(v));
         for (at, w) in plan {
             let ty = f.types.intern_word(w, false);
@@ -164,9 +126,7 @@ fn forward_last_move(
     src: ValueId,
     dst: usize,
 ) -> bool {
-    let Some((source, 0)) = roots[src.index()] else {
-        return false;
-    };
+    let Some((source, 0)) = roots[src.index()] else { return false; };
     let s = &f.slots[source];
     let d = &f.slots[dst];
     if source == dst
@@ -197,15 +157,10 @@ fn forward_last_move(
             }
             let mut valid = true;
             f.for_each_operand(v, |u| {
-                let Some((id, off)) = roots.get(u.index()).copied().flatten() else {
-                    return;
-                };
-                if id != source && id != dst {
-                    return;
-                }
+                let Some((id, off)) = roots.get(u.index()).copied().flatten() else { return; };
+                if id != source && id != dst { return; }
                 match r.op {
-                    Opcode::FieldAddr | Opcode::Copy
-                        if roots.get(v.index()).is_some_and(Option::is_some) => {}
+                    Opcode::FieldAddr | Opcode::Copy if roots.get(v.index()).is_some_and(Option::is_some) => {}
                     Opcode::Load if !r.is_pinned() && f.memory_access_alias(r) == f.slots[id].alias => {
                         if id == dst {
                             let Some(offset) = off.checked_add(r.aux) else {
@@ -227,25 +182,15 @@ fn forward_last_move(
                     _ => valid = false,
                 }
             });
-            if !valid {
-                return false;
-            }
+            if !valid { return false; }
         }
         let mut escaped = false;
         f.for_each_term_operand(&block.term, |u| {
-            escaped |= roots
-                .get(u.index())
-                .copied()
-                .flatten()
-                .is_some_and(|(i, _)| i == dst || i == source);
+            escaped |= roots.get(u.index()).copied().flatten().is_some_and(|(i, _)| i == dst || i == source);
         });
-        if escaped {
-            return false;
-        }
+        if escaped { return false; }
     }
-    if readers.is_empty() {
-        return false;
-    }
+    if readers.is_empty() { return false; }
     for (v, offset) in readers {
         let r = f.inst_mut(v);
         r.a = src.0;

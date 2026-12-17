@@ -114,9 +114,7 @@ macro_rules! gpr_uses {
                 $f(lhs);
                 address_regs!(mem, $f);
             }
-            Self::Store { mem, src, .. }
-            | Self::AtomicStore { mem, src, .. }
-            | Self::AluMR { mem, src, .. } => {
+            Self::Store { mem, src, .. } | Self::AtomicStore { mem, src, .. } | Self::AluMR { mem, src, .. } => {
                 address_regs!(mem, $f);
                 $f(src);
             }
@@ -130,12 +128,7 @@ macro_rules! gpr_uses {
                     address_regs!(mem, $f);
                 }
             }
-            Self::CallDirect {
-                args, stack_args, ..
-            }
-            | Self::CallIndirect {
-                args, stack_args, ..
-            } => {
+            Self::CallDirect { args, stack_args, .. } | Self::CallIndirect { args, stack_args, .. } => {
                 for a in args {
                     $f(a);
                 }
@@ -241,12 +234,7 @@ macro_rules! gpr_defs {
                     $f(d);
                 }
             }
-            Self::CallDirect {
-                ret,
-                ret2,
-                extra_rets,
-                ..
-            } => {
+            Self::CallDirect { ret, ret2, extra_rets, .. } => {
                 if let Some(r) = ret {
                     $f(r);
                 }
@@ -323,9 +311,7 @@ macro_rules! xmm_uses {
     ($inst:ident, $f:ident, $iter:ident) => {{
         match $inst {
             Self::MovHiToXmm { lo, .. } => $f(lo),
-            Self::MovFromXmm { xmm, .. }
-            | Self::MovHiFromXmm { xmm, .. }
-            | Self::StoreXmm128 { xmm, .. } => $f(xmm),
+            Self::MovFromXmm { xmm, .. } | Self::MovHiFromXmm { xmm, .. } | Self::StoreXmm128 { xmm, .. } => $f(xmm),
             Self::MovXmm { src, .. }
             | Self::StoreFloat { src, .. }
             | Self::FloatToFloatXmm { src, .. }
@@ -340,13 +326,7 @@ macro_rules! xmm_uses {
                     $f(r);
                 }
             }
-            Self::Simd128Xmm {
-                op,
-                lhs,
-                rhs,
-                aux_xmm0,
-                ..
-            } => {
+            Self::Simd128Xmm { op, lhs, rhs, aux_xmm0, .. } => {
                 $f(lhs);
                 if !op.is_unary() && !op.is_bitmask() {
                     $f(rhs);
@@ -357,41 +337,20 @@ macro_rules! xmm_uses {
             }
             Self::StoreVecWide { reg, .. } => $f(reg),
             Self::MovVecWide { src, .. } => $f(src),
-            Self::SimdWideXmm {
-                op,
-                lhs,
-                rhs,
-                rhs_mem,
-                ..
-            } => {
+            Self::SimdWideXmm { op, lhs, rhs, rhs_mem, .. } => {
                 $f(lhs);
                 if !op.is_unary() && !op.is_bitmask() && rhs_mem.is_none() {
                     $f(rhs);
                 }
             }
-            Self::Vpternlogq512 {
-                src1,
-                src2,
-                src3,
-                src3_mem,
-                ..
-            } => {
+            Self::Vpternlogq512 { src1, src2, src3, src3_mem, .. } => {
                 $f(src1);
                 $f(src2);
                 if src3_mem.is_none() {
                     $f(src3);
                 }
             }
-            Self::CallDirect {
-                xmm_args,
-                stack_args,
-                ..
-            }
-            | Self::CallIndirect {
-                xmm_args,
-                stack_args,
-                ..
-            } => {
+            Self::CallDirect { xmm_args, stack_args, .. } | Self::CallIndirect { xmm_args, stack_args, .. } => {
                 for (_, x) in xmm_args {
                     $f(x);
                 }
@@ -436,18 +395,14 @@ macro_rules! xmm_defs {
             | Self::FloatToFloatXmm { dst, .. }
             | Self::IntToFloatXmm { dst, .. }
             | Self::FloatUnaryXmm { dst, .. } => $f(dst),
-            Self::MovToXmm { xmm, .. }
-            | Self::LoadXmm128 { xmm, .. }
-            | Self::LoadXmmInt { xmm, .. } => $f(xmm),
+            Self::MovToXmm { xmm, .. } | Self::LoadXmm128 { xmm, .. } | Self::LoadXmmInt { xmm, .. } => $f(xmm),
             Self::LoadVecWide { reg, .. } => $f(reg),
             Self::MovHiToXmm { dst, tmp, .. } => {
                 $f(dst);
                 $f(tmp);
             }
             Self::MovHiFromXmm { tmp, .. } => $f(tmp),
-            Self::FloatToIntXmm {
-                tmp_xmm1, tmp_xmm2, ..
-            } => {
+            Self::FloatToIntXmm { tmp_xmm1, tmp_xmm2, .. } => {
                 if let Some(t1) = tmp_xmm1 {
                     $f(t1);
                 }
@@ -455,13 +410,7 @@ macro_rules! xmm_defs {
                     $f(t2);
                 }
             }
-            Self::Simd128Xmm {
-                op,
-                dst,
-                tmp1,
-                tmp2,
-                ..
-            } => {
+            Self::Simd128Xmm { op, dst, tmp1, tmp2, .. } => {
                 if !op.is_bitmask() {
                     $f(dst);
                 }

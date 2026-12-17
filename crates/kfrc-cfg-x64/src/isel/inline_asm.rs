@@ -7,9 +7,7 @@ impl<'a> IselCtx<'a> {
             match rec.op {
                 Opcode::Copy => v = ValueId(rec.a),
                 Opcode::SlotAddr => return self.slot_offsets[rec.aux as usize],
-                other => panic!(
-                    "kfrc-cfg-x64: expected SlotAddr for InlineAsm slot operand, got {other:?}"
-                ),
+                other => panic!("kfrc-cfg-x64: expected SlotAddr for InlineAsm slot operand, got {other:?}"),
             }
         }
     }
@@ -105,14 +103,14 @@ impl<'a> IselCtx<'a> {
                     AsmRegSpec::Class(cls) if pass == Some(late) => match cls {
                         AsmRegClass::Reg | AsmRegClass::RegByte | AsmRegClass::RegAbcd => {
                             let regs = if cls == AsmRegClass::RegAbcd { REG_ABCD_CANDS } else { REG_CANDS };
-                            let n = gpr.choose(regs.iter().map(|&p| p as u8), input, output, late)
-                                .unwrap_or_else(|| {
-                                    panic!("kfrc-cfg-x64: ran out of GPRs for InlineAsm class {cls:?}")
-                                });
+                            let n = gpr
+                                .choose(regs.iter().map(|&p| p as u8), input, output, late)
+                                .unwrap_or_else(|| panic!("kfrc-cfg-x64: ran out of GPRs for InlineAsm class {cls:?}"));
                             AssignedReg::Gpr(PReg::from_u8(n))
                         }
                         AsmRegClass::XmmReg | AsmRegClass::YmmReg | AsmRegClass::ZmmReg => {
-                            let n = xmm.choose(0..16, input, output, late)
+                            let n = xmm
+                                .choose(0..16, input, output, late)
                                 .expect("kfrc-cfg-x64: ran out of XMM registers for InlineAsm");
                             AssignedReg::Xmm(n)
                         }
@@ -142,16 +140,11 @@ impl<'a> IselCtx<'a> {
 
         for (i, op) in asm.operands.iter().enumerate() {
             let (input, output) = match *op {
-                IrAsmOperand::In { extra_idx, bytes, is_slot, .. } => {
-                    (Some((extra_idx, bytes, is_slot)), None)
-                }
+                IrAsmOperand::In { extra_idx, bytes, is_slot, .. } => (Some((extra_idx, bytes, is_slot)), None),
                 IrAsmOperand::Out { extra_idx, bytes, .. } => (None, extra_idx.map(|idx| (idx, bytes))),
-                IrAsmOperand::InOut {
-                    in_extra_idx, in_bytes, in_is_slot, out_extra_idx, out_bytes, ..
-                } => (
-                    Some((in_extra_idx, in_bytes, in_is_slot)),
-                    out_extra_idx.map(|idx| (idx, out_bytes)),
-                ),
+                IrAsmOperand::InOut { in_extra_idx, in_bytes, in_is_slot, out_extra_idx, out_bytes, .. } => {
+                    (Some((in_extra_idx, in_bytes, in_is_slot)), out_extra_idx.map(|idx| (idx, out_bytes)))
+                }
                 _ => continue,
             };
             if let Some((idx, bytes, is_slot)) = input {
@@ -163,33 +156,21 @@ impl<'a> IselCtx<'a> {
                         in_gprs.push((preg, Reg::Virt(vr)));
                     }
                     AssignedReg::Xmm(xmm) => in_xmms.push(if is_slot {
-                        MAsmXmmIn::FromSlot {
-                            xmm,
-                            slot_offset: self.resolve_asm_slot_offset(v),
-                            bytes,
-                        }
+                        MAsmXmmIn::FromSlot { xmm, slot_offset: self.resolve_asm_slot_offset(v), bytes }
                     } else if self.is_bank1_val(v) {
                         MAsmXmmIn::FromXmm { xmm, src: XmmOperand::Virt(self.vreg_of(v)), bytes }
                     } else {
-                        MAsmXmmIn::FromGpr {
-                            xmm,
-                            src: Reg::Virt(self.ensure_gpr_vreg(v, out)),
-                            is_f32: bytes == 4,
-                        }
+                        MAsmXmmIn::FromGpr { xmm, src: Reg::Virt(self.ensure_gpr_vreg(v, out)), is_f32: bytes == 4 }
                     }),
                     AssignedReg::None => {}
                 }
             }
             if let Some((idx, bytes)) = output {
-                if matches!(assigned[i], AssignedReg::None) && input.is_some() {
-                    continue;
-                }
+                if matches!(assigned[i], AssignedReg::None) && input.is_some() { continue; }
                 let slot_offset = self.resolve_asm_slot_offset(ValueId(slice[idx as usize]));
                 match assigned[i] {
                     AssignedReg::Gpr(preg) => out_gprs.push((preg, slot_offset, bytes.clamp(1, 8))),
-                    AssignedReg::Xmm(xmm) => out_xmms.push(MAsmXmmOut {
-                        xmm, slot_offset, bytes, is_f32: bytes == 4,
-                    }),
+                    AssignedReg::Xmm(xmm) => out_xmms.push(MAsmXmmOut { xmm, slot_offset, bytes, is_f32: bytes == 4 }),
                     AssignedReg::None => {}
                 }
             }
@@ -201,15 +182,10 @@ impl<'a> IselCtx<'a> {
         for piece in &asm.template {
             match piece {
                 AsmTemplatePiece::Str(s) => rendered.push_str(s),
-                AsmTemplatePiece::Placeholder {
-                    operand_idx,
-                    modifier,
-                } => {
+                AsmTemplatePiece::Placeholder { operand_idx, modifier } => {
                     let idx = *operand_idx as usize;
                     match &asm.operands[idx] {
-                        IrAsmOperand::Const(s)
-                        | IrAsmOperand::SymFn(s)
-                        | IrAsmOperand::SymStatic(s) => {
+                        IrAsmOperand::Const(s) | IrAsmOperand::SymFn(s) | IrAsmOperand::SymStatic(s) => {
                             rendered.push_str(s);
                         }
                         op => {
@@ -221,20 +197,10 @@ impl<'a> IselCtx<'a> {
                             };
                             match assigned[idx] {
                                 AssignedReg::Gpr(preg) => {
-                                    rendered.push_str(&format_x86_gpr(
-                                        preg,
-                                        default_bytes,
-                                        *modifier,
-                                        att,
-                                    ));
+                                    rendered.push_str(&format_x86_gpr(preg, default_bytes, *modifier, att));
                                 }
                                 AssignedReg::Xmm(xmm) => {
-                                    rendered.push_str(&format_x86_xmm(
-                                        xmm,
-                                        default_bytes,
-                                        *modifier,
-                                        att,
-                                    ));
+                                    rendered.push_str(&format_x86_xmm(xmm, default_bytes, *modifier, att));
                                 }
                                 AssignedReg::None => {}
                             }
@@ -267,11 +233,7 @@ fn format_x86_gpr(preg: PReg, default_bytes: u8, modifier: Option<char>, att: bo
         _ => 'r',
     });
     let name = crate::codegen::asm::gpr_name(idx, m).unwrap_or(crate::codegen::asm::GPRS[idx]);
-    if att {
-        format!("%{name}")
-    } else {
-        name.to_owned()
-    }
+    if att { format!("%{name}") } else { name.to_owned() }
 }
 
 fn format_x86_xmm(xmm: u8, default_bytes: u8, modifier: Option<char>, att: bool) -> String {
@@ -285,9 +247,5 @@ fn format_x86_xmm(xmm: u8, default_bytes: u8, modifier: Option<char>, att: bool)
             _ => "xmm",
         },
     };
-    if att {
-        format!("%{prefix}{xmm}")
-    } else {
-        format!("{prefix}{xmm}")
-    }
+    if att { format!("%{prefix}{xmm}") } else { format!("{prefix}{xmm}") }
 }

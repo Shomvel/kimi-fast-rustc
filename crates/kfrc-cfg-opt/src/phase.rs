@@ -12,8 +12,7 @@ use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode,
-    Terminator, ValueFact, ValueId,
+    BlockId, CompileTier, ConstData, FuncFlags, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
 };
 
 use crate::reducers::{intern_bool, intern_u8, intern_u32, intern_u64, plain_target, switch_lut};
@@ -81,9 +80,7 @@ impl<'a> CopyCtx<'a> {
 
     /// Remap a `JumpTarget` (block + edge arguments) from `input` into `output`.
     pub fn map_target(&mut self, jt: JumpTarget) -> JumpTarget {
-        let out_blk = self
-            .map_block(jt.block)
-            .expect("reachable terminator targets a reachable block");
+        let out_blk = self.map_block(jt.block).expect("reachable terminator targets a reachable block");
         let args = self.input.edge_arg_slice(jt.args);
         let values = &self.val_map;
         JumpTarget::new(out_blk, self.output.import_edge_args(args, |v| Self::mapped(values, v)))
@@ -137,12 +134,7 @@ impl<'a> CopyCtx<'a> {
 pub trait Reducer {
     fn begin_block(&mut self, _ctx: &mut CopyCtx<'_>, _in_blk: BlockId) {}
     fn reduce_inst(&mut self, ctx: &mut CopyCtx<'_>, rec: InstRec, in_v: ValueId) -> ReduceAction;
-    fn reduce_term(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _term: &Terminator,
-        _in_blk: BlockId,
-    ) -> TermAction {
+    fn reduce_term(&mut self, _ctx: &mut CopyCtx<'_>, _term: &Terminator, _in_blk: BlockId) -> TermAction {
         TermAction::Keep
     }
     fn finish(&mut self, _ctx: &mut CopyCtx<'_>) {}
@@ -177,12 +169,7 @@ impl<Head: Reducer, Tail: Reducer> Reducer for Stack<Head, Tail> {
     }
 
     #[inline]
-    fn reduce_term(
-        &mut self,
-        ctx: &mut CopyCtx<'_>,
-        term: &Terminator,
-        in_blk: BlockId,
-    ) -> TermAction {
+    fn reduce_term(&mut self, ctx: &mut CopyCtx<'_>, term: &Terminator, in_blk: BlockId) -> TermAction {
         match self.head.reduce_term(ctx, term, in_blk) {
             TermAction::Keep => self.tail.reduce_term(ctx, term, in_blk),
             TermAction::Replaced => TermAction::Replaced,
@@ -201,12 +188,7 @@ pub struct IdentityReducer;
 
 impl Reducer for IdentityReducer {
     #[inline]
-    fn reduce_inst(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _rec: InstRec,
-        _in_v: ValueId,
-    ) -> ReduceAction {
+    fn reduce_inst(&mut self, _ctx: &mut CopyCtx<'_>, _rec: InstRec, _in_v: ValueId) -> ReduceAction {
         ReduceAction::Keep
     }
 }
@@ -253,9 +235,7 @@ pub(crate) fn seed_copy(
 
     let mut blk_map: Vec<Option<BlockId>> = vec![None; input.blocks.len()];
     for &old_bb in rpo {
-        if reachable.is_some_and(|live| !live[old_bb.index()]) {
-            continue;
-        }
+        if reachable.is_some_and(|live| !live[old_bb.index()]) { continue; }
         let new_bb = output.new_block();
         let src = &input.blocks[old_bb.index()];
         let dest = &mut output.blocks[new_bb.index()];
@@ -366,12 +346,7 @@ pub struct Phase1HookReducer;
 
 impl Reducer for Phase1HookReducer {
     #[inline]
-    fn reduce_inst(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _rec: InstRec,
-        _in_v: ValueId,
-    ) -> ReduceAction {
+    fn reduce_inst(&mut self, _ctx: &mut CopyCtx<'_>, _rec: InstRec, _in_v: ValueId) -> ReduceAction {
         ReduceAction::Keep
     }
 }
@@ -464,11 +439,7 @@ impl Reducer for SliceCmpReducer {
         let res_param = ctx.output.add_block_param(bb_cont, i32_ty);
 
         let len_ty = ctx.output.ty(len);
-        let len64 = if ctx
-            .output
-            .scalar_int_info(len_ty)
-            .is_some_and(|(bits, _)| bits == 64)
-        {
+        let len64 = if ctx.output.scalar_int_info(len_ty).is_some_and(|(bits, _)| bits == 64) {
             len
         } else {
             ctx.output.emit_cast(cur, CastKind::IntToInt, len, u64_ty)
@@ -504,8 +475,7 @@ impl Reducer for SliceCmpReducer {
             ctx.input.fact(in_v),
         );
         let e_call = ctx.output.push_edge_args(&[call_out]);
-        ctx.output.blocks[bb_fallback.index()].term =
-            Terminator::Goto(JumpTarget::new(bb_cont, e_call));
+        ctx.output.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, e_call));
 
         ctx.cur_out_blk = bb_cont;
         self.slice_cmps_inlined += 1;
@@ -527,19 +497,11 @@ impl SmallCopyReducer {
         let mut allowed_sites = HashSet::default();
         let live_insts = input.live_inst_count();
         if !enabled || live_insts > 800 {
-            return Self {
-                enabled: false,
-                smallcopies_inlined: 0,
-                allowed_sites,
-            };
+            return Self { enabled: false, smallcopies_inlined: 0, allowed_sites };
         }
         let cap_enabled = !kfrc_cfg_ir::PassEnv::get().is_disabled("smallcopy_site_cap");
         let max_sites: usize = if cap_enabled && live_insts > 250 { 2 } else { 4 };
-        let max_non_loop: usize = if cap_enabled && live_insts > 200 {
-            1
-        } else {
-            max_sites
-        };
+        let max_non_loop: usize = if cap_enabled && live_insts > 200 { 1 } else { max_sites };
         let leads_to_cold = |bi: usize| -> bool {
             match &input.blocks[bi].term {
                 Terminator::Trap { .. } | Terminator::Unreachable => true,
@@ -549,50 +511,33 @@ impl SmallCopyReducer {
         };
         let mut candidates: Vec<(u16, u32, usize, ValueId)> = Vec::new();
         for (bi, blk) in input.blocks.iter().enumerate() {
-            if blk.is_cold || leads_to_cold(bi) {
-                continue;
-            }
+            if blk.is_cold || leads_to_cold(bi) { continue; }
             for (ii, v, rec) in input.live_positions(&blk.insts) {
-                if rec.op != Opcode::CopyBytes || rec.aux != 1 || rec.b < 3 {
-                    continue;
-                }
+                if rec.op != Opcode::CopyBytes || rec.aux != 1 || rec.b < 3 { continue; }
                 let args = input.extra_slice(rec.a, rec.b);
                 let len = ValueId(args[2]);
                 if matches!(input.fact(len), ValueFact::Const(_) | ValueFact::UnsignedRange { max: 0, .. }) {
                     continue;
                 }
                 let lrec = input.inst(len);
-                if lrec.op == Opcode::Const
-                    && matches!(input.consts.get(lrec.aux as usize), Some(ConstData::Scalar(_)))
+                if lrec.op == Opcode::Const && matches!(input.consts.get(lrec.aux as usize), Some(ConstData::Scalar(_)))
                 {
                     continue;
                 }
                 candidates.push((blk.loop_depth, bi as u32, ii, v));
             }
         }
-        candidates.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
         let mut non_loop_used = 0usize;
         for (depth, _, _, v) in candidates {
-            if allowed_sites.len() >= max_sites {
-                break;
-            }
+            if allowed_sites.len() >= max_sites { break; }
             if depth == 0 {
-                if non_loop_used >= max_non_loop {
-                    continue;
-                }
+                if non_loop_used >= max_non_loop { continue; }
                 non_loop_used += 1;
             }
             allowed_sites.insert(v);
         }
-        Self {
-            enabled: !allowed_sites.is_empty(),
-            smallcopies_inlined: 0,
-            allowed_sites,
-        }
+        Self { enabled: !allowed_sites.is_empty(), smallcopies_inlined: 0, allowed_sites }
     }
 }
 
@@ -626,11 +571,7 @@ impl Reducer for SmallCopyReducer {
         let bb_call = ctx.new_block_like_cur();
         let bb_cont = ctx.new_block_like_cur();
 
-        let len64 = if ctx
-            .output
-            .scalar_int_info(len_ty)
-            .is_some_and(|(b, _)| b == 64)
-        {
+        let len64 = if ctx.output.scalar_int_info(len_ty).is_some_and(|(b, _)| b == 64) {
             len
         } else {
             ctx.output.emit_cast(cur, CastKind::IntToInt, len, u64_ty)
@@ -639,17 +580,11 @@ impl Reducer for SmallCopyReducer {
         // `cur`: if len > 16 -> bb_call else bb_le16
         let c16 = ctx.emit_scalar_const(cur, 16, u64_ty);
         let gt16 = ctx.output.emit_binop(cur, BinaryOp::Gt, len64, c16, bool_ty);
-        ctx.output.blocks[cur.index()].term =
-            Terminator::branch(gt16, plain_target(bb_call), plain_target(bb_le16));
+        ctx.output.blocks[cur.index()].term = Terminator::branch(gt16, plain_target(bb_call), plain_target(bb_le16));
 
         // `bb_call`: original CopyBytes -> bb_cont
         let mapped_copy = ctx.remap_inst(rec);
-        let copy_out = ctx.output.append_inst(
-            bb_call,
-            mapped_copy,
-            ctx.input.ty(in_v),
-            ctx.input.fact(in_v),
-        );
+        let copy_out = ctx.output.append_inst(bb_call, mapped_copy, ctx.input.ty(in_v), ctx.input.fact(in_v));
         ctx.set_val(in_v, copy_out);
         ctx.output.blocks[bb_call.index()].term = Terminator::Goto(plain_target(bb_cont));
 
@@ -666,17 +601,14 @@ impl Reducer for SmallCopyReducer {
             let (op, limit) = if bytes { (BinaryOp::Ne, 0) } else { (BinaryOp::Ge, width) };
             let bound = ctx.emit_scalar_const(test, limit, u64_ty);
             let cond = ctx.output.emit_binop(test, op, len64, bound, bool_ty);
-            ctx.output.blocks[test.index()].term =
-                Terminator::branch(cond, plain_target(body), plain_target(next));
+            ctx.output.blocks[test.index()].term = Terminator::branch(cond, plain_target(body), plain_target(next));
 
             let size = ctx.emit_scalar_const(body, width, u64_ty);
             let f = &mut ctx.output;
             let middle = bytes.then(|| f.emit_binop(body, BinaryOp::Shr, len64, size, u64_ty));
             let last = f.emit_binop(body, BinaryOp::Sub, len64, size, u64_ty);
             let mut addresses = |base: ValueId| {
-                let mut at = |i: ValueId| {
-                    f.emit(body, InstRec::index_addr(alias, base, i, 1), ptr_ty)
-                };
+                let mut at = |i: ValueId| f.emit(body, InstRec::index_addr(alias, base, i, 1), ptr_ty);
                 (middle.map(&mut at), at(last))
             };
             let (src_mid, src_end) = addresses(src);
@@ -709,32 +641,18 @@ pub struct SwitchLutReducer {
 impl SwitchLutReducer {
     #[inline]
     pub const fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            saw_switch: false,
-            switches_lut_lowered: 0,
-        }
+        Self { enabled, saw_switch: false, switches_lut_lowered: 0 }
     }
 }
 
 impl Reducer for SwitchLutReducer {
     #[inline]
-    fn reduce_inst(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        _rec: InstRec,
-        _in_v: ValueId,
-    ) -> ReduceAction {
+    fn reduce_inst(&mut self, _ctx: &mut CopyCtx<'_>, _rec: InstRec, _in_v: ValueId) -> ReduceAction {
         ReduceAction::Keep
     }
 
     #[inline]
-    fn reduce_term(
-        &mut self,
-        _ctx: &mut CopyCtx<'_>,
-        term: &Terminator,
-        _in_blk: BlockId,
-    ) -> TermAction {
+    fn reduce_term(&mut self, _ctx: &mut CopyCtx<'_>, term: &Terminator, _in_blk: BlockId) -> TermAction {
         if self.enabled && matches!(term, Terminator::Switch { .. }) {
             self.saw_switch = true;
         }
@@ -775,14 +693,8 @@ pub fn run_phase3_late_lower(
     let want_lut = enable_switch_lut && flags.has(FuncFlags::HAS_SWITCH);
     let want_scmp = enable_slice_cmp
         && flags.has(FuncFlags::HAS_CALLS)
-        && func
-            .callees
-            .iter()
-            .any(|c| c.symbol == "memcmp" || c.symbol == "bcmp");
-    let smallcopy = SmallCopyReducer::from_input(
-        &func,
-        enable_smallcopy && flags.has(FuncFlags::HAS_COPY_BYTES),
-    );
+        && func.callees.iter().any(|c| c.symbol == "memcmp" || c.symbol == "bcmp");
+    let smallcopy = SmallCopyReducer::from_input(&func, enable_smallcopy && flags.has(FuncFlags::HAS_COPY_BYTES));
     let want_sc = smallcopy.enabled;
 
     if !want_lut && !want_scmp && !want_sc {
@@ -800,13 +712,7 @@ pub fn run_phase3_late_lower(
     }
     let mut stack = Stack::new(
         CopyChainReducer::new(),
-        Stack::new(
-            smallcopy,
-            Stack::new(
-                slice_cmp,
-                Stack::new(SwitchLutReducer::new(want_lut), IdentityReducer),
-            ),
-        ),
+        Stack::new(smallcopy, Stack::new(slice_cmp, Stack::new(SwitchLutReducer::new(want_lut), IdentityReducer))),
     );
 
     let (out, _changed) = run_copying_phase(func, &mut stack);

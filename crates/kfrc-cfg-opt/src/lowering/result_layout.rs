@@ -15,36 +15,24 @@ pub(super) fn mark_err_returns(f: &mut Function) {
         }
         _ => (f.return_ty, None),
     };
-    let Some(err) = f.types.semantic().result_err(ret) else {
-        return;
-    };
+    let Some(err) = f.types.semantic().result_err(ret) else { return; };
     let err_direct_tag: Option<(u32, u64)> = if sret_cold_en && sret.is_some() {
         f.types.enum_layout(ret).and_then(|el| {
             let tag = el.tag?;
-            let kfrc_body::TagEncoding::Direct { discriminants } = &el.encoding else {
-                return None;
-            };
+            let kfrc_body::TagEncoding::Direct { discriminants } = &el.encoding else { return None; };
             let &disc = discriminants.get(err as usize)?;
             Some((tag.offset as u32, u64::try_from(disc).ok()?))
         })
     } else {
         None
     };
-    fn is_sret_ret_join(
-        f: &Function,
-        dest: kfrc_cfg_ir::ir::BlockId,
-        sret_p: kfrc_cfg_ir::ir::ValueId,
-    ) -> bool {
+    fn is_sret_ret_join(f: &Function, dest: kfrc_cfg_ir::ir::BlockId, sret_p: kfrc_cfg_ir::ir::ValueId) -> bool {
         let b = &f.blocks[dest.index()];
         matches!(b.term, kfrc_cfg_ir::ir::Terminator::Return(Some(v)) if v == sret_p)
             && b.insts.iter().all(|&iv| {
                 let r = f.inst(iv);
                 r.is_dead()
-                    || matches!(
-                        r.op,
-                        kfrc_cfg_ir::ir::Opcode::StorageDead
-                            | kfrc_cfg_ir::ir::Opcode::StorageLive
-                    )
+                    || matches!(r.op, kfrc_cfg_ir::ir::Opcode::StorageDead | kfrc_cfg_ir::ir::Opcode::StorageLive)
             })
     }
     for bi in 1..f.blocks.len() {
@@ -79,9 +67,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                             if off == 0 {
                                 let mut sv = ValueId(r.b);
                                 for _ in 0..4 {
-                                    if f.ty(sv) != ret {
-                                        break;
-                                    }
+                                    if f.ty(sv) != ret { break; }
                                     let srec = f.inst(sv);
                                     if f.fact(sv) == ValueFact::KnownVariant(err)
                                         || (srec.op == Opcode::MakeVariant && srec.aux == err)
@@ -89,21 +75,15 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                                         found_err = true;
                                         break;
                                     }
-                                    if srec.op != Opcode::Copy {
-                                        break;
-                                    }
+                                    if srec.op != Opcode::Copy { break; }
                                     sv = ValueId(srec.a);
                                 }
-                                if found_err {
-                                    break;
-                                }
+                                if found_err { break; }
                             }
                             if let Some((tag_off, err_disc)) = err_direct_tag
                                 && off == tag_off
                             {
-                                if kfrc_cfg_ir::pointer::scalar_const_u64(f, ValueId(r.b))
-                                    == Some(err_disc)
-                                {
+                                if kfrc_cfg_ir::pointer::scalar_const_u64(f, ValueId(r.b)) == Some(err_disc) {
                                     found_err = true;
                                 }
                                 break;
@@ -122,48 +102,32 @@ pub(super) fn mark_err_returns(f: &mut Function) {
         }
         let value = match &block.term {
             Terminator::Return(Some(v)) if Some(*v) == sret => {
-                let Some(&last) = block.insts.iter().rev().find(|&&v| !f.inst(v).is_dead()) else {
-                    continue;
-                };
+                let Some(&last) = block.insts.iter().rev().find(|&&v| !f.inst(v).is_dead()) else { continue; };
                 let store = f.inst(last);
-                if store.op != Opcode::Store || store.aux != 0 || store.a != v.0 {
-                    continue;
-                }
+                if store.op != Opcode::Store || store.aux != 0 || store.a != v.0 { continue; }
                 ValueId(store.b)
             }
             Terminator::Return(Some(v)) => *v,
             Terminator::Goto(t) => {
                 let dest = &f.blocks[t.block.index()];
-                let Terminator::Return(Some(v)) = dest.term else {
-                    continue;
-                };
+                let Terminator::Return(Some(v)) = dest.term else { continue; };
                 let r = f.inst(v);
-                if r.op != Opcode::BlockParam || r.a != t.block.0 {
-                    continue;
-                }
-                let Some(&arg) = f.edge_arg_slice(t.args).get(r.aux as usize) else {
-                    continue;
-                };
+                if r.op != Opcode::BlockParam || r.a != t.block.0 { continue; }
+                let Some(&arg) = f.edge_arg_slice(t.args).get(r.aux as usize) else { continue; };
                 arg
             }
             _ => continue,
         };
         let mut v = value;
         for _ in 0..4 {
-            if f.ty(v) != ret {
-                break;
-            }
+            if f.ty(v) != ret { break; }
             let rec = f.inst(v);
-            if f.fact(v) == ValueFact::KnownVariant(err)
-                || (rec.op == Opcode::MakeVariant && rec.aux == err)
-            {
+            if f.fact(v) == ValueFact::KnownVariant(err) || (rec.op == Opcode::MakeVariant && rec.aux == err) {
                 f.blocks[bi].returns_err = true;
                 f.blocks[bi].is_cold = true;
                 break;
             }
-            if rec.op != Opcode::Copy {
-                break;
-            }
+            if rec.op != Opcode::Copy { break; }
             v = ValueId(rec.a);
         }
     }

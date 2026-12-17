@@ -2,9 +2,7 @@
 #[cfg(test)]
 mod tests;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape, fx_hash::HashMap};
-use kfrc_cfg_ir::ir::{
-    Function, InstRec, Opcode, ValueFact, ValueId,
-};
+use kfrc_cfg_ir::ir::{Function, InstRec, Opcode, ValueFact, ValueId};
 
 fn bits128(f: &Function, v: ValueId) -> Option<u128> {
     if let Some(n) = f.scalar_literal(v) {
@@ -19,16 +17,8 @@ fn bits128(f: &Function, v: ValueId) -> Option<u128> {
     None
 }
 
-pub(crate) fn compare(
-    f: &Function,
-    op: BinaryOp,
-    signed: bool,
-    a: ValueId,
-    b: ValueId,
-) -> Option<bool> {
-    if !op.is_predicate() || f.scalar_int_info(f.ty(a))?.0 != 128
-        || f.scalar_int_info(f.ty(b))?.0 != 128
-    {
+pub(crate) fn compare(f: &Function, op: BinaryOp, signed: bool, a: ValueId, b: ValueId) -> Option<bool> {
+    if !op.is_predicate() || f.scalar_int_info(f.ty(a))?.0 != 128 || f.scalar_int_info(f.ty(b))?.0 != 128 {
         return None;
     }
     // Bias signed values into unsigned sort order. An unknown operand can take
@@ -45,29 +35,17 @@ enum Word {
 }
 
 fn word(f: &Function, v: ValueId) -> Option<Word> {
-    if !matches!(
-        f.types.shape(f.ty(v)),
-        TypeShape::Int {
-            width: IntegerWidth::W64,
-            ..
-        }
-    ) {
-        return None;
-    }
+    if !matches!(f.types.shape(f.ty(v)), TypeShape::Int { width: IntegerWidth::W64, .. }) { return None; }
     Some(f.scalar_literal(v).map_or(Word::Val(v.0), |x| Word::Bits(x as u64)))
 }
 
 fn low_input(f: &Function, v: ValueId) -> Option<Word> {
     let r = f.inst(v);
-    if !f.types.shape(f.ty(v)).is_int128() {
-        return None;
-    }
+    if !f.types.shape(f.ty(v)).is_int128() { return None; }
     if let Some(n) = f.scalar_literal(v) {
         return Some(Word::Bits(n as u64));
     }
-    if r.op == Opcode::PackWords
-        || r.cast_kind() == Some(CastKind::IntToInt)
-    {
+    if r.op == Opcode::PackWords || r.cast_kind() == Some(CastKind::IntToInt) {
         return word(f, ValueId(r.a));
     }
     None
@@ -84,34 +62,22 @@ pub(crate) fn reuse_low_products(f: &mut Function) -> bool {
         for i in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[i];
             let r = f.inst(v);
-            if r.is_dead()
-                || !matches!(r.binary_op(), Some(BinaryOp::Mul | BinaryOp::MulUnchecked))
-            {
-                continue;
-            }
+            if r.is_dead() || !matches!(r.binary_op(), Some(BinaryOp::Mul | BinaryOp::MulUnchecked)) { continue; }
             let (a, b) = (ValueId(r.a), ValueId(r.b));
-            if f.types.shape(f.ty(v)).is_int128()
-            {
+            if f.types.shape(f.ty(v)).is_int128() {
                 // Edge threading can remove the last use of a product.
                 // Refresh lazily so ordinary functions pay no extra scan.
                 if !counted {
                     f.recompute_uses();
                     counted = true;
                 }
-                if f.inst(v).uses == 0 || r.is_pinned() {
-                    continue;
-                }
+                if f.inst(v).uses == 0 || r.is_pinned() { continue; }
                 if let (Some(x), Some(y)) = (low_input(f, a), low_input(f, b)) {
                     products.insert((x.min(y), x.max(y)), v);
                 }
-            } else if !r.is_pinned() && !products.is_empty()
-                && matches!(
-                    f.types.shape(f.ty(v)),
-                    TypeShape::Int {
-                        width: IntegerWidth::W64,
-                        ..
-                    }
-                )
+            } else if !r.is_pinned()
+                && !products.is_empty()
+                && matches!(f.types.shape(f.ty(v)), TypeShape::Int { width: IntegerWidth::W64, .. })
                 && let (Some(x), Some(y)) = (word(f, a), word(f, b))
                 && let Some(&wide) = products.get(&(x.min(y), x.max(y)))
             {

@@ -15,29 +15,17 @@ struct Search {
 
 fn search(f: &Function, bb: BlockId) -> Option<Search> {
     let block = &f.blocks[bb.index()];
-    let &[size, base] = block.params.as_slice() else {
-        return None;
-    };
+    let &[size, base] = block.params.as_slice() else { return None; };
     let (cond, then_target, else_target) = block.term.as_branch()?;
-    if then_target.block != bb || else_target.block == bb || !word(f, size) || !word(f, base) {
-        return None;
-    }
-    let &[next, selected] = f.edge_arg_slice(then_target.args) else {
-        return None;
-    };
+    if then_target.block != bb || else_target.block == bb || !word(f, size) || !word(f, base) { return None; }
+    let &[next, selected] = f.edge_arg_slice(then_target.args) else { return None; };
     let (test, one) = op(f, cond, BinaryOp::Gt)?;
-    if test != next || literal(f, one)? != 1 || !word(f, next) {
-        return None;
-    }
+    if test != next || literal(f, one)? != 1 || !word(f, next) { return None; }
     let (n, half) = op(f, next, BinaryOp::Sub)?;
     let (n2, shift) = op(f, half, BinaryOp::Shr)?;
-    if n != size || n2 != size || literal(f, shift)? != 1 || !word(f, half) {
-        return None;
-    }
+    if n != size || n2 != size || literal(f, shift)? != 1 || !word(f, half) { return None; }
     let s = f.inst(selected);
-    if s.op != Opcode::Select || s.is_pinned() || !word(f, selected) {
-        return None;
-    }
+    if s.op != Opcode::Select || s.is_pinned() || !word(f, selected) { return None; }
     let compare = ValueId(s.aux);
     let (key, low, mid) = if s.a == base.0 {
         let (key, low) = op(f, compare, BinaryOp::Lt)?;
@@ -48,20 +36,12 @@ fn search(f: &Function, bb: BlockId) -> Option<Search> {
     } else {
         return None;
     };
-    if op(f, mid, BinaryOp::Add)? != (base, half) || !word(f, mid) || f.ty(low) != f.ty(key) {
-        return None;
-    }
+    if op(f, mid, BinaryOp::Add)? != (base, half) || !word(f, mid) || f.ty(low) != f.ty(key) { return None; }
     let (row, offset) = read_at(f, low)?;
     let addr = f.inst(row);
-    if addr.op != Opcode::IndexAddr || addr.b != mid.0 || addr.aux == 0 || addr.is_pinned() {
-        return None;
-    }
+    if addr.op != Opcode::IndexAddr || addr.b != mid.0 || addr.aux == 0 || addr.is_pinned() { return None; }
     let local = [half, mid, row, low, compare, selected, next, cond];
-    let mut live = block
-        .insts
-        .iter()
-        .copied()
-        .filter(|&v| !f.inst(v).is_dead());
+    let mut live = block.insts.iter().copied().filter(|&v| !f.inst(v).is_dead());
     if live.clone().count() != local.len()
         || !live.all(|v| local.contains(&v))
         || local.contains(&key)
@@ -69,14 +49,7 @@ fn search(f: &Function, bb: BlockId) -> Option<Search> {
     {
         return None;
     }
-    Some(Search {
-        key,
-        table: ValueId(addr.a),
-        stride: addr.aux,
-        offset,
-        width: field_width(f, key)?,
-        local,
-    })
+    Some(Search { key, table: ValueId(addr.a), stride: addr.aux, offset, width: field_width(f, key)?, local })
 }
 
 // Changing the step count must not change any other observed value, including
@@ -84,27 +57,18 @@ fn search(f: &Function, bb: BlockId) -> Option<Search> {
 fn isolated(f: &Function, bb: BlockId, plan: &Search) -> bool {
     let [half, mid, row, low, compare, _, next, cond] = plan.local;
     let p = &f.blocks[bb.index()].params;
-    [p[0], p[1], half, mid, next]
-        .iter()
-        .all(|&v| f.inst(v).uses == 2)
-        && [row, low, compare, cond]
-            .iter()
-            .all(|&v| f.inst(v).uses == 1)
+    [p[0], p[1], half, mid, next].iter().all(|&v| f.inst(v).uses == 2)
+        && [row, low, compare, cond].iter().all(|&v| f.inst(v).uses == 1)
 }
 
 fn threshold(f: &Function, plan: &Search, n: u64) -> Option<u64> {
-    if n < 16 {
-        return None;
-    }
+    if n < 16 { return None; }
     let bytes = table_bytes(f, plan.table, n, plan.stride)?;
     let mut min = u64::MAX;
     for row in bytes.chunks_exact(plan.stride as usize).skip(1) {
         min = min.min(field(row, plan.offset, plan.width)?);
     }
-    if min == 0
-        || (matches!(f.types.shape(f.ty(plan.key)), TypeShape::Char)
-            && char::from_u32(min as u32).is_none())
-    {
+    if min == 0 || (matches!(f.types.shape(f.ty(plan.key)), TypeShape::Char) && char::from_u32(min as u32).is_none()) {
         return None;
     }
     Some(min)
@@ -113,25 +77,11 @@ fn threshold(f: &Function, plan: &Search, n: u64) -> Option<u64> {
 // If a switch dispatches all low keys to this search, a single branch
 // can bypass both the switch and the loop. Only the index escapes; keep
 // the final row validation and every non-default switch edge intact.
-fn bypass(
-    f: &mut Function,
-    head: BlockId,
-    plan: &Search,
-    pred: BlockId,
-    min: u64,
-    zero: ValueId,
-) -> bool {
+fn bypass(f: &mut Function, head: BlockId, plan: &Search, pred: BlockId, min: u64, zero: ValueId) -> bool {
     use kfrc_cfg_ir::ir::JumpTarget;
 
     let dispatch = &f.blocks[pred.index()];
-    let Terminator::Switch {
-        discriminant,
-        cases,
-        otherwise,
-    } = &dispatch.term
-    else {
-        return false;
-    };
+    let Terminator::Switch { discriminant, cases, otherwise } = &dispatch.term else { return false; };
     if *discriminant != plan.key
         || otherwise.block != head
         || cases.is_empty()
@@ -142,9 +92,7 @@ fn bypass(
         return false;
     }
     let body = &f.blocks[head.index()];
-    let Some((cond, then_target, else_target)) = body.term.as_branch() else {
-        return false;
-    };
+    let Some((cond, then_target, else_target)) = body.term.as_branch() else { return false; };
     let exit = else_target.block;
     if exit == BlockId(0)
         || exit == pred
@@ -179,14 +127,7 @@ fn bypass(
     let back = f.push_edge_args(&[next, selected]);
     let normal = f.push_edge_args(&[selected]);
     let fast = f.push_edge_args(&[zero]);
-    f.set_term(
-        head,
-        Terminator::branch(
-            cond,
-            JumpTarget { args: back, ..then_target },
-            JumpTarget::new(exit, normal),
-        ),
-    );
+    f.set_term(head, Terminator::branch(cond, JumpTarget { args: back, ..then_target }, JumpTarget::new(exit, normal)));
     let slow = f.new_block();
     let old = std::mem::replace(
         &mut f.blocks[pred.index()].term,
@@ -199,16 +140,12 @@ fn bypass(
 }
 
 fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Option<()> {
-    if f.blocks[bb.index()].is_feature_guard || !isolated(f, bb, plan) {
-        return None;
-    }
+    if f.blocks[bb.index()].is_feature_guard || !isolated(f, bb, plan) { return None; }
     // Only reachable predecessors have a dominance guarantee for the key.
     // Multiple switch labels can share one argument slice.
     let mut entries = Vec::new();
     for &pred in rpo {
-        if pred == bb {
-            continue;
-        }
+        if pred == bb { continue; }
         f.blocks[pred.index()].term.for_each_target(|t| {
             if t.block == bb {
                 entries.push((pred, t.args));
@@ -216,20 +153,17 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
         });
     }
     let &(_, first) = entries.first()?;
-    let &[n, z] = f.edge_arg_slice(first) else {
-        return None;
-    };
+    let &[n, z] = f.edge_arg_slice(first) else { return None; };
     let count = literal(f, n)?;
     if literal(f, z)? != 0
         || !word(f, z)
         || !word(f, n)
-        || entries
-            .iter()
-            .any(|&(p, args)| {
-                let b = &f.blocks[p.index()];
-                b.is_feature_guard || b.required_features != f.blocks[bb.index()].required_features
-                    || f.edge_arg_slice(args) != [n, z]
-            })
+        || entries.iter().any(|&(p, args)| {
+            let b = &f.blocks[p.index()];
+            b.is_feature_guard
+                || b.required_features != f.blocks[bb.index()].required_features
+                || f.edge_arg_slice(args) != [n, z]
+        })
     {
         return None;
     }
@@ -245,9 +179,7 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
     let key_ty = f.ty(plan.key);
     let size_ty = f.ty(n);
     for (pred, _) in entries {
-        let mut lit = |x: u64, ty| {
-            f.emit_scalar(pred, x.into(), ty)
-        };
+        let mut lit = |x: u64, ty| f.emit_scalar(pred, x.into(), ty);
         let limit = lit(min, key_ty);
         let one = lit(1, size_ty);
         let small = f.emit_binop(pred, BinaryOp::Lt, plan.key, limit, bit);
@@ -269,20 +201,14 @@ fn shorten(f: &mut Function, bb: BlockId, plan: &Search, rpo: &[BlockId]) -> Opt
 }
 
 pub(in crate::lowering) fn run(f: &mut Function) {
-    if !cfg!(target_endian = "little") || !f.has_loops || f.data_objects.is_empty() {
-        return;
-    }
+    if !cfg!(target_endian = "little") || !f.has_loops || f.data_objects.is_empty() { return; }
     let mut order = None;
     for bi in 1..f.blocks.len() {
         let bb = BlockId(bi as u32);
-        if f.blocks[bi].loop_depth == 0 || f.blocks[bi].is_cold {
-            continue;
-        }
+        if f.blocks[bi].loop_depth == 0 || f.blocks[bi].is_cold { continue; }
         let Some(plan) = search(f, bb) else { continue };
         let rpo = order.get_or_insert_with(|| f.compute_rpo());
-        if !rpo.contains(&bb) {
-            continue;
-        }
+        if !rpo.contains(&bb) { continue; }
         f.recompute_uses_in(rpo);
         let epoch = f.cfg_epoch;
         if shorten(f, bb, &plan, rpo).is_some() {

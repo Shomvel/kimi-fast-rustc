@@ -18,20 +18,9 @@ impl Latch {
     pub fn to_header(func: &Function, bb: BlockId, header: BlockId) -> Option<Self> {
         let (cond, then_target, else_target) = func.blocks[bb.index()].term.as_branch()?;
         let back_on_true = then_target.block == header;
-        if back_on_true == (else_target.block == header) {
-            return None;
-        }
-        let (back, exit) = if back_on_true {
-            (then_target, else_target)
-        } else {
-            (else_target, then_target)
-        };
-        Some(Self {
-            cond,
-            back,
-            exit,
-            back_on_true,
-        })
+        if back_on_true == (else_target.block == header) { return None; }
+        let (back, exit) = if back_on_true { (then_target, else_target) } else { (else_target, then_target) };
+        Some(Self { cond, back, exit, back_on_true })
     }
 }
 
@@ -47,31 +36,19 @@ pub(super) struct SingleBlock {
 }
 
 impl SingleBlock {
-    pub fn read(
-        func: &Function,
-        dom: &DomTree,
-        preds: &[Vec<BlockId>],
-        bb: BlockId,
-    ) -> Option<Self> {
+    pub fn read(func: &Function, dom: &DomTree, preds: &[Vec<BlockId>], bb: BlockId) -> Option<Self> {
         let latch = Latch::read(func, bb)?;
-        let mut outside = preds[bb.index()]
-            .iter()
-            .copied()
-            .filter(|&p| p != bb && dom.rpo_pos[p.index()] != u32::MAX);
+        let mut outside = preds[bb.index()].iter().copied().filter(|&p| p != bb && dom.rpo_pos[p.index()] != u32::MAX);
         let preheader = outside.next()?;
         let entry_term = &func.blocks[preheader.index()].term;
-        if outside.next().is_some()
-            || !matches!(entry_term, Terminator::Goto(_) | Terminator::Branch { .. })
-        {
+        if outside.next().is_some() || !matches!(entry_term, Terminator::Goto(_) | Terminator::Branch { .. }) {
             return None;
         }
         let initial = func.unique_edge_args(preheader, bb)?;
         let carried = func.edge_arg_slice(latch.back.args);
         let block = &func.blocks[bb.index()];
         let n = block.params.len();
-        if n == 0 || initial.len() != n || carried.len() != n {
-            return None;
-        }
+        if n == 0 || initial.len() != n || carried.len() != n { return None; }
         let mut body = Vec::new();
         for (v, rec) in func.live_insts(&block.insts) {
             if matches!(
@@ -89,9 +66,7 @@ impl SingleBlock {
             }
             body.push(v);
         }
-        if body.is_empty() {
-            return None;
-        }
+        if body.is_empty() { return None; }
         Some(Self {
             latch,
             preheader,
@@ -103,12 +78,7 @@ impl SingleBlock {
     }
 
     pub fn has_simd(&self, func: &Function) -> bool {
-        self.body.iter().any(|&v| {
-            matches!(
-                func.inst(v).op,
-                Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3
-            )
-        })
+        self.body.iter().any(|&v| matches!(func.inst(v).op, Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3))
     }
 
     pub fn defs(&self) -> HashSet<ValueId> {
@@ -117,16 +87,9 @@ impl SingleBlock {
 
     /// Match unsigned `next < bound` or the two polarities of an equality
     /// latch. Only a unit step may use equality, in either operand order.
-    pub fn induction(
-        &self,
-        func: &Function,
-        defs: &HashSet<ValueId>,
-        max_step: u64,
-    ) -> Option<(usize, ValueId, u64)> {
+    pub fn induction(&self, func: &Function, defs: &HashSet<ValueId>, max_step: u64) -> Option<(usize, ValueId, u64)> {
         let cmp = func.inst(self.latch.cond);
-        if cmp.op != Opcode::BinOp || cmp.is_signed() {
-            return None;
-        }
+        if cmp.op != Opcode::BinOp || cmp.is_signed() { return None; }
         let equality = match (self.latch.back_on_true, decode_binop(cmp.aux)) {
             (true, BinaryOp::Lt) => false,
             (true, BinaryOp::Ne) | (false, BinaryOp::Eq) => true,
@@ -134,18 +97,12 @@ impl SingleBlock {
         };
         let is_word = |ty| {
             func.scalar_int_info(ty) == Some((64, false))
-                || (func.types.size_of(ty) == Some(8)
-                    && !func.types.shape(ty).is_float())
+                || (func.types.size_of(ty) == Some(8) && !func.types.shape(ty).is_float())
         };
         let try_pair = |next, bound| {
-            if defs.contains(&bound) || !is_word(func.ty(next)) || !is_word(func.ty(bound)) {
-                return None;
-            }
+            if defs.contains(&bound) || !is_word(func.ty(next)) || !is_word(func.ty(bound)) { return None; }
             let peeled = peel_ptr_copy(func, next);
-            let idx = self
-                .carried
-                .iter()
-                .position(|&a| peel_ptr_copy(func, a) == peeled)?;
+            let idx = self.carried.iter().position(|&a| peel_ptr_copy(func, a) == peeled)?;
             let step = match_iv_step(func, next, self.params[idx])?;
             (step > 0 && step <= max_step && (!equality || step == 1)).then_some((idx, bound, step))
         };
@@ -164,17 +121,12 @@ impl SingleBlock {
         word: TyId,
         boolean: TyId,
     ) -> ChunkGuard {
-        let block = if matches!(
-            func.blocks[self.preheader.index()].term,
-            Terminator::Goto(_)
-        ) {
+        let block = if matches!(func.blocks[self.preheader.index()].term, Terminator::Goto(_)) {
             self.preheader
         } else {
             let g = func.new_block();
             func.blocks[g.index()].loop_depth = func.blocks[self.preheader.index()].loop_depth;
-            func.blocks[self.preheader.index()]
-                .term
-                .retarget(self.latch.back.block, JumpTarget::empty(g));
+            func.blocks[self.preheader.index()].term.retarget(self.latch.back.block, JumpTarget::empty(g));
             g
         };
         let start = as_word(func, block, self.initial[index], word);
@@ -184,21 +136,13 @@ impl SingleBlock {
         let diff = func.emit_binop(block, BinaryOp::Sub, limit, start, word);
         let enough = func.emit_binop(block, BinaryOp::Ge, diff, step, boolean);
         let cond = func.emit_binop(block, BinaryOp::BitAnd, below, enough, boolean);
-        ChunkGuard {
-            block,
-            cond,
-            limit,
-            step,
-        }
+        ChunkGuard { block, cond, limit, step }
     }
 
     pub fn connect(&self, func: &mut Function, guard: ChunkGuard, fast: BlockId) {
         let args = func.push_edge_args(&self.initial);
-        func.blocks[guard.block.index()].term = Terminator::branch(
-            guard.cond,
-            JumpTarget::empty(fast),
-            JumpTarget::new(self.latch.back.block, args),
-        );
+        func.blocks[guard.block.index()].term =
+            Terminator::branch(guard.cond, JumpTarget::empty(fast), JumpTarget::new(self.latch.back.block, args));
     }
 }
 
@@ -229,16 +173,12 @@ impl Latch {
     ) -> Option<Vec<ValueId>> {
         let header = self.back.block;
         let exit = self.exit.block;
-        let sole_pred = preds[exit.index()]
-            .iter()
-            .all(|&p| p == header || dom.rpo_pos[p.index()] == u32::MAX);
+        let sole_pred = preds[exit.index()].iter().all(|&p| p == header || dom.rpo_pos[p.index()] == u32::MAX);
         let mut values = Vec::new();
         // Keep first-use order (including outgoing arguments) stable in the ABI of the exit.
         for (i, block) in func.blocks.iter().enumerate() {
             let bb = BlockId(i as u32);
-            if bb == header || dom.rpo_pos[i] == u32::MAX {
-                continue;
-            }
+            if bb == header || dom.rpo_pos[i] == u32::MAX { continue; }
             let mut escapes = false;
             func.for_each_block_operand(block, |v| {
                 if defs.contains(&v) {
@@ -249,9 +189,7 @@ impl Latch {
                     }
                 }
             });
-            if escapes {
-                return None;
-            }
+            if escapes { return None; }
         }
         Some(values)
     }

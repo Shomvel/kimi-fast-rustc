@@ -19,9 +19,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
     }
     let mut is_loop_header = vec![false; n_orig];
     for (bi, blk) in func.blocks.iter().enumerate() {
-        if rpo_pos[bi] == usize::MAX {
-            continue;
-        }
+        if rpo_pos[bi] == usize::MAX { continue; }
         blk.term.for_each_target(|t| {
             if rpo_pos[t.block.index()] <= rpo_pos[bi] {
                 is_loop_header[t.block.index()] = true;
@@ -30,24 +28,12 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
     }
 
     for mi in 1..n_orig {
-        if clones >= MAX_CLONES {
-            break;
-        }
-        if is_loop_header[mi] || func.blocks[mi].is_cold || preds[mi].len() < 2 {
-            continue;
-        }
-        if func.blocks[mi].params.is_empty() || func.blocks[mi].params.len() > 8 {
-            continue;
-        }
-        let live_insts: Vec<ValueId> = func.blocks[mi]
-            .insts
-            .iter()
-            .copied()
-            .filter(|&v| !func.inst(v).is_dead())
-            .collect();
-        if live_insts.len() > MAX_REGION_INSTS {
-            continue;
-        }
+        if clones >= MAX_CLONES { break; }
+        if is_loop_header[mi] || func.blocks[mi].is_cold || preds[mi].len() < 2 { continue; }
+        if func.blocks[mi].params.is_empty() || func.blocks[mi].params.len() > 8 { continue; }
+        let live_insts: Vec<ValueId> =
+            func.blocks[mi].insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
+        if live_insts.len() > MAX_REGION_INSTS { continue; }
         // Only split blocks ending in `Branch` or `Switch`.
         let ctrl_v = match func.blocks[mi].term {
             Terminator::Branch { cond, .. } => cond,
@@ -62,13 +48,9 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
         // (Otherwise cloning `M` would break SSA dominance of external uses.)
         let mut has_external_use = false;
         for (bi, blk) in func.blocks.iter().enumerate() {
-            if bi == mi {
-                continue;
-            }
+            if bi == mi { continue; }
             for &v in &blk.insts {
-                if func.inst(v).is_dead() {
-                    continue;
-                }
+                if func.inst(v).is_dead() { continue; }
                 func.for_each_operand(v, |op| {
                     if m_set.contains(&op) {
                         has_external_use = true;
@@ -90,34 +72,27 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                 }
                 _ => {}
             }
-            if has_external_use {
-                break;
-            }
+            if has_external_use { break; }
         }
-        if has_external_use {
-            continue;
-        }
+        if has_external_use { continue; }
 
         // Find a param `p_idx` that directly feeds `ctrl_v` (directly, via `Discriminant`,
         // or via a single `BinOp` comparison with a constant).
         let target_param_idx = params.iter().position(|&pv| {
-            if ctrl_v == pv {
-                return true;
-            }
+            if ctrl_v == pv { return true; }
             let crec = func.inst(ctrl_v);
             match crec.op {
                 Opcode::Discriminant | Opcode::Copy | Opcode::Cast => ValueId(crec.a) == pv,
                 Opcode::BinOp => {
                     let op = decode_binop(crec.aux);
-                    op.is_predicate() && ((ValueId(crec.a) == pv && scalar_const_u64(func, ValueId(crec.b)).is_some())
-                        || (ValueId(crec.b) == pv && scalar_const_u64(func, ValueId(crec.a)).is_some()))
+                    op.is_predicate()
+                        && ((ValueId(crec.a) == pv && scalar_const_u64(func, ValueId(crec.b)).is_some())
+                            || (ValueId(crec.b) == pv && scalar_const_u64(func, ValueId(crec.a)).is_some()))
                 }
                 _ => false,
             }
         });
-        let Some(p_idx) = target_param_idx else {
-            continue;
-        };
+        let Some(p_idx) = target_param_idx else { continue; };
 
         // Find predecessors of `M` that pass a scalar constant for `params[p_idx]`.
         let mut const_edges: Vec<(usize, u64)> = Vec::new();
@@ -137,9 +112,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                 const_edges.push((pb.index(), c));
             }
         }
-        if const_edges.is_empty() {
-            continue;
-        }
+        if const_edges.is_empty() { continue; }
 
         // Group constant edges by constant value `c`, and clone `M` once per distinct `c`!
         let mut by_const: HashMap<u64, Vec<usize>> = HashMap::default();
@@ -147,9 +120,7 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
             by_const.entry(c).or_default().push(pbi);
         }
         for (c_val, pbis) in by_const {
-            if clones >= MAX_CLONES {
-                break;
-            }
+            if clones >= MAX_CLONES { break; }
             let clone_bb = func.new_block();
             func.blocks[clone_bb.index()].loop_depth = func.blocks[mi].loop_depth;
             func.blocks[clone_bb.index()].is_cold = func.blocks[mi].is_cold;
@@ -165,9 +136,8 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     vmap.insert(orig_p, np);
                 }
             }
-            let remap = |v: ValueId, vmap: &HashMap<ValueId, ValueId>| -> ValueId {
-                vmap.get(&v).copied().unwrap_or(v)
-            };
+            let remap =
+                |v: ValueId, vmap: &HashMap<ValueId, ValueId>| -> ValueId { vmap.get(&v).copied().unwrap_or(v) };
             for &ov in &live_insts {
                 let nv = func.clone_inst(clone_bb, ov, |v| remap(v, &vmap));
                 vmap.insert(ov, nv);
@@ -183,18 +153,10 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
                     if t.block == BlockId(mi as u32) {
                         let args = func.edge_arg_slice(t.args);
                         if args.get(p_idx).and_then(|&a| scalar_const_u64(func, a)) == Some(c_val) {
-                            let kept: Vec<ValueId> = args
-                                .iter()
-                                .enumerate()
-                                .filter(|&(k, _)| k != p_idx)
-                                .map(|(_, &a)| a)
-                                .collect();
+                            let kept: Vec<ValueId> =
+                                args.iter().enumerate().filter(|&(k, _)| k != p_idx).map(|(_, &a)| a).collect();
                             t.block = clone_bb;
-                            t.args = if kept.is_empty() {
-                                RangeU32::EMPTY
-                            } else {
-                                func.push_edge_args(&kept)
-                            };
+                            t.args = if kept.is_empty() { RangeU32::EMPTY } else { func.push_edge_args(&kept) };
                         }
                     }
                 });
@@ -208,4 +170,3 @@ pub fn run_tagsplit(func: &mut Function) -> u32 {
     }
     clones
 }
-

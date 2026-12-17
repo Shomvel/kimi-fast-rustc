@@ -28,13 +28,7 @@ impl<'a> IselCtx<'a> {
             let high = Reg::Virt(self.vreg_hi_or_zero(bt.bits, out));
             let word = Reg::Virt(self.alloc_vreg());
             out.push(MInst::TestRI { lhs: rhs, imm: 64, is_32: true });
-            out.push(MInst::CMov {
-                dst: word,
-                cc: CondCode::Ne,
-                src: high,
-                fallback: low,
-                is_32: false,
-            });
+            out.push(MInst::CMov { dst: word, cc: CondCode::Ne, src: high, fallback: low, is_32: false });
             word
         } else {
             low
@@ -68,17 +62,13 @@ impl<'a> IselCtx<'a> {
                     out.push(MInst::Jmp { target: t.block.0 });
                 }
             }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
+            Terminator::Branch { cond, then_target, else_target } => {
                 let cc = if let Some(bt) = bit_test {
                     self.emit_bit_test(bt, &mut out);
                     bt.cc
                 } else if let Some((_, load, mask, cc)) = mem_test {
                     let lr = self.func.inst(load);
-                    let mem = self.select_mem_op(ValueId(lr.a),lr.aux as i32);
+                    let mem = self.select_mem_op(ValueId(lr.a), lr.aux as i32);
                     let bytes = self.func.scalar_int_info(self.func.ty(load)).unwrap().0 / 8;
                     if let Some(imm) = self.const_i32(mask) {
                         out.push(MInst::TestMI { mem, imm, bytes });
@@ -88,11 +78,7 @@ impl<'a> IselCtx<'a> {
                     cc
                 } else if let Some((_, x_id, mask, is_32, cc)) = fused_test_and {
                     let xv = self.vreg_of(x_id);
-                    out.push(MInst::TestRI {
-                        lhs: Reg::Virt(xv),
-                        imm: mask,
-                        is_32,
-                    });
+                    out.push(MInst::TestRI { lhs: Reg::Virt(xv), imm: mask, is_32 });
                     cc
                 } else if let Some((load_v, cc)) = branch_mem_zero {
                     let lr = self.func.inst(load_v);
@@ -119,11 +105,7 @@ impl<'a> IselCtx<'a> {
                         cc
                     } else {
                         let is_32 = self.is_32_cmp(self.func.ty(*cond), false);
-                        out.push(MInst::CmpRI {
-                            lhs: Reg::Virt(cv),
-                            imm: 0,
-                            is_32,
-                        });
+                        out.push(MInst::CmpRI { lhs: Reg::Virt(cv), imm: 0, is_32 });
                         CondCode::Ne
                     }
                 };
@@ -133,67 +115,39 @@ impl<'a> IselCtx<'a> {
 
                 if !then_has_args && !else_has_args {
                     if fallthrough == Some(else_target.block) {
-                        out.push(MInst::Jcc {
-                            cc,
-                            target: then_target.block.0,
-                        });
+                        out.push(MInst::Jcc { cc, target: then_target.block.0 });
                     } else if fallthrough == Some(then_target.block) {
-                        out.push(MInst::Jcc {
-                            cc: cc.invert(),
-                            target: else_target.block.0,
-                        });
+                        out.push(MInst::Jcc { cc: cc.invert(), target: else_target.block.0 });
                     } else {
-                        out.push(MInst::Jcc {
-                            cc,
-                            target: then_target.block.0,
-                        });
-                        out.push(MInst::Jmp {
-                            target: else_target.block.0,
-                        });
+                        out.push(MInst::Jcc { cc, target: then_target.block.0 });
+                        out.push(MInst::Jmp { target: else_target.block.0 });
                     }
                 } else {
                     // Emit clean split for edges carrying block arguments.
                     // Common case: at most one branch has args, or emit copies on the fallthrough/taken path.
                     if !then_has_args {
-                        out.push(MInst::Jcc {
-                            cc,
-                            target: then_target.block.0,
-                        });
+                        out.push(MInst::Jcc { cc, target: then_target.block.0 });
                         self.emit_edge_copies(*else_target, &mut out);
                         if fallthrough != Some(else_target.block) {
-                            out.push(MInst::Jmp {
-                                target: else_target.block.0,
-                            });
+                            out.push(MInst::Jmp { target: else_target.block.0 });
                         }
                     } else if !else_has_args {
-                        out.push(MInst::Jcc {
-                            cc: cc.invert(),
-                            target: else_target.block.0,
-                        });
+                        out.push(MInst::Jcc { cc: cc.invert(), target: else_target.block.0 });
                         self.emit_edge_copies(*then_target, &mut out);
                         if fallthrough != Some(then_target.block) {
-                            out.push(MInst::Jmp {
-                                target: then_target.block.0,
-                            });
+                            out.push(MInst::Jmp { target: then_target.block.0 });
                         }
                     } else {
                         // Both branches carry args: emit `then` copies inline, and emit a real
                         // trampoline `MBlock` for `else` copies immediately after this block.
                         let else_tramp_lbl = self.alloc_synth_label();
-                        out.push(MInst::Jcc {
-                            cc: cc.invert(),
-                            target: else_tramp_lbl,
-                        });
+                        out.push(MInst::Jcc { cc: cc.invert(), target: else_tramp_lbl });
                         self.emit_edge_copies(*then_target, &mut out);
-                        out.push(MInst::Jmp {
-                            target: then_target.block.0,
-                        });
+                        out.push(MInst::Jmp { target: then_target.block.0 });
                         let mut else_insts = Vec::new();
                         self.emit_edge_copies(*else_target, &mut else_insts);
                         if fallthrough != Some(else_target.block) {
-                            else_insts.push(MInst::Jmp {
-                                target: else_target.block.0,
-                            });
+                            else_insts.push(MInst::Jmp { target: else_target.block.0 });
                         }
                         self.extra_blocks.push(MBlock {
                             label: else_tramp_lbl,
@@ -205,11 +159,7 @@ impl<'a> IselCtx<'a> {
                     }
                 }
             }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
+            Terminator::Switch { discriminant, cases, otherwise } => {
                 self.lower_switch(*discriminant, cases, *otherwise, block, fallthrough, &mut out);
             }
             Terminator::Return(ret_opt) => {
@@ -251,9 +201,7 @@ impl<'a> IselCtx<'a> {
                                     ret_copies.push((Reg::Phys(pr), Reg::Virt(vr)));
                                     ret_regs.push(pr);
                                 }
-                                super::wide_edges::WideCalleeWord::CopyWord {
-                                    copy_inst, src_ptr, src_off,
-                                } => {
+                                super::wide_edges::WideCalleeWord::CopyWord { copy_inst, src_ptr, src_off } => {
                                     // If the call and return both forward this copy,
                                     // its source slot was never populated. Use the
                                     // producer's result lane, including a subrange's
@@ -295,10 +243,7 @@ impl<'a> IselCtx<'a> {
                     match (self.func.abi.ret, abi::float_return(self.func.abi.ret)) {
                         (PassMode::Vector { bytes }, _) => {
                             let xv = self.ensure_vec_vreg(*rv, u16::from(bytes) * 8, &mut out);
-                            ret_xmm_copies.push((
-                                XmmOperand::Phys(XmmReg(0)),
-                                XmmOperand::Virt(xv),
-                            ));
+                            ret_xmm_copies.push((XmmOperand::Phys(XmmReg(0)), XmmOperand::Virt(xv)));
                             ret_xmms.push(XmmReg(0));
                         }
                         (_, Some(lanes)) => {
@@ -366,24 +311,15 @@ impl<'a> IselCtx<'a> {
         MBlock {
             label: bb.0,
             loop_depth: block.loop_depth,
-            is_cold: if bb.0 == 0 {
-                block.is_cold
-            } else {
-                block.infrequent()
-            },
-            is_diverging: matches!(
-                block.term,
-                Terminator::Trap { .. } | Terminator::Unreachable
-            ),
+            is_cold: if bb.0 == 0 { block.is_cold } else { block.infrequent() },
+            is_diverging: matches!(block.term, Terminator::Trap { .. } | Terminator::Unreachable),
             insts: out,
         }
     }
 
     pub(super) fn emit_edge_copies(&mut self, target: JumpTarget, out: &mut Vec<MInst>) {
         let arg_vals = self.func.edge_arg_slice(target.args);
-        if arg_vals.is_empty() {
-            return;
-        }
+        if arg_vals.is_empty() { return; }
         let dst_params = &self.func.blocks[target.block.index()].params;
         let mut copies: Vec<(Reg, Reg)> = Vec::with_capacity(arg_vals.len());
         let mut xmm_copies: Vec<(XmmOperand, XmmOperand)> = Vec::new();
@@ -429,7 +365,6 @@ impl<'a> IselCtx<'a> {
             out.push(MInst::ParallelCopyXmm(xmm_copies));
         }
     }
-
 }
 
 /// Follow renames of a materialized condition through flag-preserving
@@ -440,23 +375,33 @@ pub(super) fn live_condition(insts: &[MInst], mut value: Reg) -> Option<CondCode
     while let Some(inst) = iter.next() {
         match *inst {
             MInst::Mov { dst, src } | MInst::Mov32 { dst, src } => {
-                if dst == value { value = src; }
+                if dst == value {
+                    value = src;
+                }
             }
             MInst::MovImm { dst, .. }
             | MInst::Movsx { dst, .. }
             | MInst::Lea { dst, .. }
             | MInst::Load { dst, .. }
-            | MInst::LoadSx { dst, .. } if dst != value => {}
+            | MInst::LoadSx { dst, .. }
+                if dst != value => {}
             MInst::Store { .. } | MInst::StoreImm { .. } => {}
             MInst::SetCc { dst, cc } if dst == value => {
                 // Only use producers that survive dead-vreg elimination
                 // even if the boolean itself no longer needs a register.
                 return match iter.next()? {
-                    MInst::CmpRR { .. } | MInst::CmpRI { .. } | MInst::CmpRM { .. }
-                    | MInst::CmpMI { .. } | MInst::TestRI { .. } | MInst::TestRM { .. }
+                    MInst::CmpRR { .. }
+                    | MInst::CmpRI { .. }
+                    | MInst::CmpRM { .. }
+                    | MInst::CmpMI { .. }
+                    | MInst::TestRI { .. }
+                    | MInst::TestRM { .. }
                     | MInst::TestMI { .. } => Some(cc),
-                    MInst::AddCarry { .. } | MInst::AddCarryImm { .. }
-                    | MInst::MulWide { signed: false, .. } if cc == CondCode::B => Some(cc),
+                    MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }
+                        if cc == CondCode::B =>
+                    {
+                        Some(cc)
+                    }
                     _ => None,
                 };
             }

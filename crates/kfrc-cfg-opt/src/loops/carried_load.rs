@@ -11,19 +11,10 @@ pub(super) fn run(
     dom: &DomTree,
     defs: &[BlockId],
 ) -> bool {
-    if blocks.len() > 48 || blocks.len() < 3 {
-        return false;
-    }
+    if blocks.len() > 48 || blocks.len() < 3 { return false; }
     let header = blocks[0];
-    if preds[header.index()]
-        .iter()
-        .any(|&p| p != pre && !blocks.contains(&p))
-    {
-        return false;
-    }
-    let Some(&read) = f.blocks[header.index()].insts.first() else {
-        return false;
-    };
+    if preds[header.index()].iter().any(|&p| p != pre && !blocks.contains(&p)) { return false; }
+    let Some(&read) = f.blocks[header.index()].insts.first() else { return false; };
     let first = f.inst(read);
     if first.is_dead()
         || first.op != Opcode::Load
@@ -35,44 +26,34 @@ pub(super) fn run(
     }
     let ptr = ValueId(first.a);
     let def = defs[ptr.index()];
-    if !def.is_valid() || !dom.dominates(def, pre) {
-        return false;
-    }
+    if !def.is_valid() || !dom.dominates(def, pre) { return false; }
     let same = |r: InstRec| r.a == first.a && r.aux == first.aux;
     let mut writes = 0;
     for &b in blocks {
         if preds[b.index()].is_empty()
             || b != header
-                && preds[b.index()].iter().any(|p| {
-                    !blocks.contains(p) || dom.rpo_pos[p.index()] >= dom.rpo_pos[b.index()]
-                })
+                && preds[b.index()]
+                    .iter()
+                    .any(|p| !blocks.contains(p) || dom.rpo_pos[p.index()] >= dom.rpo_pos[b.index()])
         {
             return false;
         }
         for (_, r) in f.live_insts(&f.blocks[b.index()].insts) {
             if r.op == Opcode::Store {
-                if !same(r) || !word(f, ValueId(r.b)) {
-                    return false;
-                }
+                if !same(r) || !word(f, ValueId(r.b)) { return false; }
                 writes += 1;
             } else if r.op.has_side_effects() || r.is_pinned() {
                 return false;
             }
         }
     }
-    if writes < 2 {
-        return false;
-    }
+    if writes < 2 { return false; }
     // Move the first read only across an unconditional edge. The incoming
     // value is refreshed by every store and merged in RPO. No new loads
     // are speculated, and exits need no writeback (even on early returns).
     let ty = f.ty(read);
     let reuse = !PassEnv::get().is_disabled("carried_fields");
-    let fields = if reuse {
-        preheader_fields(f, pre, first)
-    } else {
-        Vec::new()
-    };
+    let fields = if reuse { preheader_fields(f, pre, first) } else { Vec::new() };
     let initial = fields
         .iter()
         .copied()
@@ -125,10 +106,8 @@ pub(super) fn run(
 }
 
 fn word(f: &Function, v: ValueId) -> bool {
-    matches!(
-        f.types.shape(f.ty(v)),
-        TypeShape::Int { .. } | TypeShape::RawPointer { .. }
-    ) && f.types.size_of(f.ty(v)) == Some(8)
+    matches!(f.types.shape(f.ty(v)), TypeShape::Int { .. } | TypeShape::RawPointer { .. })
+        && f.types.size_of(f.ty(v)) == Some(8)
 }
 
 // Every store in this loop writes the same eight bytes. Reuse the last
@@ -143,15 +122,9 @@ fn preheader_fields(f: &Function, pre: BlockId, cursor: InstRec) -> Vec<ValueId>
     let mut fields = Vec::new();
     for &v in f.blocks[pre.index()].insts.iter().rev().take(32) {
         let r = f.inst(v);
-        if r.is_dead() {
-            continue;
-        }
-        if r.op.has_side_effects() || r.is_pinned() {
-            break;
-        }
-        if r.op != Opcode::Load {
-            continue;
-        }
+        if r.is_dead() { continue; }
+        if r.op.has_side_effects() || r.is_pinned() { break; }
+        if r.op != Opcode::Load { continue; }
         if r.a == cursor.a && r.aux == cursor.aux {
             fields.push(v);
             continue;

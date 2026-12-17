@@ -6,17 +6,13 @@ use super::matchers::{literal, op};
 use kfrc_body::{BinaryOp, BitCountKind, CastKind, IntegerIntrinsic};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
-    ir::{
-        BlockId, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-    },
+    ir::{BlockId, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop},
 };
 
 fn ptr_base(f: &Function, mut v: ValueId) -> Option<ValueId> {
     for _ in 0..6 {
         let r = f.inst(v);
-        if r.is_pinned() || r.is_dead() || f.scalar_int_info(f.ty(v))?.0 != 64 {
-            return None;
-        }
+        if r.is_pinned() || r.is_dead() || f.scalar_int_info(f.ty(v))?.0 != 64 { return None; }
         if r.cast_kind() != Some(CastKind::PtrToPtr) {
             return Some(v);
         }
@@ -26,12 +22,8 @@ fn ptr_base(f: &Function, mut v: ValueId) -> Option<ValueId> {
 }
 
 fn nonzero_arm(f: &Function, guard: BlockId, pre: BlockId, value: ValueId) -> bool {
-    let Some((cond, then_target, else_target)) = f.blocks[guard.index()].term.as_branch() else {
-        return false;
-    };
-    if then_target.block == else_target.block {
-        return false;
-    }
+    let Some((cond, then_target, else_target)) = f.blocks[guard.index()].term.as_branch() else { return false; };
+    if then_target.block == else_target.block { return false; }
     let cmp = f.inst(cond);
     if cmp.op != Opcode::BinOp
         || cmp.is_dead()
@@ -52,14 +44,8 @@ fn nonzero_arm(f: &Function, guard: BlockId, pre: BlockId, value: ValueId) -> bo
 // Skip only full-width copies introduced by a former join.
 fn source(f: &Function, v: ValueId) -> Option<ValueId> {
     let r = f.inst(v);
-    if f.scalar_int_info(f.ty(v))?.0 != 64 {
-        return None;
-    }
-    let src = if r.op == Opcode::Copy {
-        ValueId(r.a)
-    } else {
-        v
-    };
+    if f.scalar_int_info(f.ty(v))?.0 != 64 { return None; }
+    let src = if r.op == Opcode::Copy { ValueId(r.a) } else { v };
     (f.scalar_int_info(f.ty(src))?.0 == 64).then_some(src)
 }
 
@@ -75,18 +61,11 @@ struct Search {
 
 fn search(f: &Function, head: BlockId) -> Option<Search> {
     let h = &f.blocks[head.index()];
-    let &[cursor, index] = h.params.as_slice() else {
-        return None;
-    };
+    let &[cursor, index] = h.params.as_slice() else { return None; };
     let (cond, fail, step) = h.term.as_branch()?;
     // Layout cleanup leaves deleted storage markers and retired
     // aggregate operations in the instruction vectors until scheduling.
-    if !h
-        .insts
-        .iter()
-        .copied()
-        .filter(|&v| !f.inst(v).is_dead())
-        .eq([cond])
+    if !h.insts.iter().copied().filter(|&v| !f.inst(v).is_dead()).eq([cond])
         || !step.args.is_empty()
         || !fail.args.is_empty()
         || fail.block == step.block
@@ -97,9 +76,7 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
     }
     let (lhs, limit) = op(f, cond, BinaryOp::Eq)?;
     let end = ptr_base(f, limit)?;
-    if lhs != cursor || f.inst(end).op != Opcode::FieldAddr || f.inst(end).aux != 8 {
-        return None;
-    }
+    if lhs != cursor || f.inst(end).op != Opcode::FieldAddr || f.inst(end).aux != 8 { return None; }
     let body = step.block;
     let b = &f.blocks[body.index()];
     let (test, hit, back) = b.term.as_branch()?;
@@ -110,9 +87,7 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
     {
         return None;
     }
-    let &[ptr, next] = f.edge_arg_slice(back.args) else {
-        return None;
-    };
+    let &[ptr, next] = f.edge_arg_slice(back.args) else { return None; };
     let p = source(f, ptr)?;
     let q = source(f, next)?;
     let advance = f.inst(p);
@@ -136,35 +111,21 @@ fn search(f: &Function, head: BlockId) -> Option<Search> {
         || f.scalar_int_info(f.ty(v)) != Some((8, false))
         || literal(f, zero)? != 0
         || f.ty(v) != f.ty(zero)
-        || !allowed
-            .iter()
-            .all(|x| b.insts.contains(x) && !f.inst(*x).is_dead())
-        || b.insts
-            .iter()
-            .any(|&x| !f.inst(x).is_dead() && (!allowed.contains(&x) || f.inst(x).is_pinned()))
+        || !allowed.iter().all(|x| b.insts.contains(x) && !f.inst(*x).is_dead())
+        || b.insts.iter().any(|&x| !f.inst(x).is_dead() && (!allowed.contains(&x) || f.inst(x).is_pinned()))
     {
         return None;
     }
-    Some(Search {
-        head,
-        body,
-        found: hit.block,
-        end,
-        index,
-    })
+    Some(Search { head, body, found: hit.block, end, index })
 }
 
 // The hit index is in 0..8. Many iterators recheck a sentinel after
 // advancing their cursor, even though the guarded word was not zero.
 // Preserve all work in the hit block and the selected edge arguments.
 fn fold_sentinel(f: &mut Function, hit: BlockId, byte: ValueId) {
-    let Some((cond, then_target, else_target)) = f.blocks[hit.index()].term.as_branch() else {
-        return;
-    };
+    let Some((cond, then_target, else_target)) = f.blocks[hit.index()].term.as_branch() else { return; };
     let cmp = f.inst(cond);
-    if cmp.op != Opcode::BinOp || cmp.is_dead() || cmp.is_pinned() {
-        return;
-    }
+    if cmp.op != Opcode::BinOp || cmp.is_dead() || cmp.is_pinned() { return; }
     let limit = if cmp.a == byte.0 {
         ValueId(cmp.b)
     } else if cmp.b == byte.0 {
@@ -172,9 +133,7 @@ fn fold_sentinel(f: &mut Function, hit: BlockId, byte: ValueId) {
     } else {
         return;
     };
-    if !word(f, limit) || !matches!(literal(f, limit), Some(8..)) {
-        return;
-    }
+    if !word(f, limit) || !matches!(literal(f, limit), Some(8..)) { return; }
     let edge = match decode_binop(cmp.aux) {
         BinaryOp::Eq => else_target,
         BinaryOp::Ne => then_target,
@@ -187,41 +146,25 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
     let rpo = f.compute_rpo();
     let mut incoming = vec![Vec::new(); f.blocks.len()];
     for &bb in &rpo {
-        f.blocks[bb.index()]
-            .term
-            .for_each_target(|t| incoming[t.block.index()].push(bb));
+        f.blocks[bb.index()].term.for_each_target(|t| incoming[t.block.index()].push(bb));
     }
-    let &[p, q] = incoming[s.head.index()].as_slice() else {
-        return None;
-    };
+    let &[p, q] = incoming[s.head.index()].as_slice() else { return None; };
     let pre = if p == s.body { q } else { p };
-    let &[guard] = incoming[pre.index()].as_slice() else {
-        return None;
-    };
+    let &[guard] = incoming[pre.index()].as_slice() else { return None; };
     if [BlockId(0), s.head, s.body].contains(&pre)
         || s.body == BlockId(0)
         || incoming[s.body.index()] != [s.head]
         || [pre, s.head, s.body, s.found].iter().any(|b| {
             let block = &f.blocks[b.index()];
-            block.is_feature_guard
-                || block.required_features != f.blocks[pre.index()].required_features
+            block.is_feature_guard || block.required_features != f.blocks[pre.index()].required_features
         })
     {
         return None;
     }
     let b = &f.blocks[pre.index()];
-    let Terminator::Goto(edge) = b.term else {
-        return None;
-    };
-    let &[start, initial] = f.edge_arg_slice(edge.args) else {
-        return None;
-    };
-    let store = b
-        .insts
-        .iter()
-        .rev()
-        .map(|&v| f.inst(v))
-        .find(|r| !r.is_dead())?;
+    let Terminator::Goto(edge) = b.term else { return None; };
+    let &[start, initial] = f.edge_arg_slice(edge.args) else { return None; };
+    let store = b.insts.iter().rev().map(|&v| f.inst(v)).find(|r| !r.is_dead())?;
     if store.op != Opcode::Store
         || store.aux != 0
         || !store.alias.is_local()
@@ -233,9 +176,7 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
         return None;
     }
     let addr = f.inst(ValueId(store.a));
-    if addr.op != Opcode::SlotAddr {
-        return None;
-    }
+    if addr.op != Opcode::SlotAddr { return None; }
     let slot = &f.slots[addr.aux as usize];
     let value = ValueId(store.b);
     if slot.size != 8
@@ -258,14 +199,9 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
             used = true;
         }
     });
-    if used {
-        return None;
-    }
+    if used { return None; }
     let ty = f.ty(s.index);
-    let code = f.add_intrinsic(IntegerIntrinsic::BitCount {
-        kind: BitCountKind::TrailingZeros,
-        zero_poison: true,
-    });
+    let code = f.add_intrinsic(IntegerIntrinsic::BitCount { kind: BitCountKind::TrailingZeros, zero_poison: true });
     let (a, b) = f.push_extra(&[value.0]);
     let bits = f.append_inst(
         pre,
@@ -282,13 +218,7 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
     );
     f.remap_all_operands(|v| if v == s.index { byte } else { v });
     fold_sentinel(f, s.found, byte);
-    f.set_term(
-        pre,
-        Terminator::Goto(kfrc_cfg_ir::ir::JumpTarget {
-            block: s.found,
-            args: Default::default(),
-        }),
-    );
+    f.set_term(pre, Terminator::Goto(kfrc_cfg_ir::ir::JumpTarget { block: s.found, args: Default::default() }));
     for b in [s.head, s.body] {
         f.set_term(b, Terminator::Unreachable);
         for v in std::mem::take(&mut f.blocks[b.index()].insts) {
@@ -299,9 +229,7 @@ fn replace(f: &mut Function, s: Search) -> Option<()> {
 }
 
 pub(super) fn fold(f: &mut Function) -> bool {
-    if !cfg!(target_endian = "little") || !f.has_loops || !f.slots.iter().any(|s| s.size == 8) {
-        return false;
-    }
+    if !cfg!(target_endian = "little") || !f.has_loops || !f.slots.iter().any(|s| s.size == 8) { return false; }
     for i in 1..f.blocks.len() {
         if f.blocks[i].loop_depth != 0
             && let Some(s) = search(f, BlockId(i as u32))

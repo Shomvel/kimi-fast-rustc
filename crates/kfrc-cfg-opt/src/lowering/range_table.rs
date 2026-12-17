@@ -5,9 +5,7 @@ use super::matchers::{key_bits, literal, op};
 use crate::util::unsigned_word as word;
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId,
-};
+use kfrc_cfg_ir::ir::{BlockId, ConstData, Function, InstRec, Opcode, Terminator, ValueFact, ValueId};
 
 fn index_bound(f: &Function, bb: BlockId, row: ValueId, index: ValueId) -> Option<ValueId> {
     let insts = &f.blocks[bb.index()].insts;
@@ -34,14 +32,9 @@ fn checked_slice(f: &Function, mut block: BlockId, start: ValueId, end: ValueId)
     let preds = f.predecessors();
     let mut bound = None;
     for _ in 0..12 {
-        if block == BlockId(0) {
-            return None;
-        }
-        let &[prev] = preds[block.index()].as_slice() else {
-            return None;
-        };
-        if let Some((cond, then_target, else_target)) = f.blocks[prev.index()].term.as_branch()
-        {
+        if block == BlockId(0) { return None; }
+        let &[prev] = preds[block.index()].as_slice() else { return None; };
+        if let Some((cond, then_target, else_target)) = f.blocks[prev.index()].term.as_branch() {
             if then_target.block == block
                 && let Some((x, limit)) = op(f, cond, BinaryOp::Le)
                 && x == end
@@ -63,9 +56,7 @@ fn checked_slice(f: &Function, mut block: BlockId, start: ValueId, end: ValueId)
 // out unsigned wrap in start + i.
 fn rows(f: &Function, bb: BlockId, row: ValueId) -> Option<&[u8]> {
     let r = f.inst(row);
-    if r.op != Opcode::IndexAddr || r.aux == 0 {
-        return None;
-    }
+    if r.op != Opcode::IndexAddr || r.aux == 0 { return None; }
     let mut base = ValueId(r.a);
     let n = index_bound(f, bb, row, ValueId(r.b))?;
     let max = if let Some(count) = literal(f, n) {
@@ -73,12 +64,7 @@ fn rows(f: &Function, bb: BlockId, row: ValueId) -> Option<&[u8]> {
     } else {
         let (end, start) = op(f, n, BinaryOp::SubUnchecked)?;
         let from = f.inst(base);
-        if from.op != Opcode::IndexAddr
-            || from.aux != r.aux
-            || from.b != start.0
-            || !word(f, end)
-            || !word(f, start)
-        {
+        if from.op != Opcode::IndexAddr || from.aux != r.aux || from.b != start.0 || !word(f, end) || !word(f, start) {
             return None;
         }
         let owner = f.blocks.iter().position(|b| b.insts.contains(&base))?;
@@ -90,25 +76,17 @@ fn rows(f: &Function, bb: BlockId, row: ValueId) -> Option<&[u8]> {
 
 fn table_bytes(f: &Function, base: ValueId, max: u64, stride: u32) -> Option<&[u8]> {
     let (sym, offset) = crate::module_opt::symbol_addr_of(f, base)?;
-    if max == 0 {
-        return None;
-    }
+    if max == 0 { return None; }
     let start = usize::try_from(offset).ok()?;
     let bytes = usize::try_from(max.checked_mul(u64::from(stride))?).ok()?;
     // Bound compiler work, even on deeply inlined generated data.
-    if bytes > 256 * 1024 {
-        return None;
-    }
+    if bytes > 256 * 1024 { return None; }
     f.readonly_table(&sym)?.get(start..start.checked_add(bytes)?)
 }
 
 fn read_at(f: &Function, v: ValueId) -> Option<(ValueId, usize)> {
     let ld = f.inst(v);
-    if ld.op != Opcode::Load
-        || ld.is_pinned()
-        || ld.is_dead()
-        || ld.alias != AliasDomain::READONLY_CONST
-    {
+    if ld.op != Opcode::Load || ld.is_pinned() || ld.is_dead() || ld.alias != AliasDomain::READONLY_CONST {
         return None;
     }
     let base = ValueId(ld.a);
@@ -122,20 +100,14 @@ fn read_at(f: &Function, v: ValueId) -> Option<(ValueId, usize)> {
 
 fn ordered(f: &Function, bb: BlockId, low: ValueId, high: ValueId, key: ValueId) -> Option<()> {
     let ty = f.ty(key);
-    if f.ty(low) != ty || f.ty(high) != ty {
-        return None;
-    }
+    if f.ty(low) != ty || f.ty(high) != ty { return None; }
     let width = field_width(f, key)?;
     let (row, lo) = read_at(f, low)?;
     let (other, hi) = read_at(f, high)?;
-    if row != other {
-        return None;
-    }
+    if row != other { return None; }
     let bytes = rows(f, bb, row)?;
     for record in bytes.chunks_exact(f.inst(row).aux as usize) {
-        if field(record, lo, width)? > field(record, hi, width)? {
-            return None;
-        }
+        if field(record, lo, width)? > field(record, hi, width)? { return None; }
     }
     Some(())
 }
@@ -143,9 +115,7 @@ fn ordered(f: &Function, bb: BlockId, low: ValueId, high: ValueId, key: ValueId)
 fn field_width(f: &Function, key: ValueId) -> Option<usize> {
     let ty = f.ty(key);
     let bits = key_bits(f, key)?;
-    if !matches!(bits, 8 | 16 | 32 | 64) || f.types.size_of(ty)? != u64::from(bits / 8) {
-        return None;
-    }
+    if !matches!(bits, 8 | 16 | 32 | 64) || f.types.size_of(ty)? != u64::from(bits / 8) { return None; }
     Some(usize::from(bits / 8))
 }
 
@@ -159,15 +129,11 @@ pub(super) mod low_keys;
 
 // Handle both the diamond and the branchless form of the same test.
 pub(super) fn fold(f: &mut Function) {
-    if !cfg!(target_endian = "little") || f.data_objects.is_empty() || !f.has_loops {
-        return;
-    }
+    if !cfg!(target_endian = "little") || f.data_objects.is_empty() || !f.has_loops { return; }
     let mut preds = None;
     for bi in 0..f.blocks.len() {
         let bb = BlockId(bi as u32);
-        if f.blocks[bi].loop_depth == 0 || f.blocks[bi].is_feature_guard {
-            continue;
-        }
+        if f.blocks[bi].loop_depth == 0 || f.blocks[bi].is_feature_guard { continue; }
         for i in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[i];
             let sel = f.inst(v);
@@ -189,15 +155,9 @@ pub(super) fn fold(f: &mut Function) {
                 f.bump_def_epoch();
             }
         }
-        let Some((cond, _, miss)) = f.blocks[bi].term.as_branch() else {
-            continue;
-        };
-        let Some((lo, key)) = op(f, cond, BinaryOp::Le) else {
-            continue;
-        };
-        if miss.block == BlockId(0) || miss.block == bb || read_at(f, lo).is_none() {
-            continue;
-        }
+        let Some((cond, _, miss)) = f.blocks[bi].term.as_branch() else { continue; };
+        let Some((lo, key)) = op(f, cond, BinaryOp::Le) else { continue; };
+        if miss.block == BlockId(0) || miss.block == bb || read_at(f, lo).is_none() { continue; }
         let mi = miss.block.index();
         if f.blocks[mi].is_feature_guard || f.blocks[mi].required_features != f.blocks[bi].required_features {
             continue;

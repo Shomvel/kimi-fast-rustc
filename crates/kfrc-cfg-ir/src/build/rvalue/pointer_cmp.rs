@@ -23,9 +23,7 @@ pub(super) fn emit(
             f.emit(bb, r, word)
         })
     });
-    let mut cmp = |op, x: ValueId, y: ValueId, ty| {
-        f.emit_binop(bb, op, x, y, ty)
-    };
+    let mut cmp = |op, x: ValueId, y: ValueId, ty| f.emit_binop(bb, op, x, y, ty);
     let address = cmp(op, a, b, result);
     let metadata = cmp(op, am, bm, result);
     let rec = match op {

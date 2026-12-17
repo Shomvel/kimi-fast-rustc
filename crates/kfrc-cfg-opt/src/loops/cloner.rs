@@ -85,21 +85,11 @@ impl LoopSpineCloner {
         parent: BlockId,
     ) -> bool {
         let blk = &func.blocks[bb.index()];
-        if !blk.is_cold
-            || !blk.params.is_empty()
-            || preds[bb.index()].len() != 1
-            || preds[bb.index()][0] != parent
-        {
+        if !blk.is_cold || !blk.params.is_empty() || preds[bb.index()].len() != 1 || preds[bb.index()][0] != parent {
             return false;
         }
-        if !matches!(blk.term, Terminator::Trap { .. } | Terminator::Unreachable) {
-            return false;
-        }
-        let live_cnt = blk
-            .insts
-            .iter()
-            .filter(|&&v| !func.inst(v).is_dead())
-            .count();
+        if !matches!(blk.term, Terminator::Trap { .. } | Terminator::Unreachable) { return false; }
+        let live_cnt = blk.insts.iter().filter(|&&v| !func.inst(v).is_dead()).count();
         live_cnt <= 8
     }
 
@@ -136,12 +126,8 @@ impl LoopSpineCloner {
             {
                 return None;
             }
-            let live: Vec<ValueId> = func.blocks[cur.index()]
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
+            let live: Vec<ValueId> =
+                func.blocks[cur.index()].insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
             for &v in &live {
                 let op = func.inst(v).op;
                 if op == Opcode::BoundsCheck {
@@ -165,39 +151,33 @@ impl LoopSpineCloner {
 
             match func.blocks[cur.index()].term {
                 Terminator::Goto(t) if t.block == header => break,
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => {
-                    if then_target.block == header || else_target.block == header {
-                        break;
-                    }
-                    let trap = [(then_target, else_target, true), (else_target, then_target, false)]
-                        .into_iter()
-                        .find(|(next, side, _)| {
-                            next.args.is_empty() && side.args.is_empty()
+                Terminator::Branch { cond, then_target, else_target } => {
+                    if then_target.block == header || else_target.block == header { break; }
+                    let trap = [(then_target, else_target, true), (else_target, then_target, false)].into_iter().find(
+                        |(next, side, _)| {
+                            next.args.is_empty()
+                                && side.args.is_empty()
                                 && Self::is_diverging_cold_trap_block(func, preds, side.block, cur)
-                        });
+                        },
+                    );
                     if let Some((next, side, next_is_then)) = trap {
-                        let live = func.blocks[side.block.index()].insts.iter().copied()
+                        let live = func.blocks[side.block.index()]
+                            .insts
+                            .iter()
+                            .copied()
                             .filter(|&v| !func.inst(v).is_dead())
                             .collect();
                         side_exits.push((cond, Exit::CloneTrap(side.block, live), next_is_then));
                         has_bounds_guard = true;
                         cur = next.block;
                     } else if let Some(latch) = early_exit_latch {
-                        let (next, side, next_is_then) = match (
-                            dom.dominates(then_target.block, latch),
-                            dom.dominates(else_target.block, latch),
-                        ) {
-                            (true, false) => (then_target, else_target, true),
-                            (false, true) => (else_target, then_target, false),
-                            _ => return None,
-                        };
-                        if !next.args.is_empty() || seen.contains(&side.block) {
-                            return None;
-                        }
+                        let (next, side, next_is_then) =
+                            match (dom.dominates(then_target.block, latch), dom.dominates(else_target.block, latch)) {
+                                (true, false) => (then_target, else_target, true),
+                                (false, true) => (else_target, then_target, false),
+                                _ => return None,
+                            };
+                        if !next.args.is_empty() || seen.contains(&side.block) { return None; }
                         side_exits.push((cond, Exit::Shared(side), next_is_then));
                         cur = next.block;
                     } else {
@@ -208,13 +188,7 @@ impl LoopSpineCloner {
             }
         }
 
-        Some(ColdTrapSpine {
-            spine,
-            side_exits,
-            spine_insts,
-            total_spine_insts,
-            has_bounds_guard,
-        })
+        Some(ColdTrapSpine { spine, side_exits, spine_insts, total_spine_insts, has_bounds_guard })
     }
 
     /// Clone one iteration of a `ColdTrapSpine` starting in `entry_bb`, chaining through fresh

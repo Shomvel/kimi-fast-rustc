@@ -7,16 +7,12 @@ use super::matchers::key_bits;
 use kfrc_body::{BinaryOp, CastKind};
 use kfrc_cfg_ir::{
     alias::AliasDomain,
-    ir::{
-        BlockId, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
-        decode_binop, decode_cast,
-    },
+    ir::{BlockId, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop, decode_cast},
 };
 
 fn branch(f: &Function, b: BlockId) -> Option<(ValueId, JumpTarget, JumpTarget)> {
     let (cond, yes, no) = f.blocks[b.index()].term.as_branch()?;
-    (yes.block != no.block && yes.args.is_empty() && no.args.is_empty())
-        .then_some((cond, yes, no))
+    (yes.block != no.block && yes.args.is_empty() && no.args.is_empty()).then_some((cond, yes, no))
 }
 
 // On the continuing edge a <= b (or the reverse); both < and ==
@@ -38,13 +34,9 @@ fn fold_min_max(f: &mut Function, join: BlockId, lo: ValueId, hi: ValueId) {
     for pos in 0..f.blocks[join.index()].insts.len() {
         let v = f.blocks[join.index()].insts[pos];
         let s = f.inst(v);
-        if s.is_dead() || s.is_pinned() || s.op != Opcode::Select {
-            continue;
-        }
+        if s.is_dead() || s.is_pinned() || s.op != Opcode::Select { continue; }
         let cmp = f.inst(ValueId(s.aux));
-        if cmp.op != Opcode::BinOp || cmp.is_signed() || cmp.is_pinned() {
-            continue;
-        }
+        if cmp.op != Opcode::BinOp || cmp.is_signed() || cmp.is_pinned() { continue; }
         let (x, y) = (ValueId(cmp.a), ValueId(cmp.b));
         if !((s.a == x.0 && s.b == y.0) || (s.a == y.0 && s.b == x.0))
             || f.ty(v) != f.ty(x)
@@ -74,9 +66,7 @@ fn fold_min_max(f: &mut Function, join: BlockId, lo: ValueId, hi: ValueId) {
 fn rewrite(f: &mut Function, start: BlockId, incoming: &[u8]) -> Option<()> {
     let (first, yes, no) = branch(f, start)?;
     let eq = f.inst(first);
-    if eq.op != Opcode::BinOp || eq.is_dead() || eq.is_pinned() || eq.uses != 1 {
-        return None;
-    }
+    if eq.op != Opcode::BinOp || eq.is_dead() || eq.is_pinned() || eq.uses != 1 { return None; }
     let (order, tie) = match decode_binop(eq.aux) {
         BinaryOp::Ne => (yes, no),
         BinaryOp::Eq => (no, yes),
@@ -106,10 +96,7 @@ fn rewrite(f: &mut Function, start: BlockId, incoming: &[u8]) -> Option<()> {
         || ordered.b != eq.b
         || !data.params.is_empty()
         || data.is_feature_guard
-        || data
-            .insts
-            .iter()
-            .any(|&v| v != second && !f.inst(v).is_dead())
+        || data.insts.iter().any(|&v| v != second && !f.inst(v).is_dead())
         || !data.insts.contains(&second)
         || !f.blocks[start.index()].insts.contains(&first)
     {
@@ -121,15 +108,10 @@ fn rewrite(f: &mut Function, start: BlockId, incoming: &[u8]) -> Option<()> {
         _ => return None,
     };
     let (_, x, y) = branch(f, tie.block)?;
-    if (x, y) != (lt, gt) && (x, y) != (gt, lt) {
-        return None;
-    }
+    if (x, y) != (lt, gt) && (x, y) != (gt, lt) { return None; }
     let depth = f.blocks[start.index()].loop_depth;
-    let (fast, exit, lo, hi) = if f.blocks[lt.block.index()].loop_depth == depth {
-        (lt, gt, a, b)
-    } else {
-        (gt, lt, b, a)
-    };
+    let (fast, exit, lo, hi) =
+        if f.blocks[lt.block.index()].loop_depth == depth { (lt, gt, a, b) } else { (gt, lt, b, a) };
     if fast.block == BlockId(0)
         || fast.block == start
         || incoming[fast.block.index()] != 2
@@ -137,9 +119,7 @@ fn rewrite(f: &mut Function, start: BlockId, incoming: &[u8]) -> Option<()> {
         || f.blocks[exit.block.index()].loop_depth >= depth
         || [start, order.block, tie.block].iter().any(|b| {
             let block = &f.blocks[b.index()];
-            block.is_feature_guard
-                || block.required_features != data.required_features
-                || block.loop_depth != depth
+            block.is_feature_guard || block.required_features != data.required_features || block.loop_depth != depth
         })
     {
         return None;
@@ -156,18 +136,12 @@ fn rewrite(f: &mut Function, start: BlockId, incoming: &[u8]) -> Option<()> {
 }
 
 pub(super) fn fold(f: &mut Function) -> bool {
-    if !f.has_loops || f.blocks.len() < 5 {
-        return false;
-    }
+    if !f.has_loops || f.blocks.len() < 5 { return false; }
     let mut incoming = None;
     for i in 0..f.blocks.len() {
         let start = BlockId(i as u32);
-        if f.blocks[i].loop_depth == 0 || f.blocks[i].infrequent() {
-            continue;
-        }
-        let Some((first, yes, no)) = branch(f, start) else {
-            continue;
-        };
+        if f.blocks[i].loop_depth == 0 || f.blocks[i].infrequent() { continue; }
+        let Some((first, yes, no)) = branch(f, start) else { continue; };
         let r = f.inst(first);
         if !matches!(r.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
             || branch(f, yes.block).is_none()
@@ -181,9 +155,7 @@ pub(super) fn fold(f: &mut Function) -> bool {
             n[0] = n[0].saturating_add(1);
             n
         });
-        if rewrite(f, start, counts).is_some() {
-            return true;
-        }
+        if rewrite(f, start, counts).is_some() { return true; }
     }
     false
 }

@@ -5,9 +5,7 @@ use std::fmt;
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 
-use super::graph::{
-    FuncStage, GlobalSymId, ProgramGraph, SymbolKind, SymbolLinkage, SymbolOrigin,
-};
+use super::graph::{FuncStage, GlobalSymId, ProgramGraph, SymbolKind, SymbolLinkage, SymbolOrigin};
 use super::shard::ObjectShard;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -35,16 +33,8 @@ impl fmt::Display for ProgramVerifyError {
 
 impl std::error::Error for ProgramVerifyError {}
 
-fn err(
-    phase: ProgramVerifyPhase,
-    symbol: Option<&str>,
-    msg: impl Into<String>,
-) -> ProgramVerifyError {
-    ProgramVerifyError {
-        phase,
-        symbol: symbol.map(str::to_owned),
-        message: msg.into(),
-    }
+fn err(phase: ProgramVerifyPhase, symbol: Option<&str>, msg: impl Into<String>) -> ProgramVerifyError {
+    ProgramVerifyError { phase, symbol: symbol.map(str::to_owned), message: msg.into() }
 }
 
 /// Verify all whole-program invariants at `phase` in O(V + E).
@@ -58,18 +48,10 @@ pub fn verify_program_graph(
     for (idx, node) in graph.nodes.iter().enumerate() {
         let expected_id = GlobalSymId(idx as u32);
         if node.id != expected_id {
-            return Err(err(
-                phase,
-                Some(&node.name),
-                format!("node.id ({:?}) != dense index ({idx})", node.id),
-            ));
+            return Err(err(phase, Some(&node.name), format!("node.id ({:?}) != dense index ({idx})", node.id)));
         }
         if graph.by_name.get(&node.name).copied() != Some(expected_id) {
-            return Err(err(
-                phase,
-                Some(&node.name),
-                "by_name map out of sync with dense nodes table",
-            ));
+            return Err(err(phase, Some(&node.name), "by_name map out of sync with dense nodes table"));
         }
         let is_extern_kind = matches!(node.kind(), SymbolKind::Extern);
         let is_extern_link = matches!(node.linkage(), SymbolLinkage::External { .. });
@@ -77,11 +59,7 @@ pub fn verify_program_graph(
             return Err(err(
                 phase,
                 Some(&node.name),
-                format!(
-                    "Extern/External mismatch: kind={:?}, linkage={:?}",
-                    is_extern_kind,
-                    node.linkage()
-                ),
+                format!("Extern/External mismatch: kind={:?}, linkage={:?}", is_extern_kind, node.linkage()),
             ));
         }
         // L50: Protected symbols under Pending raw asm must never be Dropped.
@@ -103,11 +81,7 @@ pub fn verify_program_graph(
             && let SymbolKind::Func(f) = node.kind()
             && matches!(f.stage, FuncStage::Sir(_))
         {
-            return Err(err(
-                phase,
-                Some(&node.name),
-                "FuncStage::Sir still present after L-IR lowering phase",
-            ));
+            return Err(err(phase, Some(&node.name), "FuncStage::Sir still present after L-IR lowering phase"));
         }
         // Thin-copied ImportedReadOnly local data must satisfy `unnamed_address && !writable && !thread_local`.
         if node.origin == SymbolOrigin::ImportedReadOnly
@@ -126,20 +100,14 @@ pub fn verify_program_graph(
     // Check roots & opaque_pins have no dangling GlobalSymId.
     for &rid in graph.roots.iter().chain(graph.opaque_pins.iter()) {
         if rid.index() >= graph.nodes.len() {
-            return Err(err(
-                phase,
-                None,
-                format!("dangling root/opaque_pin GlobalSymId({})", rid.0),
-            ));
+            return Err(err(phase, None, format!("dangling root/opaque_pin GlobalSymId({})", rid.0)));
         }
     }
 
     // 2. Closure check: every live node's `outgoing_refs` pointing to a locally defined
     //    node in `graph` must NOT point to a Dropped function!
     for (idx, node) in graph.nodes.iter().enumerate() {
-        if !node.is_live() || node.origin == SymbolOrigin::ImportedReadOnly {
-            continue;
-        }
+        if !node.is_live() || node.origin == SymbolOrigin::ImportedReadOnly { continue; }
         let id = GlobalSymId(idx as u32);
         for edge in graph.outgoing_refs(id) {
             if let Some(tid) = graph.lookup(&edge.target) {
@@ -172,19 +140,11 @@ pub fn verify_program_graph(
             let mut local_seen: HashSet<&str> = HashSet::default();
             for &id in &shard.symbols {
                 if id.index() >= graph.nodes.len() {
-                    return Err(err(
-                        phase,
-                        None,
-                        format!("shard {si} contains out-of-bounds GlobalSymId({})", id.0),
-                    ));
+                    return Err(err(phase, None, format!("shard {si} contains out-of-bounds GlobalSymId({})", id.0)));
                 }
                 let node = graph.node(id);
                 if !local_seen.insert(node.name.as_str()) {
-                    return Err(err(
-                        phase,
-                        Some(&node.name),
-                        format!("duplicate symbol definition in shard {si}"),
-                    ));
+                    return Err(err(phase, Some(&node.name), format!("duplicate symbol definition in shard {si}")));
                 }
                 sym_shard.insert(node.name.as_str(), (si, node.linkage()));
             }
@@ -193,8 +153,7 @@ pub fn verify_program_graph(
             for &id in &shard.symbols {
                 let node = graph.node(id);
                 for edge in graph.outgoing_refs(id) {
-                    if let Some(&(target_shard, target_linkage)) =
-                        sym_shard.get(edge.target.as_str())
+                    if let Some(&(target_shard, target_linkage)) = sym_shard.get(edge.target.as_str())
                         && target_shard != si
                         && target_linkage == SymbolLinkage::Local
                     {

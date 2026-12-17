@@ -21,19 +21,12 @@ impl Snapshot {
         preds: &[Vec<BlockId>],
         uses: &UseBlocks,
     ) -> Option<Self> {
-        if live.len() > 24
-            || !live
-                .iter()
-                .any(|&v| matches!(f.inst(v).op, Opcode::Load | Opcode::Store))
-        {
+        if live.len() > 24 || !live.iter().any(|&v| matches!(f.inst(v).op, Opcode::Load | Opcode::Store)) {
             return None;
         }
         let b = &f.blocks[join.index()];
         let (cond, then_target, else_target) = b.term.as_branch()?;
-        if !then_target.args.is_empty()
-            || !else_target.args.is_empty()
-            || then_target.block == else_target.block
-        {
+        if !then_target.args.is_empty() || !else_target.args.is_empty() || then_target.block == else_target.block {
             return None;
         }
         let mut target = None;
@@ -56,22 +49,15 @@ impl Snapshot {
             let r = f.inst(v);
             match r.op {
                 Opcode::SlotAddr if !r.is_pinned() => roots.push(v),
-                Opcode::Const
-                    if !r.is_pinned()
-                        && matches!(f.consts[r.aux as usize], ConstData::Scalar(_)) =>
-                {
+                Opcode::Const if !r.is_pinned() && matches!(f.consts[r.aux as usize], ConstData::Scalar(_)) => {
                     roots.push(v)
                 }
                 Opcode::Load | Opcode::Store => {
                     let addr = ValueId(r.a);
                     let slot = f.inst(addr);
-                    if slot.op != Opcode::SlotAddr || f.slots[slot.aux as usize].is_indirect_ret {
-                        return None;
-                    }
+                    if slot.op != Opcode::SlotAddr || f.slots[slot.aux as usize].is_indirect_ret { return None; }
                     if r.op == Opcode::Load {
-                        if r.is_pinned() || cond == v {
-                            return None;
-                        }
+                        if r.is_pinned() || cond == v { return None; }
                         for &bb in uses.get(&v)? {
                             if bb != join {
                                 choose(bb)?;
@@ -81,9 +67,7 @@ impl Snapshot {
                         let data = ValueId(r.b);
                         if r.uses != 0
                             || b.params.contains(&data)
-                            || (live.contains(&data)
-                                && !roots.contains(&data)
-                                && !memory.contains(&data))
+                            || (live.contains(&data) && !roots.contains(&data) && !memory.contains(&data))
                         {
                             return None;
                         }
@@ -94,9 +78,7 @@ impl Snapshot {
                     memory.push(v);
                 }
                 Opcode::Discriminant | Opcode::BinOp if !r.is_pinned() => {
-                    if memory.contains(&ValueId(r.a))
-                        || (r.op == Opcode::BinOp && memory.contains(&ValueId(r.b)))
-                    {
+                    if memory.contains(&ValueId(r.a)) || (r.op == Opcode::BinOp && memory.contains(&ValueId(r.b))) {
                         return None;
                     }
                 }
@@ -109,19 +91,13 @@ impl Snapshot {
         for addr in written {
             let slot = f.inst(addr).aux;
             if !roots.contains(&addr)
-                || f.insts()
-                    .iter()
-                    .filter(|r| !r.is_dead() && r.op == Opcode::SlotAddr && r.aux == slot)
-                    .count()
-                    != 1
+                || f.insts().iter().filter(|r| !r.is_dead() && r.op == Opcode::SlotAddr && r.aux == slot).count() != 1
             {
                 return None;
             }
             let mut counted = 0usize;
             for &bb in uses.get(&addr)? {
-                if bb != join && bb != then_target.block && bb != else_target.block {
-                    return None;
-                }
+                if bb != join && bb != then_target.block && bb != else_target.block { return None; }
                 for (_, r) in f.live_insts(&f.blocks[bb.index()].insts) {
                     match r.op {
                         Opcode::Load | Opcode::Store if r.a == addr.0 => {
@@ -130,9 +106,7 @@ impl Snapshot {
                             }
                             counted += 1;
                         }
-                        Opcode::CopyBytes
-                            if bb != join && f.extra_slice(r.a, r.b).get(1) == Some(&addr.0) =>
-                        {
+                        Opcode::CopyBytes if bb != join && f.extra_slice(r.a, r.b).get(1) == Some(&addr.0) => {
                             choose(bb)?;
                             counted += 1;
                         }
@@ -141,15 +115,9 @@ impl Snapshot {
                     }
                 }
             }
-            if counted >= u8::MAX as usize || counted != usize::from(f.inst(addr).uses) {
-                return None;
-            }
+            if counted >= u8::MAX as usize || counted != usize::from(f.inst(addr).uses) { return None; }
         }
-        Some(Self {
-            target: target?,
-            memory,
-            roots,
-        })
+        Some(Self { target: target?, memory, roots })
     }
 
     pub(super) fn retains(&self, v: ValueId) -> bool {
@@ -159,9 +127,7 @@ impl Snapshot {
     pub(super) fn commit(self, f: &mut Function, join: BlockId, idom: BlockId) {
         f.blocks[join.index()].insts.retain(|&v| self.retains(v));
         f.blocks[idom.index()].insts.extend(self.roots);
-        f.blocks[self.target.index()]
-            .insts
-            .splice(0..0, self.memory);
+        f.blocks[self.target.index()].insts.splice(0..0, self.memory);
         f.bump_mem_epoch();
         f.bump_def_epoch();
     }

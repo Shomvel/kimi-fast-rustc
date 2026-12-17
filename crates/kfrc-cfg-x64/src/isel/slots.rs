@@ -39,8 +39,7 @@ pub(super) fn assign_colored_slot_offsets(
     let mut slot_has_addr = vec![false; n_slots];
     let mut access_count = vec![0u64; n_slots];
     let n_rpo = rpo.len();
-    let skip_forwarded = !dead_addrs.is_empty()
-        && !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_dead_slots");
+    let skip_forwarded = !dead_addrs.is_empty() && !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_dead_slots");
 
     for (ri, &bb) in rpo.iter().enumerate() {
         let block = &func.blocks[bb.index()];
@@ -51,9 +50,7 @@ pub(super) fn assign_colored_slot_offsets(
                     // The wide-call plan proved that the entire address tree
                     // is unused after forwarding. A second live SlotAddr for
                     // the same storage still reserves the slot normally.
-                    if skip_forwarded && !rec.is_pinned() && dead_addrs.contains(&v) {
-                        continue;
-                    }
+                    if skip_forwarded && !rec.is_pinned() && dead_addrs.contains(&v) { continue; }
                     let si = rec.aux as usize;
                     if si < n_slots {
                         val_slot[v.index()] = Some((si, 0));
@@ -65,12 +62,7 @@ pub(super) fn assign_colored_slot_offsets(
                         val_slot[v.index()] = Some(so);
                     }
                 }
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
+                Opcode::Cast if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
                     if let Some(so) = val_slot[rec.a as usize] {
                         val_slot[v.index()] = Some(so);
                     }
@@ -168,21 +160,13 @@ pub(super) fn assign_colored_slot_offsets(
     // exit even when the block is inside a loop).
     let mut slot_written_before_read = vec![false; n_slots];
     let write_chunk_mask = |off: u32, len: u32| -> Option<u64> {
-        if off % 4 != 0 || len == 0 || len % 4 != 0 {
-            return None;
-        }
+        if off % 4 != 0 || len == 0 || len % 4 != 0 { return None; }
         let end = off.checked_add(len)?;
-        if end > 256 {
-            return None;
-        }
+        if end > 256 { return None; }
         let lo = off / 4;
         let hi = end / 4;
         let bits = hi - lo;
-        let m = if bits == 64 {
-            u64::MAX
-        } else {
-            ((1u64 << bits) - 1) << lo
-        };
+        let m = if bits == 64 { u64::MAX } else { ((1u64 << bits) - 1) << lo };
         Some(m)
     };
     let read_chunk_mask = |off: u32, len: u32| -> Option<u64> {
@@ -192,15 +176,9 @@ pub(super) fn assign_colored_slot_offsets(
         let end = off.checked_add(len)?;
         let lo = off / 4;
         let hi = end.div_ceil(4);
-        if hi > 64 {
-            return None;
-        }
+        if hi > 64 { return None; }
         let bits = hi - lo;
-        let m = if bits == 64 {
-            u64::MAX
-        } else {
-            ((1u64 << bits) - 1) << lo
-        };
+        let m = if bits == 64 { u64::MAX } else { ((1u64 << bits) - 1) << lo };
         Some(m)
     };
     for si in 0..n_slots {
@@ -220,12 +198,7 @@ pub(super) fn assign_colored_slot_offsets(
         for (v, rec) in func.live_insts(&func.blocks[bb.index()].insts) {
             match rec.op {
                 Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr => continue,
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
+                Opcode::Cast if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
                     continue;
                 }
                 Opcode::CopyBytes => {
@@ -233,11 +206,8 @@ pub(super) fn assign_colored_slot_offsets(
                     if args.len() >= 3 {
                         let dst_s = val_slot[args[0] as usize];
                         let src_s = val_slot[args[1] as usize];
-                        let touched = dst_s.is_some_and(|(s, _)| s == si)
-                            || src_s.is_some_and(|(s, _)| s == si);
-                        if !touched {
-                            continue;
-                        }
+                        let touched = dst_s.is_some_and(|(s, _)| s == si) || src_s.is_some_and(|(s, _)| s == si);
+                        if !touched { continue; }
                         let cnt_v = ValueId(args[2]);
                         let const_cnt = match func.fact(cnt_v) {
                             kfrc_cfg_ir::ir::ValueFact::Const(c) => Some(c),
@@ -253,9 +223,7 @@ pub(super) fn assign_colored_slot_offsets(
                             }
                         };
                         let tot_u64 = const_cnt.and_then(|c| c.checked_mul(u64::from(rec.aux)));
-                        if !ok {
-                            break;
-                        }
+                        if !ok { break; }
                         let Some(tot) = tot_u64.and_then(|t| u32::try_from(t).ok()) else {
                             ok = false;
                             break;
@@ -301,17 +269,11 @@ pub(super) fn assign_colored_slot_offsets(
                     if let Some((s, off)) = val_slot[rec.a as usize]
                         && s == si
                     {
-                        let sbytes = func
-                            .types
-                            .size_align(func.ty(ValueId(rec.b)))
-                            .and_then(|sa| u32::try_from(sa.size).ok());
-                        if !ok {
-                            break;
-                        }
-                        if let Some(m) = off
-                            .checked_add(rec.aux)
-                            .zip(sbytes)
-                            .and_then(|(eo, sb)| write_chunk_mask(eo, sb))
+                        let sbytes =
+                            func.types.size_align(func.ty(ValueId(rec.b))).and_then(|sa| u32::try_from(sa.size).ok());
+                        if !ok { break; }
+                        if let Some(m) =
+                            off.checked_add(rec.aux).zip(sbytes).and_then(|(eo, sb)| write_chunk_mask(eo, sb))
                         {
                             written |= m;
                             any_write = true;
@@ -360,15 +322,10 @@ pub(super) fn assign_colored_slot_offsets(
     let slot_escaped = slot_addr_escaped;
     if !back_spans.is_empty() {
         for si in 0..n_slots {
-            if slot_escaped[si] || slot_min[si] == usize::MAX {
-                continue;
-            }
+            if slot_escaped[si] || slot_min[si] == usize::MAX { continue; }
             if slot_min[si] == slot_max[si]
                 && (slot_written_before_read[si]
-                    || func
-                        .slot_single_block_lifetime
-                        .get(si)
-                        .is_some_and(Option::is_some))
+                    || func.slot_single_block_lifetime.get(si).is_some_and(Option::is_some))
             {
                 continue;
             }
@@ -386,9 +343,7 @@ pub(super) fn assign_colored_slot_offsets(
                         }
                     }
                 }
-                if !changed {
-                    break;
-                }
+                if !changed { break; }
             }
         }
     }
@@ -399,23 +354,14 @@ pub(super) fn assign_colored_slot_offsets(
     // Only SlotAddr can reference this storage. In particular, forwarding an
     // indirect return leaves the declaration for ABI metadata, but all writes
     // now use the caller's pointer. Addressable ZSTs still need full alignment.
-    let mut order: Vec<usize> = (0..n_slots)
-        .filter(|&si| slot_has_addr[si])
-        .collect();
+    let mut order: Vec<usize> = (0..n_slots).filter(|&si| slot_has_addr[si]).collect();
     order.sort_by_key(|&si| {
-        let has_verified_liveness = func
-            .slot_liveness_verified
-            .get(si)
-            .copied()
-            .unwrap_or(false);
+        let has_verified_liveness = func.slot_liveness_verified.get(si).copied().unwrap_or(false);
         let span = if has_verified_liveness {
             // Prioritize larger verified slots so non-conflicting `?`/`sret` temporaries
             // pack tightly into shared frame regions before small slots fill gaps.
             n_rpo.saturating_sub(1)
-        } else if slot_escaped[si]
-            || func.slots[si].is_indirect_ret
-            || slot_min[si] == usize::MAX
-        {
+        } else if slot_escaped[si] || func.slots[si].is_indirect_ret || slot_min[si] == usize::MAX {
             n_rpo
         } else {
             slot_max[si] - slot_min[si]
@@ -429,22 +375,13 @@ pub(super) fn assign_colored_slot_offsets(
         let slot = &func.slots[si];
         let (align, size) = slot_layout(slot, compact_pack);
         max_local_slot_align = max_local_slot_align.max(align);
-        let is_unbounded =
-            slot_escaped[si] || slot.is_indirect_ret || slot_min[si] == usize::MAX;
-        let (s_min, s_max) = if is_unbounded {
-            (0, n_rpo)
-        } else {
-            (slot_min[si], slot_max[si])
-        };
+        let is_unbounded = slot_escaped[si] || slot.is_indirect_ret || slot_min[si] == usize::MAX;
+        let (s_min, s_max) = if is_unbounded { (0, n_rpo) } else { (slot_min[si], slot_max[si]) };
         // A5 (`rust-semantics.md`) + C3: Only trust `slot_single_block_lifetime` when `isel/slots.rs`
         // independently confirms the slot is unescaped, confined to one block, AND its recorded
         // post-`fsched` `BlockId` matches `rpo[s_min]`.
         let s_intra = if !is_unbounded && s_min == s_max {
-            func.slot_single_block_lifetime
-                .get(si)
-                .copied()
-                .flatten()
-                .filter(|&(sb, _, _)| sb == rpo[s_min].0)
+            func.slot_single_block_lifetime.get(si).copied().flatten().filter(|&(sb, _, _)| sb == rpo[s_min].0)
         } else {
             None
         };
@@ -457,22 +394,21 @@ pub(super) fn assign_colored_slot_offsets(
             let mut conflict_end = None;
             let mut overlaps = false;
             for &(p_si, p_min, p_max, p_intra, p_lo, p_hi) in &placed {
-                let time_overlap =
-                    if let Some(conflicts) = func.slots_have_verified_conflict(si, p_si) {
-                        conflicts
+                let time_overlap = if let Some(conflicts) = func.slots_have_verified_conflict(si, p_si) {
+                    conflicts
+                } else {
+                    let block_overlap = s_min <= p_max && p_min <= s_max;
+                    if !block_overlap {
+                        false
+                    } else if let (Some((sb, sl, sd)), Some((pb, pl, pd))) = (s_intra, p_intra)
+                        && sb == pb
+                    {
+                        // Disjoint verified `[StorageLive, StorageDead]` intervals in the same block!
+                        sl <= pd && pl <= sd
                     } else {
-                        let block_overlap = s_min <= p_max && p_min <= s_max;
-                        if !block_overlap {
-                            false
-                        } else if let (Some((sb, sl, sd)), Some((pb, pl, pd))) = (s_intra, p_intra)
-                            && sb == pb
-                        {
-                            // Disjoint verified `[StorageLive, StorageDead]` intervals in the same block!
-                            sl <= pd && pl <= sd
-                        } else {
-                            true
-                        }
-                    };
+                        true
+                    }
+                };
                 let space_overlap = cand < p_hi && p_lo < cand_end;
                 // Distinct lifetimes may still share bytes inside one block.
                 // Only the final placement matters for subsequent load folding.
@@ -494,14 +430,7 @@ pub(super) fn assign_colored_slot_offsets(
     }
 
     if *local_frame_bytes > 128 && placed.len() > 1 {
-        prioritize_locals(
-            func,
-            slot_offsets,
-            &access_count,
-            *local_frame_bytes,
-            max_local_slot_align,
-            compact_pack,
-        );
+        prioritize_locals(func, slot_offsets, &access_count, *local_frame_bytes, max_local_slot_align, compact_pack);
     }
 
     (max_local_slot_align, shared_in_block)
@@ -537,7 +466,9 @@ fn prioritize_locals(
     let mut groups = Vec::<Group>::new();
     let mut group_of = Vec::with_capacity(items.len());
     for &(lo, hi, align, i) in &items {
-        if let Some(g) = groups.last_mut() && lo < g.hi {
+        if let Some(g) = groups.last_mut()
+            && lo < g.hi
+        {
             g.hi = g.hi.max(hi);
             g.align = g.align.max(align);
             g.heat += counts[i];
@@ -556,8 +487,12 @@ fn prioritize_locals(
     let score = |ends: &[u32]| {
         let mut hits = (0u64, 0u64);
         for (&end, &(_, _, _, i)) in ends.iter().zip(&items) {
-            if end <= 128 { hits.0 += counts[i]; }
-            if top - end < 128 { hits.1 += counts[i]; }
+            if end <= 128 {
+                hits.0 += counts[i];
+            }
+            if top - end < 128 {
+                hits.1 += counts[i];
+            }
         }
         hits
     };
@@ -593,15 +528,11 @@ fn prioritize_locals(
 /// Merge identical terminating tail blocks (bare `Trap`, identical `Ret`, identical `TailCallDirect`,
 /// or identical cold panic blocks) into one canonical block!
 pub(super) fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
-    if mfunc.blocks.len() < 2 {
-        return;
-    }
+    if mfunc.blocks.len() < 2 { return; }
     let mut remap: HashMap<u32, u32> = HashMap::default();
     let mut seen: Vec<(u32, usize)> = Vec::new();
     for (bi, blk) in mfunc.blocks.iter().enumerate() {
-        if bi == 0 {
-            continue;
-        }
+        if bi == 0 { continue; }
         let prev_falls_through = !matches!(
             mfunc.blocks[bi - 1].insts.last(),
             Some(
@@ -612,25 +543,13 @@ pub(super) fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
                     | MInst::JumpTable { .. }
             )
         );
-        if prev_falls_through {
-            continue;
-        }
+        if prev_falls_through { continue; }
         let is_self_contained_tail = matches!(
             blk.insts.last(),
-            Some(
-                MInst::Trap
-                    | MInst::Ret { .. }
-                    | MInst::TailCallDirect { .. }
-                    | MInst::Jmp { .. }
-            )
+            Some(MInst::Trap | MInst::Ret { .. } | MInst::TailCallDirect { .. } | MInst::Jmp { .. })
         );
-        if !is_self_contained_tail || blk.insts.is_empty() || blk.insts.len() > 8 {
-            continue;
-        }
-        if let Some(&(canon_lbl, _)) = seen
-            .iter()
-            .find(|&&(_, prev_bi)| mfunc.blocks[prev_bi].insts == blk.insts)
-        {
+        if !is_self_contained_tail || blk.insts.is_empty() || blk.insts.len() > 8 { continue; }
+        if let Some(&(canon_lbl, _)) = seen.iter().find(|&&(_, prev_bi)| mfunc.blocks[prev_bi].insts == blk.insts) {
             if blk.label != canon_lbl {
                 remap.insert(blk.label, canon_lbl);
             }
@@ -638,9 +557,7 @@ pub(super) fn merge_identical_tail_blocks(mfunc: &mut MFunc) {
             seen.push((blk.label, bi));
         }
     }
-    if remap.is_empty() {
-        return;
-    }
+    if remap.is_empty() { return; }
     for blk in &mut mfunc.blocks {
         for inst in &mut blk.insts {
             match inst {
@@ -671,9 +588,7 @@ pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc, pair_loads: &[bool]) {
         &[]
     };
     let n = mfunc.vreg_count as usize;
-    if n == 0 {
-        return;
-    }
+    if n == 0 { return; }
     let mut used = vec![false; n];
     for _ in 0..3 {
         used.fill(false);
@@ -686,8 +601,9 @@ pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc, pair_loads: &[bool]) {
         for blk in &mut mfunc.blocks {
             let before = blk.insts.len();
             blk.insts.retain(|inst| match inst {
-                MInst::Load { dst: Reg::Virt(v), bytes: 8, .. }
-                    if pairs.get(v.0 as usize) == Some(&true) => used[v.0 as usize],
+                MInst::Load { dst: Reg::Virt(v), bytes: 8, .. } if pairs.get(v.0 as usize) == Some(&true) => {
+                    used[v.0 as usize]
+                }
                 _ => match pure_def_vreg(inst) {
                     Some(vr) => used[vr.0 as usize],
                     None => true,
@@ -697,9 +613,7 @@ pub(super) fn eliminate_dead_vreg_defs(mfunc: &mut MFunc, pair_loads: &[bool]) {
                 removed_any = true;
             }
         }
-        if !removed_any {
-            break;
-        }
+        if !removed_any { break; }
     }
 }
 
@@ -722,7 +636,8 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::SetCc { dst, .. }
         | MInst::CMov { dst, .. }
         | MInst::Lea { dst, .. }
-        | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
+        | MInst::LeaSymbol { dst, .. }
+        | MInst::LeaTable { dst, .. }
         | MInst::SlotAddr { dst, .. }
         | MInst::MovFromXmm { dst, .. }
         | MInst::MovHiFromXmm { dst, .. }
@@ -742,23 +657,11 @@ pub(super) fn pure_def_vreg(inst: &MInst) -> Option<VReg> {
         | MInst::FloatToFloatXmm { dst, .. }
         | MInst::IntToFloatXmm { dst, .. }
         | MInst::FloatUnaryXmm { dst, .. }
-        | MInst::Vpternlogq512 {
-            dst,
-            src3_mem: None,
-            ..
-        } => match *dst {
+        | MInst::Vpternlogq512 { dst, src3_mem: None, .. } => match *dst {
             XmmOperand::Virt(v) => Some(v),
             XmmOperand::Phys(_) => None,
         },
-        MInst::Simd128Xmm {
-            dst, bitmask_dst, ..
-        }
-        | MInst::SimdWideXmm {
-            dst,
-            bitmask_dst,
-            rhs_mem: None,
-            ..
-        } => {
+        MInst::Simd128Xmm { dst, bitmask_dst, .. } | MInst::SimdWideXmm { dst, bitmask_dst, rhs_mem: None, .. } => {
             if let Some(d) = bitmask_dst {
                 match *d {
                     Reg::Virt(v) => Some(v),

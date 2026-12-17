@@ -47,7 +47,6 @@ macro_rules! id_type {
 
 id_type!(ValueId, BlockId, SlotId, CalleeId, SymbolId, ConstId);
 
-
 impl fmt::Display for ValueId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "v{}", self.0)

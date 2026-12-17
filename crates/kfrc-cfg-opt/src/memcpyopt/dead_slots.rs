@@ -2,14 +2,8 @@
 //! between these passes, so the pointer origins stay valid throughout.
 use super::*;
 
-pub(super) fn run_dead_slot_write_dse(
-    func: &mut Function,
-    stats: &mut MemcpyOptStats,
-    rpo: &[BlockId],
-) {
-    if func.slots.is_empty() {
-        return;
-    }
+pub(super) fn run_dead_slot_write_dse(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId]) {
+    if func.slots.is_empty() { return; }
     let origins = Origins::trace(func, rpo);
     stats.dead_slot_writes_removed += origins.whole_function(func);
     if !kfrc_cfg_ir::PassEnv::get().is_disabled("storage_dead_dse") {
@@ -22,25 +16,20 @@ pub(super) fn run_dead_slot_write_dse(
 
 /// Remove stores and copies to locals unread anywhere in the function.
 pub fn run_dead_slot_dse(func: &mut Function) -> u32 {
-    if func.slots.is_empty() {
-        return 0;
-    }
+    if func.slots.is_empty() { return 0; }
     let rpo = func.compute_rpo();
     Origins::trace(func, &rpo).whole_function(func)
 }
 
 pub(crate) fn run_dead_slot_dse_in(func: &mut Function, rpo: &[BlockId]) -> u32 {
-    if func.slots.is_empty() {
-        return 0;
-    }
+    if func.slots.is_empty() { return 0; }
     Origins::trace(func, rpo).whole_function(func)
 }
 
 struct Origins(Vec<Option<SlotId>>);
 
 fn projection(r: InstRec) -> bool {
-    matches!(r.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr)
-        || r.cast_kind() == Some(CastKind::PtrToPtr)
+    matches!(r.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr) || r.cast_kind() == Some(CastKind::PtrToPtr)
 }
 
 impl Origins {
@@ -64,11 +53,7 @@ impl Origins {
 
     /// Every escape is a use. Loads and copy sources also count as reads
     /// for whole-function DSE, but are precise accesses for local liveness.
-    fn visit_uses<const ESCAPES_ONLY: bool>(
-        &self,
-        f: &Function,
-        mut visit: impl FnMut(SlotId),
-    ) -> bool {
+    fn visit_uses<const ESCAPES_ONLY: bool>(&self, f: &Function, mut visit: impl FnMut(SlotId)) -> bool {
         let mut has_dead = false;
         for block in &f.blocks {
             let mut mark = |slot: Option<SlotId>| {
@@ -78,9 +63,7 @@ impl Origins {
             };
             f.for_each_term_operand(&block.term, |v| mark(self.slot(v.0)));
             for (_, r) in f.live_insts(&block.insts) {
-                if projection(r) {
-                    continue;
-                }
+                if projection(r) { continue; }
                 match r.op {
                     Opcode::SlotAddr | Opcode::StorageLive => {}
                     Opcode::StorageDead => has_dead = true,
@@ -132,9 +115,7 @@ impl Origins {
                     }
                 }
             }
-            if before == removed {
-                break;
-            }
+            if before == removed { break; }
         }
         f.retire_unused_slots(&used);
         removed
@@ -167,9 +148,7 @@ impl Origins {
 
     fn cross_block(&self, f: &mut Function, rpo: &[BlockId]) -> u32 {
         let n = f.blocks.len();
-        if n == 0 || n > 512 {
-            return 0;
-        }
+        if n == 0 || n > 512 { return 0; }
 
         let mut eligible = 0u64;
         for (i, slot) in f.slots.iter().take(64).enumerate() {
@@ -177,13 +156,9 @@ impl Origins {
                 eligible |= 1u64 << i;
             }
         }
-        if eligible == 0 {
-            return 0;
-        }
+        if eligible == 0 { return 0; }
         let has_dead = self.visit_uses::<true>(f, |s| eligible &= !bit(s));
-        if eligible == 0 || (!has_dead && n == 1) {
-            return 0;
-        }
+        if eligible == 0 || (!has_dead && n == 1) { return 0; }
 
         let mut blocks = vec![Liveness::default(); n];
         for &bb in rpo {
@@ -199,18 +174,14 @@ impl Origins {
             let mut changed = false;
             for &bb in rpo.iter().rev() {
                 let mut out = 0;
-                f.blocks[bb.index()]
-                    .term
-                    .for_each_target(|t| out |= blocks[t.block.index()].input);
+                f.blocks[bb.index()].term.for_each_target(|t| out |= blocks[t.block.index()].input);
                 let state = &mut blocks[bb.index()];
                 let input = (state.read | (out & !state.kill)) & eligible;
                 changed |= input != state.input || out != state.output;
                 state.input = input;
                 state.output = out;
             }
-            if !changed {
-                break;
-            }
+            if !changed { break; }
         }
 
         let mut removed = 0;
@@ -219,9 +190,7 @@ impl Origins {
             let mut kills = 0;
             for &v in f.blocks[bb.index()].insts.iter().rev() {
                 let r = f.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
+                if r.is_dead() { continue; }
                 if self.destination(f, r).map_or(0, bit) & eligible & !live != 0 {
                     f.inst_table.get_mut(v).mark_dead();
                     removed += 1;

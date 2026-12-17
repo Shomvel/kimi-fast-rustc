@@ -14,21 +14,13 @@ use kfrc_cfg_ir::ir::DomTree;
 /// covering BOTH the enum tag field and every payload field of `v_idx`.
 /// Returns `None` conservatively if `ty` is a union, lacks complete `EnumLayout` / `AggregateLayout`,
 /// or any field lacks `size_align`.
-pub(crate) fn variant_active_byte_end(
-    func: &Function,
-    ty: kfrc_body::TyId,
-    v_idx: u32,
-) -> Option<u64> {
-    if func.types.is_union(ty) {
-        return None;
-    }
+pub(crate) fn variant_active_byte_end(func: &Function, ty: kfrc_body::TyId, v_idx: u32) -> Option<u64> {
+    if func.types.is_union(ty) { return None; }
     let total_sz = func.types.size_of(ty)?;
     let el = func.types.enum_layout(ty)?;
     let tag_fl = el.tag?;
     let agg = func.types.aggregate(ty)?;
-    if agg.variants.len() < 2 {
-        return None;
-    }
+    if agg.variants.len() < 2 { return None; }
     let v_fields = agg.variants.get(v_idx as usize)?;
     let tag_sz = func.types.size_of(tag_fl.ty)?;
     let mut max_end = tag_fl.offset.checked_add(tag_sz)?;
@@ -41,9 +33,7 @@ pub(crate) fn variant_active_byte_end(
             }
         }
     }
-    if max_end == 0 || max_end > total_sz {
-        return None;
-    }
+    if max_end == 0 || max_end > total_sz { return None; }
     Some(max_end)
 }
 
@@ -56,24 +46,16 @@ fn variant_from_tag_value(el: &kfrc_body::EnumLayout, raw_tag: u64) -> Option<u3
             let mut found = None;
             for (i, &d) in discriminants.iter().enumerate() {
                 if d == raw {
-                    if found.is_some() {
-                        return None;
-                    }
+                    if found.is_some() { return None; }
                     found = u32::try_from(i).ok();
                 }
             }
             found
         }
-        TagEncoding::Niche {
-            untagged_variant,
-            niche_variants,
-            niche_start,
-        } => {
+        TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
             let n_start = *niche_variants.start();
             let n_end = *niche_variants.end();
-            if n_start > n_end {
-                return None;
-            }
+            if n_start > n_end { return None; }
             let count = u128::from(n_end - n_start);
             let niche_hi = niche_start.checked_add(count)?;
             if raw >= *niche_start && raw <= niche_hi {
@@ -90,21 +72,11 @@ fn variant_from_tag_value(el: &kfrc_body::EnumLayout, raw_tag: u64) -> Option<u3
 
 /// Trim oversized `CopyBytes(dst, src, N)` copying a local enum `StackSlot` whose active variant
 /// is proven to occupy strictly fewer bytes than `N`.
-pub(super) fn run_variant_copy_trim(
-    func: &mut Function,
-    cache: &mut crate::OptCache,
-    stats: &mut MemcpyOptStats,
-) {
-    if kfrc_cfg_ir::PassEnv::get().is_disabled("variant_copy_trim") || func.slots.is_empty() {
-        return;
-    }
-    let has_enum_slot = func
-        .slots
-        .iter()
-        .any(|s| s.size >= 24 && !func.types.is_union(s.ty) && func.types.enum_layout(s.ty).is_some());
-    if !has_enum_slot {
-        return;
-    }
+pub(super) fn run_variant_copy_trim(func: &mut Function, cache: &mut crate::OptCache, stats: &mut MemcpyOptStats) {
+    if kfrc_cfg_ir::PassEnv::get().is_disabled("variant_copy_trim") || func.slots.is_empty() { return; }
+    let has_enum_slot =
+        func.slots.iter().any(|s| s.size >= 24 && !func.types.is_union(s.ty) && func.types.enum_layout(s.ty).is_some());
+    if !has_enum_slot { return; }
 
     // 1. Map every pointer value derived from a local `SlotAddr` to `(SlotId, const_offset)`.
     let val_slot = slot_offsets(func, cache.ir.rpo(func));
@@ -154,8 +126,7 @@ pub(super) fn run_variant_copy_trim(
                         && let Some(el) = func.types.enum_layout(func.slots[sid.index()].ty)
                         && let Some(tag_fl) = el.tag
                         && off == tag_fl.offset
-                        && func.types.size_of(func.ty(v))
-                            == func.types.size_of(tag_fl.ty)
+                        && func.types.size_of(func.ty(v)) == func.types.size_of(tag_fl.ty)
                     {
                         slot_tag_loads[sid.index()].push((bb, v));
                     }
@@ -169,13 +140,11 @@ pub(super) fn run_variant_copy_trim(
                 Opcode::Call => {
                     let allow_sret_trim = !kfrc_cfg_ir::PassEnv::get().is_disabled("variant_trim_sret");
                     let is_sret_call = allow_sret_trim
-                        && (matches!(
-                            func.types.shape(func.ty(v)),
-                            TypeShape::PlaceAddress { .. }
-                        ) || func
-                            .callees
-                            .get(rec.aux as usize)
-                            .is_some_and(|c| matches!(c.abi.ret, kfrc_body::PassMode::Indirect)));
+                        && (matches!(func.types.shape(func.ty(v)), TypeShape::PlaceAddress { .. })
+                            || func
+                                .callees
+                                .get(rec.aux as usize)
+                                .is_some_and(|c| matches!(c.abi.ret, kfrc_body::PassMode::Indirect)));
                     let args = func.extra_slice(rec.a, rec.b);
                     for (ai, &raw) in args.iter().enumerate() {
                         if let Some((sid, off)) = val_slot.get(raw as usize).copied().flatten() {
@@ -206,9 +175,7 @@ pub(super) fn run_variant_copy_trim(
         }
     }
 
-    if !candidate {
-        return;
-    }
+    if !candidate { return; }
     let dom = DomTree::build(func);
     let env = kfrc_cfg_ir::PassEnv::get();
     let semantic = if env.is_disabled("lattice") || env.is_disabled("semantic_query_wiring") {
@@ -216,20 +183,15 @@ pub(super) fn run_variant_copy_trim(
     } else {
         Some(cache.semantic_with_dom(func, true, Some(&dom)))
     };
-    let owned_dr = if semantic.is_none_or(|s| s.dom_rel.is_none())
-        && !crate::semantic::DomRelationTable::should_skip(func)
-    {
-        let vals = semantic.map_or(&[][..], |s| s.vals.as_slice());
-        Some(crate::semantic::DomRelationTable::build_with_vals(
-            func, &dom, vals,
-        ))
-    } else {
-        None
-    };
+    let owned_dr =
+        if semantic.is_none_or(|s| s.dom_rel.is_none()) && !crate::semantic::DomRelationTable::should_skip(func) {
+            let vals = semantic.map_or(&[][..], |s| s.vals.as_slice());
+            Some(crate::semantic::DomRelationTable::build_with_vals(func, &dom, vals))
+        } else {
+            None
+        };
     let sem_vals = semantic.map_or(&[][..], |s| s.vals.as_slice());
-    let dom_rel = semantic
-        .and_then(|s| s.dom_rel.as_ref())
-        .or(owned_dr.as_ref());
+    let dom_rel = semantic.and_then(|s| s.dom_rel.as_ref()).or(owned_dr.as_ref());
 
     // 3. Collect trimmable `(bb, inst_pos, copy_v, trimmed_len, len_ty)` rewrites.
     let mut trims: Vec<(BlockId, usize, ValueId, u64, kfrc_body::TyId)> = Vec::new();
@@ -260,8 +222,7 @@ pub(super) fn run_variant_copy_trim(
                                     local_variant.insert(sid, v_idx);
                                 } else if let Some(tag_fl) = el.tag
                                     && off == tag_fl.offset
-                                    && func.types.size_of(func.ty(val))
-                                        == func.types.size_of(tag_fl.ty)
+                                    && func.types.size_of(func.ty(val)) == func.types.size_of(tag_fl.ty)
                                     && let Some(c) = query.val_facts(val, Some(bb)).as_const()
                                     && let Some(v_idx) = variant_from_tag_value(el, c)
                                 {
@@ -269,8 +230,7 @@ pub(super) fn run_variant_copy_trim(
                                 } else if el.tag.is_some_and(|tf| {
                                     let tsz = func.types.size_of(tf.ty).unwrap_or(8);
                                     let vsz = func.types.size_of(func.ty(val)).unwrap_or(8);
-                                    off < tf.offset.saturating_add(tsz)
-                                        && off.saturating_add(vsz) > tf.offset
+                                    off < tf.offset.saturating_add(tsz) && off.saturating_add(vsz) > tf.offset
                                 }) {
                                     local_variant.remove(&sid);
                                 }
@@ -305,9 +265,7 @@ pub(super) fn run_variant_copy_trim(
                     }
                     Opcode::CopyBytes => {
                         let args = func.extra_slice(rec.a, rec.b);
-                        if args.len() < 3 {
-                            continue;
-                        }
+                        if args.len() < 3 { continue; }
                         let dst_v = ValueId(args[0]);
                         let src_v = ValueId(args[1]);
                         let len_v = ValueId(args[2]);
@@ -319,27 +277,19 @@ pub(super) fn run_variant_copy_trim(
                             local_variant.retain(|sid, _| !slot_escaped[sid.index()]);
                         }
 
-                        let Some(orig_len) = query.val_facts(len_v, Some(bb)).as_const() else {
+                        let Some(orig_len) = query.val_facts(len_v, Some(bb)).as_const() else { continue; };
+                        if orig_len < 24 { continue; }
+                        let Some((src_sid, src_off)) = val_slot.get(src_v.index()).copied().flatten() else {
                             continue;
                         };
-                        if orig_len < 24 {
-                            continue;
-                        }
-                        let Some((src_sid, src_off)) =
-                            val_slot.get(src_v.index()).copied().flatten()
-                        else {
-                            continue;
-                        };
-                        if src_off != 0 || Some(src_sid) == val_slot.get(dst_v.index()).copied().flatten().map(|(s, _)| s) {
+                        if src_off != 0
+                            || Some(src_sid) == val_slot.get(dst_v.index()).copied().flatten().map(|(s, _)| s)
+                        {
                             continue;
                         }
                         let slot_ty = func.slots[src_sid.index()].ty;
-                        if u64::from(func.slots[src_sid.index()].size) != orig_len {
-                            continue;
-                        }
-                        let Some(el) = func.types.enum_layout(slot_ty) else {
-                            continue;
-                        };
+                        if u64::from(func.slots[src_sid.index()].size) != orig_len { continue; }
+                        let Some(el) = func.types.enum_layout(slot_ty) else { continue; };
 
                         // Resolve proven single active variant from (a) same-block tag write or
                         // (b) dominating tag load narrowed by `DomRelationTable` (`Switch`/`Branch`)
@@ -350,23 +300,17 @@ pub(super) fn run_variant_copy_trim(
                             && !local_clobbered.contains(&src_sid)
                         {
                             for &(load_bb, load_v) in &slot_tag_loads[src_sid.index()] {
-                                if !dom.dominates(load_bb, bb) {
-                                    continue;
-                                }
+                                if !dom.dominates(load_bb, bb) { continue; }
                                 // Ensure every mutation of `src_sid` strictly dominates `load_bb`
                                 // (or happened before `load_v` in `load_bb` when `load_bb != bb`).
                                 let muts_safe = slot_mut_blocks[src_sid.index()].iter().all(|&mb| {
                                     mb != bb
                                         && dom.dominates(mb, load_bb)
                                         && (mb != load_bb || {
-                                            let load_pos = func.blocks[load_bb.index()]
-                                                .insts
-                                                .iter()
-                                                .position(|&x| x == load_v);
-                                            let last_mut_pos = func.blocks[load_bb.index()]
-                                                .insts
-                                                .iter()
-                                                .rposition(|&x| {
+                                            let load_pos =
+                                                func.blocks[load_bb.index()].insts.iter().position(|&x| x == load_v);
+                                            let last_mut_pos =
+                                                func.blocks[load_bb.index()].insts.iter().rposition(|&x| {
                                                     let r = func.inst(x);
                                                     !r.is_dead()
                                                         && ((r.op == Opcode::Store
@@ -381,32 +325,24 @@ pub(super) fn run_variant_copy_trim(
                                                                     .extra_slice(r.a, r.b)
                                                                     .first()
                                                                     .and_then(|&d| {
-                                                                        val_slot
-                                                                            .get(d as usize)
-                                                                            .copied()
-                                                                            .flatten()
+                                                                        val_slot.get(d as usize).copied().flatten()
                                                                     })
                                                                     .map(|(s, _)| s)
                                                                     == Some(src_sid))
                                                             || (r.op == Opcode::Call
-                                                                && func
-                                                                    .extra_slice(r.a, r.b)
-                                                                    .iter()
-                                                                    .any(|&a| {
-                                                                        val_slot
-                                                                            .get(a as usize)
-                                                                            .copied()
-                                                                            .flatten()
-                                                                            .map(|(s, _)| s)
-                                                                            == Some(src_sid)
-                                                                    })))
+                                                                && func.extra_slice(r.a, r.b).iter().any(|&a| {
+                                                                    val_slot
+                                                                        .get(a as usize)
+                                                                        .copied()
+                                                                        .flatten()
+                                                                        .map(|(s, _)| s)
+                                                                        == Some(src_sid)
+                                                                })))
                                                 });
                                             matches!((last_mut_pos, load_pos), (Some(mp), Some(lp)) if mp < lp)
                                         })
                                 });
-                                if !muts_safe {
-                                    continue;
-                                }
+                                if !muts_safe { continue; }
                                 if let Some(tag_c) = query.val_facts(load_v, Some(bb)).as_const()
                                     && let Some(v_idx) = variant_from_tag_value(el, tag_c)
                                 {

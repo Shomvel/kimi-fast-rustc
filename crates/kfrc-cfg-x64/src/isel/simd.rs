@@ -11,12 +11,7 @@ enum Extra {
 impl<'a> IselCtx<'a> {
     /// Emit a comparison (`CmpMI`, `CmpRM`, `CmpRI`, or `CmpRR`), folding a single-use
     /// same-block 4B/8B `Load` directly into the memory operand whenever eligible!
-    pub(super) fn emit_cmp(
-        &mut self,
-        cmp_v: ValueId,
-        fused_load: Option<(ValueId, bool)>,
-        out: &mut Vec<MInst>,
-    ) {
+    pub(super) fn emit_cmp(&mut self, cmp_v: ValueId, fused_load: Option<(ValueId, bool)>, out: &mut Vec<MInst>) {
         let crec = self.func.inst(cmp_v);
         let lhs_id = ValueId(crec.a);
         let rhs_id = ValueId(crec.b);
@@ -27,25 +22,14 @@ impl<'a> IselCtx<'a> {
             let bytes = match self.func.scalar_int_info(self.func.ty(load_v)) {
                 Some((1, _)) => 1,
                 Some((bits, _)) => bits / 8,
-                None => {
-                    self.func
-                        .types
-                        .size_align(self.func.ty(load_v))
-                        .unwrap()
-                        .size as u8
-                }
+                None => self.func.types.size_align(self.func.ty(load_v)).unwrap().size as u8,
             };
             if mem_is_lhs {
                 if let Some(imm) = self.const_i32(rhs_id) {
                     out.push(MInst::CmpMI { mem, imm, bytes });
                 } else {
                     let rhs = self.vreg_of(rhs_id);
-                    out.push(MInst::CmpRM {
-                        reg: Reg::Virt(rhs),
-                        mem,
-                        mem_is_lhs: true,
-                        bytes,
-                    });
+                    out.push(MInst::CmpRM { reg: Reg::Virt(rhs), mem, mem_is_lhs: true, bytes });
                 }
             } else if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_cmp_mem_zero")
                 && matches!(decode_binop(crec.aux), BinaryOp::Eq | BinaryOp::Ne)
@@ -54,29 +38,16 @@ impl<'a> IselCtx<'a> {
                 out.push(MInst::CmpMI { mem, imm, bytes });
             } else {
                 let lhs = self.vreg_of(lhs_id);
-                out.push(MInst::CmpRM {
-                    reg: Reg::Virt(lhs),
-                    mem,
-                    mem_is_lhs: false,
-                    bytes,
-                });
+                out.push(MInst::CmpRM { reg: Reg::Virt(lhs), mem, mem_is_lhs: false, bytes });
             }
             return;
         }
         let lhs = self.vreg_of(lhs_id);
         if let Some(imm) = self.const_i32(rhs_id) {
-            out.push(MInst::CmpRI {
-                lhs: Reg::Virt(lhs),
-                imm,
-                is_32,
-            });
+            out.push(MInst::CmpRI { lhs: Reg::Virt(lhs), imm, is_32 });
         } else {
             let rhs = self.vreg_of(rhs_id);
-            out.push(MInst::CmpRR {
-                lhs: Reg::Virt(lhs),
-                rhs: Reg::Virt(rhs),
-                is_32,
-            });
+            out.push(MInst::CmpRR { lhs: Reg::Virt(lhs), rhs: Reg::Virt(rhs), is_32 });
         }
     }
 
@@ -116,21 +87,13 @@ impl<'a> IselCtx<'a> {
         let t = self.ensure_gpr_vreg(t_id, out);
         let e = self.ensure_gpr_vreg(e_id, out);
         let is_32_val = !is_pair
-            && (matches!(
-                self.func.scalar_int_info(self.func.ty(sel_v)),
-                Some((32, _))
-            ) || matches!(
-                self.func.scalar_int_info(self.func.ty(sel_v)),
-                Some((bits, false)) if bits <= 32
-            ));
+            && (matches!(self.func.scalar_int_info(self.func.ty(sel_v)), Some((32, _)))
+                || matches!(
+                    self.func.scalar_int_info(self.func.ty(sel_v)),
+                    Some((bits, false)) if bits <= 32
+                ));
         self.emit_cmp(cmp_v, fused_load, out);
-        out.push(MInst::CMov {
-            dst: Reg::Virt(dst),
-            cc,
-            src: Reg::Virt(t),
-            fallback: Reg::Virt(e),
-            is_32: is_32_val,
-        });
+        out.push(MInst::CMov { dst: Reg::Virt(dst), cc, src: Reg::Virt(t), fallback: Reg::Virt(e), is_32: is_32_val });
         if is_pair {
             let t_hi = self.ensure_gpr_hi_vreg(t_id, out);
             let e_hi = self.ensure_gpr_hi_vreg(e_id, out);
@@ -165,8 +128,7 @@ impl<'a> IselCtx<'a> {
     /// `PtrToPtr`/`Transmute`, `IndexAddr`, and complex SIB `Add(base, Shl/Mul(idx, scale))`
     /// directly into native x86-64 `[base + idx*scale + disp]` memory operands!
     pub(super) fn select_mem_op(&mut self, addr: ValueId, extra_disp: i32) -> MemOp {
-        let resolved =
-            super::match_dag::resolve_mem_addr(self.func, &self.slot_offsets, addr, extra_disp);
+        let resolved = super::match_dag::resolve_mem_addr(self.func, &self.slot_offsets, addr, extra_disp);
         self.materialize_mem_addr(resolved)
     }
 
@@ -192,27 +154,15 @@ impl<'a> IselCtx<'a> {
         let e_x = self.ensure_vec_vreg(e_id, bits, out);
         let cond_bit = self.alloc_vreg();
         let mask_g = self.alloc_vreg();
-        out.push(MInst::CmpRI {
-            lhs: Reg::Virt(c),
-            imm: 0,
-            is_32: is_32_cmp,
-        });
+        out.push(MInst::CmpRI { lhs: Reg::Virt(c), imm: 0, is_32: is_32_cmp });
         out.push(MInst::setcc(cond_bit, CondCode::Ne));
-        out.push(MInst::UnaryNeg {
-            dst: Reg::Virt(mask_g),
-            src: Reg::Virt(cond_bit),
-            is_32: false,
-        });
+        out.push(MInst::UnaryNeg { dst: Reg::Virt(mask_g), src: Reg::Virt(cond_bit), is_32: false });
         let mask_lo = (cls == RegClass::Vec128).then(|| self.alloc_xmm_vreg(cls));
         let vmask = self.alloc_xmm_vreg(cls);
         let diff = self.alloc_xmm_vreg(cls);
         let masked = self.alloc_xmm_vreg(cls);
         if let Some(lo) = mask_lo {
-            out.push(MInst::MovToXmm {
-                xmm: XmmOperand::Virt(lo),
-                src: Reg::Virt(mask_g),
-                is_f32: false,
-            });
+            out.push(MInst::MovToXmm { xmm: XmmOperand::Virt(lo), src: Reg::Virt(mask_g), is_f32: false });
             out.push(self.vector_op(cls, Simd128Op::Splat64, vmask, lo, lo, Extra::None));
         } else {
             out.push(MInst::BroadcastVecWide {
@@ -232,26 +182,14 @@ impl<'a> IselCtx<'a> {
 
     /// Allocate scratch only after all inputs have been materialized. Unary
     /// operations use lhs for the otherwise unused right-hand register.
-    fn vector_op(
-        &mut self,
-        cls: RegClass,
-        op: Simd128Op,
-        dst: VReg,
-        lhs: VReg,
-        rhs: VReg,
-        extra: Extra,
-    ) -> MInst {
+    fn vector_op(&mut self, cls: RegClass, op: Simd128Op, dst: VReg, lhs: VReg, rhs: VReg, extra: Extra) -> MInst {
         let (rhs_mem, bitmask_dst, aux_xmm0) = match extra {
             Extra::None => (None, None, None),
             Extra::Mask(mask) => (None, Some(mask), None),
             Extra::Memory(mem) => (Some(mem), None, None),
             Extra::Xmm0(src) => (None, None, Some(src)),
         };
-        let (dst, lhs, rhs) = (
-            XmmOperand::Virt(dst),
-            XmmOperand::Virt(lhs),
-            XmmOperand::Virt(rhs),
-        );
+        let (dst, lhs, rhs) = (XmmOperand::Virt(dst), XmmOperand::Virt(lhs), XmmOperand::Virt(rhs));
         let mut temp = || XmmOperand::Virt(self.alloc_xmm_vreg(cls));
         if cls == RegClass::Vec128 {
             debug_assert!(rhs_mem.is_none());
@@ -296,11 +234,7 @@ impl<'a> IselCtx<'a> {
             Opcode::VecBinOp => (ValueId(rec.a), Some(ValueId(rec.b)), None),
             Opcode::VecOp3 => {
                 let ops = self.func.extra_slice(rec.a, rec.b);
-                (
-                    ValueId(ops[0]),
-                    ops.get(1).map(|&r| ValueId(r)),
-                    ops.get(2).map(|&r| ValueId(r)),
-                )
+                (ValueId(ops[0]), ops.get(1).map(|&r| ValueId(r)), ops.get(2).map(|&r| ValueId(r)))
             }
             _ => unreachable!("lower_vec_op called on non-vector opcode {:?}", rec.op),
         };
@@ -352,10 +286,7 @@ impl<'a> IselCtx<'a> {
             let src_x = self.ensure_vec_vreg(a_id, width_bits, out);
             if self.func.types.shape(dst_ty).is_float() {
                 let dst_x = self.vreg_of(v);
-                out.push(MInst::MovXmm {
-                    dst: XmmOperand::Virt(dst_x),
-                    src: XmmOperand::Virt(src_x),
-                });
+                out.push(MInst::MovXmm { dst: XmmOperand::Virt(dst_x), src: XmmOperand::Virt(src_x) });
             } else {
                 let dst_bytes = kfrc_cfg_ir::summary::mem_access_bytes(self.func, dst_ty);
                 let dst_g = self.vreg_of(v);
@@ -399,12 +330,7 @@ impl<'a> IselCtx<'a> {
             }
             if cls != RegClass::Vec128 {
                 let src = Reg::Virt(self.ensure_gpr_vreg(a_id, out));
-                out.push(MInst::BroadcastVecWide {
-                    dst,
-                    src,
-                    elem_bytes: bits / 8,
-                    is_512,
-                });
+                out.push(MInst::BroadcastVecWide { dst, src, elem_bytes: bits / 8, is_512 });
                 return;
             }
         }
@@ -412,11 +338,7 @@ impl<'a> IselCtx<'a> {
             let lhs_x = if sop.splat_bits().is_some() {
                 let a_g = self.ensure_gpr_vreg(a_id, out);
                 let lx = self.alloc_xmm_vreg(RegClass::Vec128);
-                out.push(MInst::MovToXmm {
-                    xmm: XmmOperand::Virt(lx),
-                    src: Reg::Virt(a_g),
-                    is_f32: false,
-                });
+                out.push(MInst::MovToXmm { xmm: XmmOperand::Virt(lx), src: Reg::Virt(a_g), is_f32: false });
                 lx
             } else {
                 self.ensure_vec_vreg(a_id, 128, out)
@@ -425,11 +347,7 @@ impl<'a> IselCtx<'a> {
                 if sop.is_shift_i32() {
                     let b_g = self.ensure_gpr_vreg(b_id, out);
                     let rx = self.alloc_xmm_vreg(RegClass::Vec128);
-                    out.push(MInst::MovToXmm {
-                        xmm: XmmOperand::Virt(rx),
-                        src: Reg::Virt(b_g),
-                        is_f32: true,
-                    });
+                    out.push(MInst::MovToXmm { xmm: XmmOperand::Virt(rx), src: Reg::Virt(b_g), is_f32: true });
                     rx
                 } else {
                     self.ensure_vec_vreg(b_id, 128, out)
@@ -464,11 +382,7 @@ impl<'a> IselCtx<'a> {
         } else if let Some((load_v, swapped)) = fused_vec_load {
             let rec = self.func.inst(load_v);
             let mem = self.select_mem_op(ValueId(rec.a), rec.aux as i32);
-            let reg = if swapped {
-                b_id_opt.unwrap_or(a_id)
-            } else {
-                a_id
-            };
+            let reg = if swapped { b_id_opt.unwrap_or(a_id) } else { a_id };
             let lhs = self.ensure_vec_vreg(reg, width_bits, out);
             (cls, lhs, lhs, Extra::Memory(mem))
         } else {
@@ -499,16 +413,16 @@ impl<'a> IselCtx<'a> {
                 ValueFact::Const(c) => Some(u128::from(c)),
                 _ => None,
             };
-            if bits != 128 && let Some(c) = fact() {
+            if bits != 128
+                && let Some(c) = fact()
+            {
                 return Some(c);
             }
             let r = self.func.inst(v);
             match r.op {
                 Opcode::Copy => v = ValueId(r.a),
                 Opcode::Const => {
-                    let ConstData::Scalar(c) = self.func.consts[r.aux as usize] else {
-                        return None;
-                    };
+                    let ConstData::Scalar(c) = self.func.consts[r.aux as usize] else { return None; };
                     return (bits != 64 || self.is_128_int(self.func.ty(v)).is_none()).then_some(c);
                 }
                 _ if bits == 128 && self.is_128_int(self.func.ty(v)).is_none() => return fact(),

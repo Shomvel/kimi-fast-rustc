@@ -4,12 +4,7 @@ use super::encode_float::*;
 use super::encode_gpr::*;
 use crate::mir::{MemOp, PReg};
 
-pub(super) fn emit_simd_load_const64_xmm(
-    bytes: &mut Vec<u8>,
-    use_vex_128: bool,
-    dst: u8,
-    val: u64,
-) {
+pub(super) fn emit_simd_load_const64_xmm(bytes: &mut Vec<u8>, use_vex_128: bool, dst: u8, val: u64) {
     emit_mov_r64_imm64(bytes, PReg::R11, val);
     if use_vex_128 {
         emit_vex_rr(bytes, 1, 1, 1, 0, 0x6E, dst, 0, PReg::R11 as u8);
@@ -213,11 +208,7 @@ pub(super) fn emit_simd128_xmm(
                 _ => (byte_sign, 0x64),
             };
             emit_simd_load_const64_xmm(bytes, use_vex_128, bias, mask);
-            let (a, b) = if matches!(op, CmpLtU8 | CmpLtU16 | CmpLtU32) {
-                (t, dst)
-            } else {
-                (dst, t)
-            };
+            let (a, b) = if matches!(op, CmpLtU8 | CmpLtU16 | CmpLtU32) { (t, dst) } else { (dst, t) };
             let unbias = matches!(op, MinS8 | MaxS8);
             if use_vex_128 {
                 emit_vex_rr(bytes, 1, 1, 0, 0, 0xEF, t, rhs, bias);
@@ -263,13 +254,7 @@ pub(super) fn emit_simd128_xmm(
                     emit_sse_rr(bytes, 0, &[0x0F, 0x50], d as u8, src);
                 }
             } else {
-                unary(
-                    bytes,
-                    1,
-                    if op == Bitmask64 { 0x50 } else { 0xD7 },
-                    d as u8,
-                    src,
-                );
+                unary(bytes, 1, if op == Bitmask64 { 0x50 } else { 0xD7 }, d as u8, src);
             }
             if op == Bitmask16 {
                 emit_alu_ri_w(bytes, false, 4, d, 0xFF);
@@ -332,17 +317,7 @@ fn emit_vex_prefix(bytes: &mut Vec<u8>, map: u8, rxb: u8, wvlp: u8) {
 
 /// Emit VEX prefix + opcode + ModRM for reg-reg AVX/AVX2 instructions (`xmm`/`ymm`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_vex_rr(
-    bytes: &mut Vec<u8>,
-    mmmmm: u8,
-    pp: u8,
-    w: u8,
-    l: u8,
-    opcode: u8,
-    reg: u8,
-    src1: u8,
-    rm: u8,
-) {
+pub(super) fn emit_vex_rr(bytes: &mut Vec<u8>, mmmmm: u8, pp: u8, w: u8, l: u8, opcode: u8, reg: u8, src1: u8, rm: u8) {
     let r = u8::from(reg < 8);
     let x = 1u8;
     let b = u8::from(rm < 8);
@@ -388,16 +363,7 @@ pub(super) fn emit_vex_mem(
 
 /// Emit 4-byte EVEX prefix + opcode + ModRM for 512-bit reg-reg AVX-512 instructions (`zmm0..15`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_evex512_rr(
-    bytes: &mut Vec<u8>,
-    mmm: u8,
-    pp: u8,
-    w: u8,
-    opcode: u8,
-    reg: u8,
-    src1: u8,
-    rm: u8,
-) {
+pub(super) fn emit_evex512_rr(bytes: &mut Vec<u8>, mmm: u8, pp: u8, w: u8, opcode: u8, reg: u8, src1: u8, rm: u8) {
     let r = u8::from(reg < 8);
     let x = 1u8;
     let b = u8::from(rm < 8);
@@ -410,16 +376,7 @@ pub(super) fn emit_evex512_rr(
 /// Full-width m512 operands with EVEX.b=0 have a 64-byte tuple.
 /// Broadcasts and scalar operands would require their own tuple scale.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_evex512_mem(
-    bytes: &mut Vec<u8>,
-    mmm: u8,
-    pp: u8,
-    w: u8,
-    opcode: u8,
-    reg: u8,
-    src1: u8,
-    mem: MemOp,
-) {
+pub(super) fn emit_evex512_mem(bytes: &mut Vec<u8>, mmm: u8, pp: u8, w: u8, opcode: u8, reg: u8, src1: u8, mem: MemOp) {
     let base = phys(mem.base) as u8;
     let idx = mem.index.map(|(ir, sc)| (phys(ir) as u8, sc));
     let r = u8::from(reg < 8);
@@ -450,8 +407,7 @@ pub(super) fn emit_simd_wide_xmm(
 ) {
     // Extracting the low lane is a register view. A coalesced view
     // needs no write at all; an explicit widening still clears the high bits.
-    if op == Simd128Op::Extract128(0) && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_lane_view")
-    {
+    if op == Simd128Op::Extract128(0) && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_lane_view") {
         emit_movdqa_rr(bytes, true, dst, lhs);
         return;
     }

@@ -40,10 +40,8 @@ struct CanonView<'a> {
 
 impl<'a> CanonView<'a> {
     fn build(func: &'a Function) -> Option<Self> {
-        if !matches!(
-            func.calling_conv,
-            CallingConv::SysV | CallingConv::ColdPreserveMost
-        ) || func.abi.c_variadic
+        if !matches!(func.calling_conv, CallingConv::SysV | CallingConv::ColdPreserveMost)
+            || func.abi.c_variadic
             || func.blocks.is_empty()
         {
             return None;
@@ -51,18 +49,14 @@ impl<'a> CanonView<'a> {
         let mut abi_arg_regs = 0usize;
         for (i, _) in func.param_values.iter().enumerate() {
             match func.abi.args.get(i).copied().unwrap_or(PassMode::Direct) {
-                PassMode::Ignore
-                | PassMode::Vector { .. }
-                | PassMode::IndirectOnStack => {}
+                PassMode::Ignore | PassMode::Vector { .. } | PassMode::IndirectOnStack => {}
                 PassMode::DirectScalar(s) if s.is_float => {}
                 PassMode::Pair | PassMode::ScalarPair(_) => abi_arg_regs += 2,
                 _ => abi_arg_regs += 1,
             }
         }
         let rpo = func.compute_rpo();
-        if rpo.is_empty() {
-            return None;
-        }
+        if rpo.is_empty() { return None; }
         let mut block_map = vec![u32::MAX; func.blocks.len()];
         for (ri, &bb) in rpo.iter().enumerate() {
             block_map[bb.index()] = ri as u32;
@@ -85,9 +79,7 @@ impl<'a> CanonView<'a> {
             }
             let mut bl = Vec::with_capacity(blk.insts.len());
             for (v, rec) in func.live_insts(&blk.insts) {
-                if rec.op == Opcode::Call
-                    && func.callees[rec.aux as usize].symbol == func.symbol
-                {
+                if rec.op == Opcode::Call && func.callees[rec.aux as usize].symbol == func.symbol {
                     // Skip directly recursive functions.
                     return None;
                 }
@@ -111,44 +103,24 @@ impl<'a> CanonView<'a> {
             }
             live_insts.push(bl);
         }
-        if total_live < 10 {
-            return None;
-        }
-        Some(Self {
-            func,
-            rpo,
-            block_map,
-            live_insts,
-            id_map,
-            slot_map,
-            live_slots,
-            abi_arg_regs,
-            total_live,
-        })
+        if total_live < 10 { return None; }
+        Some(Self { func, rpo, block_map, live_insts, id_map, slot_map, live_slots, abi_arg_regs, total_live })
     }
 
     fn hole_val(&self, v: crate::ir::ValueId) -> Option<HoleValue> {
         let rec = self.func.inst(v);
         let ty = self.func.ty(v);
         // L7 + Stage 2b: Float and SIMD vector constants live in Bank 1 (XMM/YMM/ZMM), not GPR holes.
-        if self.func.types.shape(ty).is_float()
-            || self.func.vec_width_bits(ty).is_some()
-        {
-            return None;
-        }
+        if self.func.types.shape(ty).is_float() || self.func.vec_width_bits(ty).is_some() { return None; }
         match rec.op {
             Opcode::Const => match &self.func.consts[rec.aux as usize] {
                 crate::ir::ConstData::Scalar(c) => Some(HoleValue::Scalar(*c)),
-                crate::ir::ConstData::SymbolAddress { symbol, addend } => Some(HoleValue::SymAddr(
-                    self.func.symbols[symbol.index()].clone(),
-                    *addend,
-                )),
+                crate::ir::ConstData::SymbolAddress { symbol, addend } => {
+                    Some(HoleValue::SymAddr(self.func.symbols[symbol.index()].clone(), *addend))
+                }
                 crate::ir::ConstData::ZeroSized | crate::ir::ConstData::VecZero => None,
             },
-            Opcode::SymbolAddr => Some(HoleValue::SymAddr(
-                self.func.symbols[rec.aux as usize].clone(),
-                0,
-            )),
+            Opcode::SymbolAddr => Some(HoleValue::SymAddr(self.func.symbols[rec.aux as usize].clone(), 0)),
             _ => None,
         }
     }
@@ -197,8 +169,7 @@ impl<'a> CanonView<'a> {
         match rec.op {
             Opcode::Load => {
                 let w = mem_access_bytes(f, ty);
-                let sext_flag =
-                    u32::from(f.scalar_int_info(ty).is_some_and(|(b, s)| s && b < 64));
+                let sext_flag = u32::from(f.scalar_int_info(ty).is_some_and(|(b, s)| s && b < 64));
                 (wc, w, sext_flag)
             }
             Opcode::Store => {
@@ -218,9 +189,7 @@ impl<'a> CanonView<'a> {
                     };
                     let wt = match f.types.shape(lhs_ty) {
                         TypeShape::Float { bits } => 1000 + u32::from(*bits),
-                        _ => f
-                            .scalar_int_info(lhs_ty)
-                            .map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
+                        _ => f.scalar_int_info(lhs_ty).map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
                     };
                     (f32_or_narrow, wt)
                 } else {
@@ -233,9 +202,7 @@ impl<'a> CanonView<'a> {
                     };
                     let wt = match f.types.shape(ty) {
                         TypeShape::Float { bits } => 1000 + u32::from(*bits),
-                        _ => f
-                            .scalar_int_info(ty)
-                            .map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
+                        _ => f.scalar_int_info(ty).map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
                     };
                     (f32_flag, wt)
                 };
@@ -245,9 +212,7 @@ impl<'a> CanonView<'a> {
                 let wt = match f.types.shape(ty) {
                     TypeShape::Bool => 1,
                     TypeShape::Float { bits } => 1000 + u32::from(*bits),
-                    _ => f
-                        .scalar_int_info(ty)
-                        .map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
+                    _ => f.scalar_int_info(ty).map_or(0, |(b, s)| (u32::from(b) << 1) | u32::from(s)),
                 };
                 (wc, is_32_val(ty), wt)
             }
@@ -268,8 +233,7 @@ impl<'a> CanonView<'a> {
                 (wc, super::machine_type_tag(f, lhs), 0)
             }
             Opcode::IntIntrinsic | Opcode::FloatIntrinsic => {
-                let arg = f.extra_slice(rec.a, rec.b).first()
-                    .map_or(ty, |&raw| f.ty(crate::ir::ValueId(raw)));
+                let arg = f.extra_slice(rec.a, rec.b).first().map_or(ty, |&raw| f.ty(crate::ir::ValueId(raw)));
                 (wc, super::machine_type_tag(f, arg), super::machine_type_tag(f, ty))
             }
             Opcode::Cast => {
@@ -282,9 +246,7 @@ impl<'a> CanonView<'a> {
                 (wc, sig_a, dst_sig)
             }
             Opcode::VecUnary | Opcode::VecBinOp => {
-                let src_w = f
-                    .vec_width_bits(f.ty(crate::ir::ValueId(rec.a)))
-                    .map_or(0, u32::from);
+                let src_w = f.vec_width_bits(f.ty(crate::ir::ValueId(rec.a))).map_or(0, u32::from);
                 (wc, src_w, rec.aux)
             }
             Opcode::VecOp3 => {
@@ -296,8 +258,8 @@ impl<'a> CanonView<'a> {
                 (wc, src_w, rec.aux)
             }
             Opcode::Call | Opcode::CallIndirect => {
-                let is_pair = f.types.size_of(ty).is_some_and(|size| size > 8 && size <= 16)
-                    && f.vec_width_bits(ty).is_none();
+                let is_pair =
+                    f.types.size_of(ty).is_some_and(|size| size > 8 && size <= 16) && f.vec_width_bits(ty).is_none();
                 (wc, u32::from(is_pair), f.vec_width_bits(ty).map_or(0, u32::from))
             }
             _ => (wc, 0, 0),
@@ -330,14 +292,9 @@ impl<'a> CanonView<'a> {
                 // Unify `Opcode::Const(SymbolAddress)` and `Opcode::SymbolAddr` so functions
                 // differing only in `core::panic::Location` or constant symbol pointers hash
                 // into the same merge bucket.
-                let is_sym_hole = matches!(
-                    rec.op,
-                    Opcode::SymbolAddr
-                ) || (rec.op == Opcode::Const
-                    && matches!(
-                        f.consts.get(rec.aux as usize),
-                        Some(crate::ir::ConstData::SymbolAddress { .. })
-                    ));
+                let is_sym_hole = matches!(rec.op, Opcode::SymbolAddr)
+                    || (rec.op == Opcode::Const
+                        && matches!(f.consts.get(rec.aux as usize), Some(crate::ir::ConstData::SymbolAddress { .. })));
                 if is_sym_hole {
                     (Opcode::SymbolAddr as u8, rec.flags).hash(&mut h);
                 } else {
@@ -429,14 +386,7 @@ impl<'a> CanonView<'a> {
                     Opcode::HeapAlloc => {
                         let decl = f.heap_alloc_decl(rec.aux);
                         let sym = decl.alloc_sym.and_then(|s| f.symbols.get(s as usize));
-                        (
-                            decl.kind,
-                            decl.zeroed,
-                            decl.elem_needs_drop,
-                            decl.elidable_std_alloc,
-                            sym,
-                        )
-                            .hash(&mut h);
+                        (decl.kind, decl.zeroed, decl.elem_needs_drop, decl.elidable_std_alloc, sym).hash(&mut h);
                         self.id_map[rec.a as usize].hash(&mut h);
                         self.id_map[rec.b as usize].hash(&mut h);
                     }
@@ -468,11 +418,7 @@ impl<'a> CanonView<'a> {
                         self.id_map[a.index()].hash(&mut h);
                     }
                 }
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => {
+                Terminator::Branch { cond, then_target, else_target } => {
                     1u8.hash(&mut h);
                     self.id_map[cond.index()].hash(&mut h);
                     self.block_map[then_target.block.index()].hash(&mut h);
@@ -484,11 +430,7 @@ impl<'a> CanonView<'a> {
                         self.id_map[a.index()].hash(&mut h);
                     }
                 }
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
+                Terminator::Switch { discriminant, cases, otherwise } => {
                     2u8.hash(&mut h);
                     self.id_map[discriminant.index()].hash(&mut h);
                     cases.len().hash(&mut h);
@@ -535,9 +477,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
         return None;
     }
     for (&pa, &pb) in fa.param_tys.iter().zip(fb.param_tys.iter()) {
-        if a.word_class(pa) != b.word_class(pb) {
-            return None;
-        }
+        if a.word_class(pa) != b.word_class(pb) { return None; }
     }
     let mut diffs: Vec<(usize, usize)> = Vec::new();
     for ri in 0..a.rpo.len() {
@@ -550,9 +490,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
             return None;
         }
         for (&bpa, &bpb) in ba.params.iter().zip(bb.params.iter()) {
-            if a.word_class(fa.ty(bpa)) != b.word_class(fb.ty(bpb)) {
-                return None;
-            }
+            if a.word_class(fa.ty(bpa)) != b.word_class(fb.ty(bpb)) { return None; }
         }
         for ii in 0..a.live_insts[ri].len() {
             let va = a.live_insts[ri][ii];
@@ -560,88 +498,45 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
             let ra = fa.inst(va);
             let rb = fb.inst(vb);
             let ops_compatible = ra.op == rb.op
-                || matches!(
-                    (ra.op, rb.op),
-                    (Opcode::Const, Opcode::SymbolAddr) | (Opcode::SymbolAddr, Opcode::Const)
-                );
-            if !ops_compatible || ra.flags != rb.flags || a.inst_type_sig(va) != b.inst_type_sig(vb)
-            {
-                return None;
-            }
+                || matches!((ra.op, rb.op), (Opcode::Const, Opcode::SymbolAddr) | (Opcode::SymbolAddr, Opcode::Const));
+            if !ops_compatible || ra.flags != rb.flags || a.inst_type_sig(va) != b.inst_type_sig(vb) { return None; }
             match ra.op {
                 Opcode::Const | Opcode::SymbolAddr => {
                     let ha = a.hole_val(va);
                     let hb = b.hole_val(vb);
                     if ha.is_none() && hb.is_none() {
-                        if ra.op != rb.op {
-                            return None;
-                        }
+                        if ra.op != rb.op { return None; }
                         // Non-hole constants (e.g., Float/VecZero/ZeroSized): must match identically.
                         let same = match ra.op {
-                            Opcode::Const => {
-                                match (&fa.consts[ra.aux as usize], &fb.consts[rb.aux as usize]) {
-                                    (
-                                        crate::ir::ConstData::Scalar(x),
-                                        crate::ir::ConstData::Scalar(y),
-                                    ) => x == y,
-                                    (
-                                        crate::ir::ConstData::ZeroSized,
-                                        crate::ir::ConstData::ZeroSized,
-                                    )
-                                    | (
-                                        crate::ir::ConstData::VecZero,
-                                        crate::ir::ConstData::VecZero,
-                                    ) => true,
-                                    (
-                                        crate::ir::ConstData::SymbolAddress {
-                                            symbol: sa,
-                                            addend: aa,
-                                        },
-                                        crate::ir::ConstData::SymbolAddress {
-                                            symbol: sb,
-                                            addend: ab,
-                                        },
-                                    ) => {
-                                        aa == ab
-                                            && fa.symbols[sa.index()] == fb.symbols[sb.index()]
-                                    }
-                                    _ => false,
-                                }
-                            }
-                            Opcode::SymbolAddr => {
-                                fa.symbols[ra.aux as usize] == fb.symbols[rb.aux as usize]
-                            }
+                            Opcode::Const => match (&fa.consts[ra.aux as usize], &fb.consts[rb.aux as usize]) {
+                                (crate::ir::ConstData::Scalar(x), crate::ir::ConstData::Scalar(y)) => x == y,
+                                (crate::ir::ConstData::ZeroSized, crate::ir::ConstData::ZeroSized)
+                                | (crate::ir::ConstData::VecZero, crate::ir::ConstData::VecZero) => true,
+                                (
+                                    crate::ir::ConstData::SymbolAddress { symbol: sa, addend: aa },
+                                    crate::ir::ConstData::SymbolAddress { symbol: sb, addend: ab },
+                                ) => aa == ab && fa.symbols[sa.index()] == fb.symbols[sb.index()],
+                                _ => false,
+                            },
+                            Opcode::SymbolAddr => fa.symbols[ra.aux as usize] == fb.symbols[rb.aux as usize],
                             _ => false,
                         };
-                        if !same {
-                            return None;
-                        }
+                        if !same { return None; }
                     } else if ha != hb {
-                        let (Some(hv_a), Some(hv_b)) = (ha, hb) else {
-                            return None;
-                        };
-                        if std::mem::discriminant(&hv_a) != std::mem::discriminant(&hv_b) {
-                            return None;
-                        }
+                        let (Some(hv_a), Some(hv_b)) = (ha, hb) else { return None; };
+                        if std::mem::discriminant(&hv_a) != std::mem::discriminant(&hv_b) { return None; }
                         // Ensure hole value fits in 1 register (`<= 8` bytes, non-ZST).
-                        if !fa.types.size_of(fa.ty(va)).is_some_and(|size| size >= 1 && size <= 8)
-                        {
-                            return None;
-                        }
+                        if !fa.types.size_of(fa.ty(va)).is_some_and(|size| size >= 1 && size <= 8) { return None; }
                         diffs.push((ri, ii));
                     }
                 }
                 Opcode::TlsAddr => {
-                    if fa.symbols[ra.aux as usize] != fb.symbols[rb.aux as usize] {
-                        return None;
-                    }
+                    if fa.symbols[ra.aux as usize] != fb.symbols[rb.aux as usize] { return None; }
                 }
                 Opcode::Call => {
                     let ca = &fa.callees[ra.aux as usize];
                     let cb = &fb.callees[rb.aux as usize];
-                    if ca.symbol != cb.symbol
-                        || ca.calling_conv != cb.calling_conv
-                        || ca.atomic_kind != cb.atomic_kind
+                    if ca.symbol != cb.symbol || ca.calling_conv != cb.calling_conv || ca.atomic_kind != cb.atomic_kind
                     {
                         return None;
                     }
@@ -654,11 +549,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                     }
                 }
                 Opcode::CallIndirect => {
-                    if fa.indirect_abis.get(ra.aux as usize)
-                        != fb.indirect_abis.get(rb.aux as usize)
-                    {
-                        return None;
-                    }
+                    if fa.indirect_abis.get(ra.aux as usize) != fb.indirect_abis.get(rb.aux as usize) { return None; }
                     let ea = fa.extra_slice(ra.a, ra.b);
                     let eb = fb.extra_slice(rb.a, rb.b);
                     if ea.len() != eb.len()
@@ -668,9 +559,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                     }
                 }
                 Opcode::InlineAsm => {
-                    if fa.inline_asms.get(ra.aux as usize) != fb.inline_asms.get(rb.aux as usize) {
-                        return None;
-                    }
+                    if fa.inline_asms.get(ra.aux as usize) != fb.inline_asms.get(rb.aux as usize) { return None; }
                     let ea = fa.extra_slice(ra.a, ra.b);
                     let eb = fb.extra_slice(rb.a, rb.b);
                     if ea.len() != eb.len()
@@ -680,9 +569,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                     }
                 }
                 Opcode::IntIntrinsic => {
-                    if fa.intrinsics.get(ra.aux as usize) != fb.intrinsics.get(rb.aux as usize) {
-                        return None;
-                    }
+                    if fa.intrinsics.get(ra.aux as usize) != fb.intrinsics.get(rb.aux as usize) { return None; }
                     let ea = fa.extra_slice(ra.a, ra.b);
                     let eb = fb.extra_slice(rb.a, rb.b);
                     if ea.len() != eb.len()
@@ -692,9 +579,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                     }
                 }
                 op if op.uses_extra_slice() => {
-                    if ra.aux != rb.aux {
-                        return None;
-                    }
+                    if ra.aux != rb.aux { return None; }
                     let ea = fa.extra_slice(ra.a, ra.b);
                     let eb = fb.extra_slice(rb.a, rb.b);
                     if ea.len() != eb.len()
@@ -752,58 +637,33 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
                 | Opcode::Assume
                 | Opcode::Escape
                 | Opcode::VecUnary => {
-                    if ra.aux != rb.aux || a.id_map[ra.a as usize] != b.id_map[rb.a as usize] {
-                        return None;
-                    }
+                    if ra.aux != rb.aux || a.id_map[ra.a as usize] != b.id_map[rb.a as usize] { return None; }
                 }
                 Opcode::SlotAddr => {
                     let sa = a.slot_map.get(ra.aux as usize).copied().unwrap_or(u32::MAX);
                     let sb = b.slot_map.get(rb.aux as usize).copied().unwrap_or(u32::MAX);
-                    if sa != sb {
-                        return None;
-                    }
+                    if sa != sb { return None; }
                 }
                 _ => {
-                    if (ra.aux, ra.a, ra.b) != (rb.aux, rb.a, rb.b) {
-                        return None;
-                    }
+                    if (ra.aux, ra.a, ra.b) != (rb.aux, rb.a, rb.b) { return None; }
                 }
             }
         }
         let target_eq = |ta: crate::ir::JumpTarget, tb: crate::ir::JumpTarget| -> bool {
-            if a.block_map[ta.block.index()] != b.block_map[tb.block.index()] {
-                return false;
-            }
+            if a.block_map[ta.block.index()] != b.block_map[tb.block.index()] { return false; }
             let aa = fa.edge_arg_slice(ta.args);
             let ab = fb.edge_arg_slice(tb.args);
-            aa.len() == ab.len()
-                && aa.iter().zip(ab.iter()).all(|(&x, &y)| a.id_map[x.index()] == b.id_map[y.index()])
+            aa.len() == ab.len() && aa.iter().zip(ab.iter()).all(|(&x, &y)| a.id_map[x.index()] == b.id_map[y.index()])
         };
         let term_ok = match (&ba.term, &bb.term) {
             (Terminator::Goto(ta), Terminator::Goto(tb)) => target_eq(*ta, *tb),
             (
-                Terminator::Branch {
-                    cond: ca,
-                    then_target: ta1,
-                    else_target: ea1,
-                },
-                Terminator::Branch {
-                    cond: cb,
-                    then_target: tb1,
-                    else_target: eb1,
-                },
+                Terminator::Branch { cond: ca, then_target: ta1, else_target: ea1 },
+                Terminator::Branch { cond: cb, then_target: tb1, else_target: eb1 },
             ) => a.id_map[ca.index()] == b.id_map[cb.index()] && target_eq(*ta1, *tb1) && target_eq(*ea1, *eb1),
             (
-                Terminator::Switch {
-                    discriminant: da,
-                    cases: ca,
-                    otherwise: oa,
-                },
-                Terminator::Switch {
-                    discriminant: db,
-                    cases: cb,
-                    otherwise: ob,
-                },
+                Terminator::Switch { discriminant: da, cases: ca, otherwise: oa },
+                Terminator::Switch { discriminant: db, cases: cb, otherwise: ob },
             ) => {
                 a.id_map[da.index()] == b.id_map[db.index()]
                     && ca.len() == cb.len()
@@ -817,9 +677,7 @@ fn exact_skeleton_diffs(a: &CanonView<'_>, b: &CanonView<'_>) -> Option<Vec<(usi
             (Terminator::Unreachable, Terminator::Unreachable) => true,
             _ => false,
         };
-        if !term_ok {
-            return None;
-        }
+        if !term_ok { return None; }
     }
     Some(diffs)
 }
@@ -852,39 +710,24 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
     let mut claimed: kfrc_body::fx_hash::HashSet<String> = kfrc_body::fx_hash::HashSet::default();
 
     'canonical: for sym in live_order {
-        if claimed.contains(sym) {
-            continue;
-        }
-        let Some((canon_view, h)) = views.get(sym) else {
-            continue;
-        };
-        let Some(bucket) = buckets.get(h) else {
-            continue;
-        };
-        if bucket.len() < 2 {
-            continue;
-        }
+        if claimed.contains(sym) { continue; }
+        let Some((canon_view, h)) = views.get(sym) else { continue; };
+        let Some(bucket) = buckets.get(h) else { continue; };
+        if bucket.len() < 2 { continue; }
         let reg_holes_cap = 6usize.saturating_sub(canon_view.abi_arg_regs);
         // Wave 1A: Never degrade hot-loop engines (e.g. `regex_automata::meta::regex::Regex::search`)
         // via parameterized `.rodata` descriptor merging or hot-path function-pointer holes!
         // Exact 0-diff cross-CGU duplicates (`diffs.is_empty()`) are STILL merged cleanly.
         let canon_fn: &Function = funcs[sym].borrow();
         let is_cold_tier = canon_fn.compile_tier == crate::ir::CompileTier::Tier0Cold;
-        let direct_cap = if is_cold_tier {
-            reg_holes_cap.min(2)
-        } else {
-            reg_holes_cap
-        };
+        let direct_cap = if is_cold_tier { reg_holes_cap.min(2) } else { reg_holes_cap };
         let min_live = |holes: usize| match (is_cold_tier, holes > direct_cap) {
             (true, false) => 12 + holes,
             (true, true) => 18 + holes,
             (false, false) => 22 + holes * 3,
             (false, true) => 40 + holes * 2,
         };
-        let has_hot_loop = canon_fn
-            .blocks
-            .iter()
-            .any(|b| b.loop_depth > 0 && !b.is_cold);
+        let has_hot_loop = canon_fn.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
         let forbid_param_merge = has_hot_loop && canon_view.total_live >= 80;
         // Backend v3 M1 (`tiered-pipeline.md` §3.3):
         // - Up to `reg_holes_cap` holes (<= 2 for cold tier) pass directly in SysV arg regs.
@@ -895,11 +738,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
         let max_holes = if forbid_param_merge {
             0usize
         } else if reg_holes_cap == 0 {
-            if is_cold_tier && canon_view.total_live >= 40 {
-                16usize
-            } else {
-                0usize
-            }
+            if is_cold_tier && canon_view.total_live >= 40 { 16usize } else { 0usize }
         } else if is_cold_tier {
             24usize
         } else if canon_view.total_live >= 30 {
@@ -910,13 +749,10 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
 
         // Precompute any `SymbolAddr` values used directly as `CallIndirect` function pointers
         // in non-cold blocks so we never turn hot direct/known calls into indirect `.rodata` loads.
-        let mut hot_call_sym_vals: kfrc_body::fx_hash::HashSet<crate::ir::ValueId> =
-            Default::default();
+        let mut hot_call_sym_vals: kfrc_body::fx_hash::HashSet<crate::ir::ValueId> = Default::default();
         if max_holes > 0 {
             for b in &canon_fn.blocks {
-                if b.is_cold {
-                    continue;
-                }
+                if b.is_cold { continue; }
                 for &v in &b.insts {
                     let rec = canon_fn.inst(v);
                     if !rec.is_dead() && rec.op == Opcode::CallIndirect {
@@ -933,24 +769,16 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
         let mut union_diffs: Vec<(usize, usize)> = Vec::new();
 
         for cand in bucket {
-            if cand == sym || claimed.contains(cand) {
-                continue;
-            }
-            let Some((cand_view, _)) = views.get(cand) else {
-                continue;
-            };
-            let Some(diffs) = exact_skeleton_diffs(canon_view, cand_view) else {
-                continue;
-            };
+            if cand == sym || claimed.contains(cand) { continue; }
+            let Some((cand_view, _)) = views.get(cand) else { continue; };
+            let Some(diffs) = exact_skeleton_diffs(canon_view, cand_view) else { continue; };
             if diffs.is_empty() {
                 // Exact 0-diff cross-CGU duplicate (including address-taken vtable functions!):
                 // joins this group with zero extra holes!
                 members.push(cand.clone());
                 continue;
             }
-            if max_holes == 0 {
-                continue;
-            }
+            if max_holes == 0 { continue; }
             // Reject parameterized merging if any diff sits inside a hot loop or turns a hot
             // callee pointer into a descriptor hole (non-loop generic monomorphizations like
             // `grep_searcher` / `grep_printer` still merge cleanly for `.text` density!).
@@ -960,9 +788,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                 let v = canon_view.live_insts[ri][ii];
                 (!blk.is_cold && blk.loop_depth > 0) || hot_call_sym_vals.contains(&v)
             });
-            if diff_hurts_hot_path {
-                continue;
-            }
+            if diff_hurts_hot_path { continue; }
             let mut trial_union = union_diffs.clone();
             for pos in diffs {
                 if !trial_union.contains(&pos) {
@@ -983,9 +809,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                     };
                     tuple.push(hv);
                 }
-                if !all_valid {
-                    break;
-                }
+                if !all_valid { break; }
                 let Some(hv) = cand_view.hole_val(cand_view.live_insts[bi][ii]) else {
                     all_valid = false;
                     break;
@@ -1009,9 +833,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             }
         }
 
-        if members.len() < 2 {
-            continue;
-        }
+        if members.len() < 2 { continue; }
 
         // Map each `(bi, ii)` in `union_diffs` to its deduplicated logical hole index `0..H`.
         let mut seen_tuples: Vec<Vec<HoleValue>> = Vec::new();
@@ -1036,9 +858,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             pos_to_hole.push((bi, ii, hidx));
         }
         let num_holes = hole_rep_pos.len();
-        if num_holes > max_holes {
-            continue;
-        }
+        if num_holes > max_holes { continue; }
 
         // CanonView::build already checks the minimum size for exact duplicates.
         let use_desc_table = num_holes > direct_cap;
@@ -1065,14 +885,11 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
         if use_desc_table {
             // Append ONE descriptor-pointer parameter (`*const u64`) and replace each hole
             // instruction with `Load(desc_param, offset = hidx * 8)`!
-            let u64_ty = helper.types.intern_shape(TypeShape::Int {
-                width: kfrc_body::IntegerWidth::W64,
-                signed: false,
-            });
-            let ptr_ty = helper.types.intern_shape(TypeShape::RawPointer {
-                pointee: u64_ty,
-                mutability: kfrc_body::Mutability::Not,
-            });
+            let u64_ty =
+                helper.types.intern_shape(TypeShape::Int { width: kfrc_body::IntegerWidth::W64, signed: false });
+            let ptr_ty = helper
+                .types
+                .intern_shape(TypeShape::RawPointer { pointee: u64_ty, mutability: kfrc_body::Mutability::Not });
             let desc_param = helper.add_param(ptr_ty, ValueFact::NonNull, (num_holes * 8) as u32);
             helper.abi.args.push(PassMode::Direct);
             for &(bi, ii, hidx) in &pos_to_hole {
@@ -1095,13 +912,8 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             }
             for &(bi, ii, hidx) in &pos_to_hole {
                 let inst_v = canon_view.live_insts[bi][ii];
-                *helper.inst_mut(inst_v) = crate::ir::InstRec::new(
-                    Opcode::Copy,
-                    crate::alias::AliasDomain::NONE,
-                    0,
-                    hole_params[hidx].0,
-                    0,
-                );
+                *helper.inst_mut(inst_v) =
+                    crate::ir::InstRec::new(Opcode::Copy, crate::alias::AliasDomain::NONE, 0, hole_params[hidx].0, 0);
             }
         }
         helper.analyze_cfg_and_uses();
@@ -1110,12 +922,7 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
         let mut wrappers = Vec::with_capacity(members.len());
         for (mi, m_sym) in members.iter().enumerate() {
             let orig = views[m_sym].0.func;
-            let mut w = Function::new(
-                orig.symbol.clone(),
-                orig.abi.clone(),
-                orig.return_ty,
-                orig.types.clone(),
-            );
+            let mut w = Function::new(orig.symbol.clone(), orig.abi.clone(), orig.return_ty, orig.types.clone());
             w.calling_conv = orig.calling_conv;
             w.compile_tier = orig.compile_tier;
             w.is_nounwind = orig.is_nounwind;
@@ -1153,14 +960,11 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                     }
                 }
                 let sid = w.intern_symbol(&desc_sym);
-                let u64_ty = w.types.intern_shape(TypeShape::Int {
-                    width: kfrc_body::IntegerWidth::W64,
-                    signed: false,
-                });
-                let ptr_ty = w.types.intern_shape(TypeShape::RawPointer {
-                    pointee: u64_ty,
-                    mutability: kfrc_body::Mutability::Not,
-                });
+                let u64_ty =
+                    w.types.intern_shape(TypeShape::Int { width: kfrc_body::IntegerWidth::W64, signed: false });
+                let ptr_ty = w
+                    .types
+                    .intern_shape(TypeShape::RawPointer { pointee: u64_ty, mutability: kfrc_body::Mutability::Not });
                 let desc_v = w.append_inst(
                     entry,
                     crate::ir::InstRec::new(Opcode::SymbolAddr, crate::alias::AliasDomain::NONE, sid.0, 0, 0),
@@ -1197,18 +1001,28 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
                             if *addend == 0 {
                                 w.append_inst(
                                     entry,
-                                    crate::ir::InstRec::new(Opcode::SymbolAddr, crate::alias::AliasDomain::NONE, sid.0, 0, 0),
+                                    crate::ir::InstRec::new(
+                                        Opcode::SymbolAddr,
+                                        crate::alias::AliasDomain::NONE,
+                                        sid.0,
+                                        0,
+                                        0,
+                                    ),
                                     hole_ty,
                                     ValueFact::NonNull,
                                 )
                             } else {
-                                let cid = w.add_const(crate::ir::ConstData::SymbolAddress {
-                                    symbol: sid,
-                                    addend: *addend,
-                                });
+                                let cid =
+                                    w.add_const(crate::ir::ConstData::SymbolAddress { symbol: sid, addend: *addend });
                                 w.append_inst(
                                     entry,
-                                    crate::ir::InstRec::new(Opcode::Const, crate::alias::AliasDomain::NONE, cid.0, 0, 0),
+                                    crate::ir::InstRec::new(
+                                        Opcode::Const,
+                                        crate::alias::AliasDomain::NONE,
+                                        cid.0,
+                                        0,
+                                        0,
+                                    ),
                                     hole_ty,
                                     ValueFact::NonNull,
                                 )
@@ -1228,19 +1042,18 @@ pub fn merge_parameterized_functions<F: std::borrow::Borrow<Function>>(
             let (args_start, args_len) = w.push_extra(&call_args);
             let call_v = w.emit(
                 entry,
-                crate::ir::InstRec::new(Opcode::Call, crate::alias::AliasDomain::NONE, callee_id.0, args_start, args_len),
+                crate::ir::InstRec::new(
+                    Opcode::Call,
+                    crate::alias::AliasDomain::NONE,
+                    callee_id.0,
+                    args_start,
+                    args_len,
+                ),
                 orig.return_ty,
             );
             let is_unit_ret = orig.abi.ret == PassMode::Ignore
-                || matches!(
-                    orig.types.shape(orig.return_ty),
-                    TypeShape::Unit | TypeShape::Never
-                );
-            w.blocks[entry.index()].term = Terminator::Return(if is_unit_ret {
-                None
-            } else {
-                Some(call_v)
-            });
+                || matches!(orig.types.shape(orig.return_ty), TypeShape::Unit | TypeShape::Never);
+            w.blocks[entry.index()].term = Terminator::Return(if is_unit_ret { None } else { Some(call_v) });
             w.analyze_cfg_and_uses();
             wrappers.push((m_sym.clone(), w, desc_obj));
         }

@@ -22,28 +22,18 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
     for bi in 0..n_blocks {
         let bb = BlockId(bi as u32);
         let blk = &func.blocks[bi];
-        if blk.loop_depth == 0 || blk.is_cold || blk.params.len() != 1 || preds[bi].len() != 2 {
-            continue;
-        }
+        if blk.loop_depth == 0 || blk.is_cold || blk.params.len() != 1 || preds[bi].len() != 2 { continue; }
         let iv = blk.params[0];
-        let Some(pre_bb) = preds[bi].iter().copied().find(|&p| p != bb) else {
-            continue;
-        };
-        if !preds[bi].contains(&bb) {
-            continue;
-        }
+        let Some(pre_bb) = preds[bi].iter().copied().find(|&p| p != bb) else { continue; };
+        if !preds[bi].contains(&bb) { continue; }
         let Some(single_block::Latch { cond, back: back_target, exit: exit_target, back_on_true: cont_on_true }) =
             single_block::Latch::read(func, bb)
         else {
             continue;
         };
-        if !exit_target.args.is_empty() {
-            continue;
-        }
+        if !exit_target.args.is_empty() { continue; }
         let back_args = func.edge_arg_slice(back_target.args);
-        if back_args.len() != 1 {
-            continue;
-        }
+        if back_args.len() != 1 { continue; }
         let iv_next = back_args[0];
         // Preheader must initialize `iv` to `0`.
         let mut init_zero = false;
@@ -55,41 +45,23 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 }
             }
         });
-        if !init_zero {
-            continue;
-        }
+        if !init_zero { continue; }
         // Check `iv_next = iv + 1` (unsigned step +1).
         let iv_next_rec = func.inst(iv_next);
-        if iv_next_rec.is_dead()
-            || iv_next_rec.binary_op() != Some(BinaryOp::Add)
-        {
-            continue;
-        }
+        if iv_next_rec.is_dead() || iv_next_rec.binary_op() != Some(BinaryOp::Add) { continue; }
         let step_ok = (ValueId(iv_next_rec.a) == iv && const_u64(func, ValueId(iv_next_rec.b)) == Some(1))
             || (ValueId(iv_next_rec.b) == iv && const_u64(func, ValueId(iv_next_rec.a)) == Some(1));
-        if !step_ok {
-            continue;
-        }
+        if !step_ok { continue; }
         // Check exit condition: `iv_next < limit` or `iv_next != limit` (continuing on true),
         // or `iv_next >= limit` / `iv_next == limit` (continuing on false).
         let cond_rec = func.inst(cond);
-        if cond_rec.is_dead() || cond_rec.op != Opcode::BinOp || cond_rec.is_signed() {
-            continue;
-        }
+        if cond_rec.is_dead() || cond_rec.op != Opcode::BinOp || cond_rec.is_signed() { continue; }
         let cond_op = decode_binop(cond_rec.aux);
         let limit = match (cont_on_true, cond_op) {
-            (true, BinaryOp::Lt | BinaryOp::Ne) if ValueId(cond_rec.a) == iv_next => {
-                ValueId(cond_rec.b)
-            }
-            (true, BinaryOp::Gt | BinaryOp::Ne) if ValueId(cond_rec.b) == iv_next => {
-                ValueId(cond_rec.a)
-            }
-            (false, BinaryOp::Ge | BinaryOp::Eq) if ValueId(cond_rec.a) == iv_next => {
-                ValueId(cond_rec.b)
-            }
-            (false, BinaryOp::Le | BinaryOp::Eq) if ValueId(cond_rec.b) == iv_next => {
-                ValueId(cond_rec.a)
-            }
+            (true, BinaryOp::Lt | BinaryOp::Ne) if ValueId(cond_rec.a) == iv_next => ValueId(cond_rec.b),
+            (true, BinaryOp::Gt | BinaryOp::Ne) if ValueId(cond_rec.b) == iv_next => ValueId(cond_rec.a),
+            (false, BinaryOp::Ge | BinaryOp::Eq) if ValueId(cond_rec.a) == iv_next => ValueId(cond_rec.b),
+            (false, BinaryOp::Le | BinaryOp::Eq) if ValueId(cond_rec.b) == iv_next => ValueId(cond_rec.a),
             _ => continue,
         };
         let mut defined_in_loop: HashSet<ValueId> = HashSet::default();
@@ -99,9 +71,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 defined_in_loop.insert(v);
             }
         }
-        if defined_in_loop.contains(&limit) {
-            continue;
-        }
+        if defined_in_loop.contains(&limit) { continue; }
         // Soundness check: rotated `do-while` executes `>= 1` iteration, so `limit >= 1` MUST be
         // guaranteed on entry (either via `ValueFact` or preheader `Branch` guard `limit > 0` / `!= 0`).
         let limit_positive = match func.fact(limit) {
@@ -109,8 +79,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
             ValueFact::UnsignedRange { min, .. } => min >= 1,
             ValueFact::NonNull => true,
             _ => {
-                if let Some((pcond, pthen, pelse)) = func.blocks[pre_bb.index()].term.as_branch()
-                {
+                if let Some((pcond, pthen, pelse)) = func.blocks[pre_bb.index()].term.as_branch() {
                     let prec = func.inst(pcond);
                     if !prec.is_dead() && prec.op == Opcode::BinOp && !prec.is_signed() {
                         let pop = decode_binop(prec.aux);
@@ -137,13 +106,9 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 }
             }
         };
-        if !limit_positive {
-            continue;
-        }
+        if !limit_positive { continue; }
         // Ensure NO value defined in `bb` is used outside `bb`.
-        if used_outside_block(func, bb, &defined_in_loop) {
-            continue;
-        }
+        if used_outside_block(func, bb, &defined_in_loop) { continue; }
 
         // Scan loop body: allow ONLY `{iv_next, cond, IndexAddr, Const, Copy, PtrToPtr}`
         // plus either `(1 Load + 1 Store)` (CopyBytes) or `(0 Load + 1 Store)` (memset)!
@@ -167,42 +132,33 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 }
             }
         }
-        if !pure_ok || stores.len() != 1 || loads.len() > 1 {
-            continue;
-        }
+        if !pure_ok || stores.len() != 1 || loads.len() > 1 { continue; }
 
-        let trace_indexed_iv =
-            |f: &Function, mut ptr: ValueId, expected_stride: u32| -> Option<ValueId> {
-                for _ in 0..4 {
-                    let r = f.inst(ptr);
-                    match r.op {
-                        _ if r.is_copy_or_pointer_cast() => ptr = ValueId(r.a),
-                        Opcode::IndexAddr if r.aux == expected_stride && ValueId(r.b) == iv => {
-                            let base = ValueId(r.a);
-                            if !defined_in_loop.contains(&base) {
-                                return Some(base);
-                            }
-                            return None;
+        let trace_indexed_iv = |f: &Function, mut ptr: ValueId, expected_stride: u32| -> Option<ValueId> {
+            for _ in 0..4 {
+                let r = f.inst(ptr);
+                match r.op {
+                    _ if r.is_copy_or_pointer_cast() => ptr = ValueId(r.a),
+                    Opcode::IndexAddr if r.aux == expected_stride && ValueId(r.b) == iv => {
+                        let base = ValueId(r.a);
+                        if !defined_in_loop.contains(&base) {
+                            return Some(base);
                         }
-                        _ => return None,
+                        return None;
                     }
+                    _ => return None,
                 }
-                None
-            };
+            }
+            None
+        };
 
         let st_v = stores[0];
         let st_rec = func.inst(st_v);
-        if st_rec.aux != 0 {
-            continue;
-        }
+        if st_rec.aux != 0 { continue; }
         let st_val = ValueId(st_rec.b);
         let elem_sz = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(st_val));
-        if !matches!(elem_sz, 1 | 2 | 4 | 8) {
-            continue;
-        }
-        let Some(dst_base) = trace_indexed_iv(func, ValueId(st_rec.a), elem_sz as u32) else {
-            continue;
-        };
+        if !matches!(elem_sz, 1 | 2 | 4 | 8) { continue; }
+        let Some(dst_base) = trace_indexed_iv(func, ValueId(st_rec.a), elem_sz as u32) else { continue; };
 
         let unit_ty = func.types.intern_unit();
 
@@ -210,20 +166,12 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
         if loads.len() == 1 {
             let ld_v = loads[0];
             let ld_rec = func.inst(ld_v);
-            if ld_rec.aux != 0 || st_val != ld_v {
-                continue;
-            }
-            let Some(src_base) = trace_indexed_iv(func, ValueId(ld_rec.a), elem_sz as u32) else {
-                continue;
-            };
-            if src_base == dst_base {
-                continue;
-            }
+            if ld_rec.aux != 0 || st_val != ld_v { continue; }
+            let Some(src_base) = trace_indexed_iv(func, ValueId(ld_rec.a), elem_sz as u32) else { continue; };
+            if src_base == dst_base { continue; }
             let esc = func.blocks[bi].escape_out;
             let dst_alias = func.memory_access_alias(st_rec);
-            if write_may_clobber_read(dst_alias, func.memory_access_alias(ld_rec), esc) {
-                continue;
-            }
+            if write_may_clobber_read(dst_alias, func.memory_access_alias(ld_rec), esc) { continue; }
             for &v in &func.blocks[bi].insts {
                 func.inst_table.get_mut(v).mark_dead();
             }
@@ -286,11 +234,7 @@ pub(super) fn emit_fill(
     let callee_id = func.add_callee(kfrc_cfg_ir::ir::CalleeDecl {
         symbol: "memset".to_owned(),
         abi: kfrc_body::FunctionAbi {
-            args: vec![
-                kfrc_body::PassMode::Direct,
-                kfrc_body::PassMode::Direct,
-                kfrc_body::PassMode::Direct,
-            ],
+            args: vec![kfrc_body::PassMode::Direct, kfrc_body::PassMode::Direct, kfrc_body::PassMode::Direct],
             ret: kfrc_body::PassMode::Direct,
             c_variadic: false,
         },

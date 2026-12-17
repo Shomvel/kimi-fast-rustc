@@ -19,14 +19,11 @@ pub(super) struct Access {
 
 fn integer_bits(f: &Function, ty: TyId, bytes: u32) -> bool {
     matches!(f.types.shape(ty), TypeShape::Int { .. })
-        && f.scalar_int_info(ty)
-            .is_some_and(|(bits, _)| u32::from(bits) == bytes * 8)
+        && f.scalar_int_info(ty).is_some_and(|(bits, _)| u32::from(bits) == bytes * 8)
 }
 
 fn bytes_only(f: &Function, ty: TyId, bytes: u32) -> bool {
-    if !matches!(bytes, 1 | 2 | 4 | 8) {
-        return false;
-    }
+    if !matches!(bytes, 1 | 2 | 4 | 8) { return false; }
     integer_bits(f, ty, bytes)
         || matches!(f.types.shape(ty),
         TypeShape::Array { element, length } if *length == u64::from(bytes) && integer_bits(f, *element, 1))
@@ -45,9 +42,7 @@ pub(super) fn plan(
 ) {
     // At most eight bytes per component. Limit candidate analysis independently
     // of total function size.
-    if fields.len() > 32 || stores.len() + loads.len() > 128 {
-        return;
-    }
+    if fields.len() > 32 || stores.len() + loads.len() > 128 { return; }
     fields.sort_unstable_by_key(|&(off, n)| (off, std::cmp::Reverse(n)));
     let mut fields = &*fields;
     while let Some(&(base, bytes)) = fields.first() {
@@ -69,32 +64,19 @@ pub(super) fn plan(
 
         let in_word = |off| (base..end).contains(&off);
         let mut ws = stores.iter().copied().filter(|s| in_word(s.4));
-        let Some(init) = ws.clone().find(|s| s.4 == base && s.5 == bytes) else {
-            continue;
-        };
+        let Some(init) = ws.clone().find(|s| s.4 == base && s.5 == bytes) else { continue; };
         let (sb, st, value, sp, _, _) = init;
         let after = |bb, pos| {
-            if bb == sb {
-                pos >= sp
-            } else {
-                dom.dominates(sb, bb)
-            }
+            if bb == sb { pos >= sp } else { dom.dominates(sb, bb) }
         };
         let mut rs = loads.iter().copied().filter(|r| in_word(r.3));
         // Never introduce a wide read of uninitialized bytes, padding, or a
         // pointer representation. Require each lifetime reset to precede init.
-        if !lifetimes.iter().all(|&(bb, pos)| {
-            if bb == sb {
-                pos < sp
-            } else {
-                dom.dominates(bb, sb)
-            }
-        }) || !ws
-            .clone()
-            .all(|(bb, _, v, pos, _, w)| after(bb, pos) && bytes_only(f, f.ty(v), w))
-            || !rs.clone().all(|(bb, v, pos, _, w)| {
-                after(bb, pos) && !f.inst(v).is_pinned() && bytes_only(f, f.ty(v), w)
-            })
+        if !lifetimes.iter().all(|&(bb, pos)| if bb == sb { pos < sp } else { dom.dominates(bb, sb) })
+            || !ws.clone().all(|(bb, _, v, pos, _, w)| after(bb, pos) && bytes_only(f, f.ty(v), w))
+            || !rs
+                .clone()
+                .all(|(bb, v, pos, _, w)| after(bb, pos) && !f.inst(v).is_pinned() && bytes_only(f, f.ty(v), w))
         {
             continue;
         }
@@ -105,9 +87,7 @@ pub(super) fn plan(
             && bytes == 8
             && ws.clone().all(|s| s.5 == bytes)
             && rs.clone().all(|r| r.4 == 4 && (r.3 - base) % 4 == 0)
-            && [base, base + 4]
-                .iter()
-                .all(|off| rs.clone().any(|r| r.3 == *off))
+            && [base, base + 4].iter().all(|off| rs.clone().any(|r| r.3 == *off))
         {
             continue;
         }
@@ -143,10 +123,7 @@ fn unsigned(f: &mut Function, bytes: u32) -> TyId {
 impl Builder<'_> {
     fn literal(&mut self, n: u64, ty: TyId) -> ValueId {
         let c = self.f.add_const(ConstData::Scalar(n.into()));
-        self.emit(
-            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-            ty,
-        )
+        self.emit(InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty)
     }
     fn apply(&mut self, v: ValueId, a: Access) {
         let rec = self.f.inst(v);
@@ -196,22 +173,12 @@ impl Builder<'_> {
 
 pub(super) fn rewrite(f: &mut Function, rpo: &[BlockId], plans: &HashMap<ValueId, Access>) {
     for &bb in rpo {
-        if !f.blocks[bb.index()]
-            .insts
-            .iter()
-            .any(|v| plans.contains_key(v))
-        {
-            continue;
-        }
+        if !f.blocks[bb.index()].insts.iter().any(|v| plans.contains_key(v)) { continue; }
         let old = std::mem::take(&mut f.blocks[bb.index()].insts);
         let mut insts = Vec::with_capacity(old.len());
         for v in old {
             if let Some(&access) = plans.get(&v) {
-                Builder {
-                    f,
-                    insts: &mut insts,
-                }
-                .apply(v, access);
+                Builder { f, insts: &mut insts }.apply(v, access);
             }
             insts.push(v);
         }

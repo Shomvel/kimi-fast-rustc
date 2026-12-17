@@ -40,17 +40,14 @@ impl Config {
             phase_timings: is_set("KFRC_PHASE_TIMINGS"),
             in_server: is_set("KFRC_SERVER_ACTIVE"),
             under_jobserver: std::env::var_os("CARGO_MAKEFLAGS").is_some(),
-            cargo_makeflags_has_jobserver: cargo_makeflags
-                .as_deref()
-                .is_some_and(|v| v.contains("jobserver")),
+            cargo_makeflags_has_jobserver: cargo_makeflags.as_deref().is_some_and(|v| v.contains("jobserver")),
             gap_survey: std::env::var_os("KFRC_GAP_SURVEY").map(PathBuf::from),
             inmem_lto: std::env::var("KFRC_INMEM_LTO").ok(),
             inmem_lazy_libs: matches!(
                 std::env::var("KFRC_INMEM_LAZY_LIBS").ok().as_deref(),
                 Some("1" | "true" | "TRUE")
             ),
-            legacy_scalar_abi: std::env::var_os("KFRC_SCALAR_ABI")
-                .is_some_and(|value| value == "legacy"),
+            legacy_scalar_abi: std::env::var_os("KFRC_SCALAR_ABI").is_some_and(|value| value == "legacy"),
             codegen_threads,
             profile_total: std::env::var_os("KFRC_PROFILE_TOTAL").map(PathBuf::from),
         }

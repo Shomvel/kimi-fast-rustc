@@ -82,14 +82,10 @@ impl CodegenBackend for KfrcCodegenBackend {
     fn init(&self, sess: &Session) {
         let target = &sess.target;
         if target.llvm_target.as_ref() != "x86_64-unknown-linux-gnu" {
-            sess.dcx().fatal(format!(
-                "kfrc: only x86_64-unknown-linux-gnu is supported, not `{}`",
-                target.llvm_target
-            ));
+            sess.dcx().fatal(format!("kfrc: only x86_64-unknown-linux-gnu is supported, not `{}`", target.llvm_target));
         }
         if sess.panic_strategy() != PanicStrategy::Abort {
-            sess.dcx()
-                .fatal("kfrc: the PoC compiles `-Cpanic=abort` crates only (no unwind tables)");
+            sess.dcx().fatal("kfrc: the PoC compiles `-Cpanic=abort` crates only (no unwind tables)");
         }
     }
 
@@ -100,11 +96,8 @@ impl CodegenBackend for KfrcCodegenBackend {
             sess.opts.cg.target_cpu.as_deref(),
             &sess.opts.cg.target_feature,
         );
-        let features: Vec<rustc_span::Symbol> = tf
-            .enabled_rustc_feature_names()
-            .into_iter()
-            .map(rustc_span::Symbol::intern)
-            .collect();
+        let features: Vec<rustc_span::Symbol> =
+            tf.enabled_rustc_feature_names().into_iter().map(rustc_span::Symbol::intern).collect();
         rustc_codegen_ssa::TargetConfig {
             target_features: features.clone(),
             unstable_target_features: features,
@@ -128,9 +121,7 @@ impl CodegenBackend for KfrcCodegenBackend {
         sess: &Session,
         _outputs: &OutputFilenames,
     ) -> (CodegenResults, FxIndexMap<WorkProductId, WorkProduct>) {
-        let ongoing = ongoing_codegen
-            .downcast::<OngoingCodegen>()
-            .expect("kfrc ongoing codegen");
+        let ongoing = ongoing_codegen.downcast::<OngoingCodegen>().expect("kfrc ongoing codegen");
         let modules = match ongoing.modules {
             OngoingModules::Async(handle) => handle
                 .join()
@@ -139,11 +130,7 @@ impl CodegenBackend for KfrcCodegenBackend {
         };
         sess.dcx().abort_if_errors();
         let result = (
-            CodegenResults {
-                modules,
-                allocator_module: ongoing.allocator_module,
-                crate_info: ongoing.crate_info,
-            },
+            CodegenResults { modules, allocator_module: ongoing.allocator_module, crate_info: ongoing.crate_info },
             FxIndexMap::default(),
         );
         if let Some(measurement) = ongoing.measurement {

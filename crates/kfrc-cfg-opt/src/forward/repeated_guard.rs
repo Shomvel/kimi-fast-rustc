@@ -15,18 +15,10 @@ fn guard(f: &Function, bb: BlockId) -> Option<(ValueId, JumpTarget, JumpTarget)>
         .then_some((cond, then_target, else_target))
 }
 
-fn on_edge(
-    f: &Function,
-    preds: &[Vec<BlockId>],
-    mut src: BlockId,
-    mut dst: BlockId,
-    test: ValueId,
-) -> Option<bool> {
+fn on_edge(f: &Function, preds: &[Vec<BlockId>], mut src: BlockId, mut dst: BlockId, test: ValueId) -> Option<bool> {
     for _ in 0..4 {
         let b = &f.blocks[src.index()];
-        if b.is_feature_guard {
-            return None;
-        }
+        if b.is_feature_guard { return None; }
         if let Some((cond, then_target, else_target)) = b.term.as_branch()
             && cond == test
             && then_target.block != else_target.block
@@ -34,12 +26,8 @@ fn on_edge(
             return Some(then_target.block == dst);
         }
         // Don't carry a fact around a loop into a new dynamic definition.
-        if src == BlockId(0) || b.params.contains(&test) || b.insts.contains(&test) {
-            break;
-        }
-        let &[parent] = preds[src.index()].as_slice() else {
-            break;
-        };
+        if src == BlockId(0) || b.params.contains(&test) || b.insts.contains(&test) { break; }
+        let &[parent] = preds[src.index()].as_slice() else { break; };
         dst = src;
         src = parent;
     }
@@ -47,9 +35,7 @@ fn on_edge(
 }
 
 pub(super) fn thread(f: &mut Function, stats: &mut ForwardStats) {
-    if !(1..f.blocks.len()).any(|i| guard(f, BlockId(i as u32)).is_some()) {
-        return;
-    }
+    if !(1..f.blocks.len()).any(|i| guard(f, BlockId(i as u32)).is_some()) { return; }
     let preds = f.predecessors();
     let mut edits = Vec::new();
     // Prove all edges against one immutable CFG. A single failed guard
@@ -63,17 +49,11 @@ pub(super) fn thread(f: &mut Function, stats: &mut ForwardStats) {
         let mut changed = false;
         term.for_each_target_mut(|target| {
             let edge = *target;
-            let Some((test, ..)) = guard(f, edge.block) else {
-                return;
-            };
-            let Some(truth) = on_edge(f, &preds, src, edge.block, test) else {
-                return;
-            };
+            let Some((test, ..)) = guard(f, edge.block) else { return; };
+            let Some(truth) = on_edge(f, &preds, src, edge.block, test) else { return; };
             let mut next = edge;
             for _ in 0..16 {
-                let Some((cond, yes, no)) = guard(f, next.block) else {
-                    break;
-                };
+                let Some((cond, yes, no)) = guard(f, next.block) else { break; };
                 let chosen = if truth { yes } else { no };
                 if cond != test
                     || chosen.block == src

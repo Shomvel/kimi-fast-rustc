@@ -37,11 +37,7 @@ pub(super) fn residual_cost(func: &Function, v: ValueId, rec: InstRec) -> u32 {
         Opcode::CopyBytes => 4,
         Opcode::Call => {
             let callee = &func.callees[rec.aux as usize];
-            if callee.atomic_kind.is_some() {
-                2
-            } else {
-                4 + rec.b.min(6)
-            }
+            if callee.atomic_kind.is_some() { 2 } else { 4 + rec.b.min(6) }
         }
         Opcode::CallIndirect => 6 + rec.b.min(6),
         Opcode::InlineAsm => 4 + rec.b.min(6),
@@ -75,9 +71,7 @@ pub fn mean_hot_path(func: &Function) -> Option<f64> {
                 cycle = true;
             }
         });
-        if cycle {
-            return None;
-        }
+        if cycle { return None; }
         let mut cost = total / f64::from(count.max(1));
         if !block.infrequent() {
             for &v in &block.insts {

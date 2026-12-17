@@ -8,22 +8,16 @@ use kfrc_body::CodeRelocationKind;
 
 use crate::isel::PReg;
 
-pub const GPRS: [&str; 16] = [
-    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
-    "r13", "r14", "r15",
-];
+pub const GPRS: [&str; 16] =
+    ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
 const R32: [&str; 16] = [
-    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d",
-    "r12d", "r13d", "r14d", "r15d",
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d",
+    "r15d",
 ];
-const R16: [&str; 16] = [
-    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w",
-    "r13w", "r14w", "r15w",
-];
-const R8L: [&str; 16] = [
-    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b",
-    "r13b", "r14b", "r15b",
-];
+const R16: [&str; 16] =
+    ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"];
+const R8L: [&str; 16] =
+    ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"];
 pub const R8H: [&str; 4] = ["ah", "ch", "dh", "bh"];
 
 /// Assembly names are indexed by hardware register number, including
@@ -36,7 +30,8 @@ pub fn gpr_name(index: usize, modifier: char) -> Option<&'static str> {
         'l' => R8L.get(index),
         'h' => R8H.get(index),
         _ => None,
-    }.copied()
+    }
+    .copied()
 }
 
 /// Parse a lowercase GPR name. High-byte aliases need separate handling
@@ -175,17 +170,12 @@ pub fn format_symbol(desc: &AsmDesc) -> String {
 pub fn parse(desc: &str) -> Option<AsmDesc> {
     let mut tokens = desc.split('_');
     let hex = tokens.next()?.as_bytes();
-    if hex.len() % 2 != 0 {
-        return None;
-    }
+    if hex.len() % 2 != 0 { return None; }
     let code = hex
         .chunks(2)
         .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
         .collect::<Option<Vec<u8>>>()?;
-    let mut d = AsmDesc {
-        code,
-        ..Default::default()
-    };
+    let mut d = AsmDesc { code, ..Default::default() };
     for tok in tokens {
         let (head, rest) = tok.split_at_checked(1)?;
         match head {
@@ -203,21 +193,19 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                 }
             }
             "s" if rest.is_empty() => d.args.push(AsmArg::Sym),
-            "k" => {
-                match *rest.as_bytes().first()? {
-                    b'g' => {
-                        let reg = parse_gpr(&rest[1..])?;
-                        if !d.clobbers.contains(&reg) {
-                            d.clobbers.push(reg);
-                        }
+            "k" => match *rest.as_bytes().first()? {
+                b'g' => {
+                    let reg = parse_gpr(&rest[1..])?;
+                    if !d.clobbers.contains(&reg) {
+                        d.clobbers.push(reg);
                     }
-                    b'x' => {
-                        let n: u8 = rest[1..].parse().ok().filter(|&n| n < 16)?;
-                        d.xmm_clobber_mask |= 1u16 << n;
-                    }
-                    _ => return None,
                 }
-            }
+                b'x' => {
+                    let n: u8 = rest[1..].parse().ok().filter(|&n| n < 16)?;
+                    d.xmm_clobber_mask |= 1u16 << n;
+                }
+                _ => return None,
+            },
             "r" => {
                 let k = rest.find(|c: char| !c.is_ascii_digit())?;
                 let offset: u32 = rest[..k].parse().ok()?;
@@ -228,27 +216,18 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                     _ => return None,
                 };
                 let (arg, addend) = rest[k + 1..].split_once('a')?;
-                d.relocs.push(AsmReloc {
-                    offset,
-                    kind,
-                    arg: arg.parse().ok()?,
-                    addend: parse_int(addend)?,
-                });
+                d.relocs.push(AsmReloc { offset, kind, arg: arg.parse().ok()?, addend: parse_int(addend)? });
             }
             "t" if rest.is_empty() => d.stack = true,
             "a" if d.align == 0 => {
-                let a: u32 = rest
-                    .parse()
-                    .ok()
-                    .filter(|a: &u32| a.is_power_of_two() && (2..=X86_ASM_MAX_ALIGN).contains(a))?;
+                let a: u32 =
+                    rest.parse().ok().filter(|a: &u32| a.is_power_of_two() && (2..=X86_ASM_MAX_ALIGN).contains(a))?;
                 d.align = a;
             }
             _ => return None,
         }
     }
-    let fits = |r: &AsmReloc| {
-        r.offset as usize + 4 <= d.code.len() && d.args.get(r.arg) == Some(&AsmArg::Sym)
-    };
+    let fits = |r: &AsmReloc| r.offset as usize + 4 <= d.code.len() && d.args.get(r.arg) == Some(&AsmArg::Sym);
     d.relocs.iter().all(fits).then_some(d)
 }
 

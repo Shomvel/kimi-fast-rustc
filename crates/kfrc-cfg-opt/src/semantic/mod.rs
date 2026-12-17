@@ -42,12 +42,7 @@ impl SemanticAnalysis {
         } else {
             None
         };
-        Self {
-            vals: lat.values,
-            reachable_blocks: lat.reachable_blocks,
-            dom_rel,
-            iterations: lat.iterations,
-        }
+        Self { vals: lat.values, reachable_blocks: lat.reachable_blocks, dom_rel, iterations: lat.iterations }
     }
 
     /// Lazily populate `dom_rel` if not yet built and function is non-trivial.
@@ -82,10 +77,7 @@ pub(crate) fn slice_len_facts(func: &Function, src: ValueId) -> Option<SemanticF
         TypeShape::Str => 1,
         _ => return None,
     };
-    Some(SemanticFacts::unsigned_range(
-        0,
-        (i64::MAX as u64).checked_div(size)?,
-    ))
+    Some(SemanticFacts::unsigned_range(0, (i64::MAX as u64).checked_div(size)?))
 }
 
 /// Field indices are logical, ExtractWord indices physical. Unknown layouts
@@ -101,26 +93,14 @@ fn projection_offset(func: &Function, v: ValueId) -> Option<u64> {
     }
 }
 
-pub(crate) fn field_offset(
-    func: &Function,
-    base: ValueId,
-    field: u32,
-    ty: kfrc_body::TyId,
-) -> Option<u64> {
-    let field = func
-        .types
-        .aggregate(func.ty(base))?
-        .fields
-        .get(field as usize)?;
-    (func.types.size_of(field.ty)? == func.types.size_of(ty)?)
-        .then_some(field.offset)
+pub(crate) fn field_offset(func: &Function, base: ValueId, field: u32, ty: kfrc_body::TyId) -> Option<u64> {
+    let field = func.types.aggregate(func.ty(base))?.fields.get(field as usize)?;
+    (func.types.size_of(field.ty)? == func.types.size_of(ty)?).then_some(field.offset)
 }
 
 pub(crate) fn projection_word(func: &Function, v: ValueId) -> Option<usize> {
     let offset = projection_offset(func, v)?;
-    if func.types.size_of(func.ty(v))? != 8 {
-        return None;
-    }
+    if func.types.size_of(func.ty(v))? != 8 { return None; }
     match offset {
         0 => Some(0),
         8 => Some(1),
@@ -137,22 +117,17 @@ pub(crate) fn pair_words(func: &Function, v: ValueId) -> Option<[ValueId; 2]> {
         Opcode::MakeAggregate if rec.b == 2 => {
             let fields = func.extra_slice(rec.a, rec.b);
             let mut words = [ValueId(fields[0]), ValueId(fields[1])];
-            if !words.iter().all(|&w| func.types.size_of(func.ty(w)) == Some(8)) {
-                return None;
-            }
+            if !words.iter().all(|&w| func.types.size_of(func.ty(w)) == Some(8)) { return None; }
             let ty = func.ty(v);
             if let Some(agg) = func.types.aggregate(ty) {
                 let [a, b] = agg.fields.as_slice() else { return None };
-                if func.types.size_of(a.ty)? != 8 || func.types.size_of(b.ty)? != 8 {
-                    return None;
-                }
+                if func.types.size_of(a.ty)? != 8 || func.types.size_of(b.ty)? != 8 { return None; }
                 match (a.offset, b.offset) {
                     (0, 8) => {}
                     (8, 0) => words.swap(0, 1),
                     _ => return None,
                 }
-            } else if !func.types.shape(ty).is_rust_pointer() || func.types.size_of(ty)? != 16
-            {
+            } else if !func.types.shape(ty).is_rust_pointer() || func.types.size_of(ty)? != 16 {
                 return None;
             }
             Some(words)
@@ -164,38 +139,23 @@ pub(crate) fn pair_words(func: &Function, v: ValueId) -> Option<[ValueId; 2]> {
 fn projection_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
     let rec = func.inst(v);
     let src = ValueId(rec.a);
-    if !src.is_valid() || src.index() >= func.num_insts() {
-        return None;
-    }
+    if !src.is_valid() || src.index() >= func.num_insts() { return None; }
     let src_ty = func.ty(src);
     let ty = func.ty(v);
     let offset = projection_offset(func, v)?;
     let size = func.types.size_of(ty)?;
     let validity = !kfrc_cfg_ir::PassEnv::get().is_disabled("rust_validity_facts");
     if offset == 0 && size == 8 && matches!(func.types.shape(src_ty), TypeShape::Reference { .. }) {
-        let align = if validity {
-            guaranteed_ref_align(func, src_ty)
-        } else {
-            1
-        };
+        let align = if validity { guaranteed_ref_align(func, src_ty) } else { 1 };
         return Some(SemanticFacts::non_null_ref(align, 0));
     }
-    if !validity {
-        return None;
-    }
-    let ScalarValidity::Pair {
-        first,
-        second,
-        second_offset,
-    } = func.types.scalar_validity(src_ty)?
-    else {
+    if !validity { return None; }
+    let ScalarValidity::Pair { first, second, second_offset } = func.types.scalar_validity(src_ty)? else {
         return None;
     };
     // A machine-word extraction can span both scalars of a packed
     // aggregate, even when a later consumer narrows the result.
-    if rec.op == Opcode::ExtractWord && second_offset < 8 {
-        return None;
-    }
+    if rec.op == Opcode::ExtractWord && second_offset < 8 { return None; }
     let vr = if offset == 0 && size <= second_offset {
         first?
     } else if offset == second_offset {
@@ -203,13 +163,8 @@ fn projection_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
     } else {
         return None;
     };
-    if !(1..=8).contains(&size) || size * 8 != u64::from(vr.bits()) || vr.is_full() {
-        return None;
-    }
-    Some(SemanticFacts::from_valid_range_typed(
-        vr,
-        !is_unsigned_valid_range_ty(func, ty, 4),
-    ))
+    if !(1..=8).contains(&size) || size * 8 != u64::from(vr.bits()) || vr.is_full() { return None; }
+    Some(SemanticFacts::from_valid_range_typed(vr, !is_unsigned_valid_range_ty(func, ty, 4)))
 }
 
 /// Unified boundary seeder (`TypeValiditySeeder`): derives sound Rust type validity facts
@@ -217,19 +172,13 @@ fn projection_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
 /// `SliceLen`, `BinaryOp::Cmp`, and `Discriminant`.
 pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
     let rec = func.get_inst(v)?;
-    if rec.is_dead() {
-        return None;
-    }
+    if rec.is_dead() { return None; }
     let ty = func.ty(v);
-    if func.types.shape(ty).is_float() {
-        return None;
-    }
+    if func.types.shape(ty).is_float() { return None; }
 
     match rec.op {
         Opcode::SliceLen => slice_len_facts(func, ValueId(rec.a)),
-        Opcode::BinOp if decode_binop(rec.aux) == BinaryOp::Cmp => {
-            Some(SemanticFacts::ordering())
-        }
+        Opcode::BinOp if decode_binop(rec.aux) == BinaryOp::Cmp => Some(SemanticFacts::ordering()),
         Opcode::ExtractWord | Opcode::Field => projection_facts(func, v),
         Opcode::Param => {
             let mut f = seed_from_ty(func, ty)?;
@@ -258,9 +207,10 @@ pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
                 let src_ty = func.ty(src);
                 if let Some(nv) = func.types.semantic().variant_count(src_ty)
                     && nv > 0
-                    && func.types.enum_layout(src_ty).is_some_and(|el| {
-                        matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
-                    })
+                    && func
+                        .types
+                        .enum_layout(src_ty)
+                        .is_some_and(|el| matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. }))
                 {
                     // Direct tag encodings may still have arbitrary explicit discriminants;
                     // use recorded ScalarValidity if present.
@@ -291,9 +241,8 @@ pub fn is_unsigned_valid_range_ty(func: &Function, ty: kfrc_body::TyId, depth: u
             if let Some(layout) = func.types.aggregate(ty)
                 && let Some(sa) = func.types.size_align(ty)
             {
-                let mut non_zst = layout.fields.iter().filter(|f| {
-                    func.types.size_of(f.ty).is_some_and(|size| size > 0)
-                });
+                let mut non_zst =
+                    layout.fields.iter().filter(|f| func.types.size_of(f.ty).is_some_and(|size| size > 0));
                 if let (Some(f0), None) = (non_zst.next(), non_zst.next())
                     && f0.offset == 0
                     && func.types.size_of(f0.ty) == Some(sa.size)
@@ -362,24 +311,17 @@ pub fn value_facts(func: &Function, vals: &[SemanticVal], v: ValueId) -> Semanti
 /// Single width-masked scalar constant lookup combining `vals[v]`, `Function::fact(v)`, and `Opcode::Const`.
 #[inline]
 pub fn const_u64_with_vals(func: &Function, vals: &[SemanticVal], v: ValueId) -> Option<u64> {
-    if !v.is_valid() || v.index() >= func.num_insts() {
-        return None;
-    }
+    if !v.is_valid() || v.index() >= func.num_insts() { return None; }
     let width_mask = fact_mask(func, v)?;
-    let c = vals.get(v.index()).and_then(|sv| sv.as_const())
-        .or_else(|| crate::util::const_scalar_of(func, v))?;
+    let c = vals.get(v.index()).and_then(|sv| sv.as_const()).or_else(|| crate::util::const_scalar_of(func, v))?;
     Some(c & width_mask)
 }
 
 /// Derive base `SemanticFacts` from a Rust `TyId` alone (used at value boundaries and widening).
 pub fn seed_from_ty(func: &Function, ty: kfrc_body::TyId) -> Option<SemanticFacts> {
     let shape = func.types.shape(ty);
-    if matches!(shape, TypeShape::Float { .. }) {
-        return None;
-    }
-    if matches!(shape, TypeShape::Reference { .. })
-        && func.types.size_of(ty) == Some(8)
-    {
+    if matches!(shape, TypeShape::Float { .. }) { return None; }
+    if matches!(shape, TypeShape::Reference { .. }) && func.types.size_of(ty) == Some(8) {
         let align = func.types.guaranteed_ref_align(ty);
         let deref = func.types.ref_deref_bytes(ty);
         return Some(SemanticFacts::non_null_ref(align, deref));

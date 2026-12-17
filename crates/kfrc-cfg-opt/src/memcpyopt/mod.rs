@@ -44,8 +44,8 @@ use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeSha
 
 use kfrc_cfg_ir::alias::{AliasDomain, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, FuncFlags, Function, InstRec, Opcode, SlotId, Terminator, ValueFact,
-    ValueId, decode_binop, decode_cast, encode_cast,
+    BlockId, ConstData, FuncFlags, Function, InstRec, Opcode, SlotId, Terminator, ValueFact, ValueId, decode_binop,
+    decode_cast, encode_cast,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,8 +102,12 @@ fn slot_escapes(
         func.for_each_term_operand(&block.term, |v| mark(v, false));
         for (v, r) in func.live_insts(&block.insts) {
             match r.op {
-                Opcode::SlotAddr | Opcode::Copy | Opcode::FieldAddr | Opcode::Load
-                | Opcode::StorageLive | Opcode::StorageDead => {}
+                Opcode::SlotAddr
+                | Opcode::Copy
+                | Opcode::FieldAddr
+                | Opcode::Load
+                | Opcode::StorageLive
+                | Opcode::StorageDead => {}
                 Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => {}
                 Opcode::Store => mark(ValueId(r.b), false),
                 Opcode::CopyBytes => {
@@ -232,9 +236,7 @@ fn projection_offset(r: InstRec) -> Option<u64> {
     match r.op {
         Opcode::Copy => Some(0),
         Opcode::FieldAddr => Some(u64::from(r.aux)),
-        Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
-            Some(0)
-        }
+        Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => Some(0),
         _ => None,
     }
 }
@@ -292,19 +294,8 @@ enum Root {
 struct ReturnOffsets(Vec<Option<(Root, u64)>>);
 
 impl ReturnOffsets {
-    fn trace(
-        f: &Function,
-        rpo: &[BlockId],
-        caller: Option<ValueId>,
-        used: Option<&mut [bool]>,
-    ) -> Self {
-        Self(projections(
-            f,
-            rpo,
-            Root::Slot,
-            caller.map(|v| (v, Root::Caller)),
-            used,
-        ))
+    fn trace(f: &Function, rpo: &[BlockId], caller: Option<ValueId>, used: Option<&mut [bool]>) -> Self {
+        Self(projections(f, rpo, Root::Slot, caller.map(|v| (v, Root::Caller)), used))
     }
 
     fn slot(&self, v: ValueId) -> Option<(SlotId, u64)> {
@@ -328,20 +319,12 @@ fn caller_sret_layout(f: &Function) -> Option<(ValueId, u64, u64)> {
         TypeShape::PlaceAddress { pointee } => *pointee,
         _ => f.return_ty,
     };
-    Some((
-        f.param_values[0],
-        size,
-        f.types.size_align(ty).map_or(1, |sa| sa.align),
-    ))
+    Some((f.param_values[0], size, f.types.size_align(ty).map_or(1, |sa| sa.align)))
 }
 
 fn sret_alias(f: &Function, p: ValueId) -> AliasDomain {
     let alias = f.inst(p).alias;
-    if alias.is_none() {
-        AliasDomain::unique(0)
-    } else {
-        alias
-    }
+    if alias.is_none() { AliasDomain::unique(0) } else { alias }
 }
 
 /// Canonical base pointer for contiguous store/copy-pair merging: either a direct
@@ -396,9 +379,7 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                 // (i + k) * stride and i * stride + k * stride agree even when
                 // i + k wraps, but only for address-width integer arithmetic.
                 let mut dyn_idx = idx_v;
-                if irec.op == Opcode::BinOp
-                    && matches!(func.scalar_int_info(func.ty(idx_v)), Some((64, _)))
-                {
+                if irec.op == Opcode::BinOp && matches!(func.scalar_int_info(func.ty(idx_v)), Some((64, _))) {
                     let bop = decode_binop(irec.aux);
                     let lhs = ValueId(irec.a);
                     let rhs = ValueId(irec.b);
@@ -462,21 +443,16 @@ fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
         },
         _ => None,
     };
-    let Some(sid) = sym_id else {
-        return false;
-    };
+    let Some(sid) = sym_id else { return false; };
     if rec.alias == AliasDomain::READONLY_CONST
-        && let TypeShape::Reference { mutability: kfrc_body::Mutability::Not, pointee } = func.types.shape(func.ty(root))
+        && let TypeShape::Reference { mutability: kfrc_body::Mutability::Not, pointee } =
+            func.types.shape(func.ty(root))
         && func.types.is_freeze(*pointee)
     {
         return true;
     }
-    let Some(sym) = func.symbols.get(sid) else {
-        return false;
-    };
-    func.data_objects
-        .iter()
-        .any(|o| !o.writable && !o.thread_local && o.symbol == *sym)
+    let Some(sym) = func.symbols.get(sid) else { return false; };
+    func.data_objects.iter().any(|o| !o.writable && !o.thread_local && o.symbol == *sym)
 }
 
 /// Trace a pointer value back to `(root_base_ptr, constant_byte_offset)` through
@@ -510,13 +486,9 @@ fn trace_slot_offset(f: &Function, v: ValueId) -> Option<(SlotId, u64)> {
 }
 
 fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
-    if rec.op != Opcode::CopyBytes {
-        return None;
-    }
+    if rec.op != Opcode::CopyBytes { return None; }
     let args = func.extra_slice(rec.a, rec.b);
-    if args.len() < 3 {
-        return None;
-    }
+    if args.len() < 3 { return None; }
     let cnt_v = ValueId(args[2]);
     let cnt = match func.fact(cnt_v) {
         ValueFact::Const(c) => c,
@@ -533,7 +505,6 @@ fn const_copy_bytes(func: &Function, rec: InstRec) -> Option<u64> {
     };
     cnt.checked_mul(u64::from(rec.aux))
 }
-
 
 #[cfg(test)]
 mod contiguous_tests;

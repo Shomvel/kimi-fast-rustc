@@ -21,10 +21,7 @@ pub(super) fn recognize(func: &Function, bp: ValueId, cmp: ValueId) -> Option<Te
     if !matches!(op, BinaryOp::Eq | BinaryOp::Ne)
         || c.is_pinned()
         || func.scalar_int_info(func.ty(cmp))?.0 > 64
-        || !matches!(
-            func.types.shape(func.ty(cmp)),
-            TypeShape::Bool | TypeShape::Int { .. }
-        )
+        || !matches!(func.types.shape(func.ty(cmp)), TypeShape::Bool | TypeShape::Int { .. })
     {
         return None;
     }
@@ -45,36 +42,20 @@ pub(super) fn recognize(func: &Function, bp: ValueId, cmp: ValueId) -> Option<Te
     let (variant, _) = decode_niche_variant(&func.types, ty, word.into())?;
     // The untagged variant can have many physical values. Only an exact
     // canonical tag implies equality for a particular variant.
-    if encode_niche_tag(&func.types, ty, variant)? != u128::from(word) {
-        return None;
-    }
-    Some(Test {
-        cmp,
-        ty,
-        variant,
-        word,
-        invert: op == BinaryOp::Ne,
-    })
+    if encode_niche_tag(&func.types, ty, variant)? != u128::from(word) { return None; }
+    Some(Test { cmp, ty, variant, word, invert: op == BinaryOp::Ne })
 }
 
 impl Test {
     fn project(self, f: &Function, target: JumpTarget) -> Option<bool> {
-        let &[value] = f.edge_arg_slice(target.args) else {
-            return None;
-        };
-        if f.ty(value) != self.ty {
-            return None;
-        }
+        let &[value] = f.edge_arg_slice(target.args) else { return None; };
+        if f.ty(value) != self.ty { return None; }
         let rec = f.inst(value);
         let equal = match rec.op {
             Opcode::MakeVariant => rec.aux == self.variant,
             Opcode::Const => {
-                let ConstData::Scalar(bits) = f.consts[rec.aux as usize] else {
-                    return None;
-                };
-                if bits > u128::from(niche_tag_mask(&f.types, self.ty)) {
-                    return None;
-                }
+                let ConstData::Scalar(bits) = f.consts[rec.aux as usize] else { return None; };
+                if bits > u128::from(niche_tag_mask(&f.types, self.ty)) { return None; }
                 bits == u128::from(self.word)
             }
             _ => return None,
@@ -83,12 +64,7 @@ impl Test {
     }
 }
 
-pub(super) fn fold(
-    f: &mut Function,
-    stats: &mut ForwardStats,
-    rpo: &[BlockId],
-    candidates: &[(usize, Test)],
-) {
+pub(super) fn fold(f: &mut Function, stats: &mut ForwardStats, rpo: &[BlockId], candidates: &[(usize, Test)]) {
     let mut plans = vec![None; f.blocks.len()];
     for &(bi, test) in candidates {
         plans[bi] = Some(test);
@@ -101,13 +77,9 @@ pub(super) fn fold(
             }
         });
     }
-    if plans.iter().all(Option::is_none) {
-        return;
-    }
+    if plans.iter().all(Option::is_none) { return; }
     for &(bi, test) in candidates {
-        if plans[bi].is_none() {
-            continue;
-        }
+        if plans[bi].is_none() { continue; }
         let bp = f.blocks[bi].params[0];
         f.set_ty(bp, f.ty(test.cmp));
         f.insts_mut()[test.cmp.index()] = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, bp.0, 0);
@@ -131,9 +103,7 @@ pub(super) fn fold(
         });
         let outcome = |t: JumpTarget| {
             let from = &f.blocks[bb.index()];
-            if from.is_feature_guard
-                || from.required_features != f.blocks[t.block.index()].required_features
-            {
+            if from.is_feature_guard || from.required_features != f.blocks[t.block.index()].required_features {
                 return None;
             }
             if plans[t.block.index()].is_some() {
@@ -145,11 +115,8 @@ pub(super) fn fold(
         };
         let result = match term {
             Terminator::Goto(t) => outcome(t),
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => match (outcome(then_target), outcome(else_target)) {
+            Terminator::Branch { cond, then_target, else_target } => match (outcome(then_target), outcome(else_target))
+            {
                 (Some((a, x)), Some((b, y))) if a == b && a != bb => {
                     if x == y {
                         Some((a, x))
@@ -180,8 +147,7 @@ pub(super) fn fold(
             && f.blocks[bb.index()].insts.iter().all(|&v| {
                 let r = f.inst(v);
                 r.is_dead()
-                    || (!r.is_pinned()
-                        && (r.op.is_pure_for_gvn() || matches!(r.op, Opcode::Load | Opcode::Copy)))
+                    || (!r.is_pinned() && (r.op.is_pure_for_gvn() || matches!(r.op, Opcode::Load | Opcode::Copy)))
             })
         {
             uniform[bb.index()] = result;

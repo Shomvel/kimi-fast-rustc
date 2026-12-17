@@ -10,9 +10,7 @@ impl RegAllocator {
         self.copy_adj_start.clear();
         self.copy_adj_start.resize(nv + 1, 0);
         self.copy_adj.clear();
-        if self.copy_edges.is_empty() {
-            return;
-        }
+        if self.copy_edges.is_empty() { return; }
         for &(a, b, _) in &self.copy_edges {
             self.copy_adj_start[a as usize + 1] += 1;
             if b & PREG_TAG == 0 {
@@ -79,9 +77,7 @@ impl RegAllocator {
                 continue;
             }
             for &(n2, w2, _) in self.copy_adj_of(n).iter().take(MAX_HINT_NEIGHBORS) {
-                if n2 == vreg {
-                    continue;
-                }
+                if n2 == vreg { continue; }
                 let r2 = if n2 & PREG_TAG != 0 { n2 as u8 } else { self.last_reg[n2 as usize] };
                 if r2 != NO_REG {
                     add(out, r2, (w / 2).min(u64::from(w2)));
@@ -105,15 +101,11 @@ impl RegAllocator {
         let mut set = PRegSet::EMPTY;
         let mut hot = false;
         for &(n, w, blk) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
-            if n & PREG_TAG != 0 {
-                continue;
-            }
+            if n & PREG_TAG != 0 { continue; }
             let rn = self.last_reg[n as usize];
             let (s, l) = self.edge_range[blk as usize];
             let pairs = &self.edge_pairs[s as usize..(s + l) as usize];
-            if rn == NO_REG || !pairs.contains(&(vreg, n)) {
-                continue;
-            }
+            if rn == NO_REG || !pairs.contains(&(vreg, n)) { continue; }
             for &(a, q) in pairs.iter().take(4 * MAX_HINT_NEIGHBORS) {
                 if q != n && self.last_reg[a as usize] == rn {
                     let r = self.last_reg[q as usize];
@@ -281,9 +273,7 @@ impl RegAllocator {
     /// its uses and currently sits in a register without having been spilled.
     #[inline]
     pub(crate) fn is_cheap_remat_base(&self, vreg: u32) -> bool {
-        if !self.has_remat_base {
-            return false;
-        }
+        if !self.has_remat_base { return false; }
         let base = self.remat_base[vreg as usize];
         base != NONE
             && self.remat_base_covers[vreg as usize]
@@ -298,9 +288,7 @@ impl RegAllocator {
     }
 
     pub(crate) fn allocate_bank(&mut self, bank: usize, env: &RegEnv) -> Result<(), String> {
-        if self.bank_count[bank] == 0 {
-            return Ok(());
-        }
+        if self.bank_count[bank] == 0 { return Ok(()); }
         let regs: &[PReg] = &env.allocatable[bank];
         self.unhandled.clear();
         self.unhandled_init.clear();
@@ -327,9 +315,7 @@ impl RegAllocator {
         self.min_inactive_from = u32::MAX;
         loop {
             let k = if self.unhandled.is_empty() {
-                if init_idx >= self.unhandled_init.len() {
-                    break;
-                }
+                if init_idx >= self.unhandled_init.len() { break; }
                 let k = self.unhandled_init[init_idx];
                 init_idx += 1;
                 k
@@ -370,11 +356,7 @@ impl RegAllocator {
                     } else if it.ranges[k].from > pos {
                         let nf = it.ranges[k].from;
                         self.active.swap_remove(i);
-                        self.inactive.push(InactiveEntry {
-                            id: e.id,
-                            next_from: nf,
-                            reg: e.reg,
-                        });
+                        self.inactive.push(InactiveEntry { id: e.id, next_from: nf, reg: e.reg });
                         if nf < self.min_inactive_from {
                             self.min_inactive_from = nf;
                         }
@@ -435,12 +417,7 @@ impl RegAllocator {
             let it = &self.intervals[id as usize];
             if it.reg != NO_REG {
                 let ct = it.ranges[0].to;
-                self.active.push(ActiveEntry {
-                    id,
-                    cur_to: ct,
-                    reg: it.reg,
-                    single: it.ranges.len() == 1,
-                });
+                self.active.push(ActiveEntry { id, cur_to: ct, reg: it.reg, single: it.ranges.len() == 1 });
                 if ct < self.min_active_to {
                     self.min_active_to = ct;
                 }
@@ -451,33 +428,36 @@ impl RegAllocator {
 
     #[inline]
     pub(crate) fn std_mask_for(&self, class: RegClass) -> PRegSet {
-        if class.is_vector() {
-            self.std_clobber_mask.union(self.std_vec_clobber_mask)
-        } else {
-            self.std_clobber_mask
-        }
+        if class.is_vector() { self.std_clobber_mask.union(self.std_vec_clobber_mask) } else { self.std_clobber_mask }
     }
 
     #[inline]
     pub(crate) fn next_std_clobber(&self, scan: &mut [u32], cur: &Interval, start: u32, limit: u32) -> Option<u32> {
-        if limit <= start || self.std_clobbers.first().is_none_or(|x| x.from >= cur.end().min(limit)) {
-            return None;
-        }
+        if limit <= start || self.std_clobbers.first().is_none_or(|x| x.from >= cur.end().min(limit)) { return None; }
         Self::fixed_hinted(scan, &self.std_clobbers, 2 * PREG_LIMIT as usize, cur, start, limit)
     }
 
     /// First position `>= start` (below `limit`) where `cur` intersects an
     /// explicit fixed range of `r` (excluding the shared `std_clobbers` list).
     #[inline]
-    pub(crate) fn next_explicit_fixed_below(&self, scan: &mut [u32], r: PReg, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
-        if limit <= start {
-            return None;
-        }
+    pub(crate) fn next_explicit_fixed_below(
+        &self,
+        scan: &mut [u32],
+        r: PReg,
+        cur: &Interval,
+        start: u32,
+        limit: u32,
+    ) -> Option<u32> {
+        if limit <= start { return None; }
         // Sorted by start: a list that starts after `cur` ends misses it.
         let end = cur.end();
         let a = if self.fixed_nonempty.contains(r) {
             let fx = &self.fixed[r.index()];
-            if fx.first().is_none_or(|x| x.from >= end) { None } else { Self::fixed_hinted(scan, fx, r.index(), cur, start, limit) }
+            if fx.first().is_none_or(|x| x.from >= end) {
+                None
+            } else {
+                Self::fixed_hinted(scan, fx, r.index(), cur, start, limit)
+            }
         } else {
             None
         };
@@ -489,13 +469,24 @@ impl RegAllocator {
         if limit <= start {
             return a;
         }
-        let b = if fv.first().is_none_or(|x| x.from >= end) { None } else { Self::fixed_hinted(scan, fv, PREG_LIMIT as usize + r.index(), cur, start, limit) };
+        let b = if fv.first().is_none_or(|x| x.from >= end) {
+            None
+        } else {
+            Self::fixed_hinted(scan, fv, PREG_LIMIT as usize + r.index(), cur, start, limit)
+        };
         b.or(a)
     }
 
     /// [`next_intersection_below`] of the fixed list `fx` with hint `slot`.
     #[inline]
-    pub(crate) fn fixed_hinted(scan: &mut [u32], fx: &[Range], slot: usize, cur: &Interval, start: u32, limit: u32) -> Option<u32> {
+    pub(crate) fn fixed_hinted(
+        scan: &mut [u32],
+        fx: &[Range],
+        slot: usize,
+        cur: &Interval,
+        start: u32,
+        limit: u32,
+    ) -> Option<u32> {
         let hint = scan.get_mut(slot);
         let k = seek_hint(fx, hint.as_deref().copied().unwrap_or(0), start);
         if let Some(h) = hint {
@@ -509,8 +500,7 @@ impl RegAllocator {
     /// range, so the hint cannot introduce an extra split at a clobber.
     #[inline]
     pub(crate) fn conflicts_with_fixed(&self, r: PReg, it: &Interval) -> bool {
-        if self.std_mask_for(it.class).contains(r)
-            && self.next_std_clobber(&mut [], it, it.start(), it.end()).is_some()
+        if self.std_mask_for(it.class).contains(r) && self.next_std_clobber(&mut [], it, it.start(), it.end()).is_some()
         {
             return true;
         }
@@ -541,9 +531,7 @@ impl RegAllocator {
         let mut blocked = if std_hit.is_some() { std_mask } else { PRegSet::EMPTY };
         for &e in &self.active {
             let pr = PReg(e.reg);
-            if blocked.contains(pr) {
-                continue;
-            }
+            if blocked.contains(pr) { continue; }
             if e.cur_to > start {
                 blocked.insert(pr);
             } else if !e.single {
@@ -563,9 +551,7 @@ impl RegAllocator {
         if end > self.min_inactive_from {
             for &e in &self.inactive {
                 let pr = PReg(e.reg);
-                if blocked.contains(pr) || e.next_from >= end {
-                    continue;
-                }
+                if blocked.contains(pr) || e.next_from >= end { continue; }
                 if single_range {
                     blocked.insert(pr);
                 } else {
@@ -576,9 +562,7 @@ impl RegAllocator {
                 }
             }
         }
-        let mut whole = |r: PReg| {
-            !blocked.contains(r) && !self.conflicts_with_explicit_fixed_scan(&mut scan, r, cur)
-        };
+        let mut whole = |r: PReg| !blocked.contains(r) && !self.conflicts_with_explicit_fixed_scan(&mut scan, r, cur);
         let reuse_avoid_reg = (cur.start() == self.def_pos[cur.vreg as usize])
             .then(|| self.reuse_avoid.get(cur.vreg as usize).copied().unwrap_or(NONE))
             .filter(|&av| av != NONE)
@@ -625,20 +609,16 @@ impl RegAllocator {
         // that closes a cycle of moves (see `cycle_regs`) or triggers a
         // hot-loop scratch bounce, which outweighs a new callee save.
         let hot_avoid = hot_cycle
-            || (reuse_avoid_reg.is_some()
-                && self.block_weight[self.def_block[cur.vreg as usize] as usize] > 1);
+            || (reuse_avoid_reg.is_some() && self.block_weight[self.def_block[cur.vreg as usize] as usize] > 1);
         let (save_cost, cycle_cost) = if hot_avoid { (2, 3) } else { (2, 1) };
         let mut pick: Option<(u8, PReg)> = None;
         for &r in regs {
-            let rank = save_cost * u8::from(env.callee_saved.contains(r) && !self.used_callee.contains(r)) + cycle_cost * u8::from(avoid.contains(r));
-            if pick.is_some_and(|(b, _)| b <= rank) {
-                continue;
-            }
+            let rank = save_cost * u8::from(env.callee_saved.contains(r) && !self.used_callee.contains(r))
+                + cycle_cost * u8::from(avoid.contains(r));
+            if pick.is_some_and(|(b, _)| b <= rank) { continue; }
             if whole(r) {
                 pick = Some((rank, r));
-                if rank == 0 {
-                    break;
-                }
+                if rank == 0 { break; }
             }
         }
         if let Some((_, r)) = pick {
@@ -652,9 +632,7 @@ impl RegAllocator {
         for &e in &self.active {
             let r = e.reg as usize;
             let fu = free_until[r];
-            if fu <= start {
-                continue;
-            }
+            if fu <= start { continue; }
             if e.cur_to > start {
                 free_until[r] = start;
             } else if !e.single {
@@ -676,9 +654,7 @@ impl RegAllocator {
             for &e in &self.inactive {
                 let r = e.reg as usize;
                 let fu = free_until[r];
-                if fu <= start || e.next_from >= fu || e.next_from >= end {
-                    continue;
-                }
+                if fu <= start || e.next_from >= fu || e.next_from >= end { continue; }
                 if single_range {
                     free_until[r] = e.next_from;
                 } else {
@@ -729,23 +705,17 @@ impl RegAllocator {
             }
         }
         let eff = free_until[best.index()] & !1;
-        if eff <= start {
-            return false;
-        }
+        if eff <= start { return false; }
         // A register for a prefix without any use only adds moves (and
         // reloads inside loops): let `alloc_blocked` spill or evict instead.
         let cur = &self.intervals[id as usize];
-        if cur.next_reg_use(&self.uses, start).is_none_or(|u| u >= eff) {
-            return false;
-        }
+        if cur.next_reg_use(&self.uses, start).is_none_or(|u| u >= eff) { return false; }
         // A split inside a loop that `cur` already lives at the entry of
         // (a loop-carried or invariant value losing its register, typically
         // at a call clobber) moves it on every turn: evict instead.
         if eff < end {
             let h = self.loop_inner[self.inst_block[(eff / 2) as usize] as usize];
-            if h != NONE && cur.covers(self.block_start[h as usize]) {
-                return false;
-            }
+            if h != NONE && cur.covers(self.block_start[h as usize]) { return false; }
         }
         self.assign(id, best, env);
         let child = self.split(id, eff);
@@ -771,13 +741,19 @@ impl RegAllocator {
         let mut back = if h != NONE { self.back_pos[b] } else { NONE };
         while h != NONE {
             let hs = self.block_start[h as usize];
-            let he = if back != NONE { back } else { self.block_start.get(self.loop_end[h as usize] as usize + 1).copied().unwrap_or(2 * self.inst_block.len() as u32) };
+            let he = if back != NONE {
+                back
+            } else {
+                self.block_start
+                    .get(self.loop_end[h as usize] as usize + 1)
+                    .copied()
+                    .unwrap_or(2 * self.inst_block.len() as u32)
+            };
             back = NONE;
-            if u < he {
-                break;
-            }
+            if u < he { break; }
             if it.covers(hs) {
-                let us = &self.uses[self.use_start[it.vreg as usize] as usize..self.use_start[it.vreg as usize + 1] as usize];
+                let us = &self.uses
+                    [self.use_start[it.vreg as usize] as usize..self.use_start[it.vreg as usize + 1] as usize];
                 let k = us.partition_point(|&x| (x >> 1) < hs);
                 if let Some(&x) = us[k..].iter().find(|&&x| x & 1 != 0)
                     && (x >> 1) < start
@@ -793,9 +769,7 @@ impl RegAllocator {
     /// Populates per-vreg hotness summaries lazily on the first spill eviction
     /// (`alloc_blocked`), adding zero overhead for functions that never spill.
     pub(crate) fn ensure_vreg_weights(&mut self) {
-        if self.vreg_weights_ready {
-            return;
-        }
+        if self.vreg_weights_ready { return; }
         self.vreg_weights_ready = true;
         let nv = self.def_pos.len();
         self.vreg_use_weight.clear();
@@ -865,12 +839,8 @@ impl RegAllocator {
                 0
             };
         }
-        if mw <= w_cur && self.is_cheap_remat_base(v) {
-            return 0;
-        }
-        if mw < w_cur {
-            return 0;
-        }
+        if mw <= w_cur && self.is_cheap_remat_base(v) { return 0; }
+        if mw < w_cur { return 0; }
         if mw > w_cur {
             return 2;
         }
@@ -880,11 +850,7 @@ impl RegAllocator {
         // non-branching loop every instruction runs on every turn, so Belady's
         // furthest-next-use rule must remain in effect to avoid spilling
         // short-lived temporaries ahead of dormant loop-carried values.
-        if w_cur >= 4
-            && cur_loop != NONE
-            && cur_b != cur_loop as usize
-            && self.loop_branching[cur_loop as usize]
-        {
+        if w_cur >= 4 && cur_loop != NONE && cur_b != cur_loop as usize && self.loop_branching[cur_loop as usize] {
             let flags = self.vreg_hot_flags[v as usize];
             if flags & VREG_LOOP_CARRIED != 0 {
                 let uw = self.vreg_use_weight[v as usize];
@@ -978,9 +944,7 @@ impl RegAllocator {
         for &r in regs {
             let ri = r.index();
             let up = use_pos[ri];
-            if up <= fu {
-                continue;
-            }
+            if up <= fu { continue; }
             let tier = reg_tier[ri];
             let (t2_mw, t2_uw) = if tier >= 2 { (reg_max_weight[ri], reg_use_weight[ri]) } else { (0, 0) };
             let key = (tier, t2_mw, t2_uw, Reverse(up), Some(r) != hint);
@@ -996,7 +960,10 @@ impl RegAllocator {
                     // Cold block: never evict a hot/loop interval when `cur`
                     // does not require a register at `start`.
                     true
-                } else if (self.is_remat(vreg) || (self.vreg_max_weight[vreg as usize] <= w_cur && self.is_cheap_remat_base(vreg))) && best_tier >= 1 {
+                } else if (self.is_remat(vreg)
+                    || (self.vreg_max_weight[vreg as usize] <= w_cur && self.is_cheap_remat_base(vreg)))
+                    && best_tier >= 1
+                {
                     // Rematerializing `cur` at `fu` avoids a stack spill.
                     true
                 } else if best_tier >= 2 {
@@ -1008,9 +975,7 @@ impl RegAllocator {
                     let cur_uw = self.vreg_use_weight[vreg as usize];
                     cur_tier < 2
                         || cur_mw < reg_max_weight[ri]
-                        || (cur_b != cur_loop as usize
-                            && cur_mw == reg_max_weight[ri]
-                            && cur_uw < reg_use_weight[ri])
+                        || (cur_b != cur_loop as usize && cur_mw == reg_max_weight[ri] && cur_uw < reg_use_weight[ri])
                 } else {
                     false
                 }
@@ -1049,7 +1014,8 @@ impl RegAllocator {
         let mut victims: Vec<u32> = Vec::new();
         {
             let cur = &self.intervals[id as usize];
-            for (a, ar) in self.active.iter().map(|e| (e.id, e.reg)).chain(self.inactive.iter().map(|e| (e.id, e.reg))) {
+            for (a, ar) in self.active.iter().map(|e| (e.id, e.reg)).chain(self.inactive.iter().map(|e| (e.id, e.reg)))
+            {
                 if ar == reg.0 {
                     let it = &self.intervals[a as usize];
                     if next_intersection_hinted(&it.ranges, it.scan, &cur.ranges, start, u32::MAX).is_some() {
@@ -1075,9 +1041,7 @@ impl RegAllocator {
         while h != NONE {
             let e = self.loop_end[h as usize] as usize + 1;
             let end = self.block_start.get(e).copied().unwrap_or(u32::MAX);
-            if end > limit {
-                break;
-            }
+            if end > limit { break; }
             q = q.max(end);
             h = self.loop_parent[h as usize];
         }
@@ -1132,9 +1096,7 @@ impl RegAllocator {
                     self.inactive.swap_remove(idx);
                 }
             }
-            if c == NONE {
-                return;
-            }
+            if c == NONE { return; }
             c
         };
         let (rs, nu, vreg, class) = {
@@ -1204,5 +1166,4 @@ impl RegAllocator {
         self.intervals.push(child);
         (self.intervals.len() - 1) as u32
     }
-
 }

@@ -2,8 +2,8 @@
 
 use super::Converter;
 use kfrc_body::{
-    AsmOperand, AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BlockId,
-    Constant, ConstantKind, InlineAsmStmt, Mutability, Operand, Place, Rvalue, SwitchTargets, Terminator, UnwindAction,
+    AsmOperand, AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BlockId, Constant, ConstantKind,
+    InlineAsmStmt, Mutability, Operand, Place, Rvalue, SwitchTargets, Terminator, UnwindAction,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty};
@@ -18,24 +18,16 @@ impl<'tcx> Converter<'tcx> {
         }
     }
 
-    pub(super) fn terminator(
-        &mut self,
-        terminator: &mir::Terminator<'tcx>,
-    ) -> Result<Terminator, String> {
+    pub(super) fn terminator(&mut self, terminator: &mir::Terminator<'tcx>) -> Result<Terminator, String> {
         let block = |target: &mir::BasicBlock| BlockId(target.as_u32());
         Ok(match &terminator.kind {
             mir::TerminatorKind::Goto { target } => Terminator::Goto(block(target)),
             mir::TerminatorKind::FalseEdge { real_target, .. }
-            | mir::TerminatorKind::FalseUnwind { real_target, .. } => {
-                Terminator::Goto(block(real_target))
-            }
+            | mir::TerminatorKind::FalseUnwind { real_target, .. } => Terminator::Goto(block(real_target)),
             mir::TerminatorKind::SwitchInt { discr, targets } => Terminator::SwitchInt {
                 discriminant: self.operand(discr)?,
                 targets: SwitchTargets {
-                    cases: targets
-                        .iter()
-                        .map(|(value, target)| (value, block(&target)))
-                        .collect(),
+                    cases: targets.iter().map(|(value, target)| (value, block(&target))).collect(),
                     otherwise: block(&targets.otherwise()),
                 },
             },
@@ -43,21 +35,11 @@ impl<'tcx> Converter<'tcx> {
             mir::TerminatorKind::Unreachable => Terminator::Unreachable,
             mir::TerminatorKind::UnwindResume => Terminator::UnwindResume,
             mir::TerminatorKind::UnwindTerminate(_) => Terminator::UnwindTerminate,
-            mir::TerminatorKind::Drop {
-                place,
-                target,
-                unwind,
-                ..
-            } => {
+            mir::TerminatorKind::Drop { place, target, unwind, .. } => {
                 let mir = self.tcx.instance_mir(self.instance.def);
                 let dropped_ty = self.monomorphize(place.ty(&mir.local_decls, self.tcx).ty);
                 if matches!(dropped_ty.kind(), ty::Dynamic(..)) {
-                    return self.dynamic_drop(
-                        *place,
-                        dropped_ty,
-                        block(target),
-                        self.unwind(unwind),
-                    );
+                    return self.dynamic_drop(*place, dropped_ty, block(target), self.unwind(unwind));
                 }
                 let instance = Instance::resolve_drop_in_place(self.tcx, dropped_ty);
                 if matches!(instance.def, InstanceKind::DropGlue(_, None)) {
@@ -66,10 +48,7 @@ impl<'tcx> Converter<'tcx> {
                 let ptr_ty = self.ty(Ty::new_mut_ptr(self.tcx, dropped_ty));
                 let pointer = self.builder.add_unnamed(ptr_ty, Mutability::Not);
                 let dropped_place = self.place(*place)?;
-                self.builder.assign(
-                    Place::local(pointer),
-                    Rvalue::RawPointer(Mutability::Mut, dropped_place),
-                );
+                self.builder.assign(Place::local(pointer), Rvalue::RawPointer(Mutability::Mut, dropped_place));
                 let abi = crate::abi::instance_abi(self.tcx, instance)?;
                 let mut args = vec![Operand::Copy(Place::local(pointer))];
                 if instance.def.requires_caller_location(self.tcx) {
@@ -92,13 +71,7 @@ impl<'tcx> Converter<'tcx> {
                 }
             }
             mir::TerminatorKind::Call { .. } => return self.call_terminator(terminator),
-            mir::TerminatorKind::Assert {
-                cond,
-                expected,
-                msg,
-                target,
-                ..
-            } => {
+            mir::TerminatorKind::Assert { cond, expected, msg, target, .. } => {
                 if !self.tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
                     return Ok(Terminator::Goto(block(target)));
                 }
@@ -115,9 +88,7 @@ impl<'tcx> Converter<'tcx> {
                         args.push(self.operand(found)?);
                         rustc_hir::LangItem::PanicMisalignedPointerDereference
                     }
-                    mir::AssertKind::NullPointerDereference => {
-                        rustc_hir::LangItem::PanicNullPointerDereference
-                    }
+                    mir::AssertKind::NullPointerDereference => rustc_hir::LangItem::PanicNullPointerDereference,
                     mir::AssertKind::InvalidEnumConstruction(source) => {
                         args.push(self.operand(source)?);
                         rustc_hir::LangItem::PanicInvalidEnumConstruction
@@ -125,19 +96,12 @@ impl<'tcx> Converter<'tcx> {
                     other => other.panic_function(),
                 };
                 args.push(self.caller_location(terminator.source_info)?);
-                let def_id = self
-                    .tcx
-                    .require_lang_item(lang_item, terminator.source_info.span);
+                let def_id = self.tcx.require_lang_item(lang_item, terminator.source_info.span);
                 let callee = self.callee(def_id, ty::List::empty(), terminator.source_info.span)?;
-                let function_ty = self.ty(Ty::new_fn_def(
-                    self.tcx,
-                    def_id,
-                    ty::List::<ty::GenericArg<'tcx>>::empty(),
-                ));
-                let callee = Operand::Constant(self.builder.add_constant(Constant {
-                    ty: function_ty,
-                    kind: ConstantKind::Function(callee),
-                }));
+                let function_ty = self.ty(Ty::new_fn_def(self.tcx, def_id, ty::List::<ty::GenericArg<'tcx>>::empty()));
+                let callee = Operand::Constant(
+                    self.builder.add_constant(Constant { ty: function_ty, kind: ConstantKind::Function(callee) }),
+                );
                 let failure = BlockId((self.original_blocks + self.pending_blocks.len()) as u32);
                 let never_ty = self.ty(self.tcx.types.never);
                 let result = self.builder.add_unnamed(never_ty, Mutability::Not);
@@ -153,20 +117,10 @@ impl<'tcx> Converter<'tcx> {
                 ));
                 Terminator::SwitchInt {
                     discriminant: condition,
-                    targets: SwitchTargets {
-                        cases: vec![(u128::from(*expected), block(target))],
-                        otherwise: failure,
-                    },
+                    targets: SwitchTargets { cases: vec![(u128::from(*expected), block(target))], otherwise: failure },
                 }
             }
-            mir::TerminatorKind::InlineAsm {
-                template,
-                operands,
-                options,
-                targets,
-                unwind,
-                ..
-            } => {
+            mir::TerminatorKind::InlineAsm { template, operands, options, targets, unwind, .. } => {
                 if targets.len() == 1 && operands.is_empty() && is_x86_fence_inline_asm(template) {
                     let unit_ty = self.ty(self.tcx.types.unit);
                     let sink = self.builder.add_unnamed(unit_ty, Mutability::Mut);
@@ -188,10 +142,7 @@ impl<'tcx> Converter<'tcx> {
                     && options.contains(rustc_ast::InlineAsmOptions::PRESERVES_FLAGS)
                     && targets.len() == 1
                     && operands.iter().all(|op| {
-                        !matches!(
-                            op,
-                            mir::InlineAsmOperand::Out { .. } | mir::InlineAsmOperand::Label { .. }
-                        )
+                        !matches!(op, mir::InlineAsmOperand::Out { .. } | mir::InlineAsmOperand::Label { .. })
                     })
                 {
                     for operand in operands.iter() {
@@ -204,19 +155,14 @@ impl<'tcx> Converter<'tcx> {
                                 let sink = self.builder.add_unnamed(local_ty, Mutability::Not);
                                 self.builder.assign(Place::local(sink), Rvalue::Opaque(val));
                             }
-                            mir::InlineAsmOperand::InOut {
-                                in_value,
-                                out_place,
-                                ..
-                            } => {
+                            mir::InlineAsmOperand::InOut { in_value, out_place, .. } => {
                                 let val = self.operand(in_value)?;
                                 if let Some(place) = out_place {
                                     let dst = self.place(*place)?;
                                     self.builder.assign(dst, Rvalue::Opaque(val));
                                 } else {
                                     let mir = self.tcx.instance_mir(self.instance.def);
-                                    let val_ty = self
-                                        .monomorphize(in_value.ty(&mir.local_decls, self.tcx));
+                                    let val_ty = self.monomorphize(in_value.ty(&mir.local_decls, self.tcx));
                                     let local_ty = self.ty(val_ty);
                                     let sink = self.builder.add_unnamed(local_ty, Mutability::Not);
                                     self.builder.assign(Place::local(sink), Rvalue::Opaque(val));
@@ -225,8 +171,7 @@ impl<'tcx> Converter<'tcx> {
                             mir::InlineAsmOperand::Const { .. }
                             | mir::InlineAsmOperand::SymFn { .. }
                             | mir::InlineAsmOperand::SymStatic { .. } => {}
-                            mir::InlineAsmOperand::Out { .. }
-                            | mir::InlineAsmOperand::Label { .. } => unreachable!(),
+                            mir::InlineAsmOperand::Out { .. } | mir::InlineAsmOperand::Label { .. } => unreachable!(),
                         }
                     }
                     return Ok(Terminator::Goto(block(&targets[0])));
@@ -244,11 +189,7 @@ impl<'tcx> Converter<'tcx> {
                         rustc_ast::InlineAsmTemplatePiece::String(s) => {
                             conv_template.push(AsmTemplatePiece::Str(s.to_string()));
                         }
-                        rustc_ast::InlineAsmTemplatePiece::Placeholder {
-                            operand_idx,
-                            modifier,
-                            ..
-                        } => {
+                        rustc_ast::InlineAsmTemplatePiece::Placeholder { operand_idx, modifier, .. } => {
                             conv_template.push(AsmTemplatePiece::Placeholder {
                                 operand_idx: *operand_idx as u16,
                                 modifier: *modifier,
@@ -269,33 +210,20 @@ impl<'tcx> Converter<'tcx> {
                         mir::InlineAsmOperand::Out { reg, late, place } => {
                             let spec = convert_x86_reg_spec(*reg, place.is_none())?;
                             let (pl, ty) = if let Some(p) = place {
-                                let p_ty = self
-                                    .monomorphize(p.ty(&mir.local_decls, self.tcx).ty);
+                                let p_ty = self.monomorphize(p.ty(&mir.local_decls, self.tcx).ty);
                                 (Some(self.place(*p)?), Some(self.ty(p_ty)))
                             } else {
                                 (None, None)
                             };
-                            conv_operands.push(AsmOperand::Out {
-                                reg: spec,
-                                late: *late,
-                                place: pl,
-                                ty,
-                            });
+                            conv_operands.push(AsmOperand::Out { reg: spec, late: *late, place: pl, ty });
                         }
-                        mir::InlineAsmOperand::InOut {
-                            reg,
-                            late,
-                            in_value,
-                            out_place,
-                        } => {
+                        mir::InlineAsmOperand::InOut { reg, late, in_value, out_place } => {
                             let spec = convert_x86_reg_spec(*reg, false)?;
                             let in_val = self.operand(in_value)?;
-                            let in_mir_ty =
-                                self.monomorphize(in_value.ty(&mir.local_decls, self.tcx));
+                            let in_mir_ty = self.monomorphize(in_value.ty(&mir.local_decls, self.tcx));
                             let in_ty = self.ty(in_mir_ty);
                             let (out_pl, out_ty) = if let Some(p) = out_place {
-                                let p_ty = self
-                                    .monomorphize(p.ty(&mir.local_decls, self.tcx).ty);
+                                let p_ty = self.monomorphize(p.ty(&mir.local_decls, self.tcx).ty);
                                 (Some(self.place(*p)?), Some(self.ty(p_ty)))
                             } else {
                                 (None, None)
@@ -313,26 +241,17 @@ impl<'tcx> Converter<'tcx> {
                             let c = self.monomorphize(value.const_);
                             let bits = c
                                 .try_eval_bits(self.tcx, ty::TypingEnv::fully_monomorphized())
-                                .ok_or_else(|| {
-                                    "terminator \"InlineAsm\" (non-scalar const)".to_owned()
-                                })?;
+                                .ok_or_else(|| "terminator \"InlineAsm\" (non-scalar const)".to_owned())?;
                             let c_ty = c.ty();
                             let text = if c_ty.is_signed() {
                                 let sz = self
                                     .tcx
-                                    .layout_of(
-                                        ty::TypingEnv::fully_monomorphized().as_query_input(c_ty),
-                                    )
-                                    .map_err(|_| {
-                                        "terminator \"InlineAsm\" (const layout)".to_owned()
-                                    })?
+                                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(c_ty))
+                                    .map_err(|_| "terminator \"InlineAsm\" (const layout)".to_owned())?
                                     .size
                                     .bits();
-                                let signed = if sz < 128 {
-                                    ((bits << (128 - sz)) as i128) >> (128 - sz)
-                                } else {
-                                    bits as i128
-                                };
+                                let signed =
+                                    if sz < 128 { ((bits << (128 - sz)) as i128) >> (128 - sz) } else { bits as i128 };
                                 signed.to_string()
                             } else {
                                 bits.to_string()
@@ -342,30 +261,20 @@ impl<'tcx> Converter<'tcx> {
                         mir::InlineAsmOperand::SymFn { value } => {
                             let fn_ty = self.monomorphize(value.ty());
                             let ty::FnDef(def_id, args) = *fn_ty.kind() else {
-                                return Err(format!(
-                                    "InlineAsm SymFn non-FnDef type: {fn_ty}"
-                                ));
+                                return Err(format!("InlineAsm SymFn non-FnDef type: {fn_ty}"));
                             };
-                            let inst = Instance::try_resolve(
-                                self.tcx,
-                                ty::TypingEnv::fully_monomorphized(),
-                                def_id,
-                                args,
-                            )
-                            .ok()
-                            .flatten()
-                            .ok_or_else(|| format!("InlineAsm SymFn unresolved: {fn_ty}"))?;
+                            let inst =
+                                Instance::try_resolve(self.tcx, ty::TypingEnv::fully_monomorphized(), def_id, args)
+                                    .ok()
+                                    .flatten()
+                                    .ok_or_else(|| format!("InlineAsm SymFn unresolved: {fn_ty}"))?;
                             crate::constants::require_direct_linkage(self.tcx, inst.def_id())?;
                             let sym = self.tcx.symbol_name(inst).name.to_string();
                             conv_operands.push(AsmOperand::SymFn(sym));
                         }
                         mir::InlineAsmOperand::SymStatic { def_id } => {
                             crate::constants::require_direct_linkage(self.tcx, *def_id)?;
-                            let sym = self
-                                .tcx
-                                .symbol_name(Instance::mono(self.tcx, *def_id))
-                                .name
-                                .to_string();
+                            let sym = self.tcx.symbol_name(Instance::mono(self.tcx, *def_id)).name.to_string();
                             conv_operands.push(AsmOperand::SymStatic(sym));
                         }
                         mir::InlineAsmOperand::Label { .. } => {
@@ -375,8 +284,7 @@ impl<'tcx> Converter<'tcx> {
                 }
                 let conv_options = AsmOptions {
                     att_syntax: options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX),
-                    preserves_flags: options
-                        .contains(rustc_ast::InlineAsmOptions::PRESERVES_FLAGS),
+                    preserves_flags: options.contains(rustc_ast::InlineAsmOptions::PRESERVES_FLAGS),
                     pure: options.contains(rustc_ast::InlineAsmOptions::PURE),
                     nomem: options.contains(rustc_ast::InlineAsmOptions::NOMEM),
                     readonly: options.contains(rustc_ast::InlineAsmOptions::READONLY),
@@ -405,11 +313,7 @@ fn is_x86_fence_inline_asm(template: &[rustc_ast::InlineAsmTemplatePiece]) -> bo
             rustc_ast::InlineAsmTemplatePiece::Placeholder { .. } => return false,
         }
     }
-    let norm: String = rendered
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let norm: String = rendered.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     matches!(
         norm.as_str(),
         "mfence"
@@ -451,9 +355,7 @@ fn is_noop_inline_asm(template: &[rustc_ast::InlineAsmTemplatePiece]) -> bool {
                     }
                     i += 1;
                 }
-                if !closed {
-                    return false;
-                }
+                if !closed { return false; }
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
                 i += 2;
@@ -478,8 +380,7 @@ fn convert_x86_reg_spec(
     is_discarded_clobber: bool,
 ) -> Result<AsmRegSpec, String> {
     use rustc_target::asm::{
-        InlineAsmReg, InlineAsmRegClass, InlineAsmRegOrRegClass, X86InlineAsmReg as R,
-        X86InlineAsmRegClass as C,
+        InlineAsmReg, InlineAsmRegClass, InlineAsmRegOrRegClass, X86InlineAsmReg as R, X86InlineAsmRegClass as C,
     };
     match reg {
         InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(r)) => {

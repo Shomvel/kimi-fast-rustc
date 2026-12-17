@@ -15,8 +15,8 @@ use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{BinaryOp, PassMode, SimdOp, TyId, TypeOracle, TypeShape};
 
 use crate::ir::{
-    BlockId, DomTree, Function, Opcode, Terminator, ValueFact, ValueId, try_decode_binop,
-    try_decode_cast, try_decode_float_intrinsic, try_decode_unop,
+    BlockId, DomTree, Function, Opcode, Terminator, ValueFact, ValueId, try_decode_binop, try_decode_cast,
+    try_decode_float_intrinsic, try_decode_unop,
 };
 use crate::stage::{LirFunction, SirFunction};
 use crate::target_features::{SimdLegality, simd_legality};
@@ -43,11 +43,7 @@ impl fmt::Display for VerifyError {
 impl std::error::Error for VerifyError {}
 
 fn err(block: Option<BlockId>, value: Option<ValueId>, message: impl Into<String>) -> VerifyError {
-    VerifyError {
-        block,
-        value,
-        message: message.into(),
-    }
+    VerifyError { block, value, message: message.into() }
 }
 
 /// Validate that `ty` is in bounds of `func.types` and uses a supported float width (L20).
@@ -61,11 +57,7 @@ fn check_valid_ty(
         return Err(err(
             block,
             value,
-            format!(
-                "TyId {} out of bounds (types.total_len() = {})",
-                ty.0,
-                func.types.total_len()
-            ),
+            format!("TyId {} out of bounds (types.total_len() = {})", ty.0, func.types.total_len()),
         ));
     }
     if let TypeShape::Float { bits } = func.types.shape(ty)
@@ -89,9 +81,7 @@ fn check_scalar_value_compat(
     block: BlockId,
     value: ValueId,
 ) -> Result<(), VerifyError> {
-    if dst_ty == src_ty {
-        return Ok(());
-    }
+    if dst_ty == src_ty { return Ok(()); }
     let d_vec = func.vec_width_bits(dst_ty);
     let s_vec = func.vec_width_bits(src_ty);
     if d_vec.is_some() || s_vec.is_some() {
@@ -128,13 +118,13 @@ fn check_scalar_value_compat(
             | TypeShape::Reference { .. },
             TypeShape::Float { .. },
         ) => true,
-        (TypeShape::Int { width: dw, .. }, TypeShape::Int { width: sw, .. }) => {
-            dw.bits(64) != sw.bits(64)
+        (TypeShape::Int { width: dw, .. }, TypeShape::Int { width: sw, .. }) => dw.bits(64) != sw.bits(64),
+        (TypeShape::Bool, TypeShape::Int { width, .. }) | (TypeShape::Int { width, .. }, TypeShape::Bool) => {
+            width.bits(64) != 8
         }
-        (TypeShape::Bool, TypeShape::Int { width, .. })
-        | (TypeShape::Int { width, .. }, TypeShape::Bool) => width.bits(64) != 8,
-        (TypeShape::Char, TypeShape::Int { width, .. })
-        | (TypeShape::Int { width, .. }, TypeShape::Char) => width.bits(64) != 32,
+        (TypeShape::Char, TypeShape::Int { width, .. }) | (TypeShape::Int { width, .. }, TypeShape::Char) => {
+            width.bits(64) != 32
+        }
         (TypeShape::Bool, TypeShape::Char) | (TypeShape::Char, TypeShape::Bool) => true,
         _ => false,
     };
@@ -216,11 +206,7 @@ pub fn verify_function_strict(func: &Function) -> Result<(), VerifyError> {
         });
     }
     if actual_has_back_edge && !func.has_loops {
-        return Err(err(
-            None,
-            None,
-            "CFG contains a back-edge but Function::has_loops is false",
-        ));
+        return Err(err(None, None, "CFG contains a back-edge but Function::has_loops is false"));
     }
 
     Ok(())
@@ -232,29 +218,17 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
     }
     let n_insts = func.num_insts();
     if func.insts().len() != func.tys().len() || func.insts().len() != func.facts().len() {
-        return Err(err(
-            None,
-            None,
-            "columnar arrays (insts/tys/facts) have mismatched lengths",
-        ));
+        return Err(err(None, None, "columnar arrays (insts/tys/facts) have mismatched lengths"));
     }
     if func.param_values.len() != func.param_tys.len() {
         return Err(err(
             Some(BlockId(0)),
             None,
-            format!(
-                "param_values length ({}) != param_tys length ({})",
-                func.param_values.len(),
-                func.param_tys.len()
-            ),
+            format!("param_values length ({}) != param_tys length ({})", func.param_values.len(), func.param_tys.len()),
         ));
     }
     if !func.blocks[0].params.is_empty() {
-        return Err(err(
-            Some(BlockId(0)),
-            None,
-            "entry block bb0 must not have BlockParams",
-        ));
+        return Err(err(Some(BlockId(0)), None, "entry block bb0 must not have BlockParams"));
     }
     // Backend v3 S10: Pillar 2 internal calling convention legality gates.
     match func.calling_conv {
@@ -302,20 +276,12 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
     check_valid_ty(func, func.return_ty, Some(BlockId(0)), None)?;
     for (pi, &p) in func.param_values.iter().enumerate() {
         if p.index() >= n_insts {
-            return Err(err(
-                Some(BlockId(0)),
-                Some(p),
-                "entry parameter ValueId out of bounds",
-            ));
+            return Err(err(Some(BlockId(0)), Some(p), "entry parameter ValueId out of bounds"));
         }
         check_valid_ty(func, func.ty(p), Some(BlockId(0)), Some(p))?;
         let rec = func.inst(p);
         if rec.op != Opcode::Param {
-            return Err(err(
-                Some(BlockId(0)),
-                Some(p),
-                "entry parameter does not have Opcode::Param",
-            ));
+            return Err(err(Some(BlockId(0)), Some(p), "entry parameter does not have Opcode::Param"));
         }
         if rec.aux != pi as u32 {
             return Err(err(
@@ -351,11 +317,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                 ));
             }
             if def_block[p.index()].is_valid() {
-                return Err(err(
-                    Some(bb),
-                    Some(p),
-                    "duplicate definition of block parameter",
-                ));
+                return Err(err(Some(bb), Some(p), "duplicate definition of block parameter"));
             }
             check_float_fact(func, p, bb)?;
             def_block[p.index()] = bb;
@@ -367,15 +329,9 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                 return Err(err(Some(bb), Some(v), "instruction ValueId out of bounds"));
             }
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             if matches!(rec.op, Opcode::Param | Opcode::BlockParam) {
-                return Err(err(
-                    Some(bb),
-                    Some(v),
-                    format!("{:?} must not appear inside block.insts", rec.op),
-                ));
+                return Err(err(Some(bb), Some(v), format!("{:?} must not appear inside block.insts", rec.op)));
             }
             if def_block[v.index()].is_valid() {
                 return Err(err(Some(bb), Some(v), "duplicate SSA definition"));
@@ -389,18 +345,10 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
 
     let check_use = |use_bb: BlockId, use_pos: u32, used: ValueId| -> Result<(), VerifyError> {
         if !used.is_valid() || used.index() >= n_insts {
-            return Err(err(
-                Some(use_bb),
-                Some(used),
-                "operand ValueId out of bounds",
-            ));
+            return Err(err(Some(use_bb), Some(used), "operand ValueId out of bounds"));
         }
         if func.inst(used).is_dead() {
-            return Err(err(
-                Some(use_bb),
-                Some(used),
-                "live instruction uses a dead value",
-            ));
+            return Err(err(Some(use_bb), Some(used), "live instruction uses a dead value"));
         }
         let dbb = def_block[used.index()];
         if !dbb.is_valid() {
@@ -408,11 +356,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
         }
         if dbb == use_bb {
             if def_pos[used.index()] >= use_pos {
-                return Err(err(
-                    Some(use_bb),
-                    Some(used),
-                    "intra-block use precedes definition",
-                ));
+                return Err(err(Some(use_bb), Some(used), "intra-block use precedes definition"));
             }
         } else if !dom.dominates(dbb, use_bb) {
             return Err(err(
@@ -462,16 +406,11 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
 
             // Invariant 7 (`rust_semantic_lattice_plan.md` §6.2): Never allow Store or CopyBytes
             // to target a read-only `AliasDomain::Frozen` or `READONLY_CONST` domain!
-            if matches!(rec.op, Opcode::Store | Opcode::CopyBytes)
-                && rec.alias.is_frozen_or_const()
-            {
+            if matches!(rec.op, Opcode::Store | Opcode::CopyBytes) && rec.alias.is_frozen_or_const() {
                 return Err(err(
                     Some(bb),
                     Some(v),
-                    format!(
-                        "write opcode {:?} targets read-only AliasDomain {}",
-                        rec.op, rec.alias
-                    ),
+                    format!("write opcode {:?} targets read-only AliasDomain {}", rec.op, rec.alias),
                 ));
             }
 
@@ -511,22 +450,14 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                     return Err(err(
                         Some(bb),
                         Some(v),
-                        format!(
-                            "indirect_abis index {} out of bounds ({})",
-                            rec.aux,
-                            func.indirect_abis.len()
-                        ),
+                        format!("indirect_abis index {} out of bounds ({})", rec.aux, func.indirect_abis.len()),
                     ));
                 }
                 Opcode::IntIntrinsic if (rec.aux as usize) >= func.intrinsics.len() => {
                     return Err(err(
                         Some(bb),
                         Some(v),
-                        format!(
-                            "intrinsics index {} out of bounds ({})",
-                            rec.aux,
-                            func.intrinsics.len()
-                        ),
+                        format!("intrinsics index {} out of bounds ({})", rec.aux, func.intrinsics.len()),
                     ));
                 }
                 Opcode::InlineAsm => {
@@ -534,11 +465,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                         return Err(err(
                             Some(bb),
                             Some(v),
-                            format!(
-                                "InlineAsmId {} out of bounds ({})",
-                                rec.aux,
-                                func.inline_asms.len()
-                            ),
+                            format!("InlineAsmId {} out of bounds ({})", rec.aux, func.inline_asms.len()),
                         ));
                     }
                     if !rec.is_pinned() {
@@ -547,75 +474,42 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                 }
                 Opcode::BinOp => {
                     let Some(bop) = try_decode_binop(rec.aux) else {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("invalid BinaryOp discriminant {}", rec.aux),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("invalid BinaryOp discriminant {}", rec.aux)));
                     };
-                    let is_float =
-                        func.types.shape(func.ty(v)).is_float();
+                    let is_float = func.types.shape(func.ty(v)).is_float();
                     if !is_float
                         && matches!(bop, BinaryOp::Div | BinaryOp::Rem | BinaryOp::DivExact)
                         && !rec.is_pinned()
                     {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("trapping integer BinOp({bop:?}) must be PINNED"),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("trapping integer BinOp({bop:?}) must be PINNED")));
                     }
                 }
                 Opcode::CheckedBinOp => {
                     if try_decode_binop(rec.aux).is_none() {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("invalid CheckedBinOp discriminant {}", rec.aux),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("invalid CheckedBinOp discriminant {}", rec.aux)));
                     }
                 }
                 Opcode::UnaryOp => {
                     if try_decode_unop(rec.aux).is_none() {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("invalid UnaryOp discriminant {}", rec.aux),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("invalid UnaryOp discriminant {}", rec.aux)));
                     }
                 }
                 Opcode::Cast => {
                     if try_decode_cast(rec.aux).is_none() {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("invalid CastKind discriminant {}", rec.aux),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("invalid CastKind discriminant {}", rec.aux)));
                     }
                     if rec.is_signed() {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            "Opcode::Cast must not set inst_flags::SIGNED (L30)",
-                        ));
+                        return Err(err(Some(bb), Some(v), "Opcode::Cast must not set inst_flags::SIGNED (L30)"));
                     }
                 }
                 Opcode::FloatIntrinsic => {
                     if try_decode_float_intrinsic(rec.aux).is_none() {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("invalid FloatIntrinsic discriminant {}", rec.aux),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("invalid FloatIntrinsic discriminant {}", rec.aux)));
                     }
                 }
                 Opcode::BoundsCheck => {
                     if !rec.is_pinned() {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("{:?} must be PINNED", rec.op),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("{:?} must be PINNED", rec.op)));
                     }
                 }
                 Opcode::HeapAlloc => {
@@ -642,10 +536,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                         return Err(err(
                             Some(bb),
                             Some(v),
-                            format!(
-                                "HeapFree requires 3 extra operands [ptr, size, align], got {}",
-                                rec.b
-                            ),
+                            format!("HeapFree requires 3 extra operands [ptr, size, align], got {}", rec.b),
                         ));
                     }
                 }
@@ -668,8 +559,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
             // Invariant 3: Bank / ValueRepr contracts.
             match rec.op {
                 Opcode::CheckedBinOp
-                    if is_lir
-                        && matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _))) =>
+                    if is_lir && matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _))) =>
                 {
                     return Err(err(
                         Some(bb),
@@ -686,31 +576,19 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                         || func.vec_width_bits(func.ty(ValueId(rec.a))).is_some()
                         || func.vec_width_bits(func.ty(ValueId(rec.b))).is_some()
                     {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            "PackWords is forbidden on TypeShape::Simd vectors",
-                        ));
+                        return Err(err(Some(bb), Some(v), "PackWords is forbidden on TypeShape::Simd vectors"));
                     }
                 }
                 Opcode::ExtractWord => {
                     if func.vec_width_bits(func.ty(v)).is_some()
                         || func.vec_width_bits(func.ty(ValueId(rec.a))).is_some()
                     {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            "ExtractWord is forbidden on TypeShape::Simd vectors",
-                        ));
+                        return Err(err(Some(bb), Some(v), "ExtractWord is forbidden on TypeShape::Simd vectors"));
                     }
                 }
                 Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 => {
                     let Some(sop) = SimdOp::from_payload(rec.aux) else {
-                        return Err(err(
-                            Some(bb),
-                            Some(v),
-                            format!("invalid SimdOp payload {:#x}", rec.aux),
-                        ));
+                        return Err(err(Some(bb), Some(v), format!("invalid SimdOp payload {:#x}", rec.aux)));
                     };
                     let expected = match rec.op {
                         Opcode::VecUnary => 1,
@@ -773,9 +651,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                                     has_dom_guard = true;
                                     break;
                                 }
-                                if cur == BlockId(0) {
-                                    break;
-                                }
+                                if cur == BlockId(0) { break; }
                                 cur = dom.idom[cur.index()];
                                 steps += 1;
                             }
@@ -799,9 +675,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                             return Err(err(
                                 Some(bb),
                                 Some(v),
-                                format!(
-                                    "illegal SIMD op {sop:?} at width {width}-bit for target_features ({leg:?})"
-                                ),
+                                format!("illegal SIMD op {sop:?} at width {width}-bit for target_features ({leg:?})"),
                             ));
                         }
                     }
@@ -813,34 +687,19 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
         let term_pos = base + block.insts.len() as u32 + 1;
         match &block.term {
             Terminator::Branch { cond, .. } => check_use(bb, term_pos, *cond)?,
-            Terminator::Switch {
-                discriminant,
-                cases,
-                ..
-            } => {
+            Terminator::Switch { discriminant, cases, .. } => {
                 check_use(bb, term_pos, *discriminant)?;
                 let mut seen: HashSet<u64> = HashSet::default();
                 for &(key, _) in cases {
                     if !seen.insert(key) {
-                        return Err(err(
-                            Some(bb),
-                            None,
-                            format!("Switch has duplicate case key {key}"),
-                        ));
+                        return Err(err(Some(bb), None, format!("Switch has duplicate case key {key}")));
                     }
                 }
             }
             Terminator::Return(Some(v)) => {
                 check_use(bb, term_pos, *v)?;
                 if !matches!(func.abi.ret, PassMode::Ignore | PassMode::Indirect) {
-                    check_scalar_value_compat(
-                        func,
-                        func.return_ty,
-                        func.ty(*v),
-                        "Return",
-                        bb,
-                        *v,
-                    )?;
+                    check_scalar_value_compat(func, func.return_ty, func.ty(*v), "Return", bb, *v)?;
                 }
             }
             _ => {}
@@ -848,15 +707,9 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
 
         let mut target_err = None;
         block.term.for_each_target(|t| {
-            if target_err.is_some() {
-                return;
-            }
+            if target_err.is_some() { return; }
             if t.block.index() >= func.blocks.len() {
-                target_err = Some(err(
-                    Some(bb),
-                    None,
-                    format!("jump target {} out of bounds", t.block),
-                ));
+                target_err = Some(err(Some(bb), None, format!("jump target {} out of bounds", t.block)));
                 return;
             }
             let edge_end = (t.args.start as usize).checked_add(t.args.len as usize);
@@ -889,9 +742,7 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
                     target_err = Some(e);
                     return;
                 }
-                if let Err(e) =
-                    check_scalar_value_compat(func, func.ty(bp), func.ty(arg), "edge arg", bb, arg)
-                {
+                if let Err(e) = check_scalar_value_compat(func, func.ty(bp), func.ty(arg), "edge arg", bb, arg) {
                     target_err = Some(e);
                     return;
                 }
@@ -908,18 +759,12 @@ fn verify_core(func: &Function, is_lir: bool) -> Result<DomTree, VerifyError> {
 /// Invariant 4: IEEE-754 `Float` values must never carry `UnsignedRange` or `NonNull` facts.
 fn check_float_fact(func: &Function, v: ValueId, bb: BlockId) -> Result<(), VerifyError> {
     if func.types.shape(func.ty(v)).is_float()
-        && matches!(
-            func.fact(v),
-            ValueFact::UnsignedRange { .. } | ValueFact::NonNull
-        )
+        && matches!(func.fact(v), ValueFact::UnsignedRange { .. } | ValueFact::NonNull)
     {
         return Err(err(
             Some(bb),
             Some(v),
-            format!(
-                "Float value carries forbidden integer/pointer fact {:?}",
-                func.fact(v)
-            ),
+            format!("Float value carries forbidden integer/pointer fact {:?}", func.fact(v)),
         ));
     }
     Ok(())

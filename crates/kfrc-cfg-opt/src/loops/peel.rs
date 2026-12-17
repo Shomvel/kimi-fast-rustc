@@ -1,9 +1,6 @@
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::BinaryOp;
-use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, Opcode,
-    ValueId, decode_binop,
-};
+use kfrc_cfg_ir::ir::{BlockId, ConstData, DomTree, Function, Opcode, ValueId, decode_binop};
 
 use crate::forward::{NoCallees, fused_forward_reduce};
 use super::bump::*;
@@ -11,18 +8,14 @@ use super::bump::*;
 // ============================================================================
 
 fn is_rodata_ptr(func: &Function, mut v: ValueId) -> bool {
-    if func.data_objects.is_empty() {
-        return false;
-    }
+    if func.data_objects.is_empty() { return false; }
     for _ in 0..8 {
         let rec = func.inst(v);
         match rec.op {
             _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => v = ValueId(rec.a),
             Opcode::IndexAddr => {
-                if scalar_const_i64(func, ValueId(rec.b)).is_none() {
-                    return false;
-                }
+                if scalar_const_i64(func, ValueId(rec.b)).is_none() { return false; }
                 v = ValueId(rec.a);
             }
             Opcode::BinOp => {
@@ -50,25 +43,13 @@ fn is_rodata_ptr(func: &Function, mut v: ValueId) -> bool {
                 }
             }
             Opcode::SymbolAddr => {
-                let Some(sym) = func.symbols.get(rec.aux as usize) else {
-                    return false;
-                };
-                return func
-                    .data_objects
-                    .iter()
-                    .any(|o| o.symbol == *sym && !o.writable && !o.thread_local);
+                let Some(sym) = func.symbols.get(rec.aux as usize) else { return false; };
+                return func.data_objects.iter().any(|o| o.symbol == *sym && !o.writable && !o.thread_local);
             }
             Opcode::Const => {
-                if let Some(ConstData::SymbolAddress { symbol, .. }) =
-                    func.consts.get(rec.aux as usize)
-                {
-                    let Some(sym) = func.symbols.get(symbol.index()) else {
-                        return false;
-                    };
-                    return func
-                        .data_objects
-                        .iter()
-                        .any(|o| o.symbol == *sym && !o.writable && !o.thread_local);
+                if let Some(ConstData::SymbolAddress { symbol, .. }) = func.consts.get(rec.aux as usize) {
+                    let Some(sym) = func.symbols.get(symbol.index()) else { return false; };
+                    return func.data_objects.iter().any(|o| o.symbol == *sym && !o.writable && !o.thread_local);
                 }
                 return false;
             }
@@ -102,10 +83,7 @@ fn strip_ptr_const_offset(func: &Function, mut v: ValueId) -> ValueId {
 }
 
 fn count_loop_headers(dom: &DomTree, preds: &[Vec<BlockId>]) -> usize {
-    dom.rpo
-        .iter()
-        .filter(|&&h| preds[h.index()].iter().any(|&p| dom.dominates(h, p)))
-        .count()
+    dom.rpo.iter().filter(|&&h| preds[h.index()].iter().any(|&p| dom.dominates(h, p))).count()
 }
 
 struct RodataLoopCand {
@@ -118,50 +96,30 @@ struct RodataLoopCand {
     lcssa_fixes: Vec<(BlockId, ValueId)>,
 }
 
-fn find_rodata_loop(
-    func: &Function,
-    dom: &DomTree,
-    preds: &[Vec<BlockId>],
-) -> Option<RodataLoopCand> {
+fn find_rodata_loop(func: &Function, dom: &DomTree, preds: &[Vec<BlockId>]) -> Option<RodataLoopCand> {
     const MAX_LOOP_INSTS: usize = 160;
-    if func.data_objects.is_empty() || !func.has_loops {
-        return None;
-    }
+    if func.data_objects.is_empty() || !func.has_loops { return None; }
 
     // Innermost loops first (reverse RPO).
     for &h in dom.rpo.iter().rev() {
-        if !preds[h.index()].iter().any(|&p| dom.dominates(h, p)) {
-            continue;
-        }
+        if !preds[h.index()].iter().any(|&p| dom.dominates(h, p)) { continue; }
         let in_loop = natural_loop_blocks(func, dom, preds, h);
-        let size: usize = in_loop
-            .iter()
-            .map(|&b| func.blocks[b.index()].insts.len())
-            .sum();
-        if size > MAX_LOOP_INSTS {
-            continue;
-        }
+        let size: usize = in_loop.iter().map(|&b| func.blocks[b.index()].insts.len()).sum();
+        if size > MAX_LOOP_INSTS { continue; }
         // Never clone a loop containing `InlineAsm` (could duplicate non-numeric local asm labels!).
         let has_inline_asm = in_loop.iter().any(|&b| {
-            func.blocks[b.index()]
-                .insts
-                .iter()
-                .any(|&v| {
-                    let r = func.inst(v);
-                    !r.is_dead() && r.op == Opcode::InlineAsm
-                })
+            func.blocks[b.index()].insts.iter().any(|&v| {
+                let r = func.inst(v);
+                !r.is_dead() && r.op == Opcode::InlineAsm
+            })
         });
-        if has_inline_asm {
-            continue;
-        }
+        if has_inline_asm { continue; }
         // Require a single outside entry predecessor (with a single edge to `h`).
         let mut entry_pred: Option<BlockId> = None;
         let mut entry_args: Option<Vec<ValueId>> = None;
         let mut multi_entry = false;
         for &p in &preds[h.index()] {
-            if in_loop.contains(&p) || dom.rpo_pos[p.index()] == u32::MAX {
-                continue;
-            }
+            if in_loop.contains(&p) || dom.rpo_pos[p.index()] == u32::MAX { continue; }
             for t in func.blocks[p.index()].term.targets() {
                 if t.block == h {
                     if entry_pred.is_some() {
@@ -172,27 +130,17 @@ fn find_rodata_loop(
                     entry_args = Some(func.edge_arg_slice(t.args).to_vec());
                 }
             }
-            if multi_entry {
-                break;
-            }
+            if multi_entry { break; }
         }
-        if multi_entry {
-            continue;
-        }
-        let (Some(ep), Some(eargs)) = (entry_pred, entry_args) else {
-            continue;
-        };
+        if multi_entry { continue; }
+        let (Some(ep), Some(eargs)) = (entry_pred, entry_args) else { continue; };
         let params = &func.blocks[h.index()].params;
-        if params.len() != eargs.len() || params.is_empty() {
-            continue;
-        }
+        if params.len() != eargs.len() || params.is_empty() { continue; }
 
         // Check if any header param enters with an immutable `.rodata` pointer AND is loaded through in the loop.
         let mut walking_param: Option<ValueId> = None;
         for (&a, &p) in eargs.iter().zip(params.iter()) {
-            if !is_rodata_ptr(func, a) {
-                continue;
-            }
+            if !is_rodata_ptr(func, a) { continue; }
             // Fixed-point propagate `derived` through internal loop block params.
             let mut derived: HashSet<ValueId> = HashSet::default();
             derived.insert(p);
@@ -200,13 +148,9 @@ fn find_rodata_loop(
                 let prev_len = derived.len();
                 for &b in &in_loop {
                     for t in func.blocks[b.index()].term.targets() {
-                        if t.block == h || !in_loop.contains(&t.block) {
-                            continue;
-                        }
-                        for (&ea, &q) in func
-                            .edge_arg_slice(t.args)
-                            .iter()
-                            .zip(func.blocks[t.block.index()].params.iter())
+                        if t.block == h || !in_loop.contains(&t.block) { continue; }
+                        for (&ea, &q) in
+                            func.edge_arg_slice(t.args).iter().zip(func.blocks[t.block.index()].params.iter())
                         {
                             if derived.contains(&strip_ptr_const_offset(func, ea)) {
                                 derived.insert(q);
@@ -214,9 +158,7 @@ fn find_rodata_loop(
                         }
                     }
                 }
-                if derived.len() == prev_len {
-                    break;
-                }
+                if derived.len() == prev_len { break; }
             }
             let has_load = in_loop.iter().any(|&b| {
                 func.blocks[b.index()].insts.iter().any(|&v| {
@@ -231,9 +173,7 @@ fn find_rodata_loop(
                 break;
             }
         }
-        if walking_param.is_none() {
-            continue;
-        }
+        if walking_param.is_none() { continue; }
 
         // Check values defined inside the loop that are used outside the loop:
         // only allow pure `Const`/`SymbolAddr` (which we hoist to entry before peeling).
@@ -249,9 +189,7 @@ fn find_rodata_loop(
         let mut outside_used: Vec<(BlockId, ValueId)> = Vec::new();
         let mut ok = true;
         for &b in &dom.rpo {
-            if in_loop.contains(&b) {
-                continue;
-            }
+            if in_loop.contains(&b) { continue; }
             for &v in &func.blocks[b.index()].insts {
                 func.for_each_live_operand(v, |op| {
                     if loop_defs.contains(&op) && !outside_used.contains(&(b, op)) {
@@ -278,9 +216,7 @@ fn find_rodata_loop(
             // Allow LCSSA promotion when `use_bb` is a direct loop exit block (all its reachable
             // predecessors are inside the loop) and every outside use of `v` is dominated by `use_bb`.
             let exit_only_from_loop = !preds[use_bb.index()].is_empty()
-                && preds[use_bb.index()]
-                    .iter()
-                    .all(|&p| dom.rpo_pos[p.index()] == u32::MAX || in_loop.contains(&p));
+                && preds[use_bb.index()].iter().all(|&p| dom.rpo_pos[p.index()] == u32::MAX || in_loop.contains(&p));
             if exit_only_from_loop {
                 if !lcssa_fixes.contains(&(use_bb, v)) {
                     lcssa_fixes.push((use_bb, v));
@@ -304,21 +240,13 @@ fn find_rodata_loop(
                 }
             }
         }
-        if !ok {
-            continue;
-        }
+        if !ok { continue; }
 
         let mut blocks: Vec<BlockId> = in_loop.into_iter().collect();
         blocks.sort_by_key(|b| dom.rpo_pos[b.index()]);
         blocks.retain(|&b| b != h);
         blocks.insert(0, h);
-        return Some(RodataLoopCand {
-            header: h,
-            blocks,
-            entry_pred: ep,
-            hoist_consts,
-            lcssa_fixes,
-        });
+        return Some(RodataLoopCand { header: h, blocks, entry_pred: ep, hoist_consts, lcssa_fixes });
     }
     None
 }
@@ -367,9 +295,7 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
         let old_insts = func.blocks[b.index()].insts.clone();
         for v in old_insts {
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             let nv = func.clone_inst(cb, v, |op| map_val(op, &vmap));
             vmap.insert(v, nv);
         }
@@ -404,18 +330,14 @@ fn clone_loop_iteration(func: &mut Function, cand: &RodataLoopCand) {
 pub fn run_peel(func: &mut Function) -> u32 {
     const MAX_PEELS: usize = 8;
     const MAX_LOOPS: usize = 4;
-    if func.data_objects.is_empty() || !func.has_loops {
-        return 0;
-    }
+    if func.data_objects.is_empty() || !func.has_loops { return 0; }
 
     let mut peeled = 0u32;
     // Each snapshot lasts until the next clone/fold. Reuse the post-fold
     // snapshot both to check progress and to find the next candidate.
     let (mut dom, mut preds) = DomTree::build_with_predecessors(func);
     for _ in 0..MAX_LOOPS {
-        let Some(mut cand) = find_rodata_loop(func, &dom, &preds) else {
-            break;
-        };
+        let Some(mut cand) = find_rodata_loop(func, &dom, &preds) else { break; };
         let orig_loops = count_loop_headers(&dom, &preds);
         let backup = func.clone();
         let mut eliminated = false;
@@ -427,20 +349,12 @@ pub fn run_peel(func: &mut Function) -> u32 {
             // Run lightweight forward rounds so merged entry blocks fold `.rodata` loads & branches.
             for _ in 0..4 {
                 let prev_rpo = func.compute_rpo().len();
-                let dummy = Function::new(
-                    "",
-                    func.abi.clone(),
-                    func.return_ty,
-                    kfrc_body::RecordedTypes::new(),
-                );
+                let dummy = Function::new("", func.abi.clone(), func.return_ty, kfrc_body::RecordedTypes::new());
                 let mut cur = std::mem::replace(func, dummy);
                 let lat = crate::lattice::solve_combined_lattice(&mut cur);
                 let (folded, fstats) = fused_forward_reduce(cur, Some(&lat), &NoCallees, false);
                 *func = folded;
-                if fstats.branches_folded == 0
-                    && fstats.constants_folded == 0
-                    && func.compute_rpo().len() == prev_rpo
-                {
+                if fstats.branches_folded == 0 && fstats.constants_folded == 0 && func.compute_rpo().len() == prev_rpo {
                     break;
                 }
             }
@@ -450,9 +364,7 @@ pub fn run_peel(func: &mut Function) -> u32 {
                 break;
             }
             if step + 1 < MAX_PEELS {
-                let Some(next) = find_rodata_loop(func, &dom, &preds) else {
-                    break;
-                };
+                let Some(next) = find_rodata_loop(func, &dom, &preds) else { break; };
                 cand = next;
             }
         }

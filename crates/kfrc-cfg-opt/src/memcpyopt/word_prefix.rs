@@ -6,31 +6,18 @@ use kfrc_cfg_ir::pointer::trace_slot_offset;
 
 fn producer(f: &Function, insts: &[ValueId], copy: ValueId) -> Option<(ValueId, ValueId, u64)> {
     let r = f.inst(copy);
-    let &[dst, src, _] = f.extra_slice(r.a, r.b) else {
-        return None;
-    };
+    let &[dst, src, _] = f.extra_slice(r.a, r.b) else { return None; };
     let n = const_copy_bytes(f, r)?;
-    if !(1..8).contains(&n) {
-        return None;
-    }
+    if !(1..8).contains(&n) { return None; }
     let (slot, start) = trace_slot_offset(f, ValueId(src))?;
     // Only address calculations can intervene. A store, including an aliased
     // one, a call or a lifetime marker terminates the search.
     let previous = insts.iter().rev().take(12).map(|&v| f.inst(v)).find(|i| {
         !i.is_dead()
             && (i.is_pinned()
-                || !matches!(
-                    i.op,
-                    Opcode::Copy
-                        | Opcode::Cast
-                        | Opcode::FieldAddr
-                        | Opcode::SlotAddr
-                        | Opcode::Const
-                ))
+                || !matches!(i.op, Opcode::Copy | Opcode::Cast | Opcode::FieldAddr | Opcode::SlotAddr | Opcode::Const))
     })?;
-    if previous.op != Opcode::Store {
-        return None;
-    }
+    if previous.op != Opcode::Store { return None; }
     let (written, off) = trace_slot_offset(f, ValueId(previous.a))?;
     let value = ValueId(previous.b);
     let ty = f.ty(value);
@@ -52,17 +39,9 @@ fn producer(f: &Function, insts: &[ValueId], copy: ValueId) -> Option<(ValueId, 
 }
 
 pub(crate) fn forward_word_prefixes(f: &mut Function) {
-    if !cfg!(target_endian = "little") || f.slots.is_empty() {
-        return;
-    }
+    if !cfg!(target_endian = "little") || f.slots.is_empty() { return; }
     for bi in 0..f.blocks.len() {
-        if !f.blocks[bi]
-            .insts
-            .iter()
-            .any(|&v| f.inst(v).op == Opcode::CopyBytes && !f.inst(v).is_dead())
-        {
-            continue;
-        }
+        if !f.blocks[bi].insts.iter().any(|&v| f.inst(v).op == Opcode::CopyBytes && !f.inst(v).is_dead()) { continue; }
         let old = std::mem::take(&mut f.blocks[bi].insts);
         let mut out = Vec::with_capacity(old.len());
         for (pos, &v) in old.iter().enumerate() {
@@ -81,14 +60,8 @@ pub(crate) fn forward_word_prefixes(f: &mut Function) {
             let mut off = 0;
             // x86-64 is little endian. Each store covers exactly its share of
             // [0, n), including unaligned destinations and page-end prefixes.
-            for (bytes, width) in [
-                (4, IntegerWidth::W32),
-                (2, IntegerWidth::W16),
-                (1, IntegerWidth::W8),
-            ] {
-                if n - off < bytes {
-                    continue;
-                }
+            for (bytes, width) in [(4, IntegerWidth::W32), (2, IntegerWidth::W16), (1, IntegerWidth::W8)] {
+                if n - off < bytes { continue; }
                 let part = if off == 0 {
                     value
                 } else {
@@ -102,16 +75,9 @@ pub(crate) fn forward_word_prefixes(f: &mut Function) {
                     out.extend([shift, hi]);
                     hi
                 };
-                let narrow = f.types.intern(
-                    TypeShape::Int {
-                        width,
-                        signed: false,
-                    },
-                    Some(SizeAlign {
-                        size: bytes,
-                        align: bytes,
-                    }),
-                );
+                let narrow = f
+                    .types
+                    .intern(TypeShape::Int { width, signed: false }, Some(SizeAlign { size: bytes, align: bytes }));
                 let lane = f.alloc_value(InstRec::cast(CastKind::IntToInt, part), narrow);
                 let st = f.alloc_value(InstRec::store(domain, dst, off as u32, lane), unit);
                 out.extend([lane, st]);

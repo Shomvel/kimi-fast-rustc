@@ -19,19 +19,10 @@ enum Plan {
 fn candidate(f: &Function, bb: BlockId) -> Option<Plan> {
     let block = &f.blocks[bb.index()];
     let (cond, then_target, else_target) = block.term.as_branch()?;
-    let mut tail = block
-        .insts
-        .iter()
-        .rev()
-        .copied()
-        .filter(|&v| !f.inst(v).is_dead());
-    if tail.next()? != cond {
-        return None;
-    }
+    let mut tail = block.insts.iter().rev().copied().filter(|&v| !f.inst(v).is_dead());
+    if tail.next()? != cond { return None; }
     let cmp = f.inst(cond);
-    if !matches!(cmp.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne)) {
-        return None;
-    }
+    if !matches!(cmp.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne)) { return None; }
     let tag = tail.next()?;
     let load = f.inst(tag);
     // The condition may already be available from an earlier block.
@@ -48,19 +39,11 @@ fn candidate(f: &Function, bb: BlockId) -> Option<Plan> {
     }
     let copy = tail.next()?;
     let r = f.inst(copy);
-    if r.op != Opcode::CopyBytes {
-        return None;
-    }
-    let [dst, src, _] = *f.extra_slice(r.a, r.b) else {
-        return None;
-    };
-    if load.a != dst && load.a != src {
-        return None;
-    }
+    if r.op != Opcode::CopyBytes { return None; }
+    let [dst, src, _] = *f.extra_slice(r.a, r.b) else { return None; };
+    if load.a != dst && load.a != src { return None; }
     let (to, from) = (f.inst(ValueId(dst)), f.inst(ValueId(src)));
-    if to.op != Opcode::SlotAddr || from.op != Opcode::SlotAddr || to.aux == from.aux {
-        return None;
-    }
+    if to.op != Opcode::SlotAddr || from.op != Opcode::SlotAddr || to.aux == from.aux { return None; }
     let dst_slot = &f.slots[to.aux as usize];
     let src_slot = &f.slots[from.aux as usize];
     let bytes = const_copy_bytes(f, r)?;
@@ -113,12 +96,8 @@ fn forward_snapshot(
     let b = &f.blocks[bb.index()];
     let (_, then_target, else_target) = b.term.as_branch()?;
     let r = f.inst(copy);
-    if r.is_dead() || r.uses != 0 || r.aux != 1 {
-        return None;
-    }
-    let &[dst, src, _] = f.extra_slice(r.a, r.b) else {
-        return None;
-    };
+    if r.is_dead() || r.uses != 0 || r.aux != 1 { return None; }
+    let &[dst, src, _] = f.extra_slice(r.a, r.b) else { return None; };
     let src = ValueId(src);
     let to = f.inst(ValueId(dst));
     let from = f.inst(src);
@@ -143,47 +122,30 @@ fn forward_snapshot(
         return None;
     }
     for target in [then_target, else_target] {
-        if target.block == BlockId(0) || target.block == bb || preds[target.block.index()] != [bb] {
-            return None;
-        }
+        if target.block == BlockId(0) || target.block == bb || preds[target.block.index()] != [bb] { return None; }
     }
     let mut reads = Vec::new();
     let mut sends = Vec::new();
     for target in [then_target, else_target] {
         let mut first = true;
         for (v, inst) in f.live_insts(&f.blocks[target.block.index()].insts) {
-            if matches!(inst.op, Opcode::SlotAddr | Opcode::Const) {
-                continue;
-            }
+            if matches!(inst.op, Opcode::SlotAddr | Opcode::Const) { continue; }
             if inst.op == Opcode::CopyBytes && first && inst.aux == 1 {
                 // This transfer cannot itself be a planned tag-test snapshot.
-                if matches!(
-                    f.blocks[target.block.index()].term,
-                    Terminator::Branch { .. }
-                ) {
-                    return None;
-                }
-                let &[out, src2, len] = f.extra_slice(inst.a, inst.b) else {
-                    return None;
-                };
+                if matches!(f.blocks[target.block.index()].term, Terminator::Branch { .. }) { return None; }
+                let &[out, src2, len] = f.extra_slice(inst.a, inst.b) else { return None; };
                 let addr = f.inst(ValueId(out));
                 let disjoint = if addr.op == Opcode::SlotAddr {
                     addr.aux != from.aux && addr.aux != to.aux
                 } else {
                     !a.is_indirect_ret && f.param_values.contains(&ValueId(out))
                 };
-                if src2 != dst || !disjoint || const_copy_bytes(f, inst)? > size {
-                    return None;
-                }
+                if src2 != dst || !disjoint || const_copy_bytes(f, inst)? > size { return None; }
                 sends.push((v, out, len));
                 break;
             }
-            if inst.op != Opcode::Load || inst.a != dst || inst.is_pinned() {
-                break;
-            }
-            if f.types.size_of(f.ty(v))? > size.saturating_sub(u64::from(inst.aux)) {
-                return None;
-            }
+            if inst.op != Opcode::Load || inst.a != dst || inst.is_pinned() { break; }
+            if f.types.size_of(f.ty(v))? > size.saturating_sub(u64::from(inst.aux)) { return None; }
             reads.push(v);
             first = false;
         }
@@ -204,8 +166,7 @@ fn forward_snapshot(
         let (start, _) = f.push_extra(&[out, src.0, len]);
         let r = f.inst_mut(send);
         r.a = start;
-        r.flags &=
-            !(kfrc_cfg_ir::ir::inst_flags::MOVED_SOURCE | kfrc_cfg_ir::ir::inst_flags::TYPED_COPY);
+        r.flags &= !(kfrc_cfg_ir::ir::inst_flags::MOVED_SOURCE | kfrc_cfg_ir::ir::inst_flags::TYPED_COPY);
     }
     f.mark_dead(copy);
     f.recompute_uses();
@@ -213,26 +174,14 @@ fn forward_snapshot(
 }
 
 pub(crate) fn sink_discarded_copies(f: &mut Function) {
-    if f.slots.len() < 2 {
-        return;
-    }
-    let matches: Vec<_> = (0..f.blocks.len())
-        .filter_map(|i| candidate(f, BlockId(i as u32)))
-        .collect();
-    if matches.is_empty() {
-        return;
-    }
+    if f.slots.len() < 2 { return; }
+    let matches: Vec<_> = (0..f.blocks.len()).filter_map(|i| candidate(f, BlockId(i as u32))).collect();
+    if matches.is_empty() { return; }
     let preds = f.predecessors();
     f.recompute_uses();
     let mut addresses = Vec::new();
     for plan in matches {
-        let Sink {
-            bb,
-            use_block,
-            copy,
-            tag,
-            src,
-        } = match plan {
+        let Sink { bb, use_block, copy, tag, src } = match plan {
             Plan::Sink(sink) => sink,
             Plan::Forward { bb, copy } => {
                 if addresses.is_empty() {
@@ -249,9 +198,7 @@ pub(crate) fn sink_discarded_copies(f: &mut Function) {
                 continue;
             }
         };
-        if preds[use_block.index()] != [bb] || f.inst(copy).uses != 0 {
-            continue;
-        }
+        if preds[use_block.index()] != [bb] || f.inst(copy).uses != 0 { continue; }
         let alias = f.ptr_access_alias(src);
         let load = f.inst_mut(tag);
         load.a = src.0;

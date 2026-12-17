@@ -42,19 +42,16 @@ use self::reduce::*;
 
 use kfrc_body::fx_hash::HashMap;
 use std::collections::hash_map::Entry;
-use kfrc_body::{
-    BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp,
-};
+use kfrc_body::{BinaryOp, CastKind, TyId, TypeOracle, TypeShape, UnaryOp};
 
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, write_may_clobber_read};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
-    TrapKind, ValueFact, ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
+    BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator, TrapKind, ValueFact,
+    ValueId, decode_binop, decode_cast, decode_unop, encode_binop,
 };
 use crate::lattice::LatticeResult;
 use crate::policy::inline::{
-    InlineDecision, InlinePolicy, InlineSiteContext, count_real_live_insts, is_counted_inst,
-    projected_insts,
+    InlineDecision, InlinePolicy, InlineSiteContext, count_real_live_insts, is_counted_inst, projected_insts,
 };
 use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::summary::FunctionSummary;
@@ -152,8 +149,7 @@ impl CalleeProvider for MapCalleeProvider<'_> {
         self.summaries.get(symbol)
     }
     fn is_sole_call_site(&self, symbol: &str) -> bool {
-        self.sole_call_sites
-            .is_some_and(|set| set.contains(symbol))
+        self.sole_call_sites.is_some_and(|set| set.contains(symbol))
     }
     fn is_no_inline(&self, symbol: &str) -> bool {
         self.no_inline.is_some_and(|set| set.contains(symbol))
@@ -165,21 +161,13 @@ impl CalleeProvider for MapCalleeProvider<'_> {
         self.hint_inline.is_some_and(|set| set.contains(symbol))
     }
     fn are_target_features_compatible(&self, caller: &str, callee: &str) -> bool {
-        let Some(map) = self.target_features else {
-            return true;
-        };
-        let Some(callee_f) = map.get(callee) else {
-            return true;
-        };
-        if callee_f.is_baseline() {
-            return true;
-        }
-        map.get(caller)
-            .is_some_and(|caller_f| callee_f.is_subset_of(caller_f))
+        let Some(map) = self.target_features else { return true; };
+        let Some(callee_f) = map.get(callee) else { return true; };
+        if callee_f.is_baseline() { return true; }
+        map.get(caller).is_some_and(|caller_f| callee_f.is_subset_of(caller_f))
     }
     fn caller_has_target_features(&self, caller: &str) -> bool {
-        self.target_features
-            .is_some_and(|map| map.get(caller).is_some_and(|tf| tf.has_non_baseline()))
+        self.target_features.is_some_and(|map| map.get(caller).is_some_and(|tf| tf.has_non_baseline()))
     }
     fn incoming_calls(&self, symbol: &str) -> Option<IncomingCalls> {
         self.incoming?.get(symbol).copied()
@@ -233,15 +221,7 @@ struct GvnKey {
 
 impl GvnKey {
     fn new(rec: InstRec, ty: TyId) -> Self {
-        Self {
-            op: rec.op as u8,
-            flags: rec.flags,
-            aux: rec.aux,
-            a: rec.a,
-            b: rec.b,
-            c: 0,
-            ty: ty.0,
-        }
+        Self { op: rec.op as u8, flags: rec.flags, aux: rec.aux, a: rec.a, b: rec.b, c: 0, ty: ty.0 }
     }
 }
 
@@ -270,16 +250,12 @@ fn apply_call_effects(
     nocapture: Option<u64>,
     wide_ret: bool,
 ) {
-    if no_write && nocapture.is_none() {
-        return;
-    }
+    if no_write && nocapture.is_none() { return; }
     let ipa = !PassEnv::get().is_disabled("ipa_fnattr");
     let mut writers = Vec::new();
     for (i, arg) in args.enumerate() {
         let domain = out.value_ptr_alias(arg);
-        if domain.is_none() {
-            continue;
-        }
+        if domain.is_none() { continue; }
         let frozen = ipa && out.is_freeze_shared_ref_val(arg);
         if !no_write && !frozen && !cache.is_empty() {
             writers.push(domain);
@@ -299,9 +275,7 @@ fn apply_call_effects(
     if !no_write {
         cache.retain(|_, cached| {
             !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *escape)
-                && !writers
-                    .iter()
-                    .any(|&w| write_may_clobber_read(w, cached.domain, *escape))
+                && !writers.iter().any(|&w| write_may_clobber_read(w, cached.domain, *escape))
         });
     }
 }
@@ -350,11 +324,8 @@ fn fused_forward_reduce_impl(
     let (dom, input_preds) = DomTree::build_with_predecessors(&input);
     let inline_cfg = PassEnv::get();
     // Stage B: Intra-function hot-priority prescan (`policy::InlinePolicy`).
-    let mut reservations = if enable_inline {
-        InlinePolicy::prescan_call_priorities(&input, &dom, callees, inline_cfg)
-    } else {
-        None
-    };
+    let mut reservations =
+        if enable_inline { InlinePolicy::prescan_call_priorities(&input, &dom, callees, inline_cfg) } else { None };
 
     let abi_empty = kfrc_body::FunctionAbi::fixed(Vec::new(), kfrc_body::PassMode::Ignore);
     let mut out = Function::new(
@@ -367,14 +338,12 @@ fn fused_forward_reduce_impl(
     out.inst_table.reserve(input.num_insts());
     out.blocks.reserve(dom.rpo.len());
     out.consts.reserve(input.consts.len());
-    let (mut val_map, block_map) =
-        crate::phase::seed_copy(&mut input, &mut out, &dom.rpo, lat_reachable);
+    let (mut val_map, block_map) = crate::phase::seed_copy(&mut input, &mut out, &dom.rpo, lat_reachable);
     let input = &input;
 
     // Walk blocks in RPO, maintaining dominator-scoped GVN, path-sensitive facts, and mem_cache.
     let mut gvn_by_block: Vec<HashMap<GvnKey, ValueId>> = vec![HashMap::default(); out.blocks.len()];
-    let mut mem_by_block: Vec<HashMap<MemLocKey, CachedMemVal>> =
-        vec![HashMap::default(); out.blocks.len()];
+    let mut mem_by_block: Vec<HashMap<MemLocKey, CachedMemVal>> = vec![HashMap::default(); out.blocks.len()];
     let mut escape_by_block: Vec<EscapeState> = vec![EscapeState::EMPTY; out.blocks.len()];
     let mut path_by_block: Vec<PathFacts> = vec![PathFacts::default(); out.blocks.len()];
     // Track canonical shared cold trap blocks for Cold TailMerge (Issue #24 P1.5).
@@ -397,9 +366,7 @@ fn fused_forward_reduce_impl(
     let mut rare_blocks = Vec::new();
     if enable_inline {
         for &bb in &dom.rpo {
-            if let Terminator::Switch {
-                cases, otherwise, ..
-            } = &input.blocks[bb.index()].term
+            if let Terminator::Switch { cases, otherwise, .. } = &input.blocks[bb.index()].term
                 && cases.len() >= 4
             {
                 if rare_blocks.is_empty() {
@@ -425,18 +392,14 @@ fn fused_forward_reduce_impl(
     let mut reachable_preds = Vec::new();
     let mut pred_news = Vec::new();
     for &old_bb in &dom.rpo {
-        let Some(start_bb) = block_map[old_bb.index()] else {
-            continue;
-        };
+        let Some(start_bb) = block_map[old_bb.index()] else { continue; };
         // In a multiple-entry loop, a predecessor later in RPO may be the
         // first live path into this block. A natural backedge cannot be:
         // reaching its source already requires passing through this header.
         let my_rpo = dom.rpo_pos[old_bb.index()];
         let can_still_reach = !reachable[old_bb.index()]
             && input_preds[old_bb.index()].iter().any(|&p| {
-                block_map[p.index()].is_some()
-                    && dom.rpo_pos[p.index()] > my_rpo
-                    && !dom.dominates(old_bb, p)
+                block_map[p.index()].is_some() && dom.rpo_pos[p.index()] > my_rpo && !dom.dominates(old_bb, p)
             });
         if (!reachable[old_bb.index()] && !can_still_reach)
             || (old_bb != BlockId(0)
@@ -485,12 +448,7 @@ fn fused_forward_reduce_impl(
         let preds = &input_preds[old_bb.index()];
         let in_rare_arm = caller_has_wide_switch
             && rare_blocks[old_bb.index()]
-            && preds
-                .iter()
-                .filter(|p| dom.rpo_pos[p.index()] != u32::MAX)
-                .take(2)
-                .count()
-                == 1;
+            && preds.iter().filter(|p| dom.rpo_pos[p.index()] != u32::MAX).take(2).count() == 1;
         reachable_preds.clear();
         reachable_preds.extend(preds.iter().copied().filter(|&p| {
             block_map[p.index()].is_some()
@@ -516,25 +474,14 @@ fn fused_forward_reduce_impl(
             // any location holding the exact same SSA value on every incoming path dominates `old_bb`
             // and eliminates redundant reloads after diamond `if`/`match` chains (e.g. `semver`).
             pred_news.clear();
-            pred_news.extend(
-                reachable_preds
-                    .iter()
-                    .filter_map(|p| block_map[p.index()].map(|pn| pn.index())),
-            );
-            let smallest_idx = pred_news
-                .iter()
-                .copied()
-                .min_by_key(|&pi| mem_by_block[pi].len())
-                .unwrap_or(0);
+            pred_news.extend(reachable_preds.iter().filter_map(|p| block_map[p.index()].map(|pn| pn.index())));
+            let smallest_idx = pred_news.iter().copied().min_by_key(|&pi| mem_by_block[pi].len()).unwrap_or(0);
             let mut inter = mem_by_block[smallest_idx].clone();
             if !inter.is_empty() {
                 inter.retain(|k, cv| {
-                    pred_news.iter().all(|&pi| {
-                        pi == smallest_idx
-                            || mem_by_block[pi]
-                                .get(k)
-                                .is_some_and(|ov| ov.val == cv.val)
-                    })
+                    pred_news
+                        .iter()
+                        .all(|&pi| pi == smallest_idx || mem_by_block[pi].get(k).is_some_and(|ov| ov.val == cv.val))
                 });
             }
             inter
@@ -573,9 +520,7 @@ fn fused_forward_reduce_impl(
             if rec.op == Opcode::Assume {
                 let cond = resolve_val(&val_map, ValueId(rec.a));
                 let cond = path_facts.subst_const(&mut out, cur_bb, cond, &mut gvn);
-                if const_scalar_of(&out, cond) == Some(0)
-                    || path_facts.known_bool_of(cond) == Some(false)
-                {
+                if const_scalar_of(&out, cond) == Some(0) || path_facts.known_bool_of(cond) == Some(false) {
                     let tail_skipped = input.blocks[old_bb.index()].insts[inst_pos + 1..]
                         .iter()
                         .filter(|&&v| {
@@ -600,10 +545,9 @@ fn fused_forward_reduce_impl(
                 && out.word_int_info(ty).is_some()
             {
                 let new_v = emit_const_scalar(&mut out, cur_bb, c, ty, &mut gvn);
-                let emitted = out.insts()[before_out_len..]
-                    .iter()
-                    .filter(|r| !r.is_dead() && is_counted_inst(r.op))
-                    .count() as i32;
+                let emitted =
+                    out.insts()[before_out_len..].iter().filter(|r| !r.is_dead() && is_counted_inst(r.op)).count()
+                        as i32;
                 net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
                 val_map[old_v.index()] = new_v;
                 stats.constants_folded += 1;
@@ -615,25 +559,17 @@ fn fused_forward_reduce_impl(
             //    (e.g. `hashbrown` key-equality) inline in the VERY SAME pass!
             let direct_callee_sym: Option<(String, Vec<ValueId>)> = if !enable_inline {
                 None
-            } else if rec.op == Opcode::Call
-                && input.callees[rec.aux as usize].atomic_kind.is_none()
-            {
+            } else if rec.op == Opcode::Call && input.callees[rec.aux as usize].atomic_kind.is_none() {
                 let sym = input.callees[rec.aux as usize].symbol.clone();
-                let args = input
-                    .extra_slice(rec.a, rec.b)
-                    .iter()
-                    .map(|&raw| resolve_val(&val_map, ValueId(raw)))
-                    .collect();
+                let args =
+                    input.extra_slice(rec.a, rec.b).iter().map(|&raw| resolve_val(&val_map, ValueId(raw))).collect();
                 Some((sym, args))
             } else if rec.op == Opcode::CallIndirect {
                 let slice = input.extra_slice(rec.a, rec.b);
                 if let Some(&fn_raw) = slice.first() {
                     let fn_v = resolve_val(&val_map, ValueId(fn_raw));
                     resolve_static_callee_symbol(&out, fn_v).map(|sym| {
-                        let args = slice[1..]
-                            .iter()
-                            .map(|&raw| resolve_val(&val_map, ValueId(raw)))
-                            .collect();
+                        let args = slice[1..].iter().map(|&raw| resolve_val(&val_map, ValueId(raw))).collect();
                         (sym, args)
                     })
                 } else {
@@ -651,11 +587,7 @@ fn fused_forward_reduce_impl(
                 for (ai, &a) in args.iter().take(8).enumerate() {
                     let bit = 1u8 << ai;
                     let has_const_slice_len = const_slice_len(&out, a).is_some();
-                    if matches!(
-                        out.fact(a),
-                        ValueFact::Const(_) | ValueFact::KnownVariant(_)
-                    ) || has_const_slice_len
-                    {
+                    if matches!(out.fact(a), ValueFact::Const(_) | ValueFact::KnownVariant(_)) || has_const_slice_len {
                         arg_const_mask |= bit;
                     }
                     if out.inst(a).op == Opcode::SlotAddr || out.value_ptr_alias(a).is_local() {
@@ -702,8 +634,7 @@ fn fused_forward_reduce_impl(
                     pruned_residual_preview: None,
                 };
                 let mut decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
-                let allow_loop_preview =
-                    !kfrc_cfg_ir::PassEnv::get().is_disabled("inline_const_prune_wide");
+                let allow_loop_preview = !kfrc_cfg_ir::PassEnv::get().is_disabled("inline_const_prune_wide");
                 if matches!(
                     decision,
                     InlineDecision::Reject(
@@ -713,14 +644,11 @@ fn fused_forward_reduce_impl(
                 ) || (allow_loop_preview
                     && matches!(
                         decision,
-                        InlineDecision::Reject(
-                            crate::policy::inline::InlineRejectReason::LoopProfileDisallowed
-                        )
+                        InlineDecision::Reject(crate::policy::inline::InlineRejectReason::LoopProfileDisallowed)
                     ))
                 {
                     if arg_const_mask != 0
-                        && let Some(pruned_res) =
-                            preview_const_pruned_residual_cost(callee_fn, &out, &args)
+                        && let Some(pruned_res) = preview_const_pruned_residual_cost(callee_fn, &out, &args)
                     {
                         site_ctx.pruned_residual_preview = Some(pruned_res);
                         decision = InlinePolicy::evaluate(&site_ctx, callees, inline_cfg);
@@ -734,12 +662,7 @@ fn fused_forward_reduce_impl(
                     );
                 }
 
-                if let InlineDecision::Inline {
-                    is_free,
-                    is_sole,
-                    net_growth,
-                    ..
-                } = decision
+                if let InlineDecision::Inline { is_free, is_sole, net_growth, .. } = decision
                     && let Some((cont_bb, ret_val)) = {
                         let mut ancestors = vec![out.symbol.clone()];
                         inline_callee_partial_eval(
@@ -757,10 +680,9 @@ fn fused_forward_reduce_impl(
                         )
                     }
                 {
-                    let emitted = out.insts()[before_out_len..]
-                        .iter()
-                        .filter(|r| !r.is_dead() && is_counted_inst(r.op))
-                        .count() as i32;
+                    let emitted =
+                        out.insts()[before_out_len..].iter().filter(|r| !r.is_dead() && is_counted_inst(r.op)).count()
+                            as i32;
                     net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
                     *inlined_per_callee.entry(callee_sym.clone()).or_insert(0) += 1;
                     if !is_free && !is_sole && !in_cold {
@@ -805,10 +727,8 @@ fn fused_forward_reduce_impl(
                 callees,
                 &mut stats,
             );
-            let emitted = out.insts()[before_out_len..]
-                .iter()
-                .filter(|r| !r.is_dead() && is_counted_inst(r.op))
-                .count() as i32;
+            let emitted =
+                out.insts()[before_out_len..].iter().filter(|r| !r.is_dead() && is_counted_inst(r.op)).count() as i32;
             net_added_so_far = net_added_so_far.saturating_add(emitted - old_counted);
             if new_v.index() < out.num_insts()
                 && out.inst(new_v).op == Opcode::BoundsCheck
@@ -817,15 +737,11 @@ fn fused_forward_reduce_impl(
                 let bcr = out.inst(new_v);
                 path_facts.record_bounds_check(&out, ValueId(bcr.a), ValueId(bcr.b));
             }
-            let nocapture_mask = if new_v.index() < out.num_insts()
-                && out.inst(new_v).op == Opcode::Call
-            {
+            let nocapture_mask = if new_v.index() < out.num_insts() && out.inst(new_v).op == Opcode::Call {
                 let cid = out.inst(new_v).aux as usize;
                 let cdecl = &out.callees[cid];
                 if cdecl.atomic_kind.is_none() {
-                    callees
-                        .get_summary(&cdecl.symbol)
-                        .map_or(0, |s| s.nocapture_mask)
+                    callees.get_summary(&cdecl.symbol).map_or(0, |s| s.nocapture_mask)
                 } else {
                     0
                 }
@@ -867,22 +783,12 @@ fn fused_forward_reduce_impl(
             let mapped_t = if old_args.is_empty() || out.blocks[dst.index()].params.is_empty() {
                 JumpTarget::empty(dst)
             } else {
-                let mapped: Vec<ValueId> = old_args
-                    .iter()
-                    .map(|&a| resolve_val(&val_map, a))
-                    .collect();
+                let mapped: Vec<ValueId> = old_args.iter().map(|&a| resolve_val(&val_map, a)).collect();
                 let range = out.push_edge_args(&mapped);
                 JumpTarget::new(dst, range)
             };
             let final_t = if merge_trap {
-                maybe_merge_cold_trap_input(
-                    input,
-                    out,
-                    t.block,
-                    mapped_t,
-                    cold_trap_blocks,
-                    stats,
-                )
+                maybe_merge_cold_trap_input(input, out, t.block, mapped_t, cold_trap_blocks, stats)
             } else {
                 mapped_t
             };
@@ -898,56 +804,78 @@ fn fused_forward_reduce_impl(
         let new_term = match &input.blocks[old_bb.index()].term {
             Terminator::Goto(t) => {
                 if block_map[t.block.index()].is_some() {
-                    Terminator::Goto(
-                        map_and_mark(&mut out, *t, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
-                    )
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *t,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else {
                     Terminator::Unreachable
                 }
             }
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
+            Terminator::Branch { cond, then_target, else_target } => {
                 let c = resolve_val(&val_map, *cond);
-                let path_known = path_by_block
-                    .get(start_bb.index())
-                    .and_then(|pf| pf.known_bool_of(c))
-                    .map(u64::from);
+                let path_known = path_by_block.get(start_bb.index()).and_then(|pf| pf.known_bool_of(c)).map(u64::from);
                 let t_live = block_map[then_target.block.index()].is_some();
                 let e_live = block_map[else_target.block.index()].is_some();
                 if let Some(cv) = const_scalar_of(&out, c).or(path_known) {
                     stats.branches_folded += 1;
                     let chosen = if cv != 0 { *then_target } else { *else_target };
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(
-                            map_and_mark(&mut out, chosen, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
-                        )
+                        Terminator::Goto(map_and_mark(
+                            &mut out,
+                            chosen,
+                            false,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        ))
                     } else {
                         Terminator::Unreachable
                     }
                 } else if t_live && !e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(
-                        map_and_mark(&mut out, *then_target, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
-                    )
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *then_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else if !t_live && e_live {
                     stats.branches_folded += 1;
-                    Terminator::Goto(
-                        map_and_mark(&mut out, *else_target, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
-                    )
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *else_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else if !t_live && !e_live {
                     stats.branches_folded += 1;
                     Terminator::Unreachable
                 } else if then_target.block == else_target.block
-                    && input.edge_arg_slice(then_target.args)
-                        == input.edge_arg_slice(else_target.args)
+                    && input.edge_arg_slice(then_target.args) == input.edge_arg_slice(else_target.args)
                 {
                     stats.branches_folded += 1;
-                    Terminator::Goto(
-                        map_and_mark(&mut out, *then_target, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
-                    )
+                    Terminator::Goto(map_and_mark(
+                        &mut out,
+                        *then_target,
+                        false,
+                        &mut cold_trap_blocks,
+                        &mut reachable,
+                        &mut live_fwd_preds,
+                        &mut stats,
+                    ))
                 } else {
                     let tt = map_and_mark(
                         &mut out,
@@ -968,29 +896,24 @@ fn fused_forward_reduce_impl(
                         &mut stats,
                     );
                     // 1) Unwrap widening `Cast(IntToInt, inner)` (e.g. `bool -> isize/u8/u64`):
-                    let c_unwrapped = if out.inst(c).op == Opcode::Cast
-                        && decode_cast(out.inst(c).aux) == CastKind::IntToInt
-                    {
-                        let inner = ValueId(out.inst(c).a);
-                        if let (Some((sbits, _)), Some((dbits, _))) = (
-                            out.scalar_int_info(out.ty(inner)),
-                            out.scalar_int_info(out.ty(c)),
-                        ) && sbits <= dbits
-                            && dbits <= 64
-                        {
-                            inner
+                    let c_unwrapped =
+                        if out.inst(c).op == Opcode::Cast && decode_cast(out.inst(c).aux) == CastKind::IntToInt {
+                            let inner = ValueId(out.inst(c).a);
+                            if let (Some((sbits, _)), Some((dbits, _))) =
+                                (out.scalar_int_info(out.ty(inner)), out.scalar_int_info(out.ty(c)))
+                                && sbits <= dbits
+                                && dbits <= 64
+                            {
+                                inner
+                            } else {
+                                c
+                            }
                         } else {
                             c
-                        }
-                    } else {
-                        c
-                    };
+                        };
                     // 2) `Branch(unwrap_three_way_cmp(a, b) != 0)` == `Branch(Ne(a, b))`!
-                    let three_way_branch = if !kfrc_cfg_ir::PassEnv::get()
-                        .is_disabled("three_way_cmp_switch")
-                    {
-                        reduce::unwrap_three_way_cmp(&out, c_unwrapped)
-                            .map(|(ca, cb, csigned, _)| (ca, cb, csigned))
+                    let three_way_branch = if !kfrc_cfg_ir::PassEnv::get().is_disabled("three_way_cmp_switch") {
+                        reduce::unwrap_three_way_cmp(&out, c_unwrapped).map(|(ca, cb, csigned, _)| (ca, cb, csigned))
                     } else if out.inst(c_unwrapped).op == Opcode::BinOp
                         && decode_binop(out.inst(c_unwrapped).aux) == BinaryOp::Cmp
                     {
@@ -1013,37 +936,29 @@ fn fused_forward_reduce_impl(
                     Terminator::branch(final_cond, tt, et)
                 }
             }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
+            Terminator::Switch { discriminant, cases, otherwise } => {
                 let d = resolve_val(&val_map, *discriminant);
-                let path_dv = path_by_block
-                    .get(start_bb.index())
-                    .and_then(|pf| pf.known_const_of(d));
+                let path_dv = path_by_block.get(start_bb.index()).and_then(|pf| pf.known_const_of(d));
                 if let Some(dv) = const_scalar_of(&out, d).or(path_dv) {
                     stats.branches_folded += 1;
-                    let chosen = cases
-                        .iter()
-                        .find(|&&(k, _)| k == dv)
-                        .map_or(*otherwise, |&(_, t)| t);
+                    let chosen = cases.iter().find(|&&(k, _)| k == dv).map_or(*otherwise, |&(_, t)| t);
                     if block_map[chosen.block.index()].is_some() {
-                        Terminator::Goto(
-                            map_and_mark(&mut out, chosen, false, &mut cold_trap_blocks, &mut reachable, &mut live_fwd_preds, &mut stats),
-                        )
+                        Terminator::Goto(map_and_mark(
+                            &mut out,
+                            chosen,
+                            false,
+                            &mut cold_trap_blocks,
+                            &mut reachable,
+                            &mut live_fwd_preds,
+                            &mut stats,
+                        ))
                     } else {
                         Terminator::Unreachable
                     }
                 } else {
                     let start_pf = path_by_block.get(start_bb.index());
-                    let allow_3way =
-                        !kfrc_cfg_ir::PassEnv::get().is_disabled("three_way_cmp_switch");
-                    let d_cmp = if allow_3way {
-                        reduce::unwrap_three_way_cmp(&out, d)
-                    } else {
-                        None
-                    };
+                    let allow_3way = !kfrc_cfg_ir::PassEnv::get().is_disabled("three_way_cmp_switch");
+                    let d_cmp = if allow_3way { reduce::unwrap_three_way_cmp(&out, d) } else { None };
                     let d_bits = out.scalar_int_info(out.ty(d)).map_or(8u8, |(b, _)| b);
                     let d_is_three_way_cmp = d_cmp.is_some() || {
                         let mut cur = d;
@@ -1057,8 +972,7 @@ fn fused_forward_reduce_impl(
                                 }
                                 Opcode::Copy => cur = ValueId(r.a),
                                 Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
-                                    if out.scalar_int_info(out.ty(cur)).is_some_and(|(b, _)| b >= 8)
-                                    {
+                                    if out.scalar_int_info(out.ty(cur)).is_some_and(|(b, _)| b >= 8) {
                                         cur = ValueId(r.a);
                                     } else {
                                         break;
@@ -1084,8 +998,7 @@ fn fused_forward_reduce_impl(
                             let valid_3way = if let Some((_, _, _, rep)) = d_cmp {
                                 k == 0 || k == 1 || reduce::three_way_is_neg1(k, rep, d_bits)
                             } else {
-                                !d_is_three_way_cmp
-                                    || matches!(k, 0 | 1 | 0xff | 0xffff | 0xffff_ffff | u64::MAX)
+                                !d_is_three_way_cmp || matches!(k, 0 | 1 | 0xff | 0xffff | 0xffff_ffff | u64::MAX)
                             };
                             block_map[t.block.index()].is_some()
                                 && start_pf.is_none_or(|pf| !pf.is_not_eq_const(d, k))
@@ -1109,17 +1022,14 @@ fn fused_forward_reduce_impl(
                     let otherwise_live = block_map[otherwise.block.index()].is_some();
                     let otherwise_unreachable = !otherwise_live || {
                         let ob = &input.blocks[otherwise.block.index()];
-                        matches!(ob.term, Terminator::Unreachable)
-                            && ob.insts.iter().all(|&v| input.inst(v).is_dead())
+                        matches!(ob.term, Terminator::Unreachable) && ob.insts.iter().all(|&v| input.inst(v).is_dead())
                     };
                     let range_covered = if let Some((_, _, _, rep)) = d_cmp {
                         let has_eq = mapped_cases.iter().any(|&(k, _)| k == 0)
                             || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, 0));
                         let has_gt = mapped_cases.iter().any(|&(k, _)| k == 1)
                             || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, 1));
-                        let has_lt = mapped_cases
-                            .iter()
-                            .any(|&(k, _)| reduce::three_way_is_neg1(k, rep, d_bits));
+                        let has_lt = mapped_cases.iter().any(|&(k, _)| reduce::three_way_is_neg1(k, rep, d_bits));
                         has_eq && has_gt && has_lt
                     } else if is_zero_or_one_val(&out, d) {
                         (0..=1u64).all(|val| {
@@ -1127,13 +1037,8 @@ fn fused_forward_reduce_impl(
                                 || start_pf.is_some_and(|pf| pf.is_not_eq_const(d, val))
                         })
                     } else if let Some((rmin, rmax)) = match out.fact(d) {
-                        ValueFact::UnsignedRange { min, max } if max >= min && max - min <= 16 => {
-                            Some((min, max))
-                        }
-                        _ => start_pf
-                            .and_then(|pf| pf.max_u_of(&out, d, 3))
-                            .filter(|&m| m <= 16)
-                            .map(|m| (0u64, m)),
+                        ValueFact::UnsignedRange { min, max } if max >= min && max - min <= 16 => Some((min, max)),
+                        _ => start_pf.and_then(|pf| pf.max_u_of(&out, d, 3)).filter(|&m| m <= 16).map(|m| (0u64, m)),
                     } {
                         (rmin..=rmax).all(|val| {
                             mapped_cases.iter().any(|&(k, _)| k == val)
@@ -1172,9 +1077,8 @@ fn fused_forward_reduce_impl(
 
                     // Drop any case whose target is identical to `otherwise`!
                     let mo_args = out.edge_arg_slice(mo.args).to_vec();
-                    mapped_cases.retain(|&(_, t)| {
-                        !(t.block == mo.block && out.edge_arg_slice(t.args) == mo_args.as_slice())
-                    });
+                    mapped_cases
+                        .retain(|&(_, t)| !(t.block == mo.block && out.edge_arg_slice(t.args) == mo_args.as_slice()));
 
                     let direct_3way_branch = if mapped_cases.len() == 1 {
                         if let Some((ca, cb, csigned, rep)) = d_cmp {
@@ -1189,9 +1093,7 @@ fn fused_forward_reduce_impl(
                                 None
                             };
                             cmp_op.map(|op| (op, ca, cb, csigned, mapped_cases[0].1))
-                        } else if out.inst(d).op == Opcode::BinOp
-                            && decode_binop(out.inst(d).aux) == BinaryOp::Cmp
-                        {
+                        } else if out.inst(d).op == Opcode::BinOp && decode_binop(out.inst(d).aux) == BinaryOp::Cmp {
                             let crec = out.inst(d);
                             let cmp_op = match mapped_cases[0].0 {
                                 0 => Some(BinaryOp::Eq),
@@ -1199,29 +1101,20 @@ fn fused_forward_reduce_impl(
                                 0xff | u64::MAX => Some(BinaryOp::Lt),
                                 _ => None,
                             };
-                            cmp_op.map(|op| {
-                                (
-                                    op,
-                                    ValueId(crec.a),
-                                    ValueId(crec.b),
-                                    crec.is_signed(),
-                                    mapped_cases[0].1,
-                                )
-                            })
+                            cmp_op.map(|op| (op, ValueId(crec.a), ValueId(crec.b), crec.is_signed(), mapped_cases[0].1))
                         } else {
                             None
                         }
                     } else if mapped_cases.len() == 2
                         && let Some((ca, cb, csigned, rep)) = d_cmp
                         && mapped_cases[0].1.block == mapped_cases[1].1.block
-                        && out.edge_arg_slice(mapped_cases[0].1.args)
-                            == out.edge_arg_slice(mapped_cases[1].1.args)
+                        && out.edge_arg_slice(mapped_cases[0].1.args) == out.edge_arg_slice(mapped_cases[1].1.args)
                     {
                         let (k0, k1) = (mapped_cases[0].0, mapped_cases[1].0);
                         let has_eq = k0 == 0 || k1 == 0;
                         let has_gt = k0 == 1 || k1 == 1;
-                        let has_lt = reduce::three_way_is_neg1(k0, rep, d_bits)
-                            || reduce::three_way_is_neg1(k1, rep, d_bits);
+                        let has_lt =
+                            reduce::three_way_is_neg1(k0, rep, d_bits) || reduce::three_way_is_neg1(k1, rep, d_bits);
                         let cmp_op = match (has_lt, has_eq, has_gt) {
                             (false, true, true) => Some(BinaryOp::Ge),
                             (true, true, false) => Some(BinaryOp::Le),
@@ -1238,13 +1131,7 @@ fn fused_forward_reduce_impl(
                         Terminator::Goto(mo)
                     } else if let Some((cmp_op, ca, cb, csigned, then_t)) = direct_3way_branch {
                         let bool_ty = out.types.intern_bool();
-                        let mut nrec = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(cmp_op),
-                            ca.0,
-                            cb.0,
-                        );
+                        let mut nrec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(cmp_op), ca.0, cb.0);
                         if csigned {
                             nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
                         }
@@ -1254,25 +1141,16 @@ fn fused_forward_reduce_impl(
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {
                         stats.branches_folded += 1;
                         Terminator::branch(d, mo, mapped_cases[0].1)
-                    } else if mapped_cases.len() == 1
-                        && mapped_cases[0].0 == 1
-                        && is_zero_or_one_val(&out, d)
-                    {
+                    } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 1 && is_zero_or_one_val(&out, d) {
                         stats.branches_folded += 1;
                         Terminator::branch(d, mapped_cases[0].1, mo)
                     } else {
                         let _ = &mut mo;
-                        Terminator::Switch {
-                            discriminant: d,
-                            cases: mapped_cases,
-                            otherwise: mo,
-                        }
+                        Terminator::Switch { discriminant: d, cases: mapped_cases, otherwise: mo }
                     }
                 }
             }
-            Terminator::Return(rv) => {
-                Terminator::Return(rv.map(|v| resolve_val(&val_map, v)))
-            }
+            Terminator::Return(rv) => Terminator::Return(rv.map(|v| resolve_val(&val_map, v))),
             Terminator::Trap { reason } => Terminator::Trap { reason: *reason },
             Terminator::Unreachable => Terminator::Unreachable,
         };
@@ -1290,32 +1168,30 @@ fn fused_forward_reduce_impl(
         for index in (0..insts.len()).rev() {
             let v = insts[index];
             let rec = out.inst(v);
-            let is_safe_dead_local_load = rec.op == Opcode::Load
-                && rec.uses == 0
-                && {
-                    let mut cur = ValueId(rec.a);
-                    let mut off = rec.aux;
-                    for _ in 0..4 {
-                        let crec = out.inst(cur);
-                        if crec.op == Opcode::Copy {
-                            cur = ValueId(crec.a);
-                        } else if crec.op == Opcode::FieldAddr
-                            && let Some(no) = off.checked_add(crec.aux)
-                        {
-                            off = no;
-                            cur = ValueId(crec.a);
-                        } else {
-                            break;
-                        }
-                    }
+            let is_safe_dead_local_load = rec.op == Opcode::Load && rec.uses == 0 && {
+                let mut cur = ValueId(rec.a);
+                let mut off = rec.aux;
+                for _ in 0..4 {
                     let crec = out.inst(cur);
-                    if crec.op == Opcode::SlotAddr && (crec.aux as usize) < out.slots.len() {
-                        let sz = out.types.size_of(out.ty(v)).map_or(8, |size| size.max(1) as u32);
-                        off.saturating_add(sz) <= out.slots[crec.aux as usize].size
+                    if crec.op == Opcode::Copy {
+                        cur = ValueId(crec.a);
+                    } else if crec.op == Opcode::FieldAddr
+                        && let Some(no) = off.checked_add(crec.aux)
+                    {
+                        off = no;
+                        cur = ValueId(crec.a);
                     } else {
-                        false
+                        break;
                     }
-                };
+                }
+                let crec = out.inst(cur);
+                if crec.op == Opcode::SlotAddr && (crec.aux as usize) < out.slots.len() {
+                    let sz = out.types.size_of(out.ty(v)).map_or(8, |size| size.max(1) as u32);
+                    off.saturating_add(sz) <= out.slots[crec.aux as usize].size
+                } else {
+                    false
+                }
+            };
             if (!rec.is_pinned() || is_safe_dead_local_load)
                 && rec.uses == 0
                 && rec.op != Opcode::Param
@@ -1418,13 +1294,9 @@ fn fused_forward_reduce_impl(
 /// and every instruction's `AliasDomain::Local(k)` through one consistent remap (L42).
 pub fn compact_live_slots(func: &mut Function) {
     let n_slots = func.slots.len();
-    if n_slots == 0 {
-        return;
-    }
+    if n_slots == 0 { return; }
     let any_retired = (0..n_slots).any(|i| func.is_slot_retired(kfrc_cfg_ir::ir::SlotId(i as u32)));
-    if !any_retired {
-        return;
-    }
+    if !any_retired { return; }
     // Keep any slot that is NOT retired, OR is `is_indirect_ret`, OR is still referenced by a live `SlotAddr`.
     let mut keep = vec![false; n_slots];
     for i in 0..n_slots {
@@ -1441,9 +1313,7 @@ pub fn compact_live_slots(func: &mut Function) {
             }
         }
     }
-    if keep.iter().all(|&k| k) {
-        return;
-    }
+    if keep.iter().all(|&k| k) { return; }
 
     let mut old_to_new: Vec<Option<u32>> = vec![None; n_slots];
     let mut new_slots = Vec::with_capacity(n_slots);
@@ -1465,14 +1335,10 @@ pub fn compact_live_slots(func: &mut Function) {
     // Rewrite every instruction's `SlotAddr.aux` AND `AliasDomain::Local(k)` with the same map!
     for v_idx in 0..func.num_insts() {
         let mut rec = func.insts()[v_idx];
-        if rec.is_dead() {
-            continue;
-        }
+        if rec.is_dead() { continue; }
         let mut changed = false;
-        if matches!(
-            rec.op,
-            Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead
-        ) && (rec.aux as usize) < old_to_new.len()
+        if matches!(rec.op, Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead)
+            && (rec.aux as usize) < old_to_new.len()
         {
             match old_to_new[rec.aux as usize] {
                 Some(new_i) if rec.aux != new_i => {
@@ -1533,28 +1399,16 @@ fn maybe_merge_cold_trap_input(
     target
 }
 
-
 fn resolve_val(map: &[ValueId], v: ValueId) -> ValueId {
-    if v.is_valid() && v.index() < map.len() && map[v.index()].is_valid() {
-        map[v.index()]
-    } else {
-        v
-    }
+    if v.is_valid() && v.index() < map.len() && map[v.index()].is_valid() { map[v.index()] } else { v }
 }
 
 fn is_zero_or_one_val(func: &Function, v: ValueId) -> bool {
-    if !v.is_valid() || v.index() >= func.num_insts() {
-        return false;
-    }
-    if matches!(func.types.shape(func.ty(v)), TypeShape::Bool) {
-        return true;
-    }
-    if matches!(func.fact(v), ValueFact::UnsignedRange { max, .. } if max <= 1) {
-        return true;
-    }
+    if !v.is_valid() || v.index() >= func.num_insts() { return false; }
+    if matches!(func.types.shape(func.ty(v)), TypeShape::Bool) { return true; }
+    if matches!(func.fact(v), ValueFact::UnsignedRange { max, .. } if max <= 1) { return true; }
     let rec = func.inst(v);
-    rec.binary_op() == Some(BinaryOp::BitAnd)
-        && const_scalar_of(func, ValueId(rec.b)) == Some(1)
+    rec.binary_op() == Some(BinaryOp::BitAnd) && const_scalar_of(func, ValueId(rec.b)) == Some(1)
 }
 
 pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
@@ -1630,13 +1484,10 @@ fn is_commutative(op: BinaryOp) -> bool {
     )
 }
 
-
 /// Trace a function pointer value back to a static symbol name if it comes directly from
 /// `Opcode::SymbolAddr` or `ConstData::SymbolAddress { addend: 0 }` (through `Copy` / `Cast`).
 fn resolve_static_callee_symbol(func: &Function, v: ValueId) -> Option<String> {
-    if !v.is_valid() || v.index() >= func.num_insts() {
-        return None;
-    }
+    if !v.is_valid() || v.index() >= func.num_insts() { return None; }
     let (sym, off) = crate::module_opt::symbol_addr_of(func, v)?;
     (off == 0).then_some(sym)
 }
@@ -1665,9 +1516,7 @@ fn const_slice_len(func: &Function, v: ValueId) -> Option<u64> {
 /// A direct function pointer or a fat pointer with a static vtable word.
 fn arg_has_static_fn_or_vtable(func: &Function, v: ValueId) -> bool {
     let is_static = |id| resolve_static_callee_symbol(func, id).is_some();
-    if is_static(v) {
-        return true;
-    }
+    if is_static(v) { return true; }
     let Some(r) = call_argument(func, v) else { return false };
     match r.op {
         Opcode::MakeSlice | Opcode::PackWords => is_static(ValueId(r.b)) || is_static(ValueId(r.a)),
@@ -1689,14 +1538,9 @@ pub(crate) fn type_value_fact(func: &Function, ty: TyId) -> ValueFact {
     }
 }
 
-
 /// Evaluate whether caller argument `ValueFact`s statically prove a callee's `FastExitRule`
 /// condition holds unconditionally (allowing zero-cost call elision).
-fn eval_fast_exit_proven(
-    out: &Function,
-    mapped_args: &[u32],
-    rule: kfrc_cfg_ir::summary::FastExitRule,
-) -> bool {
+fn eval_fast_exit_proven(out: &Function, mapped_args: &[u32], rule: kfrc_cfg_ir::summary::FastExitRule) -> bool {
     use kfrc_cfg_ir::summary::FastExitRhs;
 
     let resolve_arg_word = |idx: u8, word: Option<u8>| -> Option<ValueId> {
@@ -1745,9 +1589,7 @@ fn eval_fast_exit_proven(
         }
     };
     let Some(lhs) = resolve_arg_word(rule.lhs_param, rule.lhs_word) else { return false };
-    if out.types.shape(out.ty(lhs)).is_float() {
-        return false;
-    }
+    if out.types.shape(out.ty(lhs)).is_float() { return false; }
     let rhs = match rule.rhs {
         FastExitRhs::Const(c) => {
             if let Some(a) = normalize(lhs) {
@@ -1757,9 +1599,7 @@ fn eval_fast_exit_proven(
         }
         FastExitRhs::Param { idx, word } => {
             let Some(v) = resolve_arg_word(idx, word) else { return false };
-            if out.types.shape(out.ty(v)).is_float() {
-                return false;
-            }
+            if out.types.shape(out.ty(v)).is_float() { return false; }
             if lhs == v {
                 return rule.op.eval(0, 0, rule.signed);
             }
@@ -1769,9 +1609,10 @@ fn eval_fast_exit_proven(
             unsigned_range(v)
         }
     };
-    !rule.signed && unsigned_range(lhs).zip(rhs).is_some_and(|(a, b)| {
-        crate::semantic::facts::compare_ranges(rule.op.predicate(), a, b) == Some(true)
-    })
+    !rule.signed
+        && unsigned_range(lhs)
+            .zip(rhs)
+            .is_some_and(|(a, b)| crate::semantic::facts::compare_ranges(rule.op.predicate(), a, b) == Some(true))
 }
 
 #[test]

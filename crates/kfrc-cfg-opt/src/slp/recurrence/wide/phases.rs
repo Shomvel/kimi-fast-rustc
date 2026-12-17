@@ -53,9 +53,7 @@ impl Countdown {
         f.set_term(pre, Terminator::branch(long, plain_target(entry), plain_target(fallback)));
 
         let xmm = f.ty(zero);
-        let TypeShape::Simd { element, .. } = *f.types.shape(xmm) else {
-            unreachable!()
-        };
+        let TypeShape::Simd { element, .. } = *f.types.shape(xmm) else { unreachable!() };
         let ymm = f.intern_simd_ty(element, 8);
         let step = emit_scalar_const(f, init, STEP.into(), f.ty(len));
         let limit = emit_scalar_const(f, init, (STEP + 4).into(), f.ty(len));

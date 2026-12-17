@@ -22,21 +22,16 @@ fn analyze_guardless_vectorizable_loops(
 ) {
     for &header in &dom.rpo {
         let h_pos = dom.rpo_pos[header.index()];
-        let has_back = preds[header.index()]
-            .iter()
-            .any(|p| dom.rpo_pos[p.index()] != u32::MAX && dom.rpo_pos[p.index()] >= h_pos);
-        if !has_back {
-            continue;
-        }
+        let has_back =
+            preds[header.index()].iter().any(|p| dom.rpo_pos[p.index()] != u32::MAX && dom.rpo_pos[p.index()] >= h_pos);
+        if !has_back { continue; }
         let mut loads = Vec::new();
         let mut stores = Vec::new();
         let mut has_call_or_trap = false;
         let mut loop_escape = func.blocks[header.index()].escape_in;
 
         for (bi, b) in func.blocks.iter().enumerate() {
-            if b.loop_depth == 0 || !dom.dominates(header, BlockId(bi as u32)) {
-                continue;
-            }
+            if b.loop_depth == 0 || !dom.dominates(header, BlockId(bi as u32)) { continue; }
             loop_escape = loop_escape.merge(b.escape_out);
             for (_, rec) in func.live_insts(&b.insts) {
                 match rec.op {
@@ -50,15 +45,9 @@ fn analyze_guardless_vectorizable_loops(
             }
         }
 
-        if has_call_or_trap || stores.is_empty() {
-            continue;
-        }
+        if has_call_or_trap || stores.is_empty() { continue; }
         // Check that every store domain is strictly disjoint from every load domain (guardless!).
-        let all_disjoint = stores.iter().all(|&w| {
-            loads
-                .iter()
-                .all(|&r| !write_may_clobber_read(w, r, loop_escape))
-        });
+        let all_disjoint = stores.iter().all(|&w| loads.iter().all(|&r| !write_may_clobber_read(w, r, loop_escape)));
         if all_disjoint {
             stats.guardless_vectorizable_loops += 1;
         }
@@ -78,43 +67,26 @@ pub(super) fn run_guardless_simd_autovec(
     vectorized_headers: &mut HashSet<BlockId>,
     stats: &mut LoopOptStats,
 ) {
-    if func.blocks.len() > 100 {
-        return;
-    }
+    if func.blocks.len() > 100 { return; }
     let u8_ty = func.types.intern_int(kfrc_body::IntegerWidth::W8, false);
     let u64_ty = func.types.intern_int(kfrc_body::IntegerWidth::W64, false);
     let bool_ty = func.types.intern_bool();
     // 16-byte Bank-1 SIMD vector type (`TypeShape::Simd`, u8x16).
     let vec16_ty = func.intern_simd_ty(u8_ty, 16);
-    let pair_u64_ty = func.types.intern(
-        TypeShape::Tuple(vec![u64_ty, u64_ty]),
-        Some(kfrc_body::SizeAlign { size: 16, align: 8 }),
-    );
+    let pair_u64_ty =
+        func.types.intern(TypeShape::Tuple(vec![u64_ty, u64_ty]), Some(kfrc_body::SizeAlign { size: 16, align: 8 }));
 
     for _pass in 0..4 {
         let (dom, preds) = DomTree::build_with_predecessors(func);
         let mut vec_any = false;
         for &bb in &dom.rpo {
-            if bb == BlockId(0)
-                || vectorized_headers.contains(&bb)
-                || func.blocks[bb.index()].is_cold
-            {
-                continue;
-            }
-            let Some(shape) = SingleBlock::read(func, &dom, &preds, bb) else {
-                continue;
-            };
+            if bb == BlockId(0) || vectorized_headers.contains(&bb) || func.blocks[bb.index()].is_cold { continue; }
+            let Some(shape) = SingleBlock::read(func, &dom, &preds, bb) else { continue; };
             let params = &shape.params;
-            if shape.body.len() > 20 || params.len() > 2 || shape.has_simd(func) {
-                continue;
-            }
+            if shape.body.len() > 20 || params.len() > 2 || shape.has_simd(func) { continue; }
             let bb_defs = shape.defs();
-            let Some((iv_idx, limit, _)) = shape.induction(func, &bb_defs, 1) else {
-                continue;
-            };
-            let Some(live_out_order) = shape.latch.live_outs(func, &dom, &preds, &bb_defs) else {
-                continue;
-            };
+            let Some((iv_idx, limit, _)) = shape.induction(func, &bb_defs, 1) else { continue; };
+            let Some(live_out_order) = shape.latch.live_outs(func, &dom, &preds, &bb_defs) else { continue; };
             let exit_t = shape.latch.exit;
             let pre_init_args = &shape.initial;
             let live_insts = &shape.body;
@@ -129,9 +101,7 @@ pub(super) fn run_guardless_simd_autovec(
                 Indexed { base: ValueId },
             }
             let match_elem_addr = |addr_v: ValueId, off: u32, expected_stride: u32| -> Option<AddrForm> {
-                if off != 0 {
-                    return None;
-                }
+                if off != 0 { return None; }
                 let p = peel_ptr_copy(func, addr_v);
                 if p == iv_param && expected_stride == 1 {
                     return Some(AddrForm::PtrStepping);
@@ -142,23 +112,14 @@ pub(super) fn run_guardless_simd_autovec(
                     && peel_ptr_copy(func, ValueId(r.b)) == iv_param
                     && !bb_defs.contains(&ValueId(r.a))
                 {
-                    return Some(AddrForm::Indexed {
-                        base: ValueId(r.a),
-                    });
+                    return Some(AddrForm::Indexed { base: ValueId(r.a) });
                 }
                 None
             };
 
-            let loads: Vec<ValueId> = live_insts
-                .iter()
-                .copied()
-                .filter(|&v| func.inst(v).op == Opcode::Load)
-                .collect();
-            let stores: Vec<ValueId> = live_insts
-                .iter()
-                .copied()
-                .filter(|&v| func.inst(v).op == Opcode::Store)
-                .collect();
+            let loads: Vec<ValueId> = live_insts.iter().copied().filter(|&v| func.inst(v).op == Opcode::Load).collect();
+            let stores: Vec<ValueId> =
+                live_insts.iter().copied().filter(|&v| func.inst(v).op == Opcode::Store).collect();
 
             // =================================================================
             // Pattern 1: Contiguous `u8` Byte-Sum Reduction (`psadbw` + `paddq`)
@@ -170,9 +131,7 @@ pub(super) fn run_guardless_simd_autovec(
                 let ld_v = loads[0];
                 let ld_rec = func.inst(ld_v);
                 let is_u8_load = func.scalar_int_info(func.ty(ld_v)) == Some((8, false));
-                let is_64b_acc = func
-                    .scalar_int_info(func.ty(acc_param))
-                    .is_some_and(|(b, _)| b == 64);
+                let is_64b_acc = func.scalar_int_info(func.ty(acc_param)).is_some_and(|(b, _)| b == 64);
                 let addr_form = match_elem_addr(ValueId(ld_rec.a), ld_rec.aux, 1);
 
                 // Verify `acc_next = Add(acc_param, zext_u8_to_64(ld_v))`!
@@ -180,15 +139,13 @@ pub(super) fn run_guardless_simd_autovec(
                 let matches_u8_zext = |cand: ValueId| -> bool {
                     let c = peel_ptr_copy(func, cand);
                     let r = func.inst(c);
-                    r.cast_kind() == Some(kfrc_body::CastKind::IntToInt)
-                        && peel_ptr_copy(func, ValueId(r.a)) == ld_v
+                    r.cast_kind() == Some(kfrc_body::CastKind::IntToInt) && peel_ptr_copy(func, ValueId(r.a)) == ld_v
                 };
                 let is_byte_sum = is_u8_load
                     && is_64b_acc
                     && addr_form.is_some()
                     && matches!(acc_rec.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked))
-                    && ((peel_ptr_copy(func, ValueId(acc_rec.a)) == acc_param
-                        && matches_u8_zext(ValueId(acc_rec.b)))
+                    && ((peel_ptr_copy(func, ValueId(acc_rec.a)) == acc_param && matches_u8_zext(ValueId(acc_rec.b)))
                         || (peel_ptr_copy(func, ValueId(acc_rec.b)) == acc_param
                             && matches_u8_zext(ValueId(acc_rec.a))));
 
@@ -222,14 +179,10 @@ pub(super) fn run_guardless_simd_autovec(
 
                     // `vec_pre_bb`: build `zero_v = Const(VecZero)` and jump to `vec_bb(iv0, zero_v)`.
                     let zcid = func.add_const(ConstData::VecZero);
-                    let zero_v = func.emit(
-                        vec_pre_bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0),
-                        vec16_ty,
-                    );
+                    let zero_v =
+                        func.emit(vec_pre_bb, InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0), vec16_ty);
                     let vpre_args = func.push_edge_args(&[iv0, zero_v]);
-                    func.blocks[vec_pre_bb.index()].term =
-                        Terminator::Goto(JumpTarget::new(vec_bb, vpre_args));
+                    func.blocks[vec_pre_bb.index()].term = Terminator::Goto(JumpTarget::new(vec_bb, vpre_args));
 
                     // `vec_bb(v_iv, v_acc)`:
                     let v_iv = func.add_block_param(vec_bb, iv_ty);
@@ -243,22 +196,14 @@ pub(super) fn run_guardless_simd_autovec(
                         ),
                     };
                     let chunk = func.emit_load(vec_bb, load_alias, load_ptr, 0, vec16_ty);
-                    let psad = func.emit(
-                        vec_bb,
-                        InstRec::vec_binary(kfrc_body::Simd128Op::PsadBw, chunk, zero_v),
-                        vec16_ty,
-                    );
-                    let v_acc_next = func.emit(
-                        vec_bb,
-                        InstRec::vec_binary(kfrc_body::Simd128Op::Add64, v_acc, psad),
-                        vec16_ty,
-                    );
+                    let psad =
+                        func.emit(vec_bb, InstRec::vec_binary(kfrc_body::Simd128Op::PsadBw, chunk, zero_v), vec16_ty);
+                    let v_acc_next =
+                        func.emit(vec_bb, InstRec::vec_binary(kfrc_body::Simd128Op::Add64, v_acc, psad), vec16_ty);
                     let v_iv_next = match addr_form {
-                        AddrForm::PtrStepping => func.emit(
-                            vec_bb,
-                            InstRec::field_addr(AliasDomain::NONE, v_iv, 16),
-                            iv_ty,
-                        ),
+                        AddrForm::PtrStepping => {
+                            func.emit(vec_bb, InstRec::field_addr(AliasDomain::NONE, v_iv, 16), iv_ty)
+                        }
                         AddrForm::Indexed { .. } => {
                             let c16v = func.emit_scalar(vec_bb, 16, iv_ty);
                             func.emit_binop(vec_bb, BinaryOp::Add, v_iv, c16v, iv_ty)
@@ -280,20 +225,14 @@ pub(super) fn run_guardless_simd_autovec(
                     // `vec_exit_bb(fin_iv, fin_vacc)`: horizontal sum + tail check.
                     let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
                     let fin_vacc = func.add_block_param(vec_exit_bb, vec16_ty);
-                    let fin_pair = func.emit_cast(
-                        vec_exit_bb,
-                        kfrc_body::CastKind::Transmute,
-                        fin_vacc,
-                        pair_u64_ty,
-                    );
+                    let fin_pair = func.emit_cast(vec_exit_bb, kfrc_body::CastKind::Transmute, fin_vacc, pair_u64_ty);
                     let lo64 = func.emit(vec_exit_bb, InstRec::extract_word(fin_pair, 0), acc_ty);
                     let hi64 = func.emit(vec_exit_bb, InstRec::extract_word(fin_pair, 1), acc_ty);
                     let hsum = func.emit_binop(vec_exit_bb, BinaryOp::Add, lo64, hi64, acc_ty);
                     let acc_after = func.emit_binop(vec_exit_bb, BinaryOp::Add, acc0, hsum, acc_ty);
                     let fin_iv_u64 = as_word(func, vec_exit_bb, fin_iv, u64_ty);
                     let lim_u64_ex = as_word(func, vec_exit_bb, limit, u64_ty);
-                    let need_tail =
-                        func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
+                    let need_tail = func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
                     let mut tail_in = vec![ValueId::NONE; 2];
                     tail_in[iv_idx] = fin_iv;
                     tail_in[acc_idx] = acc_after;
@@ -351,9 +290,7 @@ pub(super) fn run_guardless_simd_autovec(
                 let elem_ty = func.ty(ValueId(st_rec.b));
                 let elem_bytes = kfrc_cfg_ir::summary::mem_access_bytes(func, elem_ty);
                 // L1: Only integer elements may be autovectorized with integer SIMD ops (exclude Float!).
-                if func.scalar_int_info(elem_ty).is_none() || !matches!(elem_bytes, 1 | 4 | 8) {
-                    continue;
-                }
+                if func.scalar_int_info(elem_ty).is_none() || !matches!(elem_bytes, 1 | 4 | 8) { continue; }
                 // Guardless Alias Proof: `dst_alias` must be strictly disjoint from EVERY load domain!
                 let all_disjoint = loads.iter().all(|&lv| {
                     let lr = func.inst(lv);
@@ -361,9 +298,7 @@ pub(super) fn run_guardless_simd_autovec(
                         && func.scalar_int_info(func.ty(lv)).is_some()
                         && kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(lv)) == elem_bytes
                 });
-                if !all_disjoint {
-                    continue;
-                }
+                if !all_disjoint { continue; }
                 let Some(AddrForm::Indexed { base: dst_base }) =
                     match_elem_addr(ValueId(st_rec.a), st_rec.aux, elem_bytes)
                 else {
@@ -371,13 +306,9 @@ pub(super) fn run_guardless_simd_autovec(
                 };
                 let val_v = peel_ptr_copy(func, ValueId(st_rec.b));
                 let vrec = func.inst(val_v);
-                if vrec.op != Opcode::BinOp {
-                    continue;
-                }
+                if vrec.op != Opcode::BinOp { continue; }
                 let bop = decode_binop(vrec.aux);
-                let Some(simd_op) = crate::util::map_binop_to_simd(bop, elem_bytes) else {
-                    continue;
-                };
+                let Some(simd_op) = crate::util::map_binop_to_simd(bop, elem_bytes) else { continue; };
                 let splat_op = crate::util::splat_op_for(elem_bytes);
                 let lhs_op = peel_ptr_copy(func, ValueId(vrec.a));
                 let rhs_op = peel_ptr_copy(func, ValueId(vrec.b));
@@ -392,9 +323,7 @@ pub(super) fn run_guardless_simd_autovec(
                     }
                     if loads.contains(&op_v) {
                         let lr = func.inst(op_v);
-                        if let Some(AddrForm::Indexed { base }) =
-                            match_elem_addr(ValueId(lr.a), lr.aux, elem_bytes)
-                        {
+                        if let Some(AddrForm::Indexed { base }) = match_elem_addr(ValueId(lr.a), lr.aux, elem_bytes) {
                             return Some(MapOperand::Load {
                                 base,
                                 alias: func.memory_access_alias(lr),
@@ -404,9 +333,7 @@ pub(super) fn run_guardless_simd_autovec(
                     }
                     None
                 };
-                let (Some(op_a), Some(op_b)) = (classify_op(lhs_op), classify_op(rhs_op)) else {
-                    continue;
-                };
+                let (Some(op_a), Some(op_b)) = (classify_op(lhs_op), classify_op(rhs_op)) else { continue; };
                 let lanes = (16 / elem_bytes) as u64;
                 let iv_ty = func.ty(iv_param);
                 let dst_ptr_ty = func.ty(ValueId(st_rec.a));
@@ -421,54 +348,40 @@ pub(super) fn run_guardless_simd_autovec(
                 func.blocks[vec_exit_bb.index()].loop_depth = outer_depth;
 
                 let splat_a = match op_a {
-                    MapOperand::InvScalar(sv) => Some(func.emit(
-                        vec_pre_bb,
-                        InstRec::vec_unary(splat_op, sv),
-                        vec16_ty,
-                    )),
+                    MapOperand::InvScalar(sv) => {
+                        Some(func.emit(vec_pre_bb, InstRec::vec_unary(splat_op, sv), vec16_ty))
+                    }
                     _ => None,
                 };
                 let splat_b = match op_b {
-                    MapOperand::InvScalar(sv) => Some(func.emit(
-                        vec_pre_bb,
-                        InstRec::vec_unary(splat_op, sv),
-                        vec16_ty,
-                    )),
+                    MapOperand::InvScalar(sv) => {
+                        Some(func.emit(vec_pre_bb, InstRec::vec_unary(splat_op, sv), vec16_ty))
+                    }
                     _ => None,
                 };
                 let vpre_args = func.push_edge_args(&[iv0]);
-                func.blocks[vec_pre_bb.index()].term =
-                    Terminator::Goto(JumpTarget::new(vec_bb, vpre_args));
+                func.blocks[vec_pre_bb.index()].term = Terminator::Goto(JumpTarget::new(vec_bb, vpre_args));
 
                 let v_iv = func.add_block_param(vec_bb, iv_ty);
                 let va = match op_a {
                     MapOperand::Load { base, alias, ptr_ty } => {
-                        let p = func.emit(
-                            vec_bb,
-                            InstRec::index_addr(AliasDomain::NONE, base, v_iv, elem_bytes),
-                            ptr_ty,
-                        );
+                        let p =
+                            func.emit(vec_bb, InstRec::index_addr(AliasDomain::NONE, base, v_iv, elem_bytes), ptr_ty);
                         func.emit_load(vec_bb, alias, p, 0, vec16_ty)
                     }
                     MapOperand::InvScalar(_) => splat_a.unwrap(),
                 };
                 let vb = match op_b {
                     MapOperand::Load { base, alias, ptr_ty } => {
-                        let p = func.emit(
-                            vec_bb,
-                            InstRec::index_addr(AliasDomain::NONE, base, v_iv, elem_bytes),
-                            ptr_ty,
-                        );
+                        let p =
+                            func.emit(vec_bb, InstRec::index_addr(AliasDomain::NONE, base, v_iv, elem_bytes), ptr_ty);
                         func.emit_load(vec_bb, alias, p, 0, vec16_ty)
                     }
                     MapOperand::InvScalar(_) => splat_b.unwrap(),
                 };
                 let vres = func.emit(vec_bb, InstRec::vec_binary(simd_op, va, vb), vec16_ty);
-                let dst_p = func.emit(
-                    vec_bb,
-                    InstRec::index_addr(AliasDomain::NONE, dst_base, v_iv, elem_bytes),
-                    dst_ptr_ty,
-                );
+                let dst_p =
+                    func.emit(vec_bb, InstRec::index_addr(AliasDomain::NONE, dst_base, v_iv, elem_bytes), dst_ptr_ty);
                 let unit_ty = func.types.intern_unit();
                 func.emit_store(vec_bb, dst_alias, dst_p, 0, vres, unit_ty);
                 let cl_iv = func.emit_scalar(vec_bb, u128::from(lanes), iv_ty);
@@ -489,8 +402,7 @@ pub(super) fn run_guardless_simd_autovec(
                 let fin_iv = func.add_block_param(vec_exit_bb, iv_ty);
                 let fin_iv_u64 = as_word(func, vec_exit_bb, fin_iv, u64_ty);
                 let lim_u64_ex = as_word(func, vec_exit_bb, limit, u64_ty);
-                let need_tail =
-                    func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
+                let need_tail = func.emit_binop(vec_exit_bb, BinaryOp::Lt, fin_iv_u64, lim_u64_ex, bool_ty);
                 let tail_args = func.push_edge_args(&[fin_iv]);
                 func.blocks[vec_exit_bb.index()].term =
                     Terminator::branch(need_tail, JumpTarget::new(bb, tail_args), exit_t);
@@ -506,9 +418,6 @@ pub(super) fn run_guardless_simd_autovec(
                 break;
             }
         }
-        if !vec_any {
-            break;
-        }
+        if !vec_any { break; }
     }
 }
-

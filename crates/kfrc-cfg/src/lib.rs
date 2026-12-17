@@ -9,8 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub use kfrc_cfg_ir::{
-    ChaResolution, ClosedChaTable, LirFunction, LtoScope, PassEnv, SirFunction, TargetFeatureSet,
-    alias, analysis, build, cha, dump, eval, ir, stage, summary, verify,
+    ChaResolution, ClosedChaTable, LirFunction, LtoScope, PassEnv, SirFunction, TargetFeatureSet, alias, analysis,
+    build, cha, dump, eval, ir, stage, summary, verify,
 };
 pub use kfrc_cfg_opt as opt;
 pub use kfrc_cfg_x64 as codegen;
@@ -94,15 +94,7 @@ pub struct CompiledOutput {
 /// Compile a single `kfrc_body::Body` end-to-end into native x86-64 machine code.
 pub fn compile_body(body: &Body, cfg: OptConfig) -> Result<CompiledOutput, CompileError> {
     let mut cache = CodeCache::new();
-    compile_body_with_context(
-        body,
-        &NoCallees,
-        &HashMap::default(),
-        false,
-        false,
-        cfg,
-        &mut cache,
-    )
+    compile_body_with_context(body, &NoCallees, &HashMap::default(), false, false, cfg, &mut cache)
 }
 
 fn should_verify() -> bool {
@@ -138,8 +130,7 @@ pub fn compile_body_with_context(
     }
 
     // Lower S-IR → verified sealed L-IR through TrackedQueryOracle (CodeCache F14 closure).
-    let (lir_func, layout_deps) =
-        lower_sir_to_lir_tracked(SirFunction::new(opt_func), summaries, cfg.optimize)?;
+    let (lir_func, layout_deps) = lower_sir_to_lir_tracked(SirFunction::new(opt_func), summaries, cfg.optimize)?;
 
     let shape_key = ShapeKey::compute(&lir_func);
     let cache_key = CacheKey::compute(&shape_key, &layout_deps, cfg.optimize);
@@ -164,14 +155,7 @@ pub fn compile_body_with_context(
     let machine = lower_to_x86_64(&lir_func);
     cache.insert(cache_key, shape_key.clone(), machine.encoded.clone());
 
-    Ok(CompiledOutput {
-        ir: lir_func.into_unsealed(),
-        machine,
-        opt_stats,
-        shape_key,
-        cache_key,
-        cache_hit: false,
-    })
+    Ok(CompiledOutput { ir: lir_func.into_unsealed(), machine, opt_stats, shape_key, cache_key, cache_hit: false })
 }
 
 /// Crate-wide compilation output supporting interprocedural partial-evaluation inlining,
@@ -220,20 +204,8 @@ pub fn optimize_and_lower_prepared_function_with_cha(
     cfg: OptConfig,
     cha: Option<&ClosedChaTable>,
 ) -> Result<(LirFunction, u32), CompileError> {
-    let stage = if pre_optimized {
-        Preparation::Ready
-    } else {
-        Preparation::Initial
-    };
-    let (lir, inlined, _) = lower_prepared(
-        func,
-        callees,
-        is_internal,
-        is_address_taken,
-        stage,
-        cfg,
-        cha,
-    )?;
+    let stage = if pre_optimized { Preparation::Ready } else { Preparation::Initial };
+    let (lir, inlined, _) = lower_prepared(func, callees, is_internal, is_address_taken, stage, cfg, cha)?;
     Ok((lir, inlined))
 }
 
@@ -255,11 +227,8 @@ fn lower_prepared(
 ) -> Result<(LirFunction, u32, bool), CompileError> {
     func.calling_conv = select_calling_conv_direct(&func, is_internal, is_address_taken);
 
-    let has_inlineable_call = cfg.inline
-        && func
-            .callees
-            .iter()
-            .any(|c| c.symbol != func.symbol && callees.may_inline(&c.symbol));
+    let has_inlineable_call =
+        cfg.inline && func.callees.iter().any(|c| c.symbol != func.symbol && callees.may_inline(&c.symbol));
     let fn_flags = func.compute_flags();
     let needs_deferred_passes = cfg.run_loops
         && (fn_flags.has_any(
@@ -269,8 +238,7 @@ fn lower_prepared(
                 | crate::ir::FuncFlags::HAS_I128
                 | crate::ir::FuncFlags::HAS_SWITCH
                 | crate::ir::FuncFlags::HAS_COPY_BYTES,
-        ) || (fn_flags.has(crate::ir::FuncFlags::HAS_MEMOPS)
-            && func.blocks.iter().any(|b| b.insts.len() >= 12)));
+        ) || (fn_flags.has(crate::ir::FuncFlags::HAS_MEMOPS) && func.blocks.iter().any(|b| b.insts.len() >= 12)));
 
     let full = stage == Preparation::Initial || has_inlineable_call || needs_deferred_passes;
     let revisit = !full
@@ -363,11 +331,7 @@ pub fn compile_crate(
     if cfg.optimize {
         let mut ipcp_arg_touched = false;
         if !env.is_disabled("ipcp") {
-            let st = crate::opt::module_opt::run_module_ipcp(
-                &mut s_irs,
-                internal_symbols,
-                address_taken,
-            );
+            let st = crate::opt::module_opt::run_module_ipcp(&mut s_irs, internal_symbols, address_taken);
             for sym in st.touched_funcs {
                 if let Some(f) = s_irs.get(&sym) {
                     summaries.insert(sym, FunctionSummary::compute(f));
@@ -376,11 +340,7 @@ pub fn compile_crate(
             }
         }
         if !env.is_disabled("argfacts") {
-            let st = crate::opt::module_opt::run_module_argfacts(
-                &mut s_irs,
-                internal_symbols,
-                address_taken,
-            );
+            let st = crate::opt::module_opt::run_module_argfacts(&mut s_irs, internal_symbols, address_taken);
             for sym in st.touched_funcs {
                 if let Some(f) = s_irs.get(&sym) {
                     summaries.insert(sym, FunctionSummary::compute(f));
@@ -422,8 +382,7 @@ pub fn compile_crate(
         }
         report.calls_inlined += opt_stats.forward.calls_inlined;
 
-        let (mut lir_func, deps) =
-            lower_sir_to_lir_tracked(SirFunction::new(opt_func), &summaries, cfg.optimize)?;
+        let (mut lir_func, deps) = lower_sir_to_lir_tracked(SirFunction::new(opt_func), &summaries, cfg.optimize)?;
 
         if cfg.optimize && !env.is_disabled("fastpath") {
             let mut unsealed = lir_func.into_unsealed();
@@ -432,9 +391,7 @@ pub fn compile_crate(
                 let slow_lir = LirFunction::try_seal(slow_fn)?;
                 let slow_machine = lower_to_x86_64(&slow_lir);
                 report.total_text_bytes += slow_machine.encoded.bytes.len();
-                report
-                    .encoded
-                    .insert(slow_lir.symbol.clone(), slow_machine.encoded);
+                report.encoded.insert(slow_lir.symbol.clone(), slow_machine.encoded);
             } else {
                 lir_func = LirFunction::try_seal(unsealed)?;
             }

@@ -31,9 +31,8 @@ pub fn encode_inline_asm(rendered: &str, att_syntax: bool) -> (Vec<u8>, Vec<Code
     {
         return hit.clone();
     }
-    let assembled = assemble_external(rendered, att_syntax).unwrap_or_else(|err| {
-        panic!("kfrc-cfg-x64: failed to assemble inline asm `{rendered}`: {err}")
-    });
+    let assembled = assemble_external(rendered, att_syntax)
+        .unwrap_or_else(|err| panic!("kfrc-cfg-x64: failed to assemble inline asm `{rendered}`: {err}"));
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, assembled.clone());
     }
@@ -57,10 +56,7 @@ fn parse_xmm(tok: &str, att: bool) -> Option<u8> {
 
 #[inline]
 fn emit_rex(out: &mut Vec<u8>, w: bool, r: u8, b: u8, force: bool) {
-    let rex = 0x40
-        | (u8::from(w) << 3)
-        | (u8::from(r >= 8) << 2)
-        | u8::from(b >= 8);
+    let rex = 0x40 | (u8::from(w) << 3) | (u8::from(r >= 8) << 2) | u8::from(b >= 8);
     if rex != 0x40 || force {
         out.push(rex);
     }
@@ -74,24 +70,14 @@ fn modrm(reg: u8, rm: u8) -> u8 {
 /// Zero-subprocess fast encoder for common single/multi-line x86-64 inline asm templates.
 fn try_encode_fast(rendered: &str, att: bool) -> Option<Vec<u8>> {
     // Bail out immediately if there are C-style block comments, labels, or directives.
-    if rendered.contains("/*") || rendered.contains(':') || rendered.contains('.') {
-        return None;
-    }
+    if rendered.contains("/*") || rendered.contains(':') || rendered.contains('.') { return None; }
     let mut out = Vec::new();
     for raw_line in rendered.split('\n') {
         // Strip `# ...` and `// ...` line comments.
-        let line = raw_line
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split("//")
-            .next()
-            .unwrap_or("");
+        let line = raw_line.split('#').next().unwrap_or("").split("//").next().unwrap_or("");
         for stmt in line.split(';') {
             let s = stmt.trim();
-            if s.is_empty() {
-                continue;
-            }
+            if s.is_empty() { continue; }
             encode_fast_stmt(s, att, &mut out)?;
         }
     }
@@ -137,12 +123,9 @@ fn encode_fast_stmt(stmt: &str, att: bool, out: &mut Vec<u8>) -> Option<()> {
         }
         2 => {
             // Note operand order: Intel is `op dst, src`; AT&T is `op src, dst`.
-            let (dst_tok, src_tok) = if att {
-                (ops[1], ops[0])
-            } else {
-                (ops[0], ops[1])
-            };
-            if !att && mnem == "shl"
+            let (dst_tok, src_tok) = if att { (ops[1], ops[0]) } else { (ops[0], ops[1]) };
+            if !att
+                && mnem == "shl"
                 && let Some((d, 8)) = parse_gpr(dst_tok, false)
                 && let Ok(imm) = src_tok.parse::<u8>()
             {
@@ -160,9 +143,7 @@ fn encode_fast_stmt(stmt: &str, att: bool, out: &mut Vec<u8>) -> Option<()> {
             }
             if mnem == "pmovmskb" {
                 let (d, w) = parse_gpr(dst_tok, att)?;
-                if w < 4 {
-                    return None;
-                }
+                if w < 4 { return None; }
                 let s = parse_xmm(src_tok, att)?;
                 out.push(0x66);
                 emit_rex(out, false, d, s, false);
@@ -171,18 +152,10 @@ fn encode_fast_stmt(stmt: &str, att: bool, out: &mut Vec<u8>) -> Option<()> {
             }
             let (d, dw) = parse_gpr(dst_tok, att)?;
             let (s, sw) = parse_gpr(src_tok, att)?;
-            if dw != sw {
-                return None;
-            }
-            let base_mnem = if att {
-                mnem.strip_suffix(['q', 'l', 'w', 'b']).unwrap_or(&mnem)
-            } else {
-                mnem.as_str()
-            };
+            if dw != sw { return None; }
+            let base_mnem = if att { mnem.strip_suffix(['q', 'l', 'w', 'b']).unwrap_or(&mnem) } else { mnem.as_str() };
             if matches!(base_mnem, "cmovnz" | "cmovne" | "cmovz" | "cmove") {
-                if dw == 1 {
-                    return None;
-                }
+                if dw == 1 { return None; }
                 let op = if matches!(base_mnem, "cmovnz" | "cmovne") { 0x45 } else { 0x44 };
                 gpr_prefix(out, dw, d, s);
                 out.extend_from_slice(&[0x0F, op, modrm(d, s)]);
@@ -262,9 +235,7 @@ fn assemble_external(rendered: &str, att_syntax: bool) -> Result<AsmCacheEntry, 
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(asm_src.as_bytes());
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("wait `{program}`: {e}"))?;
+        let output = child.wait_with_output().map_err(|e| format!("wait `{program}`: {e}"))?;
         if !output.status.success() {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!(
@@ -283,19 +254,8 @@ fn assemble_external(rendered: &str, att_syntax: bool) -> Result<AsmCacheEntry, 
         run_tool("as", &["--64", "-o", &tmp_str, "-"])?
     } else {
         // On macOS/BSD, use clang targeting x86_64 ELF so local unit tests exercise the exact ELF parser!
-        run_tool(
-            "clang",
-            &[
-                "--target=x86_64-unknown-linux-elf",
-                "-c",
-                "-x",
-                "assembler",
-                "-o",
-                &tmp_str,
-                "-",
-            ],
-        )
-        .or_else(|_| run_tool("as", &["--64", "-o", &tmp_str, "-"]))?
+        run_tool("clang", &["--target=x86_64-unknown-linux-elf", "-c", "-x", "assembler", "-o", &tmp_str, "-"])
+            .or_else(|_| run_tool("as", &["--64", "-o", &tmp_str, "-"]))?
     };
 
     parse_elf64_text_and_relocs(&obj_bytes)
@@ -313,16 +273,12 @@ fn read_u32(b: &[u8], off: usize) -> Result<u32, String> {
 
 fn read_u64(b: &[u8], off: usize) -> Result<u64, String> {
     let s = b.get(off..off + 8).ok_or("ELF u64 OOB")?;
-    Ok(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
+    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
 fn read_i64(b: &[u8], off: usize) -> Result<i64, String> {
     let s = b.get(off..off + 8).ok_or("ELF i64 OOB")?;
-    Ok(i64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
+    Ok(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
 fn read_cstr(table: &[u8], off: usize) -> String {
@@ -371,9 +327,7 @@ fn parse_elf64_text_and_relocs(obj: &[u8]) -> Result<AsmCacheEntry, String> {
         });
     }
     let shstr_hdr = &shdrs[e_shstrndx];
-    let shstr = obj
-        .get(shstr_hdr.sh_offset..shstr_hdr.sh_offset + shstr_hdr.sh_size)
-        .ok_or("shstrtab OOB")?;
+    let shstr = obj.get(shstr_hdr.sh_offset..shstr_hdr.sh_offset + shstr_hdr.sh_size).ok_or("shstrtab OOB")?;
 
     let mut text_idx: Option<usize> = None;
     for (i, sh) in shdrs.iter().enumerate() {
@@ -386,10 +340,7 @@ fn parse_elf64_text_and_relocs(obj: &[u8]) -> Result<AsmCacheEntry, String> {
         return Ok((Vec::new(), Vec::new()));
     };
     let text_hdr = &shdrs[t_idx];
-    let text_bytes = obj
-        .get(text_hdr.sh_offset..text_hdr.sh_offset + text_hdr.sh_size)
-        .ok_or(".text OOB")?
-        .to_vec();
+    let text_bytes = obj.get(text_hdr.sh_offset..text_hdr.sh_offset + text_hdr.sh_size).ok_or(".text OOB")?.to_vec();
 
     let mut relocs = Vec::new();
     for sh in &shdrs {
@@ -397,9 +348,7 @@ fn parse_elf64_text_and_relocs(obj: &[u8]) -> Result<AsmCacheEntry, String> {
         if sh.sh_type == 4 && sh.sh_info as usize == t_idx && sh.sh_size > 0 {
             let symtab = &shdrs[sh.sh_link as usize];
             let strtab = &shdrs[symtab.sh_link as usize];
-            let str_slice = obj
-                .get(strtab.sh_offset..strtab.sh_offset + strtab.sh_size)
-                .ok_or("strtab OOB")?;
+            let str_slice = obj.get(strtab.sh_offset..strtab.sh_offset + strtab.sh_size).ok_or("strtab OOB")?;
             let rela_es = sh.sh_entsize.max(24);
             let sym_es = symtab.sh_entsize.max(24);
             let count = sh.sh_size / rela_es;
@@ -414,29 +363,20 @@ fn parse_elf64_text_and_relocs(obj: &[u8]) -> Result<AsmCacheEntry, String> {
                 let st_name = read_u32(obj, sbase)? as usize;
                 let sym_name = read_cstr(str_slice, st_name);
                 if sym_name.is_empty() {
-                    return Err(format!(
-                        "unsupported unnamed section relocation type={r_type} in inline asm"
-                    ));
+                    return Err(format!("unsupported unnamed section relocation type={r_type} in inline asm"));
                 }
                 let kind = match r_type {
-                    1 => CodeRelocationKind::Absolute64,        // R_X86_64_64
-                    2 => CodeRelocationKind::PcRelative,        // R_X86_64_PC32
-                    4 => CodeRelocationKind::Call,              // R_X86_64_PLT32
+                    1 => CodeRelocationKind::Absolute64,              // R_X86_64_64
+                    2 => CodeRelocationKind::PcRelative,              // R_X86_64_PC32
+                    4 => CodeRelocationKind::Call,                    // R_X86_64_PLT32
                     9 | 41 | 42 => CodeRelocationKind::GotPcRelative, // GOTPCREL / GOTPCRELX / REX_GOTPCRELX
-                    19 => CodeRelocationKind::TlsGeneralDynamic, // R_X86_64_TLSGD
-                    23 => CodeRelocationKind::TlsLocalExec,      // R_X86_64_TPOFF32
+                    19 => CodeRelocationKind::TlsGeneralDynamic,      // R_X86_64_TLSGD
+                    23 => CodeRelocationKind::TlsLocalExec,           // R_X86_64_TPOFF32
                     other => {
-                        return Err(format!(
-                            "unsupported x86-64 relocation type {other} for symbol `{sym_name}`"
-                        ));
+                        return Err(format!("unsupported x86-64 relocation type {other} for symbol `{sym_name}`"));
                     }
                 };
-                relocs.push(CodeRelocation {
-                    offset: r_offset,
-                    target: sym_name,
-                    addend: r_addend,
-                    kind,
-                });
+                relocs.push(CodeRelocation { offset: r_offset, target: sym_name, addend: r_addend, kind });
             }
         }
     }

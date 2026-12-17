@@ -57,12 +57,7 @@ pub struct IpraClobberMask {
 impl IpraClobberMask {
     #[inline]
     pub const fn conservative_sysv() -> Self {
-        Self {
-            gpr_mask: SYSV_CALLER_SAVED_GPR_MASK,
-            xmm_mask: 0xFFFF,
-            is_leaf: false,
-            stack_frame_bytes: 0,
-        }
+        Self { gpr_mask: SYSV_CALLER_SAVED_GPR_MASK, xmm_mask: 0xFFFF, is_leaf: false, stack_frame_bytes: 0 }
     }
 }
 
@@ -91,25 +86,15 @@ pub fn compute_ipra_clobber_mask(
                 }
             });
             match inst {
-                MInst::Div { .. }
-                | MInst::DivRem { .. }
-                | MInst::MulHi { .. }
-                | MInst::MulWide { .. } => {
+                MInst::Div { .. } | MInst::DivRem { .. } | MInst::MulHi { .. } | MInst::MulWide { .. } => {
                     body_gpr |= (1 << (PReg::Rax as u8)) | (1 << (PReg::Rdx as u8));
                 }
-                MInst::AluRR {
-                    op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
-                    ..
-                }
+                MInst::AluRR { op: AluOp::Shl | AluOp::Shr | AluOp::Sar, .. }
                 | MInst::RotateCl { .. }
                 | MInst::ShrdCl { .. } => {
                     body_gpr |= 1 << (PReg::Rcx as u8);
                 }
-                MInst::InlineAsm {
-                    clobbers,
-                    xmm_clobber_mask,
-                    ..
-                } => {
+                MInst::InlineAsm { clobbers, xmm_clobber_mask, .. } => {
                     for &pr in clobbers {
                         body_gpr |= 1 << (pr as u8);
                     }
@@ -121,11 +106,7 @@ pub fn compute_ipra_clobber_mask(
                     body_xmm |= asm.xmm_clobber_mask;
                     is_leaf = false;
                 }
-                MInst::CallDirect {
-                    symbol,
-                    preserve_most,
-                    ..
-                } => {
+                MInst::CallDirect { symbol, preserve_most, .. } => {
                     is_leaf = false;
                     if let Some(c) = callee_ipra.and_then(|m| m.get(symbol)) {
                         body_gpr |= c.gpr_mask;
@@ -191,12 +172,7 @@ pub fn compute_ipra_clobber_mask(
     let gpr_mask = (body_gpr & !preserved_gpr) | tail_gpr;
     let xmm_mask = body_xmm | tail_xmm;
 
-    IpraClobberMask {
-        gpr_mask,
-        xmm_mask,
-        is_leaf,
-        stack_frame_bytes: mfunc.total_frame_bytes,
-    }
+    IpraClobberMask { gpr_mask, xmm_mask, is_leaf, stack_frame_bytes: mfunc.total_frame_bytes }
 }
 
 #[derive(Clone, Debug)]
@@ -245,10 +221,5 @@ pub fn lower_to_x86_64_with_ipra(
     let regalloc = allocate_registers_with_ipra(&mut mfunc, callee_ipra);
     let ipra_clobber = compute_ipra_clobber_mask(&mfunc, callee_ipra);
     let encoded = encode_x86_64(&mfunc);
-    LoweredMachine {
-        mfunc,
-        encoded,
-        regalloc,
-        ipra_clobber,
-    }
+    LoweredMachine { mfunc, encoded, regalloc, ipra_clobber }
 }

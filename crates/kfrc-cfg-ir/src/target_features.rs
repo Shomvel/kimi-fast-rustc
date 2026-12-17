@@ -13,9 +13,7 @@ pub fn scalar_chunks(len: u32, cap: u32) -> impl Iterator<Item = (u32, u32)> {
     debug_assert!(matches!(cap, 1 | 2 | 4 | 8));
     let mut off = 0;
     std::iter::from_fn(move || {
-        if off == len {
-            return None;
-        }
+        if off == len { return None; }
         let start = off;
         let n = 1 << (len - off).min(cap).ilog2();
         off += n;
@@ -151,10 +149,7 @@ impl TargetFeatureSet {
     /// Baseline x86-64 (`fxsr`, `sse`, `sse2`, `x87`).
     #[inline]
     pub const fn baseline() -> Self {
-        Self {
-            known: 0,
-            unknown: Vec::new(),
-        }
+        Self { known: 0, unknown: Vec::new() }
     }
 
     #[inline]
@@ -191,18 +186,10 @@ impl TargetFeatureSet {
     /// lacking those features.
     #[inline]
     pub fn is_subset_of(&self, superset: &Self) -> bool {
-        if (self.known & !superset.known) != 0 {
-            return false;
-        }
-        if self.unknown.is_empty() {
-            return true;
-        }
-        if superset.unknown.is_empty() {
-            return false;
-        }
-        self.unknown
-            .iter()
-            .all(|feat| superset.unknown.binary_search(feat).is_ok())
+        if (self.known & !superset.known) != 0 { return false; }
+        if self.unknown.is_empty() { return true; }
+        if superset.unknown.is_empty() { return false; }
+        self.unknown.iter().all(|feat| superset.unknown.binary_search(feat).is_ok())
     }
 
     /// Returns the union of two feature sets.
@@ -249,9 +236,7 @@ impl TargetFeatureSet {
     /// Disables a single feature along with any known features that require it.
     pub fn disable(&mut self, name: &str) {
         if let Some((bit, _)) = Self::known_bit_and_implies(name) {
-            if bit == 0 {
-                return;
-            }
+            if bit == 0 { return; }
             // Masks already include transitive prerequisites.
             for &(_, dependent, implied) in Self::FEATURES {
                 if implied & bit != 0 {
@@ -286,14 +271,25 @@ impl TargetFeatureSet {
 
     fn enable_cpu_preset(&mut self, cpu: &str) {
         let v2 = Self::TIER_SSE42 | Self::POPCNT | Self::CMPXCHG16B | Self::LAHFSAHF;
-        let v3 = v2 | Self::TIER_AVX2 | Self::BMI1 | Self::BMI2 | Self::F16C
-            | Self::FMA | Self::LZCNT | Self::MOVBE | Self::XSAVE;
+        let v3 = v2
+            | Self::TIER_AVX2
+            | Self::BMI1
+            | Self::BMI2
+            | Self::F16C
+            | Self::FMA
+            | Self::LZCNT
+            | Self::MOVBE
+            | Self::XSAVE;
         let v4 = v3 | Self::AVX512F | Self::AVX512BW | Self::AVX512CD | Self::AVX512DQ | Self::AVX512VL;
         let common = Self::AES | Self::PCLMULQDQ | Self::RDRAND | Self::FSGSBASE | Self::XSAVEOPT;
         let intel = common | Self::ADX | Self::RDSEED;
         let crypto = Self::VPCLMULQDQ | Self::VAES;
-        let vector = Self::AVX512VBMI | Self::AVX512VBMI2 | Self::AVX512VNNI
-            | Self::AVX512BITALG | Self::AVX512VPOPCNTDQ | Self::GFNI;
+        let vector = Self::AVX512VBMI
+            | Self::AVX512VBMI2
+            | Self::AVX512VNNI
+            | Self::AVX512BITALG
+            | Self::AVX512VPOPCNTDQ
+            | Self::GFNI;
         let zen = intel | Self::SHA | Self::SSE4A | Self::XSAVEC | Self::XSAVES;
         self.known |= match cpu {
             "x86-64-v2" => v2,
@@ -328,22 +324,70 @@ impl TargetFeatureSet {
         names
     }
 
-    #[inline] pub fn has(&self, bit: u64) -> bool { (self.known & bit) == bit }
-    #[inline] pub fn has_ssse3(&self) -> bool { self.has(Self::SSSE3) }
-    #[inline] pub fn has_sse4_1(&self) -> bool { self.has(Self::SSE41) }
-    #[inline] pub fn has_sse4_2(&self) -> bool { self.has(Self::SSE42) }
-    #[inline] pub fn allows_avx(&self) -> bool { self.has(Self::AVX) }
-    #[inline] pub fn has_avx2(&self) -> bool { self.has(Self::AVX2) }
-    #[inline] pub fn has_avx512f(&self) -> bool { self.has(Self::AVX512F) }
-    #[inline] pub fn has_avx512bw(&self) -> bool { self.has(Self::AVX512BW) }
-    #[inline] pub fn has_avx512vl(&self) -> bool { self.has(Self::AVX512VL) }
-    #[inline] pub fn has_aes(&self) -> bool { self.has(Self::AES) }
-    #[inline] pub fn has_vaes(&self) -> bool { self.has(Self::VAES) }
-    #[inline] pub fn has_pclmulqdq(&self) -> bool { self.has(Self::PCLMULQDQ) }
-    #[inline] pub fn has_vpclmulqdq(&self) -> bool { self.has(Self::VPCLMULQDQ) }
-    #[inline] pub fn has_f16c(&self) -> bool { self.has(Self::F16C) }
-    #[inline] pub fn has_sha(&self) -> bool { self.has(Self::SHA) }
-    #[inline] pub fn has_fma(&self) -> bool { self.has(Self::FMA) }
+    #[inline]
+    pub fn has(&self, bit: u64) -> bool {
+        (self.known & bit) == bit
+    }
+    #[inline]
+    pub fn has_ssse3(&self) -> bool {
+        self.has(Self::SSSE3)
+    }
+    #[inline]
+    pub fn has_sse4_1(&self) -> bool {
+        self.has(Self::SSE41)
+    }
+    #[inline]
+    pub fn has_sse4_2(&self) -> bool {
+        self.has(Self::SSE42)
+    }
+    #[inline]
+    pub fn allows_avx(&self) -> bool {
+        self.has(Self::AVX)
+    }
+    #[inline]
+    pub fn has_avx2(&self) -> bool {
+        self.has(Self::AVX2)
+    }
+    #[inline]
+    pub fn has_avx512f(&self) -> bool {
+        self.has(Self::AVX512F)
+    }
+    #[inline]
+    pub fn has_avx512bw(&self) -> bool {
+        self.has(Self::AVX512BW)
+    }
+    #[inline]
+    pub fn has_avx512vl(&self) -> bool {
+        self.has(Self::AVX512VL)
+    }
+    #[inline]
+    pub fn has_aes(&self) -> bool {
+        self.has(Self::AES)
+    }
+    #[inline]
+    pub fn has_vaes(&self) -> bool {
+        self.has(Self::VAES)
+    }
+    #[inline]
+    pub fn has_pclmulqdq(&self) -> bool {
+        self.has(Self::PCLMULQDQ)
+    }
+    #[inline]
+    pub fn has_vpclmulqdq(&self) -> bool {
+        self.has(Self::VPCLMULQDQ)
+    }
+    #[inline]
+    pub fn has_f16c(&self) -> bool {
+        self.has(Self::F16C)
+    }
+    #[inline]
+    pub fn has_sha(&self) -> bool {
+        self.has(Self::SHA)
+    }
+    #[inline]
+    pub fn has_fma(&self) -> bool {
+        self.has(Self::FMA)
+    }
 }
 
 /// Three-state x86-64 ISA legality result for `(Simd128Op, width_bits, TargetFeatureSet)`.
@@ -366,33 +410,25 @@ pub enum SimdLegality {
 #[inline]
 pub const fn is_sha_ni_op(op: kfrc_body::Simd128Op) -> bool {
     use kfrc_body::Simd128Op::*;
-    matches!(
-        op,
-        Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1 | Sha256Msg2
-    )
+    matches!(op, Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1 | Sha256Msg2)
 }
 
 /// Exhaustive `op × width × target_features` legality matrix.
-pub fn simd_legality(
-    op: kfrc_body::Simd128Op,
-    width_bits: u16,
-    tf: &TargetFeatureSet,
-) -> SimdLegality {
+pub fn simd_legality(op: kfrc_body::Simd128Op, width_bits: u16, tf: &TargetFeatureSet) -> SimdLegality {
     use kfrc_body::Simd128Op::*;
 
     let legal_128 = || -> bool {
         match op {
             // Always legal on x86-64 SSE2 baseline (CmpEq64/MinS8/MaxS8/CmpGtU*/CmpLtU*
             // have SSE2 sequences in `encode.rs`).
-            BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | Sub8 | Sub16 | Sub32
-            | MulLo16 | MulHiU16 | SatSubU8 | SatSubU16 | SatSubS8 | SatSubS16
-            | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8 | CmpGtS16 | CmpGtS32
-            | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpGtU16 | CmpGtU32 | CmpLtU8
-            | CmpLtU16 | CmpLtU32 | MinU8 | MaxU8 | MinS8 | MaxS8 | Bitmask8 | Bitmask16
-            | Bitmask32 | Bitmask64 | PsadBw | PmaddWd | Shl32 | Splat8 | Splat16 | Splat32
-            | Splat64 | ShrU16Imm(_) | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_)
-            | Shl64Imm(_) | PackSsDw | PackSsWb | PackUsWb | Pshufd(_) | Pslldq(_) | Psrldq(_)
-            | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ScalarToVecZero | ExtractLane0 => true,
+            BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | Sub8 | Sub16 | Sub32 | MulLo16 | MulHiU16
+            | SatSubU8 | SatSubU16 | SatSubS8 | SatSubS16 | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8
+            | CmpGtS16 | CmpGtS32 | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpGtU16 | CmpGtU32 | CmpLtU8
+            | CmpLtU16 | CmpLtU32 | MinU8 | MaxU8 | MinS8 | MaxS8 | Bitmask8 | Bitmask16 | Bitmask32 | Bitmask64
+            | PsadBw | PmaddWd | Shl32 | Splat8 | Splat16 | Splat32 | Splat64 | ShrU16Imm(_) | Shl16Imm(_)
+            | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | PackSsDw | PackSsWb | PackUsWb | Pshufd(_)
+            | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq
+            | ScalarToVecZero | ExtractLane0 => true,
             // SSSE3
             Pshufb | PmaddUbSw | Palignr(_) => tf.has_ssse3(),
             // SSE4.1
@@ -404,46 +440,39 @@ pub fn simd_legality(
             // F16C (requires AVX + F16C)
             VcvtPh2Ps | VcvtPs2Ph(_) => tf.has_f16c() && tf.allows_avx(),
             // SHA-NI (legacy 0F 38 / 0F 3A only)
-            Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1
-            | Sha256Msg2 => tf.has_sha(),
+            Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1 | Sha256Msg2 => tf.has_sha(),
             // 256/512-bit only
             PermD | Perm2x128(_) | Insert128(_) | Extract128(_) | ZeroExt128To256 | Broadcast128 => false,
         }
     };
 
     let legal_256 = || -> bool {
-        if !tf.allows_avx() {
-            return false;
-        }
+        if !tf.allows_avx() { return false; }
         if !tf.has_avx2() {
             // AVX1-only: integer 256-bit VEX ops (including vpbroadcastb) require AVX2.
             return false;
         }
         match op {
-            BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | Sub8 | Sub16 | Sub32
-            | MulLo16 | MulHiU16 | SatSubU8 | SatSubU16 | SatSubS8 | SatSubS16
-            | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8 | CmpGtS16 | CmpGtS32
-            | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpLtU8 | MinU8 | MaxU8 | MinS8 | MaxS8
-            | Pshufb | Bitmask8 | Splat8 | Palignr(_) | PermD | Perm2x128(_) | ShrU16Imm(_)
-            | Shl16Imm(_) | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | Pshufd(_)
-            | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ExtractLane0 | Insert128(_)
-            | Extract128(_) | ZeroExt128To256 | Broadcast128 => true,
+            BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | Sub8 | Sub16 | Sub32 | MulLo16 | MulHiU16
+            | SatSubU8 | SatSubU16 | SatSubS8 | SatSubS16 | Sub64 | CmpEq8 | CmpEq16 | CmpEq32 | CmpEq64 | CmpGtS8
+            | CmpGtS16 | CmpGtS32 | CmpLtS8 | CmpLtS16 | CmpLtS32 | CmpGtU8 | CmpLtU8 | MinU8 | MaxU8 | MinS8
+            | MaxS8 | Pshufb | Bitmask8 | Splat8 | Palignr(_) | PermD | Perm2x128(_) | ShrU16Imm(_) | Shl16Imm(_)
+            | ShrU32Imm(_) | Shl32Imm(_) | ShrU64Imm(_) | Shl64Imm(_) | Pshufd(_) | Pslldq(_) | Psrldq(_)
+            | UnpackLo8 | UnpackLo16 | UnpackHi8 | UnpackHi16 | PunpcklQdq | PunpckhQdq | ExtractLane0
+            | Insert128(_) | Extract128(_) | ZeroExt128To256 | Broadcast128 => true,
             // 256-bit VPCLMULQDQ explicitly requires `vpclmulqdq` (NOT implied by avx2+pclmulqdq!).
             Pclmul00 | Pclmul01 | Pclmul10 | Pclmul11 => tf.has_vpclmulqdq(),
             // Not natively encoded at 256-bit in `encode.rs`: must split to 128-bit or reject.
-            CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 | Bitmask16 | Bitmask32 | Bitmask64
-            | PsadBw | PmaddUbSw | PmaddWd | Shl32 | Splat16 | Splat32 | Splat64 | Sha1NextE
-            | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_) | Sha256Rnds2 | Sha256Msg1 | Sha256Msg2
-            | AesImc | AesEnc | AesEncLast | AesDec | AesDecLast | AesKeygenAssist(_)
-            | VcvtPh2Ps | VcvtPs2Ph(_) | PackSsDw | PackSsWb | PackUsWb | PackUsDw
+            CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 | Bitmask16 | Bitmask32 | Bitmask64 | PsadBw | PmaddUbSw
+            | PmaddWd | Shl32 | Splat16 | Splat32 | Splat64 | Sha1NextE | Sha1Msg1 | Sha1Msg2 | Sha1Rnds4(_)
+            | Sha256Rnds2 | Sha256Msg1 | Sha256Msg2 | AesImc | AesEnc | AesEncLast | AesDec | AesDecLast
+            | AesKeygenAssist(_) | VcvtPh2Ps | VcvtPs2Ph(_) | PackSsDw | PackSsWb | PackUsWb | PackUsDw
             | ScalarToVecZero => false,
         }
     };
 
     let legal_512 = || -> bool {
-        if !tf.has_avx512f() {
-            return false;
-        }
+        if !tf.has_avx512f() { return false; }
         match op {
             // Native AVX-512F 32/64-bit integer, bitwise & 128-bit lane ops implemented in `encode.rs`.
             BitAnd | BitOr | BitXor | Add32 | Add64 | Sub32 | Sub64 => true,

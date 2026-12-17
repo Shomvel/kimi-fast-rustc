@@ -8,17 +8,10 @@ use crate::phase::{SmallCopyReducer, run_copying_phase};
 /// Delegates to [`SmallCopyReducer`] inside [`run_copying_phase`].
 pub fn run_smallcopy(func: &mut Function) -> u32 {
     let mut red = SmallCopyReducer::from_input(func, true);
-    if !red.enabled {
-        return 0;
-    }
+    if !red.enabled { return 0; }
     let taken = std::mem::replace(
         func,
-        Function::new(
-            String::new(),
-            func.abi.clone(),
-            func.return_ty,
-            kfrc_body::RecordedTypes::new(),
-        ),
+        Function::new(String::new(), func.abi.clone(), func.return_ty, kfrc_body::RecordedTypes::new()),
     );
     let (out, _) = run_copying_phase(taken, &mut red);
     *func = out;

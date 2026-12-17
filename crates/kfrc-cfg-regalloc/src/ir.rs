@@ -287,9 +287,7 @@ pub const MAX_PGO_BLOCK_WEIGHT: u32 = 16_384;
 /// for small counts, and strict order-of-magnitude monotonicity up to `u64::MAX`.
 #[inline]
 pub fn scale_pgo_weight(cnt: u64, max_cnt: u64) -> u32 {
-    if cnt == 0 || max_cnt == 0 {
-        return 0;
-    }
+    if cnt == 0 || max_cnt == 0 { return 0; }
     if max_cnt <= u64::from(MAX_PGO_BLOCK_WEIGHT) {
         return (cnt as u32).max(1);
     }
@@ -383,16 +381,12 @@ pub(crate) fn next_intersection_below(a: &[Range], b: &[Range], from: u32, limit
 /// [`next_intersection_below`], starting the search in `a` at the hint `ia`.
 #[inline]
 pub(crate) fn next_intersection_hinted(a: &[Range], ia: u32, b: &[Range], from: u32, limit: u32) -> Option<u32> {
-    if limit <= from {
-        return None;
-    }
+    if limit <= from { return None; }
     if b.len() == 1 {
         let y = b[0];
         let lim = y.to.min(limit);
         let start = from.max(y.from);
-        if start >= lim {
-            return None;
-        }
+        if start >= lim { return None; }
         let i = seek_hint(a, ia, start);
         if i < a.len() {
             let lo = a[i].from.max(start);
@@ -408,19 +402,13 @@ pub(crate) fn next_intersection_hinted(a: &[Range], ia: u32, b: &[Range], from: 
         let (x, y) = (a[i], b[j]);
         // Every later intersection lies in a range at or after `i` and `j`.
         let lo = x.from.max(y.from).max(from);
-        if lo >= limit {
-            return None;
-        }
+        if lo >= limit { return None; }
         if lo < x.to && lo < y.to {
             return Some(lo);
         }
         // The ranges that end before the other list's current range starts
         // cannot meet it or anything after it.
-        if x.to <= y.to {
-            i = seek_range(a, i + 1, y.from)
-        } else {
-            j = seek_range(b, j + 1, x.from)
-        }
+        if x.to <= y.to { i = seek_range(a, i + 1, y.from) } else { j = seek_range(b, j + 1, x.from) }
     }
     None
 }
@@ -469,13 +457,9 @@ pub(crate) fn order_spill_moves(m: &mut [(Loc, Loc, RegClass)]) {
         (Loc::Stack(s), Loc::Reg(_)) => (2, s),
         _ => (1, 0),
     };
-    if m.iter().filter(|x| kind(x).0 != 1).count() < 2 {
-        return;
-    }
+    if m.iter().filter(|x| kind(x).0 != 1).count() < 2 { return; }
     let reads_written = m.iter().any(|a| matches!(a.0, Loc::Stack(_)) && m.iter().any(|b| b.1 == a.0));
-    if reads_written {
-        return;
-    }
+    if reads_written { return; }
     m.sort_by_key(kind);
 }
 
@@ -488,7 +472,6 @@ pub(crate) struct Transfer {
     pub(crate) from: u32,
     pub(crate) to: u32,
 }
-
 
 #[derive(Copy, Clone)]
 pub(crate) struct ActiveEntry {
@@ -507,6 +490,5 @@ pub(crate) struct InactiveEntry {
     pub(crate) next_from: u32,
     pub(crate) reg: u8,
 }
-
 
 pub(crate) type RawEdit = (u32, u8, Loc, Loc, RegClass);

@@ -52,25 +52,19 @@ pub(crate) const REMAT: u32 = 1 << 31;
 
 #[inline]
 pub(crate) fn kill_reg(holds: &mut Holds, r: PReg) {
-    if !holds.regs.contains(r) {
-        return;
-    }
+    if !holds.regs.contains(r) { return; }
     holds.list.retain(|h| h.0 != r);
     holds.regs.remove(r);
 }
 
 #[inline]
 pub(crate) fn kill_slot(holds: &mut Holds, s: u32, class: RegClass) {
-    if holds.list.is_empty() {
-        return;
-    }
+    if holds.list.is_empty() { return; }
     holds.retain(|h| h.1 + h.2.slot_units() <= s || s + class.slot_units() <= h.1);
 }
 
 pub(crate) fn add_hold(holds: &mut Holds, h: (PReg, u32, RegClass)) {
-    if holds.contains(&h) {
-        return;
-    }
+    if holds.contains(&h) { return; }
     // The oldest goes, a constant first: it costs least to load again.
     if holds.list.len() == 16 {
         let k = holds.list.iter().position(|h| h.1 & REMAT != 0).unwrap_or(0);
@@ -97,9 +91,7 @@ pub(crate) fn same_holds(a: &Holds, b: &Holds) -> bool {
 pub(crate) fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
     match (e.from, e.to) {
         (Loc::Stack(s), Loc::Reg(q)) => {
-            if holds.contains(&(q, s, e.class)) {
-                return None;
-            }
+            if holds.contains(&(q, s, e.class)) { return None; }
             if let Some(h) = holds.iter().find(|h| h.1 == s && h.2 == e.class) {
                 e.from = Loc::Reg(h.0);
             }
@@ -107,17 +99,13 @@ pub(crate) fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
             add_hold(holds, (q, s, e.class));
         }
         (Loc::Reg(r), Loc::Stack(s)) => {
-            if holds.contains(&(r, s, e.class)) {
-                return None;
-            }
+            if holds.contains(&(r, s, e.class)) { return None; }
             kill_slot(holds, s, e.class);
             add_hold(holds, (r, s, e.class));
         }
         (Loc::Reg(r), Loc::Reg(q)) => {
             let facts: Vec<u32> = holds.iter().filter(|h| h.0 == r && h.2 == e.class).map(|h| h.1).collect();
-            if facts.iter().any(|&s| holds.contains(&(q, s, e.class))) {
-                return None;
-            }
+            if facts.iter().any(|&s| holds.contains(&(q, s, e.class))) { return None; }
             kill_reg(holds, q);
             for s in facts {
                 add_hold(holds, (q, s, e.class));
@@ -125,9 +113,7 @@ pub(crate) fn forward_edit(holds: &mut Holds, mut e: Edit) -> Option<Edit> {
         }
         (Loc::Remat(v), Loc::Reg(q)) => {
             let h = (q, REMAT | v, e.class);
-            if holds.contains(&h) {
-                return None;
-            }
+            if holds.contains(&h) { return None; }
             kill_reg(holds, q);
             add_hold(holds, h);
         }
@@ -150,9 +136,7 @@ pub(crate) fn forward_inst(
     holds: &mut Holds,
     i: u32,
 ) {
-    if holds.is_empty() && !is_remat {
-        return;
-    }
+    if holds.is_empty() && !is_remat { return; }
     let inst = &f.insts[i as usize];
     let ops = inst.op_start as usize..inst.op_start as usize + inst.op_len as usize;
     if !holds.is_empty() {
@@ -191,7 +175,8 @@ pub(crate) fn forward_inst(
 /// the moves do not rely on it.)
 pub(crate) fn after_invoking_call(f: &RaFunc, b: usize) -> Option<u32> {
     let blk = &f.blocks[b];
-    (blk.inst_end > blk.inst_start && f.insts[blk.inst_end as usize - 1].flags & INST_UNWINDS != 0).then(|| blk.inst_end - 1)
+    (blk.inst_end > blk.inst_start && f.insts[blk.inst_end as usize - 1].flags & INST_UNWINDS != 0)
+        .then(|| blk.inst_end - 1)
 }
 
 /// The edits of each block (those in the gaps before its instructions), as
@@ -262,9 +247,7 @@ pub(crate) fn mirrors_at_block_starts(
             }
         }
         let inb = inb.unwrap_or_default();
-        if outs[b].is_some() && same_holds(&inb, &ins[b]) {
-            continue;
-        }
+        if outs[b].is_some() && same_holds(&inb, &ins[b]) { continue; }
         let mut holds = inb.clone();
         ins[b] = inb;
         let blk = &f.blocks[b];
@@ -281,9 +264,7 @@ pub(crate) fn mirrors_at_block_starts(
                     let next_edit = if ei < ee { edits[ei].gap } else { blk.inst_end };
                     let next_remat = if ri < remat_defs.len() { remat_defs[ri] } else { blk.inst_end };
                     let next_i = next_edit.min(next_remat).min(blk.inst_end);
-                    if next_i >= blk.inst_end {
-                        break;
-                    }
+                    if next_i >= blk.inst_end { break; }
                     if next_i > i {
                         i = next_i;
                     }
@@ -315,9 +296,7 @@ pub(crate) fn mirrors_at_block_starts(
         if let Some(c) = at_call {
             holds.retain(|h| c.contains(h));
         }
-        if outs[b].as_ref().is_some_and(|o| same_holds(o, &holds)) {
-            continue;
-        }
+        if outs[b].as_ref().is_some_and(|o| same_holds(o, &holds)) { continue; }
         outs[b] = Some(holds);
         for &succ in f.block_succs(b) {
             let succ = succ as usize;
@@ -372,9 +351,7 @@ pub(crate) fn hoist_partial_reloads(
             && ps.iter().any(|&p| {
                 let b = &f.blocks[p as usize];
                 p as usize + 1 != h
-                    && f.insts[b.inst_start as usize..b.inst_end as usize]
-                        .iter()
-                        .any(|i| i.clobber != NO_CLOBBER)
+                    && f.insts[b.inst_start as usize..b.inst_end as usize].iter().any(|i| i.clobber != NO_CLOBBER)
             });
         // The moves of the block, in order, up to its first call: a reload
         // qualifies while nothing before it read or wrote its register or
@@ -416,12 +393,15 @@ pub(crate) fn hoist_partial_reloads(
                     // another insertion may overwrite it. Recompute the
                     // facts and let forward_edit pick the surviving source.
                     let exact = ps.iter().any(|&p| has(p));
-                    let copy = !exact && bypass && e.class == RegClass::Int
+                    let copy = !exact
+                        && bypass
+                        && e.class == RegClass::Int
                         && outs[h - 1].as_ref().is_some_and(|o| o.iter().any(|m| m.1 == s && m.2 == e.class));
                     let takes = |p: u32| {
                         let pb = &f.blocks[p as usize];
                         let end = ranges[p as usize].1 as usize;
-                        if pb.succ_len != 1 || pb.inst_start == pb.inst_end
+                        if pb.succ_len != 1
+                            || pb.inst_start == pb.inst_end
                             || after_invoking_call(f, p as usize).is_some()
                             || (end > 0 && edits[end - 1].gap >= pb.inst_end)
                         {
@@ -431,7 +411,8 @@ pub(crate) fn hoist_partial_reloads(
                         let ops = f.insts[term as usize].op_start as usize;
                         // (The reload goes before the predecessor's jump,
                         // which neither reads nor clobbers the register.)
-                        let free = f.insts[term as usize].clobber == NO_CLOBBER && (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
+                        let free = f.insts[term as usize].clobber == NO_CLOBBER
+                            && (ops..ops + f.insts[term as usize].op_len as usize).all(|k| allocs[k] != q);
                         let own_code = pb.inst_end - pb.inst_start > 1 || ranges[p as usize].0 != ranges[p as usize].1;
                         free && (own_code || p as usize + 1 == h || ((p as usize) < h && around) || copy)
                     };
@@ -463,9 +444,7 @@ pub(crate) fn hoist_partial_reloads(
             inserts.drain(copy_range);
         }
     }
-    if inserts.is_empty() {
-        return false;
-    }
+    if inserts.is_empty() { return false; }
     // Predecessors with no moves of their own share an insertion index:
     // their reloads must still come out in gap order (the passes after
     // this one, and the backends, find a block's moves by binary search).
@@ -550,9 +529,7 @@ pub(crate) fn forward_reloads_with_preds(
             _ => {}
         }
     }
-    if !reloads && rematted.is_empty() {
-        return;
-    }
+    if !reloads && rematted.is_empty() { return; }
     // A definition that the emitter omits cannot seed a register
     // mirror. A later Remat edit still seeds one at the actual reload.
     // This also holds when hoisting causes a second dataflow walk.
@@ -579,9 +556,7 @@ pub(crate) fn forward_reloads_with_preds(
             remat_defs.dedup();
         } else {
             for (i, inst) in f.insts.iter().enumerate() {
-                if inst.clobber != NO_CLOBBER {
-                    continue;
-                }
+                if inst.clobber != NO_CLOBBER { continue; }
                 let ops = inst.op_start as usize..inst.op_start as usize + inst.op_len as usize;
                 if ops.into_iter().any(|k| {
                     let o = f.operands[k];
@@ -594,11 +569,30 @@ pub(crate) fn forward_reloads_with_preds(
     }
     let mut ranges = block_edits(f, &out.edits);
     let mut outs: Vec<Option<Holds>> = Vec::new();
-    let mut ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
-    if hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, &ins)
-    {
+    let mut ins = mirrors_at_block_starts(
+        f,
+        env,
+        &out.allocs,
+        &rematted,
+        &remat_defs,
+        &out.edits,
+        &ranges,
+        predecessors,
+        &mut outs,
+    );
+    if hoist_partial_reloads(f, env, &out.allocs, &mut out.edits, &ranges, predecessors, &outs, &ins) {
         ranges = block_edits(f, &out.edits);
-        ins = mirrors_at_block_starts(f, env, &out.allocs, &rematted, &remat_defs, &out.edits, &ranges, predecessors, &mut outs);
+        ins = mirrors_at_block_starts(
+            f,
+            env,
+            &out.allocs,
+            &rematted,
+            &remat_defs,
+            &out.edits,
+            &ranges,
+            predecessors,
+            &mut outs,
+        );
     }
     let edits = std::mem::take(&mut out.edits);
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
@@ -618,9 +612,7 @@ pub(crate) fn forward_reloads_with_preds(
                     let next_edit = if ei < ee { edits[ei].gap } else { blk.inst_end };
                     let next_remat = if ri < remat_defs.len() { remat_defs[ri] } else { blk.inst_end };
                     let next_i = next_edit.min(next_remat).min(blk.inst_end);
-                    if next_i >= blk.inst_end {
-                        break;
-                    }
+                    if next_i >= blk.inst_end { break; }
                     if next_i > i {
                         i = next_i;
                     }
@@ -671,9 +663,7 @@ pub(crate) fn forward_reloads_with_preds(
 /// neighbour stays.
 pub(crate) fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
     let nslots = out.num_spill_slots as usize;
-    if nslots == 0 || !out.edits.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
-        return;
-    }
+    if nslots == 0 || !out.edits.iter().any(|e| matches!(e.to, Loc::Stack(_))) { return; }
     let nb = f.blocks.len();
     let ranges = block_edits(f, &out.edits);
     let edits = std::mem::take(&mut out.edits);
@@ -730,9 +720,7 @@ pub(crate) fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                 live_in[b * w + k] = v;
             }
         }
-        if !changed || !has_back {
-            break;
-        }
+        if !changed || !has_back { break; }
     }
     // Stores that moved to the start of a block (a later one).
     let mut fronts: Vec<Vec<Edit>> = Vec::new();
@@ -829,9 +817,7 @@ pub(crate) fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
                     written.insert(q);
                 }
             }
-            if i == blk.inst_start {
-                break;
-            }
+            if i == blk.inst_start { break; }
             i -= 1;
             let inst = &f.insts[i as usize];
             for o in inst.op_start as usize..inst.op_start as usize + inst.op_len as usize {

@@ -13,9 +13,7 @@ pub(super) fn expose_returns(f: &mut Function) -> bool {
     let mut changed = false;
     for i in 0..f.blocks.len() {
         let b = &f.blocks[i];
-        let Terminator::Goto(edge) = b.term else {
-            continue;
-        };
+        let Terminator::Goto(edge) = b.term else { continue; };
         let join = &f.blocks[edge.block.index()];
         if edge.args.len != 0
             || !join.params.is_empty()
@@ -29,9 +27,7 @@ pub(super) fn expose_returns(f: &mut Function) -> bool {
         }
         let mut writes = false;
         for (_, r) in f.live_insts(&b.insts) {
-            if r.op != Opcode::Store || r.a != dst.0 {
-                continue;
-            }
+            if r.op != Opcode::Store || r.a != dst.0 { continue; }
             if r.aux >= bytes
                 || r.aux % 8 != 0
                 || !matches!(f.types.size_align(f.ty(ValueId(r.b))), Some(sa) if sa.size == 8)
@@ -54,12 +50,7 @@ pub(super) fn expose_returns(f: &mut Function) -> bool {
 
 pub(super) fn forward(f: &mut Function) {
     if f.slots.len() < 2
-        || !f.callees.iter().any(|c| {
-            matches!(
-                c.calling_conv,
-                CallingConv::WideMultiRegReturn { xmms: 0, .. }
-            )
-        })
+        || !f.callees.iter().any(|c| matches!(c.calling_conv, CallingConv::WideMultiRegReturn { xmms: 0, .. }))
     {
         return;
     }
@@ -72,23 +63,15 @@ pub(super) fn forward(f: &mut Function) {
         for i in 0..f.blocks[bi].insts.len() {
             let v = f.blocks[bi].insts[i];
             let r = f.inst(v);
-            if r.is_dead() || (!r.is_pinned() && matches!(r.op, Opcode::Const | Opcode::SlotAddr)) {
-                continue;
-            }
+            if r.is_dead() || (!r.is_pinned() && matches!(r.op, Opcode::Const | Opcode::SlotAddr)) { continue; }
             let previous = producer.take();
             if r.op == Opcode::Call && r.uses == 0 {
                 producer = Some((i, v));
                 continue;
             }
-            let Some((pos, call)) = previous else {
-                continue;
-            };
-            if r.op != Opcode::CopyBytes || r.aux != 1 || r.uses != 0 {
-                continue;
-            }
-            let [to, from, n] = *f.extra_slice(r.a, r.b) else {
-                continue;
-            };
+            let Some((pos, call)) = previous else { continue; };
+            if r.op != Opcode::CopyBytes || r.aux != 1 || r.uses != 0 { continue; }
+            let [to, from, n] = *f.extra_slice(r.a, r.b) else { continue; };
             let cr = f.inst(call);
             let callee = &f.callees[cr.aux as usize];
             let Some(gprs) = callee.wide_return_gprs() else { continue };

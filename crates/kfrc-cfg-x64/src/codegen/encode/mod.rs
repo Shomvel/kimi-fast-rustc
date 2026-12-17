@@ -119,11 +119,7 @@ pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> 
             let mut fusion_start = None;
             let mut inst_idx = 0;
             while inst_idx < block_insts.len() {
-                if inst::emit_high_byte(
-                    &mut ctx.bytes,
-                    &block_insts[inst_idx..],
-                    &flags_live[inst_idx..],
-                ) {
+                if inst::emit_high_byte(&mut ctx.bytes, &block_insts[inst_idx..], &flags_live[inst_idx..]) {
                     inst_idx += 2;
                     fusion_start = None;
                     continue;
@@ -146,10 +142,7 @@ pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> 
         let mut widened = false;
         for &(patch_off, target_lbl, bidx, is_long) in &ctx.fixups {
             let Some(&target_off) = ctx.label_offsets.get(&target_lbl) else {
-                panic!(
-                    "kfrc-cfg encode: unresolved branch label {target_lbl:#x} in {}",
-                    mfunc.symbol
-                );
+                panic!("kfrc-cfg encode: unresolved branch label {target_lbl:#x} in {}", mfunc.symbol);
             };
             if is_long {
                 let rel = (target_off as isize - (patch_off + 4) as isize) as i32;
@@ -190,7 +183,7 @@ pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> 
             for (patch, align, data) in &ctx.value_tables {
                 ctx.bytes.resize(ctx.bytes.len().next_multiple_of(usize::from(*align)), 0);
                 let delta = i32::try_from(ctx.bytes.len() - (*patch + 4)).expect("value table exceeds rel32");
-                ctx.bytes[*patch..*patch+4].copy_from_slice(&delta.to_le_bytes());
+                ctx.bytes[*patch..*patch + 4].copy_from_slice(&delta.to_le_bytes());
                 ctx.bytes.extend_from_slice(data);
             }
             // Emit inline 4-byte-aligned PC-relative jump tables at the tail of `.text` (0 relocs!).
@@ -203,10 +196,7 @@ pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> 
                 ctx.bytes[*lea_patch..*lea_patch + 4].copy_from_slice(&lea_rel.to_le_bytes());
                 for &target_lbl in targets {
                     let Some(&target_off) = ctx.label_offsets.get(&target_lbl) else {
-                        panic!(
-                            "kfrc-cfg encode: unresolved jump table label {target_lbl:#x} in {}",
-                            mfunc.symbol
-                        );
+                        panic!("kfrc-cfg encode: unresolved jump table label {target_lbl:#x} in {}", mfunc.symbol);
                     };
                     let rel = (target_off as isize - jt_off as isize) as i32;
                     ctx.bytes.extend_from_slice(&rel.to_le_bytes());

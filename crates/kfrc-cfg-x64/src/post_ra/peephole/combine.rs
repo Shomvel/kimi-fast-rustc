@@ -11,9 +11,7 @@ fn pure_dst(inst: &MInst) -> Option<Reg> {
         | MInst::Mov32 { dst, .. }
         | MInst::MovImm { dst, .. }
         | MInst::Lea { dst, .. }
-        | MInst::LeaSymbol {
-            dst, is_tls: false, ..
-        } => Some(dst),
+        | MInst::LeaSymbol { dst, is_tls: false, .. } => Some(dst),
         _ => None,
     }
 }
@@ -24,9 +22,7 @@ pub(super) fn run_combine_pass(
     frame_reg: Option<PReg>,
     flags_after: &[crate::mir::FlagDemand],
 ) {
-    let is_scratch = |r: Reg| -> bool {
-        r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10))
-    };
+    let is_scratch = |r: Reg| -> bool { r == Reg::Phys(PReg::R11) || (r10_is_scratch && r == Reg::Phys(PReg::R10)) };
     let mut out = Vec::with_capacity(insts.len());
     for (i, inst) in insts.drain(..).enumerate() {
         let flags_dead = flags_after[i] == crate::mir::FlagDemand::Dead;
@@ -42,13 +38,8 @@ pub(super) fn run_combine_pass(
         }
         match inst {
             MInst::Mov { dst, src } => {
-                if dst == src {
-                    continue;
-                }
-                if let Some(&MInst::Mov {
-                    dst: prev_d,
-                    src: prev_s,
-                }) = out.last()
+                if dst == src { continue; }
+                if let Some(&MInst::Mov { dst: prev_d, src: prev_s }) = out.last()
                     && ((prev_d == src && prev_s == dst) || (prev_d == dst && prev_s == src))
                 {
                     continue;
@@ -57,13 +48,7 @@ pub(super) fn run_combine_pass(
                 // SHRD preserves the count unless it defines RCX or its source.
                 if dst == Reg::Phys(PReg::Rcx)
                     && src != Reg::Phys(PReg::R11)
-                    && let [
-                        ..,
-                        MInst::Mov { dst: d, src: s },
-                        MInst::ShrdCl {
-                            dst: result, cnt, ..
-                        },
-                    ] = out.as_slice()
+                    && let [.., MInst::Mov { dst: d, src: s }, MInst::ShrdCl { dst: result, cnt, .. }] = out.as_slice()
                     && *d == dst
                     && *s == src
                     && *cnt == dst
@@ -103,45 +88,24 @@ pub(super) fn run_combine_pass(
             }
             // Fuse `Mov d, s; AluRI(Add|Sub|Imul|Shl1, d, d, imm)` -> 3-operand `AluRI(op, d, s, imm)`
             // so `encode.rs` emits 1 compact `lea d, [s + imm]` / `imul d, s, imm` (3-4B vs 7-10B)!
-            MInst::AluRI {
-                op,
-                dst,
-                lhs,
-                imm,
-                is_32,
-            } => {
+            MInst::AluRI { op, dst, lhs, imm, is_32 } => {
                 if dst == lhs
                     && (flags_dead || op == AluOp::Imul)
-                    && (matches!(
-                        op,
-                        crate::isel::AluOp::Add
-                            | crate::isel::AluOp::Sub
-                            | crate::isel::AluOp::Imul
-                    ) || (op == crate::isel::AluOp::Shl && imm == 1))
+                    && (matches!(op, crate::isel::AluOp::Add | crate::isel::AluOp::Sub | crate::isel::AluOp::Imul)
+                        || (op == crate::isel::AluOp::Shl && imm == 1))
                     && let Some(&MInst::Mov { dst: md, src: ms }) = out.last()
                     && md == dst
                     && ms != dst
                 {
                     out.pop();
-                    out.push(MInst::AluRI {
-                        op,
-                        dst,
-                        lhs: ms,
-                        imm,
-                        is_32,
-                    });
+                    out.push(MInst::AluRI { op, dst, lhs: ms, imm, is_32 });
                     continue;
                 }
                 // Peephole: eliminate duplicate `and $M, r; and $M, r` AND dead `shl 56/48; sar 56/48`
                 // immediately overwritten by `and $0xff/$0xffff`!
                 if dst == lhs && op == crate::isel::AluOp::And {
-                    if let Some(&MInst::AluRI {
-                        op: crate::isel::AluOp::And,
-                        dst: pd,
-                        lhs: pl,
-                        imm: pimm,
-                        is_32: p32,
-                    }) = out.last()
+                    if let Some(&MInst::AluRI { op: crate::isel::AluOp::And, dst: pd, lhs: pl, imm: pimm, is_32: p32 }) =
+                        out.last()
                         && pd == dst
                         && pl == dst
                         && pimm == imm
@@ -186,13 +150,8 @@ pub(super) fn run_combine_pass(
                     && !is_32
                     && op == crate::isel::AluOp::Sar
                     && matches!(imm, 32 | 48 | 56)
-                    && let Some(&MInst::AluRI {
-                        op: crate::isel::AluOp::Shl,
-                        dst: d1,
-                        lhs: l1,
-                        imm: s1,
-                        is_32: false,
-                    }) = out.last()
+                    && let Some(&MInst::AluRI { op: crate::isel::AluOp::Shl, dst: d1, lhs: l1, imm: s1, is_32: false }) =
+                        out.last()
                     && d1 == dst
                     && l1 == dst
                     && s1 == imm
@@ -242,38 +201,21 @@ pub(super) fn run_combine_pass(
                         out.remove(out.len() - 2);
                     }
                 }
-                out.push(MInst::AluRI {
-                    op,
-                    dst,
-                    lhs,
-                    imm,
-                    is_32,
-                });
+                out.push(MInst::AluRI { op, dst, lhs, imm, is_32 });
             }
             // Both halves overwrite their input registers. Compute the first
             // factor in RAX and use the original source of the other factor
             // as MUL's explicit operand, even when the XOR reads old RAX.
-            MInst::MulWide {
-                dst_lo,
-                dst_hi,
-                lhs,
-                rhs,
-                signed,
-            } if dst_lo == Reg::Phys(PReg::Rax)
-                && dst_hi == Reg::Phys(PReg::Rdx)
-                && lhs == dst_lo
-                && rhs == dst_hi =>
+            MInst::MulWide { dst_lo, dst_hi, lhs, rhs, signed }
+                if dst_lo == Reg::Phys(PReg::Rax)
+                    && dst_hi == Reg::Phys(PReg::Rdx)
+                    && lhs == dst_lo
+                    && rhs == dst_hi =>
             {
                 let mut factor = rhs;
                 if let [
                     ..,
-                    MInst::AluRR {
-                        op: AluOp::Xor,
-                        dst,
-                        lhs: a,
-                        rhs: b,
-                        is_32: false,
-                    },
+                    MInst::AluRR { op: AluOp::Xor, dst, lhs: a, rhs: b, is_32: false },
                     MInst::Mov { dst: copy, src },
                 ] = out.as_mut_slice()
                     && *dst == dst_hi
@@ -287,22 +229,10 @@ pub(super) fn run_combine_pass(
                     factor = *src;
                     out.pop();
                 }
-                out.push(MInst::MulWide {
-                    dst_lo,
-                    dst_hi,
-                    lhs,
-                    rhs: factor,
-                    signed,
-                });
+                out.push(MInst::MulWide { dst_lo, dst_hi, lhs, rhs: factor, signed });
             }
             // Fuse `Mov d, s; AluRR(Add, d, d, r)` -> 3-operand `lea d, [s + r]`!
-            MInst::AluRR {
-                op,
-                dst,
-                lhs,
-                rhs,
-                is_32,
-            } => {
+            MInst::AluRR { op, dst, lhs, rhs, is_32 } => {
                 if op == crate::isel::AluOp::Add
                     && flags_dead
                     && dst == lhs
@@ -312,22 +242,10 @@ pub(super) fn run_combine_pass(
                     && ms != dst
                 {
                     out.pop();
-                    out.push(MInst::AluRR {
-                        op,
-                        dst,
-                        lhs: ms,
-                        rhs,
-                        is_32,
-                    });
+                    out.push(MInst::AluRR { op, dst, lhs: ms, rhs, is_32 });
                     continue;
                 }
-                out.push(MInst::AluRR {
-                    op,
-                    dst,
-                    lhs,
-                    rhs,
-                    is_32,
-                });
+                out.push(MInst::AluRR { op, dst, lhs, rhs, is_32 });
             }
             MInst::Mov32 { dst, src } => {
                 // Eliminate dead 32->64 sign-extension (`shl $32, r; sar $32, r`) right before
@@ -371,11 +289,7 @@ pub(super) fn run_combine_pass(
                     && let Ok(i32v) = i32::try_from(imm)
                 {
                     out.pop();
-                    out.push(MInst::StoreImm {
-                        mem,
-                        imm: i32v,
-                        bytes,
-                    });
+                    out.push(MInst::StoreImm { mem, imm: i32v, bytes });
                     continue;
                 }
                 out.push(MInst::store(mem, src, bytes));
@@ -389,11 +303,7 @@ pub(super) fn run_combine_pass(
                     && let Ok(i32v) = i32::try_from(imm)
                 {
                     out.pop();
-                    out.push(MInst::CmpRI {
-                        lhs,
-                        imm: i32v,
-                        is_32,
-                    });
+                    out.push(MInst::CmpRI { lhs, imm: i32v, is_32 });
                     continue;
                 }
                 out.push(MInst::CmpRR { lhs, rhs, is_32 });
@@ -414,26 +324,19 @@ pub(super) fn run_combine_pass(
         let mut kept = Vec::with_capacity(out.len());
         for inst in out {
             match inst {
-                MInst::Load {
-                    dst: Reg::Phys(PReg::R11),
-                    mem,
-                    bytes,
-                } if frame_reg.is_some_and(|fr| mem.base == Reg::Phys(fr))
-                    && mem.index.is_none()
-                    && (bytes == 8 || bytes == 4) =>
+                MInst::Load { dst: Reg::Phys(PReg::R11), mem, bytes }
+                    if frame_reg.is_some_and(|fr| mem.base == Reg::Phys(fr))
+                        && mem.index.is_none()
+                        && (bytes == 8 || bytes == 4) =>
                 {
-                    if r11_spill == Some((mem.disp, bytes)) {
-                        continue;
-                    }
+                    if r11_spill == Some((mem.disp, bytes)) { continue; }
                     r11_spill = Some((mem.disp, bytes));
                     kept.push(inst);
                 }
                 MInst::ZeroVecWide { .. }
                 | MInst::LoadVecWide { .. }
                 | MInst::MovVecWide { .. }
-                | MInst::SimdWideXmm {
-                    bitmask_dst: None, ..
-                }
+                | MInst::SimdWideXmm { bitmask_dst: None, .. }
                 | MInst::Vpternlogq512 { .. }
                 | MInst::BroadcastVecWide { .. } => {
                     kept.push(inst);

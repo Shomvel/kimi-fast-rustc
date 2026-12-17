@@ -3,9 +3,7 @@
 //! All register allocation runs exclusively through the Wimmer multi-bank SSA
 //! live-range splitting allocator (`crate::ra_bridge::allocate_registers_wimmer`).
 
-pub(crate) use crate::post_ra::{
-    eliminate_dead_spill_stores, peephole_phys_block, post_alloc_cfg_cleanup,
-};
+pub(crate) use crate::post_ra::{eliminate_dead_spill_stores, peephole_phys_block, post_alloc_cfg_cleanup};
 
 use kfrc_body::fx_hash::HashMap;
 
@@ -33,14 +31,8 @@ pub fn allocate_registers_with_ipra(
     mfunc: &mut MFunc,
     callee_ipra: Option<&HashMap<String, IpraClobberMask>>,
 ) -> RegAllocStats {
-    crate::wimmer::bridge::allocate_registers_wimmer_with_ipra(mfunc, callee_ipra).unwrap_or_else(
-        |err| {
-            panic!(
-                "kfrc-cfg-x64: Wimmer regalloc failed on `{}`: {err}",
-                mfunc.symbol
-            )
-        },
-    )
+    crate::wimmer::bridge::allocate_registers_wimmer_with_ipra(mfunc, callee_ipra)
+        .unwrap_or_else(|err| panic!("kfrc-cfg-x64: Wimmer regalloc failed on `{}`: {err}", mfunc.symbol))
 }
 
 pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
@@ -67,7 +59,8 @@ pub(crate) fn shift_local_rbp_offsets(inst: &mut MInst, shift: i32) {
         }
         _ => {
             if let Some(mem) = inst.mem_op_mut()
-                && mem.base == Reg::Phys(PReg::Rbp) && mem.disp < 0
+                && mem.base == Reg::Phys(PReg::Rbp)
+                && mem.disp < 0
             {
                 mem.disp -= shift;
             }

@@ -16,12 +16,8 @@ use crate::codegen::IpraClobberMask;
 use crate::ir::{CompileTier, ConstData, Function, Opcode, ValueFact, ValueId};
 use crate::opt::OptConfig;
 use crate::opt::forward::{IncomingCalls, MapCalleeProvider};
-use crate::runtime::{
-    SHARED_BOUNDS_TRAP_SYMBOL, emit_shared_bounds_trap_stub, emit_tail_jmp_thunk,
-};
-use crate::summary::{
-    FunctionSummary, compute_module_fnattrs, merge_parameterized_functions, safe_icf_fingerprint,
-};
+use crate::runtime::{SHARED_BOUNDS_TRAP_SYMBOL, emit_shared_bounds_trap_stub, emit_tail_jmp_thunk};
+use crate::summary::{FunctionSummary, compute_module_fnattrs, merge_parameterized_functions, safe_icf_fingerprint};
 
 /// Parallel map executor abstraction allowing `kfrc-cfg` to stay free of thread-pool dependencies
 /// while `rustc_codegen_kfrc` plugs in its jobserver-aware `WorkPool`.
@@ -113,8 +109,7 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
                     }
                 }
                 Opcode::Const => {
-                    if let Some(ConstData::SymbolAddress { symbol, .. }) =
-                        func.consts.get(rec.aux as usize)
+                    if let Some(ConstData::SymbolAddress { symbol, .. }) = func.consts.get(rec.aux as usize)
                         && let Some(target) = func.symbols.get(symbol.index())
                     {
                         f(target);
@@ -138,8 +133,8 @@ pub fn for_each_referenced_symbol<'a>(func: &'a Function, mut f: impl FnMut(&'a 
                 Opcode::InlineAsm => {
                     if let Some(asm) = func.inline_asms.get(rec.aux as usize) {
                         for op in &asm.operands {
-                            if let crate::ir::IrAsmOperand::SymFn(target)
-                            | crate::ir::IrAsmOperand::SymStatic(target) = op
+                            if let crate::ir::IrAsmOperand::SymFn(target) | crate::ir::IrAsmOperand::SymStatic(target) =
+                                op
                             {
                                 f(target);
                             }
@@ -162,9 +157,10 @@ struct CallGraphInfo {
 // Intersection requires the same position to be constant at every reachable direct
 // call, but the values themselves may differ (e.g. distinct parser delimiters).
 fn scalar_argument_mask(func: &Function, args: &[u32]) -> u8 {
-    args.iter().take(8).enumerate().fold(0, |mask, (i, &v)| {
-        mask | (u8::from(matches!(func.fact(ValueId(v)), ValueFact::Const(_))) << i)
-    })
+    args.iter()
+        .take(8)
+        .enumerate()
+        .fold(0, |mask, (i, &v)| mask | (u8::from(matches!(func.fact(ValueId(v)), ValueFact::Const(_))) << i))
 }
 
 /// Repeatedly passing pair-valued call results to the same helper can hide
@@ -174,18 +170,17 @@ fn repeats_pair_call_result(func: &Function) -> bool {
     let mut counts = HashMap::<u32, u8>::default();
     for block in &func.blocks {
         for (_, inst) in func.live_insts(&block.insts) {
-            if inst.op != Opcode::Call {
-                continue;
-            }
+            if inst.op != Opcode::Call { continue; }
             let callee = &func.callees[inst.aux as usize];
-            if func.extra_slice(inst.a, inst.b).iter().zip(&callee.abi.args)
+            if func
+                .extra_slice(inst.a, inst.b)
+                .iter()
+                .zip(&callee.abi.args)
                 .any(|(&arg, mode)| mode.is_pair() && func.inst(ValueId(arg)).op == Opcode::Call)
             {
                 let count = counts.entry(inst.aux).or_default();
                 *count += 1;
-                if *count == 3 {
-                    return true;
-                }
+                if *count == 3 { return true; }
             }
         }
     }
@@ -210,9 +205,7 @@ fn compute_call_graph_info(
         }
     }
     while let Some(sym) = q.pop() {
-        if !reachable.insert(sym.clone()) {
-            continue;
-        }
+        if !reachable.insert(sym.clone()) { continue; }
         if let Some(func) = irs.get(&sym) {
             for block in &func.blocks {
                 for &v in &block.insts {
@@ -250,8 +243,7 @@ fn compute_call_graph_info(
                             constant_mask: u8::MAX,
                         });
                         if entry.constant_mask != 0 {
-                            entry.constant_mask &=
-                                scalar_argument_mask(func, func.extra_slice(rec.a, rec.b));
+                            entry.constant_mask &= scalar_argument_mask(func, func.extra_slice(rec.a, rec.b));
                         }
                         if entry.incoming.sites == 0 || entry.last_caller != sym {
                             entry.incoming.distinct_callers += 1;
@@ -279,11 +271,7 @@ fn compute_call_graph_info(
             sole.insert(sym, uses.last_caller.to_owned());
         }
     }
-    CallGraphInfo {
-        sole,
-        incoming,
-        constant_callers,
-    }
+    CallGraphInfo { sole, incoming, constant_callers }
 }
 
 /// Protect exported wrappers owning a large or looping callee from duplication. If
@@ -300,9 +288,7 @@ fn protect_exported_sole_wrappers(
         if !constant_callers.contains(owner_sym)
             && !internals.contains(owner_sym)
             && sums.get(owner_sym).is_some_and(|s| s.live_insts <= 65)
-            && sums
-                .get(callee_sym)
-                .is_some_and(|s| s.has_loops || s.live_insts > 40)
+            && sums.get(callee_sym).is_some_and(|s| s.has_loops || s.live_insts > 40)
         {
             no_inline.insert(owner_sym.clone());
         }
@@ -322,9 +308,7 @@ fn compute_tarjan_sccs(adj: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
     let mut scc_nodes: Vec<Vec<usize>> = Vec::new();
 
     for start in 0..n {
-        if indices[start] != u32::MAX {
-            continue;
-        }
+        if indices[start] != u32::MAX { continue; }
         let mut dfs_stack: Vec<(usize, usize)> = vec![(start, 0)];
         indices[start] = index_counter;
         lowlink[start] = index_counter;
@@ -354,9 +338,7 @@ fn compute_tarjan_sccs(adj: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
                         on_stack[w] = false;
                         scc_of[w] = sid;
                         comp.push(w);
-                        if w == v {
-                            break;
-                        }
+                        if w == v { break; }
                     }
                     scc_nodes.push(comp);
                 }
@@ -394,21 +376,15 @@ pub fn classify_crate_compile_tiers(
     target_feature_masks: &HashMap<String, kfrc_cfg_ir::TargetFeatureSet>,
     lazy_cold_only_symbols: &HashSet<String>,
 ) {
-    let mut tiers: HashMap<String, CompileTier> =
-        HashMap::with_capacity_and_hasher(s_irs.len(), Default::default());
+    let mut tiers: HashMap<String, CompileTier> = HashMap::with_capacity_and_hasher(s_irs.len(), Default::default());
 
     // Step 1: Seed initial cold & hot tiers.
     for (sym, func) in s_irs.iter() {
-        if import_only_symbols.contains(sym) {
-            continue;
-        }
+        if import_only_symbols.contains(sym) { continue; }
         let is_root = root_symbols.contains(sym) || adapter_targets.contains(sym);
         let alloc_fast = crate::opt::is_alloc_fast_symbol(sym);
-        let has_hot_loop =
-            func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
-        let all_cold_body = summaries
-            .get(sym)
-            .is_some_and(|s| s.hot_insts == 0 && s.live_insts > 0);
+        let has_hot_loop = func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
+        let all_cold_body = summaries.get(sym).is_some_and(|s| s.hot_insts == 0 && s.live_insts > 0);
 
         let initial = if !has_hot_loop
             && !alloc_fast
@@ -419,10 +395,7 @@ pub fn classify_crate_compile_tiers(
                 || (all_cold_body && !is_root))
         {
             CompileTier::Tier0Cold
-        } else if has_hot_loop
-            || target_feature_masks.contains_key(sym)
-            || func.target_features.has_non_baseline()
-        {
+        } else if has_hot_loop || target_feature_masks.contains_key(sym) || func.target_features.has_non_baseline() {
             CompileTier::Tier2Hot
         } else {
             CompileTier::Tier1Warm
@@ -440,10 +413,11 @@ pub fn classify_crate_compile_tiers(
                 if !rec.is_dead() && rec.op == Opcode::Call {
                     let callee_sym = &func.callees[rec.aux as usize].symbol;
                     if callee_sym != caller_sym && tiers.contains_key(callee_sym) {
-                        incoming_calls
-                            .entry(callee_sym.clone())
-                            .or_default()
-                            .push((caller_sym.clone(), blk.is_cold, in_hot_loop));
+                        incoming_calls.entry(callee_sym.clone()).or_default().push((
+                            caller_sym.clone(),
+                            blk.is_cold,
+                            in_hot_loop,
+                        ));
                     }
                 }
             }
@@ -470,23 +444,17 @@ pub fn classify_crate_compile_tiers(
             })
             .collect();
         for sym in candidates {
-            let Some(callers) = incoming_calls.get(&sym) else {
-                continue;
-            };
-            if callers.is_empty() {
-                continue;
-            }
-            let all_cold = callers.iter().all(|(caller, in_cold_blk, _)| {
-                *in_cold_blk || tiers.get(caller) == Some(&CompileTier::Tier0Cold)
-            });
+            let Some(callers) = incoming_calls.get(&sym) else { continue; };
+            if callers.is_empty() { continue; }
+            let all_cold = callers
+                .iter()
+                .all(|(caller, in_cold_blk, _)| *in_cold_blk || tiers.get(caller) == Some(&CompileTier::Tier0Cold));
             if all_cold {
                 tiers.insert(sym, CompileTier::Tier0Cold);
                 changed = true;
             }
         }
-        if !changed {
-            break;
-        }
+        if !changed { break; }
     }
 
     // Step 3: Promote non-cold callees invoked directly inside a hot loop of a Tier2Hot caller.
@@ -494,9 +462,9 @@ pub fn classify_crate_compile_tiers(
         .iter()
         .filter_map(|(callee, callers)| {
             if tiers.get(callee) == Some(&CompileTier::Tier1Warm)
-                && callers.iter().any(|(caller, _, in_hot_loop)| {
-                    *in_hot_loop && tiers.get(caller) == Some(&CompileTier::Tier2Hot)
-                })
+                && callers
+                    .iter()
+                    .any(|(caller, _, in_hot_loop)| *in_hot_loop && tiers.get(caller) == Some(&CompileTier::Tier2Hot))
             {
                 Some(callee.clone())
             } else {
@@ -530,34 +498,20 @@ pub fn propagate_noreturn_cold_calls(
 
     let mut noreturn_syms: HashSet<String> = HashSet::default();
     for (sym, func) in s_irs.iter() {
-        if import_only_symbols.contains(sym) || func.blocks.is_empty() {
-            continue;
-        }
-        let can_return = func
-            .blocks
-            .iter()
-            .any(|b| matches!(b.term, Terminator::Return(_)));
+        if import_only_symbols.contains(sym) || func.blocks.is_empty() { continue; }
+        let can_return = func.blocks.iter().any(|b| matches!(b.term, Terminator::Return(_)));
         if !can_return {
             noreturn_syms.insert(sym.clone());
         }
     }
-    if noreturn_syms.is_empty() {
-        return 0;
-    }
+    if noreturn_syms.is_empty() { return 0; }
 
     let mut truncated_blocks = 0usize;
     for (sym, func) in s_irs.iter_mut() {
-        if import_only_symbols.contains(sym) || func.compile_tier == CompileTier::Tier0Cold {
-            continue;
-        }
+        if import_only_symbols.contains(sym) || func.compile_tier == CompileTier::Tier0Cold { continue; }
         let mut changed = false;
         for bi in 0..func.blocks.len() {
-            if matches!(
-                func.blocks[bi].term,
-                Terminator::Trap { .. } | Terminator::Unreachable
-            ) {
-                continue;
-            }
+            if matches!(func.blocks[bi].term, Terminator::Trap { .. } | Terminator::Unreachable) { continue; }
             let cut_pos = func.blocks[bi].insts.iter().position(|&v| {
                 let rec = func.inst(v);
                 !rec.is_dead()
@@ -622,9 +576,7 @@ fn synchronize_internal_calling_convs(
     let mut resolved: HashMap<String, crate::ir::CallingConv> =
         HashMap::with_capacity_and_hasher(s_irs.len(), Default::default());
     for (sym, func) in s_irs.iter_mut() {
-        if import_only_symbols.contains(sym) {
-            continue;
-        }
+        if import_only_symbols.contains(sym) { continue; }
         let is_internal = internal_symbols.contains(sym) && !adapter_targets.contains(sym);
         let is_addr = address_taken.contains(sym);
         let cc = crate::abi::select_calling_conv_direct(func, is_internal, is_addr);
@@ -632,9 +584,7 @@ fn synchronize_internal_calling_convs(
         resolved.insert(sym.clone(), cc);
     }
     for (sym, func) in s_irs.iter_mut() {
-        if import_only_symbols.contains(sym) {
-            continue;
-        }
+        if import_only_symbols.contains(sym) { continue; }
         for callee in &mut func.callees {
             if let Some(&cc) = resolved.get(&callee.symbol) {
                 callee.calling_conv = cc;
@@ -691,9 +641,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         }
         for asm in &func.inline_asms {
             for op in &asm.operands {
-                if let kfrc_cfg_ir::ir::IrAsmOperand::SymFn(s)
-                | kfrc_cfg_ir::ir::IrAsmOperand::SymStatic(s) = op
-                {
+                if let kfrc_cfg_ir::ir::IrAsmOperand::SymFn(s) | kfrc_cfg_ir::ir::IrAsmOperand::SymStatic(s) = op {
                     address_taken.insert(s.clone());
                 }
             }
@@ -713,12 +661,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
 
     // Phase 1.5: Levelized Bottom-Up CGSCC Pre-Inlining Waves (parallel across threads).
     if optimize && inline {
-        let initial = compute_call_graph_info(
-            &s_irs,
-            &internal_symbols,
-            &address_taken,
-            &root_symbols,
-        );
+        let initial = compute_call_graph_info(&s_irs, &internal_symbols, &address_taken, &root_symbols);
         let shared_initial_incoming = Arc::new(initial.incoming);
         protect_exported_sole_wrappers(
             &initial.sole,
@@ -781,9 +724,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             let mut wave = Vec::new();
             for &sid in &cur_sccs {
                 for &u in &scc_nodes[sid] {
-                    if adj[u].is_empty() {
-                        continue;
-                    }
+                    if adj[u].is_empty() { continue; }
                     let sym = &work_symbols[u];
                     let sum = &summaries[sym];
                     let is_internal = internal_symbols.contains(sym);
@@ -796,9 +737,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     let prep_hot_helper = (161..=320).contains(&sum.live_insts)
                         && !sum.has_loops
                         && always_inline_symbols.contains(sym)
-                        && shared_initial_incoming.get(sym).is_some_and(|u| {
-                            u.in_hot_loop && u.distinct_callers <= 2 && (2..=4).contains(&u.sites)
-                        });
+                        && shared_initial_incoming
+                            .get(sym)
+                            .is_some_and(|u| u.in_hot_loop && u.distinct_callers <= 2 && (2..=4).contains(&u.sites));
                     let mut shrink_only = false;
                     let eligible = if prep_hot_helper {
                         !no_inline_symbols.contains(sym)
@@ -808,9 +749,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                             && !sum.has_loops
                             && sum.live_insts <= 64
                             && initial.constant_callers.contains(sym)
-                            && shared_initial_incoming
-                                .get(sym)
-                                .is_some_and(|u| u.sites >= 2)
+                            && shared_initial_incoming.get(sym).is_some_and(|u| u.sites >= 2)
                         {
                             // Multi-site small wrappers called with constant arguments (e.g.
                             // distinct delimiters like `str::strip_prefix(char)` internalized
@@ -829,8 +768,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                     } else if !crate::PassEnv::get().is_disabled("prep_non_internal_small")
                         && !no_inline_symbols.contains(sym)
                         && !sum.has_loops
-                        && ((hint_inline_symbols.contains(sym) && sum.live_insts <= 64)
-                            || sum.live_insts <= 48)
+                        && ((hint_inline_symbols.contains(sym) && sum.live_insts <= 64) || sum.live_insts <= 48)
                     {
                         // Non-internal library helpers only publish Phase 1.5 pre-opt when they
                         // strictly shrink (e.g. `Identifier::is_empty` 12 -> 3 insts), never
@@ -849,11 +787,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             if !wave.is_empty() {
                 let wave_small_sole: HashSet<String> = initial_sole
                     .iter()
-                    .filter(|s| {
-                        summaries
-                            .get(*s)
-                            .is_some_and(|sum| sum.residual_hot_cost <= 64 && !sum.has_loops)
-                    })
+                    .filter(|s| summaries.get(*s).is_some_and(|sum| sum.residual_hot_cost <= 64 && !sum.has_loops))
                     .cloned()
                     .collect();
                 let snap_irs = Arc::new(s_irs);
@@ -888,13 +822,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                             target_features: Some(&snap_target_features),
                             incoming: Some(&snap_incoming),
                         };
-                        let (opt_f, _) = crate::opt::optimize_function(
-                            func,
-                            &provider,
-                            OptConfig::pre_inline_fast(),
-                        );
-                        let new_sum =
-                            FunctionSummary::compute_with_callees(&opt_f, |s| snap_sums.get(s));
+                        let (opt_f, _) = crate::opt::optimize_function(func, &provider, OptConfig::pre_inline_fast());
+                        let new_sum = FunctionSummary::compute_with_callees(&opt_f, |s| snap_sums.get(s));
                         // Preparing a wrapper should expose simplifications, not
                         // publish an expanded call chain with a much larger frame
                         // before its caller's arguments and budget are available.
@@ -902,16 +831,15 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                         // Allow a tiny call-wrapper (e.g. `checked_mul().ok_or(...)`) to publish
                         // its Phase 1.5 body when pre-inlining collapses all calls into a tiny
                         // call-free, loop-free leaf without increasing stack slots or hot cost.
-                        let collapsed_to_tiny_leaf =
-                            !crate::PassEnv::get().is_disabled("prep_leaf_collapse")
-                                && !original.atomic_or_leaf_dispatcher
-                                && new_sum.atomic_or_leaf_dispatcher
-                                && !new_sum.calls_external
-                                && !new_sum.has_loops
-                                && new_sum.live_insts <= 20
-                                && new_sum.block_count <= 4
-                                && new_sum.slot_count <= original.slot_count
-                                && new_sum.residual_hot_cost <= original.residual_hot_cost;
+                        let collapsed_to_tiny_leaf = !crate::PassEnv::get().is_disabled("prep_leaf_collapse")
+                            && !original.atomic_or_leaf_dispatcher
+                            && new_sum.atomic_or_leaf_dispatcher
+                            && !new_sum.calls_external
+                            && !new_sum.has_loops
+                            && new_sum.live_insts <= 20
+                            && new_sum.block_count <= 4
+                            && new_sum.slot_count <= original.slot_count
+                            && new_sum.residual_hot_cost <= original.residual_hot_cost;
                         if shrink_only
                             && !collapsed_to_tiny_leaf
                             && (new_sum.live_insts > original.live_insts
@@ -968,9 +896,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let mut atomic_loads_downgraded = 0usize;
     // L50: If any function contains a Pending raw inline-assembly template whose symbol writes
     // are not yet resolved into structured operands, conservatively skip static freezing!
-    let has_pending_asm = s_irs
-        .values()
-        .any(crate::program::has_pending_raw_asm_template);
+    let has_pending_asm = s_irs.values().any(crate::program::has_pending_raw_asm_template);
     if optimize
         && !has_pending_asm
         && !freeze_private_statics.is_empty()
@@ -995,9 +921,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         if !pass_env.is_disabled("devirt") {
             let cha_opt = (!cha_table.is_empty()).then_some(&cha_table);
             for (sym, func) in &mut s_irs {
-                if import_only_symbols.contains(sym) {
-                    continue;
-                }
+                if import_only_symbols.contains(sym) { continue; }
                 let dv = crate::opt::devirt::run_devirt_with_cha(func, all_data_ref, cha_opt);
                 if dv.calls_devirtualized > 0
                     || dv.calls_pruned_uninhabited > 0
@@ -1031,11 +955,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             }
         }
         if !pass_env.is_disabled("argfacts") {
-            let st = crate::opt::module_opt::run_module_argfacts(
-                &mut s_irs,
-                &internal_symbols,
-                &address_taken,
-            );
+            let st = crate::opt::module_opt::run_module_argfacts(&mut s_irs, &internal_symbols, &address_taken);
             for sym in st.touched_funcs {
                 mod_opt_touched.insert(sym);
             }
@@ -1050,12 +970,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         }
     }
 
-    let graph = compute_call_graph_info(
-        &s_irs,
-        &internal_symbols,
-        &address_taken,
-        &root_symbols,
-    );
+    let graph = compute_call_graph_info(&s_irs, &internal_symbols, &address_taken, &root_symbols);
     protect_exported_sole_wrappers(
         &graph.sole,
         &summaries,
@@ -1108,26 +1023,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let mut queued: HashSet<String> = HashSet::default();
     if optimize {
         for sym in &root_symbols {
-            if s_irs.contains_key(sym)
-                && !import_only_symbols.contains(sym)
-                && queued.insert(sym.clone())
-            {
+            if s_irs.contains_key(sym) && !import_only_symbols.contains(sym) && queued.insert(sym.clone()) {
                 initial_syms.push(sym.clone());
             }
         }
         for sym in &address_taken {
-            if s_irs.contains_key(sym)
-                && !import_only_symbols.contains(sym)
-                && queued.insert(sym.clone())
-            {
+            if s_irs.contains_key(sym) && !import_only_symbols.contains(sym) && queued.insert(sym.clone()) {
                 initial_syms.push(sym.clone());
             }
         }
         for target in &adapter_targets {
-            if s_irs.contains_key(target)
-                && !import_only_symbols.contains(target)
-                && queued.insert(target.clone())
-            {
+            if s_irs.contains_key(target) && !import_only_symbols.contains(target) && queued.insert(target.clone()) {
                 initial_syms.push(target.clone());
             }
         }
@@ -1145,11 +1051,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             || !inline
             || no_inline_symbols.contains(&sym)
             || (!final_incoming.contains_key(&sym) && !adapter_targets.contains(&sym));
-        let owned = if can_move_out {
-            s_irs.remove(&sym)
-        } else {
-            None
-        };
+        let owned = if can_move_out { s_irs.remove(&sym) } else { None };
         frontier.push((sym, owned));
     }
 
@@ -1157,12 +1059,16 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     // bytes for analysis only on the private copy being lowered, so the
     // inliner never treats an identity-bearing static as a literal to import.
     let mut tables = HashMap::default();
-    if optimize && !pass_env.is_disabled("static_table")
+    if optimize
+        && !pass_env.is_disabled("static_table")
         && let Some(data) = all_data_ref
     {
         for obj in data.values() {
-            if obj.binding == kfrc_body::DataBinding::Local && !obj.unnamed_address
-                && !obj.writable && !obj.thread_local && obj.relocations.is_empty()
+            if obj.binding == kfrc_body::DataBinding::Local
+                && !obj.unnamed_address
+                && !obj.writable
+                && !obj.thread_local
+                && obj.relocations.is_empty()
             {
                 tables.insert(obj.symbol.clone(), obj.clone());
             }
@@ -1181,24 +1087,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     let shared_incoming = Arc::new(final_incoming);
     let shared_cha = Arc::new(cha_table);
     let mod_opt_touched = Arc::new(mod_opt_touched);
-    let opt_cfg = OptConfig {
-        optimize,
-        inline,
-        run_loops: optimize,
-        max_forward_rounds: 4,
-    };
+    let opt_cfg = OptConfig { optimize, inline, run_loops: optimize, max_forward_rounds: 4 };
 
     while !frontier.is_empty() {
         let mut batch = std::mem::take(&mut frontier);
         // LPT scheduling: dispatch largest functions first to prevent tail stragglers on parallel waves.
         if batch.len() > 2 {
             batch.sort_by(|(a_sym, a_fn), (b_sym, b_fn)| {
-                let a_sz = a_fn
-                    .as_ref()
-                    .map_or_else(|| shared_irs.get(a_sym).map_or(0, |f| f.num_insts()), |f| f.num_insts());
-                let b_sz = b_fn
-                    .as_ref()
-                    .map_or_else(|| shared_irs.get(b_sym).map_or(0, |f| f.num_insts()), |f| f.num_insts());
+                let a_sz =
+                    a_fn.as_ref().map_or_else(|| shared_irs.get(a_sym).map_or(0, |f| f.num_insts()), |f| f.num_insts());
+                let b_sz =
+                    b_fn.as_ref().map_or_else(|| shared_irs.get(b_sym).map_or(0, |f| f.num_insts()), |f| f.num_insts());
                 b_sz.cmp(&a_sz)
             });
         }
@@ -1247,16 +1146,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 } else {
                     crate::Preparation::Ready
                 };
-                let (lowered, inlined, revisited) = crate::lower_prepared(
-                    func,
-                    &provider,
-                    is_internal,
-                    is_addr_taken,
-                    stage,
-                    opt_cfg,
-                    cha_opt,
-                )
-                .map_err(|e| format!("{sym}: {e}"))?;
+                let (lowered, inlined, revisited) =
+                    crate::lower_prepared(func, &provider, is_internal, is_addr_taken, stage, opt_cfg, cha_opt)
+                        .map_err(|e| format!("{sym}: {e}"))?;
                 Ok::<_, String>((sym, lowered, inlined, revisited))
             }
         });
@@ -1283,10 +1175,10 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     drop(shared_irs);
 
     if optimize && !has_pending_asm && !pass_env.is_disabled("ipa_sra") {
-        crate::opt::module_opt::promote_private_arguments(
-            &mut lowered_map, &internal_symbols, &address_taken,
-            |s| root_symbols.contains(s) || import_only_symbols.contains(s) || adapter_targets.contains(s),
-        ).map_err(|e| format!("kfrc-cfg: argument promotion: {e}"))?;
+        crate::opt::module_opt::promote_private_arguments(&mut lowered_map, &internal_symbols, &address_taken, |s| {
+            root_symbols.contains(s) || import_only_symbols.contains(s) || adapter_targets.contains(s)
+        })
+        .map_err(|e| format!("kfrc-cfg: argument promotion: {e}"))?;
     }
 
     if optimize && !pass_env.is_disabled("reuse_returned_calls") {
@@ -1302,10 +1194,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     for func in lowered_map.values() {
         for obj in &func.data_objects {
             if !obj.relocations.is_empty() && !data_reloc_targets.contains_key(&obj.symbol) {
-                data_reloc_targets.insert(
-                    obj.symbol.clone(),
-                    obj.relocations.iter().map(|r| r.target.clone()).collect(),
-                );
+                data_reloc_targets
+                    .insert(obj.symbol.clone(), obj.relocations.iter().map(|r| r.target.clone()).collect());
             }
         }
     }
@@ -1322,9 +1212,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             q.push(sym.clone());
         }
         while let Some(sym) = q.pop() {
-            if !live_lir.insert(sym.clone()) {
-                continue;
-            }
+            if !live_lir.insert(sym.clone()) { continue; }
             if let Some(func) = lowered_map.get(&sym) {
                 for_each_referenced_symbol(func, |target| {
                     if !live_lir.contains(target) {
@@ -1340,16 +1228,12 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 }
             }
         }
-        let live_order: Vec<String> = work_symbols
-            .iter()
-            .filter(|s| live_lir.contains(*s))
-            .cloned()
-            .collect();
+        let live_order: Vec<String> = work_symbols.iter().filter(|s| live_lir.contains(*s)).cloned().collect();
         let merged_groups = merge_parameterized_functions(&lowered_map, &live_order);
         for grp in merged_groups {
             let helper_sym = grp.helper.symbol.clone();
-            let sealed_helper = crate::LirFunction::try_seal(grp.helper)
-                .map_err(|e| format!("kfrc-cfg: {helper_sym}: {e}"))?;
+            let sealed_helper =
+                crate::LirFunction::try_seal(grp.helper).map_err(|e| format!("kfrc-cfg: {helper_sym}: {e}"))?;
             internal_symbols.insert(helper_sym.clone());
             merged_helpers.push(helper_sym.clone());
             live_lir.insert(helper_sym.clone());
@@ -1357,8 +1241,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             lowered_map.insert(helper_sym, sealed_helper);
             shape_dedup += grp.wrappers.len().saturating_sub(1);
             for (wsym, wfn, desc_obj) in grp.wrappers {
-                let sealed_wrapper = crate::LirFunction::try_seal(wfn)
-                    .map_err(|e| format!("kfrc-cfg: {wsym}: {e}"))?;
+                let sealed_wrapper = crate::LirFunction::try_seal(wfn).map_err(|e| format!("kfrc-cfg: {wsym}: {e}"))?;
                 if let Some(obj) = desc_obj {
                     for r in &obj.relocations {
                         address_taken.insert(r.target.clone());
@@ -1371,14 +1254,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             }
         }
         if !pass_env.is_disabled("fastpath") {
-            let live_order_fp: Vec<String> = work_symbols
-                .iter()
-                .filter(|s| live_lir.contains(*s))
-                .cloned()
-                .collect();
-            let (slow_fns, _) =
-                crate::opt::module_opt::run_module_fastpath_lir(&mut lowered_map, &live_order_fp)
-                    .map_err(|e| format!("kfrc-cfg: fastpath: {e}"))?;
+            let live_order_fp: Vec<String> = work_symbols.iter().filter(|s| live_lir.contains(*s)).cloned().collect();
+            let (slow_fns, _) = crate::opt::module_opt::run_module_fastpath_lir(&mut lowered_map, &live_order_fp)
+                .map_err(|e| format!("kfrc-cfg: fastpath: {e}"))?;
             for slow in slow_fns {
                 let slow_sym = slow.symbol.clone();
                 internal_symbols.insert(slow_sym.clone());
@@ -1406,11 +1284,7 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     // Phase 2c: Parallel x86-64 Encoding & Safe ICF (LPT-sorted largest first).
     let mut encode_list: Vec<(String, crate::LirFunction)> = work_symbols
         .into_iter()
-        .filter(|s| {
-            live_lir_for_encode
-                .as_ref()
-                .is_none_or(|live| live.contains(s))
-        })
+        .filter(|s| live_lir_for_encode.as_ref().is_none_or(|live| live.contains(s)))
         .filter_map(|s| lowered_map.remove(&s).map(|f| (s, f)))
         .collect();
     // Harvest any pass-synthesized or thin-imported DataObjects (e.g. `switch_lut` `.Lkfrc_lut_*`
@@ -1441,11 +1315,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
         }
     }
     if !attached_data_map.is_empty() {
-        let mut data_bfs: Vec<String> = attached_data_order
-            .iter()
-            .filter(|s| live_func_data_refs.contains(s.as_str()))
-            .cloned()
-            .collect();
+        let mut data_bfs: Vec<String> =
+            attached_data_order.iter().filter(|s| live_func_data_refs.contains(s.as_str())).cloned().collect();
         while let Some(dsym) = data_bfs.pop() {
             if let Some(obj) = attached_data_map.get(&dsym) {
                 for r in &obj.relocations {
@@ -1471,104 +1342,93 @@ pub fn run_crate_pipeline<E: ParExecutor>(
     // Compiles internal leaf callees first, records each callee's exact post-RA `IpraClobberMask`,
     // and feeds those masks into higher-wave callers to shrink call-clobber spills.
     let mut ipra_clobbers: HashMap<String, IpraClobberMask> = HashMap::default();
-    let compiled_results: Vec<(String, EncodedFunction)> = if optimize
-        && encode_list.len() > 1
-        && !pass_env.is_disabled("ipra")
-    {
-        let n_enc = encode_list.len();
-        let mut sym_to_idx: HashMap<String, usize> =
-            HashMap::with_capacity_and_hasher(n_enc, Default::default());
-        for (i, (sym, _)) in encode_list.iter().enumerate() {
-            sym_to_idx.insert(sym.clone(), i);
-        }
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_enc];
-        for (u, (_, func)) in encode_list.iter().enumerate() {
-            for blk in &func.blocks {
-                for &v in &blk.insts {
-                    let rec = func.inst(v);
-                    if !rec.is_dead() && rec.op == Opcode::Call {
-                        let callee_sym = &func.callees[rec.aux as usize].symbol;
-                        if internal_symbols.contains(callee_sym)
-                            && let Some(&w) = sym_to_idx.get(callee_sym)
-                            && w != u
-                            && !adj[u].contains(&w)
-                        {
-                            adj[u].push(w);
+    let compiled_results: Vec<(String, EncodedFunction)> =
+        if optimize && encode_list.len() > 1 && !pass_env.is_disabled("ipra") {
+            let n_enc = encode_list.len();
+            let mut sym_to_idx: HashMap<String, usize> = HashMap::with_capacity_and_hasher(n_enc, Default::default());
+            for (i, (sym, _)) in encode_list.iter().enumerate() {
+                sym_to_idx.insert(sym.clone(), i);
+            }
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_enc];
+            for (u, (_, func)) in encode_list.iter().enumerate() {
+                for blk in &func.blocks {
+                    for &v in &blk.insts {
+                        let rec = func.inst(v);
+                        if !rec.is_dead() && rec.op == Opcode::Call {
+                            let callee_sym = &func.callees[rec.aux as usize].symbol;
+                            if internal_symbols.contains(callee_sym)
+                                && let Some(&w) = sym_to_idx.get(callee_sym)
+                                && w != u
+                                && !adj[u].contains(&w)
+                            {
+                                adj[u].push(w);
+                            }
                         }
                     }
                 }
             }
-        }
-        let (scc_of, scc_nodes) = compute_tarjan_sccs(&adj);
-        const MAX_IPRA_WAVES: usize = 16;
-        let mut scc_wave = vec![0usize; scc_nodes.len()];
-        let mut max_wave = 0usize;
-        // Tarjan emits SCCs in reverse topological order (callees have smaller `sid` than callers).
-        for (sid, comp) in scc_nodes.iter().enumerate() {
-            let mut w = 0usize;
-            for &u in comp {
-                for &v in &adj[u] {
-                    let csid = scc_of[v];
-                    if csid != sid {
-                        w = w.max(scc_wave[csid] + 1);
+            let (scc_of, scc_nodes) = compute_tarjan_sccs(&adj);
+            const MAX_IPRA_WAVES: usize = 16;
+            let mut scc_wave = vec![0usize; scc_nodes.len()];
+            let mut max_wave = 0usize;
+            // Tarjan emits SCCs in reverse topological order (callees have smaller `sid` than callers).
+            for (sid, comp) in scc_nodes.iter().enumerate() {
+                let mut w = 0usize;
+                for &u in comp {
+                    for &v in &adj[u] {
+                        let csid = scc_of[v];
+                        if csid != sid {
+                            w = w.max(scc_wave[csid] + 1);
+                        }
                     }
                 }
+                let w = w.min(MAX_IPRA_WAVES - 1);
+                scc_wave[sid] = w;
+                max_wave = max_wave.max(w);
             }
-            let w = w.min(MAX_IPRA_WAVES - 1);
-            scc_wave[sid] = w;
-            max_wave = max_wave.max(w);
-        }
-        let mut waves: Vec<Vec<(String, crate::LirFunction)>> =
-            (0..=max_wave).map(|_| Vec::new()).collect();
-        for (idx, item) in encode_list.into_iter().enumerate() {
-            let w = scc_wave[scc_of[idx]];
-            waves[w].push(item);
-        }
+            let mut waves: Vec<Vec<(String, crate::LirFunction)>> = (0..=max_wave).map(|_| Vec::new()).collect();
+            for (idx, item) in encode_list.into_iter().enumerate() {
+                let w = scc_wave[scc_of[idx]];
+                waves[w].push(item);
+            }
 
-        let mut all_compiled = Vec::with_capacity(n_enc);
-        for mut wave_items in waves {
-            if wave_items.is_empty() {
-                continue;
+            let mut all_compiled = Vec::with_capacity(n_enc);
+            for mut wave_items in waves {
+                if wave_items.is_empty() { continue; }
+                if wave_items.len() > 2 {
+                    wave_items.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
+                }
+                let ipra_snap: Option<Arc<HashMap<String, IpraClobberMask>>> =
+                    if ipra_clobbers.is_empty() { None } else { Some(Arc::new(ipra_clobbers.clone())) };
+                let wave_res = exec.par_map(wave_items, move |(sym, func)| {
+                    let (encoded, mask) = crate::encode_lowered_function_with_ipra(&func, ipra_snap.as_deref());
+                    (sym, encoded, mask)
+                });
+                for (sym, encoded, mask) in wave_res {
+                    if internal_symbols.contains(&sym) {
+                        ipra_clobbers.insert(sym.clone(), mask);
+                    }
+                    all_compiled.push((sym, encoded));
+                }
             }
-            if wave_items.len() > 2 {
-                wave_items.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
+            all_compiled
+        } else {
+            if encode_list.len() > 2 {
+                encode_list.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
             }
-            let ipra_snap: Option<Arc<HashMap<String, IpraClobberMask>>> =
-                if ipra_clobbers.is_empty() {
-                    None
-                } else {
-                    Some(Arc::new(ipra_clobbers.clone()))
-                };
-            let wave_res = exec.par_map(wave_items, move |(sym, func)| {
-                let (encoded, mask) =
-                    crate::encode_lowered_function_with_ipra(&func, ipra_snap.as_deref());
+            let wave_res = exec.par_map(encode_list, |(sym, func)| {
+                let (encoded, mask) = crate::encode_lowered_function_with_ipra(&func, None);
                 (sym, encoded, mask)
             });
+            let mut all_compiled = Vec::with_capacity(wave_res.len());
             for (sym, encoded, mask) in wave_res {
                 if internal_symbols.contains(&sym) {
                     ipra_clobbers.insert(sym.clone(), mask);
                 }
                 all_compiled.push((sym, encoded));
             }
-        }
-        all_compiled
-    } else {
-        if encode_list.len() > 2 {
-            encode_list.sort_by(|(_, a), (_, b)| b.num_insts().cmp(&a.num_insts()));
-        }
-        let wave_res = exec.par_map(encode_list, |(sym, func)| {
-            let (encoded, mask) = crate::encode_lowered_function_with_ipra(&func, None);
-            (sym, encoded, mask)
-        });
-        let mut all_compiled = Vec::with_capacity(wave_res.len());
-        for (sym, encoded, mask) in wave_res {
-            if internal_symbols.contains(&sym) {
-                ipra_clobbers.insert(sym.clone(), mask);
-            }
-            all_compiled.push((sym, encoded));
-        }
-        all_compiled
-    };
+            all_compiled
+        };
 
     let mut encoded_map: HashMap<String, EncodedFunction> = HashMap::default();
     let mut icf_canonical: HashMap<u64, String> = HashMap::default();
@@ -1580,9 +1440,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
             if internal_symbols.contains(&sym) {
                 if !address_taken.contains(&sym) {
                     if let Some(canon) = icf_canonical.get(&fp)
-                        && encoded_map.get(canon).is_some_and(|c| {
-                            c.bytes == encoded.bytes && c.relocations == encoded.relocations
-                        })
+                        && encoded_map
+                            .get(canon)
+                            .is_some_and(|c| c.bytes == encoded.bytes && c.relocations == encoded.relocations)
                     {
                         icf_redirect.insert(sym.clone(), canon.clone());
                         shape_dedup += 1;
@@ -1592,9 +1452,9 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 }
             } else if encoded.bytes.len() > 8 {
                 if let Some(canon) = global_icf_canonical.get(&fp)
-                    && encoded_map.get(canon).is_some_and(|c| {
-                        c.bytes == encoded.bytes && c.relocations == encoded.relocations
-                    })
+                    && encoded_map
+                        .get(canon)
+                        .is_some_and(|c| c.bytes == encoded.bytes && c.relocations == encoded.relocations)
                 {
                     let thunk = emit_tail_jmp_thunk(&sym, canon);
                     encoded_map.insert(sym, thunk);
@@ -1625,9 +1485,8 @@ pub fn run_crate_pipeline<E: ParExecutor>(
 
     // Backend v3 M1 (Pillar 6 / S10): Materialize crate-shared cold panic/bounds-check
     // trampoline `__kfrc_bounds_trap` in `.text.cold.__kfrc_bounds_trap` if any function jumped to it.
-    let references_shared_trap = encoded_map
-        .values()
-        .any(|enc| enc.references().any(|r| r == SHARED_BOUNDS_TRAP_SYMBOL));
+    let references_shared_trap =
+        encoded_map.values().any(|enc| enc.references().any(|r| r == SHARED_BOUNDS_TRAP_SYMBOL));
     if references_shared_trap && !encoded_map.contains_key(SHARED_BOUNDS_TRAP_SYMBOL) {
         let stub = emit_shared_bounds_trap_stub();
         merged_helpers.push(SHARED_BOUNDS_TRAP_SYMBOL.to_owned());

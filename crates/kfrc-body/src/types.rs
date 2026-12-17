@@ -198,11 +198,7 @@ impl fmt::Display for TypeDisplay<'_> {
                 }
             }
             TypeShape::Float { bits } => write!(formatter, "f{bits}"),
-            TypeShape::Simd {
-                element,
-                lanes,
-                nominal,
-            } => {
+            TypeShape::Simd { element, lanes, nominal } => {
                 if let Some(name) = nominal {
                     write!(formatter, "{name}")
                 } else {
@@ -229,34 +225,20 @@ impl fmt::Display for TypeDisplay<'_> {
             }
             TypeShape::Slice { element } => write!(formatter, "[{}]", self.table.display(*element)),
             TypeShape::Str => formatter.write_str("str"),
-            TypeShape::Reference {
-                mutability,
-                pointee,
-            } => {
-                let mutability = if *mutability == Mutability::Mut {
-                    "mut "
-                } else {
-                    ""
-                };
+            TypeShape::Reference { mutability, pointee } => {
+                let mutability = if *mutability == Mutability::Mut { "mut " } else { "" };
                 write!(formatter, "&{mutability}{}", self.table.display(*pointee))
             }
-            TypeShape::RawPointer {
-                mutability,
-                pointee,
-            } => {
-                let mutability = if *mutability == Mutability::Mut {
-                    "mut"
-                } else {
-                    "const"
-                };
+            TypeShape::RawPointer { mutability, pointee } => {
+                let mutability = if *mutability == Mutability::Mut { "mut" } else { "const" };
                 write!(formatter, "*{mutability} {}", self.table.display(*pointee))
             }
             TypeShape::PlaceAddress { pointee } => {
                 write!(formatter, "addr({})", self.table.display(*pointee))
             }
-            TypeShape::Adt { name }
-            | TypeShape::FunctionItem { name }
-            | TypeShape::Other { name } => formatter.write_str(name),
+            TypeShape::Adt { name } | TypeShape::FunctionItem { name } | TypeShape::Other { name } => {
+                formatter.write_str(name)
+            }
         }
     }
 }

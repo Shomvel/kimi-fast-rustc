@@ -3,16 +3,9 @@
 use super::*;
 
 impl<'tcx> Converter<'tcx> {
-    pub(super) fn intrinsic_typed_swap(
-        &mut self,
-        ty: Ty<'tcx>,
-        left: Operand,
-        right: Operand,
-    ) -> Result<(), String> {
+    pub(super) fn intrinsic_typed_swap(&mut self, ty: Ty<'tcx>, left: Operand, right: Operand) -> Result<(), String> {
         let size = self.intrinsic_layout(ty)?.0;
-        if size == 0 {
-            return Ok(());
-        }
+        if size == 0 { return Ok(()); }
         // Do not model an aggregate read as an address alias, or interpret
         // inactive enum/union bytes through a field's Rust type. Raw copies
         // also preserve initialized padding without requiring it to be a
@@ -23,10 +16,7 @@ impl<'tcx> Converter<'tcx> {
         let pointer_ty = Ty::new_mut_ptr(self.tcx, bytes);
         let mut scratch = || {
             let local = self.builder.add_unnamed(bytes_id, Mutability::Mut);
-            self.intrinsic_temp(
-                pointer_ty,
-                Rvalue::RawPointer(Mutability::Mut, Place::local(local)),
-            )
+            self.intrinsic_temp(pointer_ty, Rvalue::RawPointer(Mutability::Mut, Place::local(local)))
         };
         let left_snapshot = scratch();
         let right_snapshot = scratch();
@@ -35,30 +25,17 @@ impl<'tcx> Converter<'tcx> {
         // payload; both endpoints must therefore have this same pointee.
         let byte_pointer = Ty::new_mut_ptr(self.tcx, self.tcx.types.u8);
         let byte_pointer_id = self.ty(byte_pointer);
-        let mut byte_address = |operand| {
-            self.intrinsic_temp(
-                byte_pointer,
-                Rvalue::Cast(CastKind::PtrToPtr, operand, byte_pointer_id),
-            )
-        };
+        let mut byte_address =
+            |operand| self.intrinsic_temp(byte_pointer, Rvalue::Cast(CastKind::PtrToPtr, operand, byte_pointer_id));
         let left = byte_address(left);
         let right = byte_address(right);
         let left_snapshot = byte_address(left_snapshot);
         let right_snapshot = byte_address(right_snapshot);
         let count = self.intrinsic_constant(self.tcx.types.usize, size as u128);
-        for (src, dst) in [
-            (left, left_snapshot),
-            (right, right_snapshot),
-            (right_snapshot, left),
-            (left_snapshot, right),
-        ] {
-            self.builder
-                .push_statement(StatementKind::CopyNonOverlapping {
-                    src,
-                    dst,
-                    count,
-                    element_size: 1,
-                });
+        for (src, dst) in
+            [(left, left_snapshot), (right, right_snapshot), (right_snapshot, left), (left_snapshot, right)]
+        {
+            self.builder.push_statement(StatementKind::CopyNonOverlapping { src, dst, count, element_size: 1 });
         }
         Ok(())
     }

@@ -49,10 +49,7 @@ pub fn lower_sir_to_lir(sir: SirFunction) -> Result<LirFunction, VerifyError> {
 /// Convert an L1 `SirFunction` into a verified, sealed L2 `LirFunction`, controlling
 /// whether optional `fsched` (`sink_increments` + list scheduling) runs (`optimize = true`
 /// at `-O1..3`, `false` at `-O0`). `sink_constants` always runs unconditionally.
-pub fn lower_sir_to_lir_with_config(
-    sir: SirFunction,
-    optimize: bool,
-) -> Result<LirFunction, VerifyError> {
+pub fn lower_sir_to_lir_with_config(sir: SirFunction, optimize: bool) -> Result<LirFunction, VerifyError> {
     let mut data = sir.into_inner();
     lower_data_to_lir_in_place(&mut data, optimize);
     LirFunction::try_seal(data)
@@ -102,10 +99,7 @@ pub fn lower_data_to_lir_in_place(data: &mut Function, optimize: bool) {
 }
 
 /// Record layout/offset/callee-summary dependencies for single-function `CodeCache` invalidation.
-fn record_function_query_deps(
-    func: &Function,
-    summaries: &HashMap<String, FunctionSummary>,
-) -> QueryDeps {
+fn record_function_query_deps(func: &Function, summaries: &HashMap<String, FunctionSummary>) -> QueryDeps {
     let oracle = TrackedQueryOracle::new(&func.types, summaries);
     let _ = oracle.size_align(func.return_ty);
     for &pty in &func.param_tys {

@@ -9,9 +9,7 @@ use kfrc_cfg_ir::ir::RangeU32;
 fn source(f: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..4 {
         let r = f.inst(v);
-        if r.op != Opcode::Copy || r.is_pinned() || r.is_dead() || f.ty(v) != f.ty(ValueId(r.a)) {
-            break;
-        }
+        if r.op != Opcode::Copy || r.is_pinned() || r.is_dead() || f.ty(v) != f.ty(ValueId(r.a)) { break; }
         v = ValueId(r.a);
     }
     v
@@ -26,45 +24,31 @@ struct Pair {
 fn pair(f: &Function, params: &[ValueId], edges: &[RangeU32], index: usize) -> Option<Pair> {
     let next = params[index];
     let ty = f.ty(next);
-    if !crate::util::unsigned_word(f, next) {
-        return None;
-    }
+    if !crate::util::unsigned_word(f, next) { return None; }
     // An advancing edge supplies (next, next + delta). It identifies the
     // other parameter without comparing all pairs in a large header.
     let (i, delta) = edges.iter().find_map(|&edge| {
         let args = f.edge_arg_slice(edge);
         let (x, d) = op(f, source(f, args[index]), BinaryOp::Add)?;
-        if source(f, x) != next || f.ty(d) != ty {
-            return None;
-        }
+        if source(f, x) != next || f.ty(d) != ty { return None; }
         let delta = literal(f, d)?;
         let i = args.iter().position(|&arg| source(f, arg) == next)?;
         (i != index && i32::try_from(delta as i64).is_ok() && delta != 0).then_some((i, delta))
     })?;
     let base = params[i];
-    if f.ty(base) != ty {
-        return None;
-    }
+    if f.ty(base) != ty { return None; }
     let mut initialized = false;
     for &edge in edges {
         let args = f.edge_arg_slice(edge);
         let a = source(f, args[i]);
         let b = source(f, args[index]);
-        if f.ty(a) != ty || f.ty(b) != ty {
-            return None;
-        }
-        if a == base && b == next {
-            continue;
-        }
+        if f.ty(a) != ty || f.ty(b) != ty { return None; }
+        if a == base && b == next { continue; }
         if a == next {
             let (x, d) = op(f, b, BinaryOp::Add)?;
-            if source(f, x) != next || f.ty(d) != ty || literal(f, d)? != delta {
-                return None;
-            }
+            if source(f, x) != next || f.ty(d) != ty || literal(f, d)? != delta { return None; }
         } else {
-            if literal(f, a)?.wrapping_add(delta) != literal(f, b)? {
-                return None;
-            }
+            if literal(f, a)?.wrapping_add(delta) != literal(f, b)? { return None; }
             initialized = true;
         }
     }
@@ -72,13 +56,7 @@ fn pair(f: &Function, params: &[ValueId], edges: &[RangeU32], index: usize) -> O
 }
 
 pub(in crate::lowering) fn reduce(f: &mut Function) -> bool {
-    if !f
-        .blocks
-        .iter()
-        .any(|b| b.loop_depth > 0 && (2..=16).contains(&b.params.len()))
-    {
-        return false;
-    }
+    if !f.blocks.iter().any(|b| b.loop_depth > 0 && (2..=16).contains(&b.params.len())) { return false; }
     let rpo = f.compute_rpo();
     let mut incoming = vec![Vec::new(); f.blocks.len()];
     for &bb in &rpo {
@@ -92,37 +70,24 @@ pub(in crate::lowering) fn reduce(f: &mut Function) -> bool {
     let mut derived = Vec::new();
     for &head in &rpo {
         let b = &f.blocks[head.index()];
-        if b.loop_depth == 0 || !(2..=16).contains(&b.params.len()) || b.is_feature_guard {
-            continue;
-        }
+        if b.loop_depth == 0 || !(2..=16).contains(&b.params.len()) || b.is_feature_guard { continue; }
         let edges = &incoming[head.index()];
-        if edges.len() < 2 || edges.iter().any(|e| e.len as usize != b.params.len()) {
-            continue;
-        }
+        if edges.len() < 2 || edges.iter().any(|e| e.len as usize != b.params.len()) { continue; }
         let mut keep = vec![true; b.params.len()];
         let mut pairs = Vec::new();
         for i in 0..b.params.len() {
             if let Some(p) = pair(f, &b.params, edges, i)
-                && !pairs
-                    .iter()
-                    .any(|q: &Pair| q.base == p.next || q.next == p.base)
+                && !pairs.iter().any(|q: &Pair| q.base == p.next || q.next == p.base)
             {
                 keep[i] = false;
                 pairs.push(p);
             }
         }
-        if pairs.is_empty() {
-            continue;
-        }
+        if pairs.is_empty() { continue; }
         if masks.is_empty() {
             masks.resize(f.blocks.len(), None);
         }
-        let params: Vec<_> = b
-            .params
-            .iter()
-            .zip(&keep)
-            .filter_map(|(&v, &k)| k.then_some(v))
-            .collect();
+        let params: Vec<_> = b.params.iter().zip(&keep).filter_map(|(&v, &k)| k.then_some(v)).collect();
         for (i, &v) in params.iter().enumerate() {
             f.inst_mut(v).aux = i as u32;
         }
@@ -139,9 +104,7 @@ pub(in crate::lowering) fn reduce(f: &mut Function) -> bool {
         prefix.append(&mut f.blocks[head.index()].insts);
         f.blocks[head.index()].insts = prefix;
     }
-    if derived.is_empty() {
-        return false;
-    }
+    if derived.is_empty() { return false; }
     crate::forward::filter_edge_args(f, &rpo, &masks);
     f.bump_def_epoch();
 
@@ -183,9 +146,7 @@ pub(in crate::lowering) fn reduce(f: &mut Function) -> bool {
         {
             continue;
         }
-        f.blocks[head.index()]
-            .insts
-            .retain(|&id| id != k && id != v);
+        f.blocks[head.index()].insts.retain(|&id| id != k && id != v);
         f.blocks[at.index()].insts.splice(0..0, [k, v]);
     }
     true

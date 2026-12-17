@@ -25,13 +25,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    BlockId, CastKind, CodeRelocationKind, Constant, ConstantKind, FunctionAbi,
-    Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue, ScalarAbi, StatementKind,
-    Terminator, TyId, UnwindAction,
+    BlockId, CastKind, CodeRelocationKind, Constant, ConstantKind, FunctionAbi, Mutability, Operand, PassMode, Place,
+    ProjectionElem, Rvalue, ScalarAbi, StatementKind, Terminator, TyId, UnwindAction,
 };
 use kfrc_cfg::codegen::asm::{
-    AsmArg, AsmDesc, AsmReloc, AsmRet, GPRS, R8H, X86_ASM_MAX_ALIGN, fixed_instruction,
-    format_symbol, gpr_encoding, gpr_name,
+    AsmArg, AsmDesc, AsmReloc, AsmRet, GPRS, R8H, X86_ASM_MAX_ALIGN, fixed_instruction, format_symbol, gpr_encoding,
+    gpr_name,
 };
 use kfrc_cfg::codegen::isel::PReg;
 use rustc_ast::{InlineAsmOptions, InlineAsmTemplatePiece};
@@ -41,11 +40,8 @@ use rustc_target::asm::{InlineAsmRegClass, InlineAsmRegOrRegClass, X86InlineAsmR
 
 use super::Converter;
 
-const WORD: PassMode = PassMode::DirectScalar(ScalarAbi {
-    bits: 64,
-    extension: kfrc_body::CastExtension::None,
-    is_float: false,
-});
+const WORD: PassMode =
+    PassMode::DirectScalar(ScalarAbi { bits: 64, extension: kfrc_body::CastExtension::None, is_float: false });
 
 // Caller-saved first; RSP (4), RBP (5), and R11 (11, parallel-move scratch) excluded from auto pool.
 const POOL: [u32; 13] = [10, 8, 9, 1, 6, 7, 0, 2, 3, 12, 13, 14, 15];
@@ -123,26 +119,13 @@ fn parse_reg_index(s: &str, limit: u32) -> Option<u32> {
 }
 
 fn parse_explicit_reg(name: &str) -> Option<AsmReg> {
-    for (prefix, width) in [
-        ("xmm", VecWidth::Xmm),
-        ("ymm", VecWidth::Ymm),
-        ("zmm", VecWidth::Zmm),
-    ] {
-        if let Some(n) = name
-            .strip_prefix(prefix)
-            .and_then(|s| parse_reg_index(s, 32))
-        {
-            return Some(AsmReg {
-                kind: RegKind::Vec(width),
-                n,
-            });
+    for (prefix, width) in [("xmm", VecWidth::Xmm), ("ymm", VecWidth::Ymm), ("zmm", VecWidth::Zmm)] {
+        if let Some(n) = name.strip_prefix(prefix).and_then(|s| parse_reg_index(s, 32)) {
+            return Some(AsmReg { kind: RegKind::Vec(width), n });
         }
     }
     let (n, _) = gpr_encoding(name)?;
-    (n != 4 && n != 5).then_some(AsmReg {
-        kind: RegKind::Gpr { byte: false },
-        n: n.into(),
-    })
+    (n != 4 && n != 5).then_some(AsmReg { kind: RegKind::Gpr { byte: false }, n: n.into() })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -155,33 +138,18 @@ enum Clobber {
 fn parse_explicit_clobber(name: &str) -> Option<Clobber> {
     if let Some(r) = parse_explicit_reg(name) {
         return Some(match r.kind {
-            RegKind::Vec(_) if r.n < 16 => Clobber::Tracked(AsmReg {
-                kind: RegKind::Vec(VecWidth::Xmm),
-                n: r.n,
-            }),
+            RegKind::Vec(_) if r.n < 16 => Clobber::Tracked(AsmReg { kind: RegKind::Vec(VecWidth::Xmm), n: r.n }),
             RegKind::Vec(_) => Clobber::UpperVec(r.n),
             RegKind::Gpr { .. } => Clobber::Tracked(r),
         });
     }
     if let Some(n) = R8H.iter().position(|&r| r == name) {
-        return Some(Clobber::Tracked(AsmReg {
-            kind: RegKind::Gpr { byte: false },
-            n: n as u32,
-        }));
+        return Some(Clobber::Tracked(AsmReg { kind: RegKind::Gpr { byte: false }, n: n as u32 }));
     }
-    if name
-        .strip_prefix("st(")
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| parse_reg_index(s, 8))
-        .is_some()
-    {
+    if name.strip_prefix("st(").and_then(|s| s.strip_suffix(')')).and_then(|s| parse_reg_index(s, 8)).is_some() {
         return Some(Clobber::Ignored);
     }
-    if ["mm", "k", "tmm"].iter().any(|p| {
-        name.strip_prefix(p)
-            .and_then(|s| parse_reg_index(s, 8))
-            .is_some()
-    }) {
+    if ["mm", "k", "tmm"].iter().any(|p| name.strip_prefix(p).and_then(|s| parse_reg_index(s, 8)).is_some()) {
         return Some(Clobber::Ignored);
     }
     None
@@ -203,14 +171,7 @@ struct Pending {
     late: bool,
 }
 
-fn mark_used_idx(
-    vector: bool,
-    n: u32,
-    early: bool,
-    late: bool,
-    early_used: &mut [u32; 2],
-    late_used: &mut [u32; 2],
-) {
+fn mark_used_idx(vector: bool, n: u32, early: bool, late: bool, early_used: &mut [u32; 2], late_used: &mut [u32; 2]) {
     let bit = 1u32 << n;
     if early {
         early_used[vector as usize] |= bit;
@@ -226,25 +187,15 @@ fn allocate_pending(
     early_used: &mut [u32; 2],
     late_used: &mut [u32; 2],
 ) -> bool {
-    pending.sort_by_key(|p| {
-        (
-            p.kind == RegKind::Vec(VecWidth::Zmm),
-            !(p.early && p.late),
-            !p.abcd,
-        )
-    });
+    pending.sort_by_key(|p| (p.kind == RegKind::Vec(VecWidth::Zmm), !(p.early && p.late), !p.abcd));
     for p in pending {
         let pool: Vec<u32> = match p.kind {
             RegKind::Vec(VecWidth::Zmm) => (0..32).collect(),
             RegKind::Vec(VecWidth::Ymm | VecWidth::Xmm) => (0..16).collect(),
-            RegKind::Gpr { .. } => POOL
-                .into_iter()
-                .filter(|n| !p.abcd || *n < 4)
-                .collect(),
+            RegKind::Gpr { .. } => POOL.into_iter().filter(|n| !p.abcd || *n < 4).collect(),
         };
         let v = matches!(p.kind, RegKind::Vec(_)) as usize;
-        let conflict = (if p.early { early_used[v] } else { 0 })
-            | (if p.late { late_used[v] } else { 0 });
+        let conflict = (if p.early { early_used[v] } else { 0 }) | (if p.late { late_used[v] } else { 0 });
         let both = early_used[v] | late_used[v];
         let Some(n) = pool
             .iter()
@@ -263,21 +214,13 @@ fn allocate_pending(
 
 /// Zero-subprocess fast path for common zero-operand / fixed-instruction x86-64 templates.
 fn fast_assemble_fixed(body: &str) -> Option<kfrc_object::ExtractedX86Asm> {
-    let norm: String = body
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let norm: String = body.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     let bytes: &[u8] = match norm.as_str() {
         "" => &[],
         "int 3" => &[0xCC],
         name => fixed_instruction(name)?,
     };
-    Some(kfrc_object::ExtractedX86Asm {
-        code: bytes.to_vec(),
-        align: 1,
-        relocs: Vec::new(),
-    })
+    Some(kfrc_object::ExtractedX86Asm { code: bytes.to_vec(), align: 1, relocs: Vec::new() })
 }
 
 /// Assemble an x86-64 assembly text snippet into ELF machine bytes + 32-bit relocations,
@@ -289,9 +232,7 @@ pub(crate) fn assemble_x86_64(text: &str) -> Result<Arc<kfrc_object::ExtractedX8
     if let Some(hit) = cache.lock().unwrap().get(text) {
         return hit.clone();
     }
-    let res = run_system_assembler(text)
-        .and_then(|obj| kfrc_object::extract_x86_64_asm_elf(&obj))
-        .map(Arc::new);
+    let res = run_system_assembler(text).and_then(|obj| kfrc_object::extract_x86_64_asm_elf(&obj)).map(Arc::new);
     cache.lock().unwrap().insert(text.to_owned(), res.clone());
     res
 }
@@ -338,9 +279,7 @@ fn run_system_assembler(text: &str) -> Result<Vec<u8>, &'static str> {
         let mut cmd = std::process::Command::new(bin);
         cmd.args(args);
         cmd.arg(&src).arg("-o").arg(&out);
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         if let Ok(status) = cmd.status()
             && status.success()
             && let Ok(bytes) = std::fs::read(&out)
@@ -367,11 +306,7 @@ fn asm_alignment(extracted: &kfrc_object::ExtractedX86Asm) -> Result<u32, String
 }
 
 fn word_cast(ty: Ty<'_>) -> CastKind {
-    if ty.is_raw_ptr() || ty.is_ref() || ty.is_fn_ptr() {
-        CastKind::Transmute
-    } else {
-        CastKind::IntToInt
-    }
+    if ty.is_raw_ptr() || ty.is_ref() || ty.is_fn_ptr() { CastKind::Transmute } else { CastKind::IntToInt }
 }
 
 impl<'tcx> Converter<'tcx> {
@@ -437,8 +372,7 @@ impl<'tcx> Converter<'tcx> {
             let (early, late) = match op {
                 mir::InlineAsmOperand::In { .. } => (true, false),
                 mir::InlineAsmOperand::Out { late: true, .. } => (false, true),
-                mir::InlineAsmOperand::Out { late: false, .. }
-                | mir::InlineAsmOperand::InOut { .. } => (true, true),
+                mir::InlineAsmOperand::Out { late: false, .. } | mir::InlineAsmOperand::InOut { .. } => (true, true),
                 _ => (false, false),
             };
             let parsed = match op {
@@ -455,13 +389,7 @@ impl<'tcx> Converter<'tcx> {
                             X86InlineAsmRegClass::zmm_reg => (RegKind::Vec(VecWidth::Zmm), false),
                             _ => return Err("terminator \"InlineAsm\" (unsupported reg class)".to_owned()),
                         };
-                        pending.push(Pending {
-                            idx: i,
-                            kind,
-                            abcd,
-                            early,
-                            late,
-                        });
+                        pending.push(Pending { idx: i, kind, abcd, early, late });
                         OpVal::Ignored
                     }
                     InlineAsmRegOrRegClass::Reg(r) => {
@@ -469,48 +397,23 @@ impl<'tcx> Converter<'tcx> {
                         if matches!(op, mir::InlineAsmOperand::Out { place: None, .. }) {
                             match parse_explicit_clobber(rname) {
                                 Some(Clobber::Tracked(reg)) => {
-                                    mark_used_idx(
-                                        reg.is_vector(),
-                                        reg.n,
-                                        early,
-                                        late,
-                                        &mut early_used,
-                                        &mut late_used,
-                                    );
+                                    mark_used_idx(reg.is_vector(), reg.n, early, late, &mut early_used, &mut late_used);
                                     OpVal::Reg(reg)
                                 }
                                 Some(Clobber::UpperVec(n)) => {
-                                    mark_used_idx(
-                                        true,
-                                        n,
-                                        early,
-                                        late,
-                                        &mut early_used,
-                                        &mut late_used,
-                                    );
+                                    mark_used_idx(true, n, early, late, &mut early_used, &mut late_used);
                                     OpVal::Ignored
                                 }
                                 Some(Clobber::Ignored) => OpVal::Ignored,
                                 None => {
-                                    return Err(format!(
-                                        "terminator \"InlineAsm\" (unsupported clobber {rname})"
-                                    ));
+                                    return Err(format!("terminator \"InlineAsm\" (unsupported clobber {rname})"));
                                 }
                             }
                         } else {
                             let Some(reg) = parse_explicit_reg(rname) else {
-                                return Err(format!(
-                                    "terminator \"InlineAsm\" (unsupported explicit reg {rname})"
-                                ));
+                                return Err(format!("terminator \"InlineAsm\" (unsupported explicit reg {rname})"));
                             };
-                            mark_used_idx(
-                                reg.is_vector(),
-                                reg.n,
-                                early,
-                                late,
-                                &mut early_used,
-                                &mut late_used,
-                            );
+                            mark_used_idx(reg.is_vector(), reg.n, early, late, &mut early_used, &mut late_used);
                             OpVal::Reg(reg)
                         }
                     }
@@ -529,11 +432,7 @@ impl<'tcx> Converter<'tcx> {
                             .map_err(|_| "terminator \"InlineAsm\" (const layout)".to_owned())?
                             .size
                             .bits();
-                        let signed = if sz < 128 {
-                            ((bits << (128 - sz)) as i128) >> (128 - sz)
-                        } else {
-                            bits as i128
-                        };
+                        let signed = if sz < 128 { ((bits << (128 - sz)) as i128) >> (128 - sz) } else { bits as i128 };
                         signed.to_string()
                     } else {
                         bits.to_string()
@@ -545,15 +444,10 @@ impl<'tcx> Converter<'tcx> {
                     let &ty::FnDef(def_id, args) = c_ty.kind() else {
                         return Err("terminator \"InlineAsm\" (non-FnDef sym)".to_owned());
                     };
-                    let inst = Instance::try_resolve(
-                        self.tcx,
-                        TypingEnv::fully_monomorphized(),
-                        def_id,
-                        args,
-                    )
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| "terminator \"InlineAsm\" (unresolved SymFn)".to_owned())?;
+                    let inst = Instance::try_resolve(self.tcx, TypingEnv::fully_monomorphized(), def_id, args)
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| "terminator \"InlineAsm\" (unresolved SymFn)".to_owned())?;
                     crate::constants::require_direct_linkage(self.tcx, inst.def_id())?;
                     let name = self.tcx.symbol_name(inst).name.to_string();
                     syms.push(SymOperand { name: name.clone() });
@@ -585,11 +479,7 @@ impl<'tcx> Converter<'tcx> {
         for piece in template {
             match piece {
                 InlineAsmTemplatePiece::String(s) => body.push_str(s),
-                InlineAsmTemplatePiece::Placeholder {
-                    operand_idx,
-                    modifier,
-                    ..
-                } => match ops.get(*operand_idx) {
+                InlineAsmTemplatePiece::Placeholder { operand_idx, modifier, .. } => match ops.get(*operand_idx) {
                     Some(OpVal::Reg(r)) => {
                         let Some(rname) = r.name(*modifier) else {
                             return Err("terminator \"InlineAsm\" (invalid reg modifier)".to_owned());
@@ -633,11 +523,7 @@ impl<'tcx> Converter<'tcx> {
                         xmm_clobber_mask |= 1u16 << (reg.n as u8);
                     }
                 }
-                mir::InlineAsmOperand::InOut {
-                    in_value,
-                    out_place,
-                    ..
-                } => {
+                mir::InlineAsmOperand::InOut { in_value, out_place, .. } => {
                     let val = self.operand(in_value)?;
                     let val_ty = self.monomorphize(in_value.ty(&mir_body.local_decls, self.tcx));
                     in_indices.push((i, reg, val, val_ty));
@@ -660,14 +546,11 @@ impl<'tcx> Converter<'tcx> {
 
         // Also mark any input/output GPR whose register is modified as clobbered unless it's returned,
         // and honor `clobber_abi` (which rustc already expands into `Out { place: None }` operands in MIR!).
-        let has_vec_io = in_indices.iter().any(|(_, r, _, _)| r.is_vector())
-            || out_indices.iter().any(|(_, r, _, _)| r.is_vector());
+        let has_vec_io =
+            in_indices.iter().any(|(_, r, _, _)| r.is_vector()) || out_indices.iter().any(|(_, r, _, _)| r.is_vector());
         let has_r11_io = in_indices.iter().any(|(_, r, _, _)| !r.is_vector() && r.n == 11)
             || out_indices.iter().any(|(_, r, _, _)| !r.is_vector() && r.n == 11);
-        let can_direct = !has_vec_io
-            && !has_r11_io
-            && in_indices.len() <= 6
-            && out_indices.len() <= 1;
+        let can_direct = !has_vec_io && !has_r11_io && in_indices.len() <= 6 && out_indices.len() <= 1;
 
         let u64_ty = self.ty(self.tcx.types.u64);
         let unit_ty = self.ty(self.tcx.types.unit);
@@ -675,7 +558,10 @@ impl<'tcx> Converter<'tcx> {
 
         if can_direct {
             // Fast direct-register in-place path!
-            let extracted = if syms.is_empty() && !att && let Some(fast) = fast_assemble_fixed(&body) {
+            let extracted = if syms.is_empty()
+                && !att
+                && let Some(fast) = fast_assemble_fixed(&body)
+            {
                 Arc::new(fast)
             } else {
                 let syntax = if att { ".att_syntax prefix" } else { ".intel_syntax noprefix" };
@@ -689,29 +575,16 @@ impl<'tcx> Converter<'tcx> {
 
             for &(_, reg, ref val, val_ty) in &in_indices {
                 let casted = self.cast_to_u64_operand(val.clone(), val_ty, u64_ty)?;
-                asm_args.push(AsmArg::Gpr {
-                    reg: PReg::from_u8(reg.n as u8),
-                    is_32: false,
-                });
+                asm_args.push(AsmArg::Gpr { reg: PReg::from_u8(reg.n as u8), is_32: false });
                 call_args.push(casted);
             }
-            let asm_relocs =
-                self.asm_relocations(&extracted, &syms, u64_ty, &mut asm_args, &mut call_args)?;
+            let asm_relocs = self.asm_relocations(&extracted, &syms, u64_ty, &mut asm_args, &mut call_args)?;
 
             let mut asm_rets: Vec<AsmRet> = Vec::new();
-            let (dest_place, ret_mode, post_cast) = if let Some(&(_, reg, ref dst, out_ty)) =
-                out_indices.first()
-            {
-                asm_rets.push(AsmRet {
-                    reg: PReg::from_u8(reg.n as u8),
-                    is_32: false,
-                });
+            let (dest_place, ret_mode, post_cast) = if let Some(&(_, reg, ref dst, out_ty)) = out_indices.first() {
+                asm_rets.push(AsmRet { reg: PReg::from_u8(reg.n as u8), is_32: false });
                 let tmp = self.builder.add_unnamed(u64_ty, Mutability::Mut);
-                (
-                    Place::local(tmp),
-                    WORD,
-                    Some((tmp, dst.clone(), out_ty)),
-                )
+                (Place::local(tmp), WORD, Some((tmp, dst.clone(), out_ty)))
             } else {
                 let sink = self.builder.add_unnamed(unit_ty, Mutability::Mut);
                 (Place::local(sink), PassMode::Ignore, None)
@@ -765,9 +638,7 @@ impl<'tcx> Converter<'tcx> {
         for (i, op) in ops.iter().enumerate() {
             let OpVal::Reg(r) = op else { continue };
             let is_io = in_indices.iter().any(|x| x.0 == i) || out_indices.iter().any(|x| x.0 == i);
-            if !is_io {
-                continue;
-            }
+            if !is_io { continue; }
             let sw = r.slot_words();
             if sw > 1 {
                 total_words = total_words.next_multiple_of(2);
@@ -795,38 +666,21 @@ impl<'tcx> Converter<'tcx> {
         for last in [false, true] {
             for &(i, r, _, _) in &in_indices {
                 let overwrites_buf = !r.is_vector() && r.n == buf_reg_n;
-                if overwrites_buf != last {
-                    continue;
-                }
+                if overwrites_buf != last { continue; }
                 let byte_off = word_offs[i] * 8;
                 match r.kind {
                     RegKind::Gpr { .. } => {
-                        let _ = writeln!(
-                            full_asm,
-                            "\tmov {}, qword ptr [{buf_reg_name} + {byte_off}]",
-                            GPRS[r.n as usize]
-                        );
+                        let _ =
+                            writeln!(full_asm, "\tmov {}, qword ptr [{buf_reg_name} + {byte_off}]", GPRS[r.n as usize]);
                     }
                     RegKind::Vec(VecWidth::Xmm) => {
-                        let _ = writeln!(
-                            full_asm,
-                            "\tmovdqu xmm{}, xmmword ptr [{buf_reg_name} + {byte_off}]",
-                            r.n
-                        );
+                        let _ = writeln!(full_asm, "\tmovdqu xmm{}, xmmword ptr [{buf_reg_name} + {byte_off}]", r.n);
                     }
                     RegKind::Vec(VecWidth::Ymm) => {
-                        let _ = writeln!(
-                            full_asm,
-                            "\tvmovdqu ymm{}, ymmword ptr [{buf_reg_name} + {byte_off}]",
-                            r.n
-                        );
+                        let _ = writeln!(full_asm, "\tvmovdqu ymm{}, ymmword ptr [{buf_reg_name} + {byte_off}]", r.n);
                     }
                     RegKind::Vec(VecWidth::Zmm) => {
-                        let _ = writeln!(
-                            full_asm,
-                            "\tvmovdqu64 zmm{}, zmmword ptr [{buf_reg_name} + {byte_off}]",
-                            r.n
-                        );
+                        let _ = writeln!(full_asm, "\tvmovdqu64 zmm{}, zmmword ptr [{buf_reg_name} + {byte_off}]", r.n);
                     }
                 }
             }
@@ -838,9 +692,7 @@ impl<'tcx> Converter<'tcx> {
         full_asm.push_str("\n\t.intel_syntax noprefix\n");
         if push_buf {
             // If `body` wrote an output to `buf_reg_name`, swap it with `[rsp]` first.
-            let buf_is_out = out_indices
-                .iter()
-                .any(|&(_, r, _, _)| !r.is_vector() && r.n == buf_reg_n);
+            let buf_is_out = out_indices.iter().any(|&(_, r, _, _)| !r.is_vector() && r.n == buf_reg_n);
             if buf_is_out {
                 let _ = writeln!(full_asm, "\txchg {buf_reg_name}, qword ptr [rsp]");
             } else {
@@ -848,9 +700,7 @@ impl<'tcx> Converter<'tcx> {
             }
             // Store all non-`buf_reg_n` outputs FIRST (so `r11`, if an output, is saved before `pop r11`!).
             for &(i, r, _, _) in &out_indices {
-                if !r.is_vector() && r.n == buf_reg_n {
-                    continue;
-                }
+                if !r.is_vector() && r.n == buf_reg_n { continue; }
                 let byte_off = word_offs[i] * 8;
                 emit_store_from_reg(&mut full_asm, r, buf_reg_name, byte_off);
             }
@@ -859,10 +709,7 @@ impl<'tcx> Converter<'tcx> {
                     let byte_off = word_offs[i] * 8;
                     // Output was swapped into `[rsp]`; move via `r11`.
                     let _ = writeln!(full_asm, "\tpop r11");
-                    let _ = writeln!(
-                        full_asm,
-                        "\tmov qword ptr [{buf_reg_name} + {byte_off}], r11"
-                    );
+                    let _ = writeln!(full_asm, "\tmov qword ptr [{buf_reg_name} + {byte_off}], r11");
                 }
             }
         } else {
@@ -882,17 +729,12 @@ impl<'tcx> Converter<'tcx> {
         for &(i, r, ref val, val_ty) in &in_indices {
             if !r.is_vector() {
                 let casted = self.cast_to_u64_operand(val.clone(), val_ty, u64_ty)?;
-                let proj = self
-                    .builder
-                    .add_projection(vec![ProjectionElem::ConstantIndex {
-                        offset: word_offs[i] as u64,
-                        min_length: total_words as u64,
-                        from_end: false,
-                    }]);
-                let elem_place = Place {
-                    local: buf_local,
-                    projection: proj,
-                };
+                let proj = self.builder.add_projection(vec![ProjectionElem::ConstantIndex {
+                    offset: word_offs[i] as u64,
+                    min_length: total_words as u64,
+                    from_end: false,
+                }]);
+                let elem_place = Place { local: buf_local, projection: proj };
                 self.builder.assign(elem_place, Rvalue::Use(casted));
             } else {
                 return Err("terminator \"InlineAsm\" (vector operand staging WIP)".to_owned());
@@ -902,18 +744,11 @@ impl<'tcx> Converter<'tcx> {
         // Take `&raw mut buf_local` as `*mut u64`.
         let ptr_u64_ty = self.ty(Ty::new_mut_ptr(self.tcx, self.tcx.types.u64));
         let buf_ptr_local = self.builder.add_unnamed(ptr_u64_ty, Mutability::Not);
-        self.builder.assign(
-            Place::local(buf_ptr_local),
-            Rvalue::RawPointer(Mutability::Mut, Place::local(buf_local)),
-        );
+        self.builder.assign(Place::local(buf_ptr_local), Rvalue::RawPointer(Mutability::Mut, Place::local(buf_local)));
 
-        let mut asm_args = vec![AsmArg::Gpr {
-            reg: PReg::from_u8(buf_reg_n as u8),
-            is_32: false,
-        }];
+        let mut asm_args = vec![AsmArg::Gpr { reg: PReg::from_u8(buf_reg_n as u8), is_32: false }];
         let mut call_args = vec![Operand::Copy(Place::local(buf_ptr_local))];
-        let asm_relocs =
-            self.asm_relocations(&extracted, &syms, u64_ty, &mut asm_args, &mut call_args)?;
+        let asm_relocs = self.asm_relocations(&extracted, &syms, u64_ty, &mut asm_args, &mut call_args)?;
 
         // Clobber every GPR touched by the template (inputs, outputs, explicit clobbers).
         let mut all_clobbers = clobber_gprs;
@@ -961,21 +796,13 @@ impl<'tcx> Converter<'tcx> {
                 return Err("terminator \"InlineAsm\" (vector output staging WIP)".to_owned());
             }
             let tmp = self.builder.add_unnamed(u64_ty, Mutability::Not);
-            let proj = self
-                .builder
-                .add_projection(vec![ProjectionElem::ConstantIndex {
-                    offset: word_offs[i] as u64,
-                    min_length: total_words as u64,
-                    from_end: false,
-                }]);
-            let elem_place = Place {
-                local: buf_local,
-                projection: proj,
-            };
-            unpack_stmts.push(StatementKind::Assign(
-                Place::local(tmp),
-                Rvalue::Use(Operand::Copy(elem_place)),
-            ));
+            let proj = self.builder.add_projection(vec![ProjectionElem::ConstantIndex {
+                offset: word_offs[i] as u64,
+                min_length: total_words as u64,
+                from_end: false,
+            }]);
+            let elem_place = Place { local: buf_local, projection: proj };
+            unpack_stmts.push(StatementKind::Assign(Place::local(tmp), Rvalue::Use(Operand::Copy(elem_place))));
             unpack_stmts.push(self.make_assign_from_u64(tmp, dst.clone(), out_ty));
         }
         Ok(call(Some(self.asm_continuation(unpack_stmts, orig_target))))
@@ -987,12 +814,7 @@ impl<'tcx> Converter<'tcx> {
         id
     }
 
-    fn cast_to_u64_operand(
-        &mut self,
-        val: Operand,
-        val_ty: Ty<'tcx>,
-        u64_ty: TyId,
-    ) -> Result<Operand, String> {
+    fn cast_to_u64_operand(&mut self, val: Operand, val_ty: Ty<'tcx>, u64_ty: TyId) -> Result<Operand, String> {
         let src_ty = self.ty(val_ty);
         if src_ty == u64_ty {
             return Ok(val);
@@ -1003,57 +825,30 @@ impl<'tcx> Converter<'tcx> {
         Ok(Operand::Copy(Place::local(tmp)))
     }
 
-    fn make_assign_from_u64(
-        &mut self,
-        src_local: kfrc_body::LocalId,
-        dst: Place,
-        out_ty: Ty<'tcx>,
-    ) -> StatementKind {
+    fn make_assign_from_u64(&mut self, src_local: kfrc_body::LocalId, dst: Place, out_ty: Ty<'tcx>) -> StatementKind {
         let dst_ty = self.ty(out_ty);
         let u64_ty = self.ty(self.tcx.types.u64);
         if dst_ty == u64_ty {
-            return StatementKind::Assign(
-                dst,
-                Rvalue::Use(Operand::Copy(Place::local(src_local))),
-            );
+            return StatementKind::Assign(dst, Rvalue::Use(Operand::Copy(Place::local(src_local))));
         }
         let kind = word_cast(out_ty);
-        StatementKind::Assign(
-            dst,
-            Rvalue::Cast(kind, Operand::Copy(Place::local(src_local)), dst_ty),
-        )
+        StatementKind::Assign(dst, Rvalue::Cast(kind, Operand::Copy(Place::local(src_local)), dst_ty))
     }
 }
 
 fn emit_store_from_reg(out: &mut String, r: AsmReg, buf_reg_name: &str, byte_off: usize) {
     match r.kind {
         RegKind::Gpr { .. } => {
-            let _ = writeln!(
-                out,
-                "\tmov qword ptr [{buf_reg_name} + {byte_off}], {}",
-                GPRS[r.n as usize]
-            );
+            let _ = writeln!(out, "\tmov qword ptr [{buf_reg_name} + {byte_off}], {}", GPRS[r.n as usize]);
         }
         RegKind::Vec(VecWidth::Xmm) => {
-            let _ = writeln!(
-                out,
-                "\tmovdqu xmmword ptr [{buf_reg_name} + {byte_off}], xmm{}",
-                r.n
-            );
+            let _ = writeln!(out, "\tmovdqu xmmword ptr [{buf_reg_name} + {byte_off}], xmm{}", r.n);
         }
         RegKind::Vec(VecWidth::Ymm) => {
-            let _ = writeln!(
-                out,
-                "\tvmovdqu ymmword ptr [{buf_reg_name} + {byte_off}], ymm{}",
-                r.n
-            );
+            let _ = writeln!(out, "\tvmovdqu ymmword ptr [{buf_reg_name} + {byte_off}], ymm{}", r.n);
         }
         RegKind::Vec(VecWidth::Zmm) => {
-            let _ = writeln!(
-                out,
-                "\tvmovdqu64 zmmword ptr [{buf_reg_name} + {byte_off}], zmm{}",
-                r.n
-            );
+            let _ = writeln!(out, "\tvmovdqu64 zmmword ptr [{buf_reg_name} + {byte_off}], zmm{}", r.n);
         }
     }
 }

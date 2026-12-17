@@ -3,10 +3,7 @@
 
 use kfrc_body::{BinaryOp, CastKind, Simd128Op as S, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueId,
-    decode_binop,
-};
+use kfrc_cfg_ir::ir::{BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueId, decode_binop};
 
 use super::simd;
 
@@ -43,9 +40,7 @@ fn byte_address(f: &Function, load: InstRec) -> Option<(ValueId, u64)> {
     let mut ptr = ValueId(load.a);
     let mut offset = u64::from(load.aux);
     for _ in 0..8 {
-        if !f.types.shape(f.ty(ptr)).is_address() {
-            return None;
-        }
+        if !f.types.shape(f.ty(ptr)).is_address() { return None; }
         let r = f.inst(ptr);
         if r.op != Opcode::FieldAddr {
             return Some((ptr, offset));
@@ -84,29 +79,17 @@ fn match_pack(f: &Function, head: BlockId, preds: &[Vec<BlockId>]) -> Option<Pac
     }
     let (cond, then_target, else_target) = h.term.as_branch()?;
     let self_on_true = then_target.block == head;
-    let (back, exit) = if self_on_true {
-        (then_target, else_target)
-    } else {
-        (else_target, then_target)
-    };
+    let (back, exit) = if self_on_true { (then_target, else_target) } else { (else_target, then_target) };
     // A unique exit predecessor lets all outside uses keep their SSA identities as
     // unpack operations at exit entry, where the packed updates dominate them.
-    if back.block != head
-        || exit.block == head
-        || exit.args.len != 0
-        || preds[exit.block.index()] != [head]
-    {
+    if back.block != head || exit.block == head || exit.args.len != 0 || preds[exit.block.index()] != [head] {
         return None;
     }
     let pre = *preds[head.index()].iter().find(|&&b| b != head)?;
-    let Terminator::Goto(entry) = f.blocks[pre.index()].term else {
-        return None;
-    };
+    let Terminator::Goto(entry) = f.blocks[pre.index()].term else { return None; };
     let next = f.edge_arg_slice(back.args);
     let initial = f.edge_arg_slice(entry.args);
-    if next.len() != h.params.len() || initial.len() != h.params.len() {
-        return None;
-    }
+    if next.len() != h.params.len() || initial.len() != h.params.len() { return None; }
     // A widened load may move past independent scalar math, never a write, trap or barrier.
     if h.insts.iter().any(|&v| {
         let r = f.inst(v);
@@ -115,12 +98,8 @@ fn match_pack(f: &Function, head: BlockId, preds: &[Vec<BlockId>]) -> Option<Pac
         return None;
     }
 
-    let updates: Vec<_> = h
-        .params
-        .iter()
-        .zip(next)
-        .map(|(&p, &v)| h.insts.contains(&v).then(|| addend(f, p, v)).flatten())
-        .collect();
+    let updates: Vec<_> =
+        h.params.iter().zip(next).map(|(&p, &v)| h.insts.contains(&v).then(|| addend(f, p, v)).flatten()).collect();
     let mut candidates = Vec::new();
     for (accum, cast) in updates.iter().enumerate() {
         let Some(cast) = *cast else { continue };
@@ -142,29 +121,16 @@ fn match_pack(f: &Function, head: BlockId, preds: &[Vec<BlockId>]) -> Option<Pac
         {
             continue;
         }
-        let Some(sum) = updates.iter().position(|v| *v == Some(next[accum])) else {
-            continue;
-        };
-        let Some((base, offset)) = byte_address(f, lr) else {
-            continue;
-        };
-        candidates.push(Lane {
-            accum,
-            sum,
-            load,
-            base,
-            offset,
-            alias: lr.alias,
-        });
+        let Some(sum) = updates.iter().position(|v| *v == Some(next[accum])) else { continue; };
+        let Some((base, offset)) = byte_address(f, lr) else { continue; };
+        candidates.push(Lane { accum, sum, load, base, offset, alias: lr.alias });
     }
     candidates.sort_by_key(|l| (l.base.0, l.offset));
     for slice in candidates.windows(LANES) {
         let lanes: [Lane; LANES] = slice.try_into().ok()?;
         let first = lanes[0];
         if !lanes.iter().enumerate().all(|(i, l)| {
-            l.base == first.base
-                && l.alias == first.alias
-                && first.offset.checked_add(i as u64) == Some(l.offset)
+            l.base == first.base && l.alias == first.alias && first.offset.checked_add(i as u64) == Some(l.offset)
         }) {
             continue;
         }
@@ -172,18 +138,9 @@ fn match_pack(f: &Function, head: BlockId, preds: &[Vec<BlockId>]) -> Option<Pac
         let has_index = |i: usize| indices.iter().any(|pair| pair.contains(&i));
         let outputs = indices.map(|pair| pair.map(|i| next[i]));
         let output = |v: ValueId| outputs.iter().any(|pair| pair.contains(&v));
-        if output(cond)
-            || next
-                .iter()
-                .enumerate()
-                .any(|(i, &v)| !has_index(i) && output(v))
-        {
-            continue;
-        }
+        if output(cond) || next.iter().enumerate().any(|(i, &v)| !has_index(i) && output(v)) { continue; }
         if h.insts.iter().any(|&v| {
-            if f.inst(v).is_dead() || outputs.iter().any(|pair| pair[1] == v) {
-                return false;
-            }
+            if f.inst(v).is_dead() || outputs.iter().any(|pair| pair[1] == v) { return false; }
             let mut used = false;
             f.for_each_operand(v, |arg| used |= output(arg));
             used
@@ -216,16 +173,7 @@ fn pack_initial(f: &mut Function, b: BlockId, ty: TyId, vs: [ValueId; LANES]) ->
 
 fn rewrite(f: &mut Function, m: Pack) -> bool {
     let wide = wide::Countdown::recognize(f, &m);
-    let Pack {
-        head,
-        pre,
-        exit,
-        cond,
-        self_on_true,
-        initial,
-        next,
-        lanes,
-    } = m;
+    let Pack { head, pre, exit, cond, self_on_true, initial, next, lanes } = m;
     let word = f.ty(next[lanes[0].accum]);
     let vector = f.intern_simd_ty(word, LANES as u16);
     let groups = [lanes.map(|l| l.accum), lanes.map(|l| l.sum)];
@@ -236,10 +184,7 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
     // Rebuild both incoming edges in lockstep with the parameter list.
     let mut entry_args = Vec::new();
     let mut back_args = Vec::new();
-    for (i, p) in std::mem::take(&mut f.blocks[head.index()].params)
-        .into_iter()
-        .enumerate()
-    {
+    for (i, p) in std::mem::take(&mut f.blocks[head.index()].params).into_iter().enumerate() {
         if groups.iter().any(|group| group.contains(&i)) {
             f.inst_mut(p).mark_dead();
         } else {
@@ -260,23 +205,10 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
     let new_b = simd(f, head, vector, S::Add32, b, Some(new_a));
     let old_exit = std::mem::take(&mut f.blocks[exit.block.index()].insts);
     let updates = groups.map(|indices| indices.map(|i| next[i]));
-    f.blocks[head.index()]
-        .insts
-        .retain(|v| !updates.iter().any(|group| group.contains(v)));
+    f.blocks[head.index()].insts.retain(|v| !updates.iter().any(|group| group.contains(v)));
     for (group, source) in updates.into_iter().zip([new_a, new_b]) {
         for (i, v) in group.into_iter().enumerate() {
-            let low = if i == 0 {
-                source
-            } else {
-                simd(
-                    f,
-                    exit.block,
-                    vector,
-                    S::Psrldq((4 * i) as u8),
-                    source,
-                    None,
-                )
-            };
+            let low = if i == 0 { source } else { simd(f, exit.block, vector, S::Psrldq((4 * i) as u8), source, None) };
             *f.inst_mut(v) = InstRec::vec_unary(S::ExtractLane0, low);
             f.blocks[exit.block.index()].insts.push(v);
         }
@@ -288,11 +220,7 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
     f.blocks[pre.index()].term = Terminator::Goto(JumpTarget::new(head, args));
     let args = f.push_edge_args(&back_args);
     let self_edge = JumpTarget::new(head, args);
-    let (then_target, else_target) = if self_on_true {
-        (self_edge, exit)
-    } else {
-        (exit, self_edge)
-    };
+    let (then_target, else_target) = if self_on_true { (self_edge, exit) } else { (exit, self_edge) };
     f.blocks[head.index()].term = Terminator::branch(cond, then_target, else_target);
     if let Some(wide) = wide {
         wide.add_prefix(f, head, pre, &entry_args, zero);
@@ -303,11 +231,7 @@ fn rewrite(f: &mut Function, m: Pack) -> bool {
 }
 
 pub(crate) fn run(f: &mut Function) -> bool {
-    if !f.has_loops
-        || !f
-            .blocks
-            .iter()
-            .any(|b| b.loop_depth != 0 && (2 * LANES..=MAX_PARAMS).contains(&b.params.len()))
+    if !f.has_loops || !f.blocks.iter().any(|b| b.loop_depth != 0 && (2 * LANES..=MAX_PARAMS).contains(&b.params.len()))
     {
         return false;
     }

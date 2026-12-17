@@ -3,8 +3,8 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, IntegerWidth, TypeOracle};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, Terminator,
-    ValueFact, ValueId, decode_binop, encode_binop,
+    BlockId, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    encode_binop,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,9 +29,7 @@ pub(super) fn scalar_const_i64(func: &Function, v: ValueId) -> Option<i64> {
 /// Match `n = p + c` (constant non-zero byte/integer step `c` fitting in `i32`).
 pub(super) fn match_const_increment(func: &Function, n: ValueId) -> Option<(ValueId, i64)> {
     let rec = func.inst(n);
-    if rec.is_dead() {
-        return None;
-    }
+    if rec.is_dead() { return None; }
     match rec.op {
         Opcode::FieldAddr => {
             let c = i64::from(rec.aux);
@@ -72,14 +70,15 @@ pub(super) fn peel_copy(func: &Function, v: ValueId) -> ValueId {
     func.strip_copies(v, 8)
 }
 
-pub(super) fn natural_loop_blocks(_func: &Function, dom: &DomTree, preds: &[Vec<BlockId>], h: BlockId) -> HashSet<BlockId> {
+pub(super) fn natural_loop_blocks(
+    _func: &Function,
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+    h: BlockId,
+) -> HashSet<BlockId> {
     let mut in_loop = HashSet::default();
     in_loop.insert(h);
-    let mut work: Vec<BlockId> = preds[h.index()]
-        .iter()
-        .copied()
-        .filter(|&p| dom.dominates(h, p))
-        .collect();
+    let mut work: Vec<BlockId> = preds[h.index()].iter().copied().filter(|&p| dom.dominates(h, p)).collect();
     while let Some(x) = work.pop() {
         if in_loop.insert(x) {
             for &p in &preds[x.index()] {
@@ -92,14 +91,11 @@ pub(super) fn natural_loop_blocks(_func: &Function, dom: &DomTree, preds: &[Vec<
     in_loop
 }
 
-
 /// 1. `bump`: Rewrite uses of loop header pointer/IV params that are dominated by their
 ///    constant-step increment `n = p + c` to address off `n` (with negative-offset `[n - c]`
 ///    folding in `select_mem_op` or out-of-loop `q = n - c`).
 pub fn run_bump(func: &mut Function) -> u32 {
-    if !func.has_loops {
-        return 0;
-    }
+    if !func.has_loops { return 0; }
     let mut rewrites = 0u32;
     let mut seen: HashSet<ValueId> = HashSet::default();
 
@@ -110,27 +106,17 @@ pub fn run_bump(func: &mut Function) -> u32 {
         // Collect `(n, header, param, c)` candidates passed on a backedge to `header`.
         let mut cands: Vec<(ValueId, BlockId, ValueId, i64)> = Vec::new();
         for &h in &dom.rpo {
-            if func.blocks[h.index()].params.is_empty() {
-                continue;
-            }
+            if func.blocks[h.index()].params.is_empty() { continue; }
             for &p in &preds[h.index()] {
-                if !dom.dominates(h, p) {
-                    continue;
-                }
+                if !dom.dominates(h, p) { continue; }
                 let targets = func.blocks[p.index()].term.targets();
                 for t in targets {
-                    if t.block != h {
-                        continue;
-                    }
+                    if t.block != h { continue; }
                     let eargs = func.edge_arg_slice(t.args);
                     for (k, &arg) in eargs.iter().enumerate() {
-                        let Some(&param) = func.blocks[h.index()].params.get(k) else {
-                            continue;
-                        };
+                        let Some(&param) = func.blocks[h.index()].params.get(k) else { continue; };
                         let n = peel_copy(func, arg);
-                        if seen.contains(&n) {
-                            continue;
-                        }
+                        if seen.contains(&n) { continue; }
                         if let Some((base, c)) = match_const_increment(func, n)
                             && peel_copy(func, base) == param
                             && !cands.iter().any(|x| x.0 == n)
@@ -145,9 +131,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                 }
             }
         }
-        if cands.is_empty() {
-            break;
-        }
+        if cands.is_empty() { break; }
 
         // Map every inst -> (block, position).
         let mut inst_loc: Vec<Option<(BlockId, usize)>> = vec![None; func.num_insts()];
@@ -160,9 +144,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
         let mut split_happened = false;
         for (n, h, param, c) in cands {
             seen.insert(n);
-            let Some((nb, npos)) = inst_loc[n.index()] else {
-                continue;
-            };
+            let Some((nb, npos)) = inst_loc[n.index()] else { continue; };
             // Gather all uses of `param` across reachable blocks.
             let mut after_mem: Vec<(ValueId, BlockId)> = Vec::new();
             let mut after_other_insts: Vec<(ValueId, BlockId)> = Vec::new();
@@ -171,18 +153,14 @@ pub fn run_bump(func: &mut Function) -> u32 {
 
             'scan: for &ub in &dom.rpo {
                 for (upos, &u) in func.blocks[ub.index()].insts.iter().enumerate() {
-                    if u == n {
-                        continue;
-                    }
+                    if u == n { continue; }
                     let mut uses_param = false;
                     func.for_each_live_operand(u, |op| {
                         if op == param {
                             uses_param = true;
                         }
                     });
-                    if !uses_param {
-                        continue;
-                    }
+                    if !uses_param { continue; }
                     let later = if ub == nb {
                         upos > npos
                     } else if dom.dominates(nb, ub) {
@@ -193,9 +171,7 @@ pub fn run_bump(func: &mut Function) -> u32 {
                         ok = false;
                         break 'scan;
                     };
-                    if !later {
-                        continue;
-                    }
+                    if !later { continue; }
                     let urec = func.inst(u);
                     let is_mem_addr_only = match urec.op {
                         Opcode::Load | Opcode::FieldAddr => ValueId(urec.a) == param,
@@ -252,32 +228,24 @@ pub fn run_bump(func: &mut Function) -> u32 {
                     break;
                 }
             }
-            if !ok {
-                continue;
-            }
+            if !ok { continue; }
             for &ub in &after_other_terms {
-                if !in_loop.contains(&ub) {
-                    continue;
-                }
+                if !in_loop.contains(&ub) { continue; }
                 // `ub` is in the loop: only allowed if `param` is ONLY in outgoing edge args to blocks outside `in_loop`.
                 let term = &func.blocks[ub.index()].term;
                 if term.operand() == Some(param) {
                     ok = false;
                     break;
                 }
-                let bad_in_loop_edge = term.targets().any(|t| {
-                    in_loop.contains(&t.block)
-                        && func.edge_arg_slice(t.args).contains(&param)
-                });
+                let bad_in_loop_edge =
+                    term.targets().any(|t| in_loop.contains(&t.block) && func.edge_arg_slice(t.args).contains(&param));
                 if bad_in_loop_edge {
                     ok = false;
                     break;
                 }
                 term_exit_edges.push(ub);
             }
-            if !ok {
-                continue;
-            }
+            if !ok { continue; }
 
             // Apply memory & `FieldAddr` rewrites first!
             let u64_ty = func.types.intern_int(IntegerWidth::W64, false);
@@ -318,16 +286,10 @@ pub fn run_bump(func: &mut Function) -> u32 {
                 if let Some(&q) = out_q.get(&ub) {
                     return q;
                 }
-                let (op, imm) = if c >= 0 {
-                    (BinaryOp::Sub, c as u64)
-                } else {
-                    (BinaryOp::Add, (-c) as u64)
-                };
+                let (op, imm) = if c >= 0 { (BinaryOp::Sub, c as u64) } else { (BinaryOp::Add, (-c) as u64) };
                 let cv = alloc_scalar_const_in(func, imm, u64_ty);
-                let q = func.alloc_value(
-                    InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), n.0, cv.0),
-                    n_ty,
-                );
+                let q =
+                    func.alloc_value(InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), n.0, cv.0), n_ty);
                 func.blocks[ub.index()].insts.insert(0, q);
                 func.blocks[ub.index()].insts.insert(0, cv);
                 out_q.insert(ub, q);
@@ -350,25 +312,13 @@ pub fn run_bump(func: &mut Function) -> u32 {
             // Split in-loop exit edges that pass `param` into tiny exit trampolines computing `q = n - c`.
             for ub in term_exit_edges {
                 func.rewrite_targets(ub, |func, t| {
-                    if in_loop.contains(&t.block) {
-                        return;
-                    }
-                    if !func.edge_arg_slice(t.args).contains(&param) {
-                        return;
-                    }
+                    if in_loop.contains(&t.block) || !func.edge_arg_slice(t.args).contains(&param) { return; }
                     let tramp = func.new_block();
-                    func.blocks[tramp.index()].loop_depth =
-                        func.blocks[t.block.index()].loop_depth;
-                    let (op, imm) = if c >= 0 {
-                        (BinaryOp::Sub, c as u64)
-                    } else {
-                        (BinaryOp::Add, (-c) as u64)
-                    };
+                    func.blocks[tramp.index()].loop_depth = func.blocks[t.block.index()].loop_depth;
+                    let (op, imm) = if c >= 0 { (BinaryOp::Sub, c as u64) } else { (BinaryOp::Add, (-c) as u64) };
                     let cv = alloc_scalar_const_in(func, imm, u64_ty);
-                    let q = func.alloc_value(
-                        InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), n.0, cv.0),
-                        n_ty,
-                    );
+                    let q = func
+                        .alloc_value(InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), n.0, cv.0), n_ty);
                     func.blocks[tramp.index()].insts.push(cv);
                     func.blocks[tramp.index()].insts.push(q);
                     let r = func.clone_edge_args(t.args, |a| if a == param { q } else { a });
@@ -379,14 +329,10 @@ pub fn run_bump(func: &mut Function) -> u32 {
             }
 
             rewrites += 1;
-            if split_happened {
-                break;
-            }
+            if split_happened { break; }
         }
 
-        if !split_happened {
-            break;
-        }
+        if !split_happened { break; }
     }
 
     if rewrites > 0 {

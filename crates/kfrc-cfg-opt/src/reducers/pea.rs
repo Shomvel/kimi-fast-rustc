@@ -17,13 +17,11 @@
 //!    field writebacks at the start of the escaping branch.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{
-    BinaryOp, CastKind, IntegerWidth, Mutability, TyId, TypeOracle,
-};
+use kfrc_body::{BinaryOp, CastKind, IntegerWidth, Mutability, TyId, TypeOracle};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, HeapAllocDecl, InstRec, JumpTarget, Opcode,
-    StackSlotDecl, Terminator, ValueFact, ValueId,
+    BlockId, ConstData, DomTree, Function, HeapAllocDecl, InstRec, JumpTarget, Opcode, StackSlotDecl, Terminator,
+    ValueFact, ValueId,
 };
 
 use crate::forward::CalleeProvider;
@@ -75,11 +73,7 @@ enum ObjState {
     /// Virtual object: live scalar field values by `(byte_off, byte_len)`.
     /// A join that dropped writes cannot supply implicit zeros or a
     /// complete object snapshot. Overlapping writes require program order.
-    Virtual {
-        fields: Vec<FieldEntry>,
-        dirty_lost: bool,
-        ordered: bool,
-    },
+    Virtual { fields: Vec<FieldEntry>, dirty_lost: bool, ordered: bool },
     /// Escaped or un-analyzable merge state.
     Escaped,
 }
@@ -102,9 +96,7 @@ impl ObjState {
         if let Self::Virtual { fields, ordered, .. } = self {
             // An older store may still supply bytes on either side of the write.
             fields.retain(|field| {
-                if off <= field.off && field.off + field.len <= off + len {
-                    return false;
-                }
+                if off <= field.off && field.off + field.len <= off + len { return false; }
                 *ordered |= field.overlaps(off, len);
                 true
             });
@@ -128,16 +120,12 @@ impl ObjState {
         }
         // A partial overwrite can leave the result spread across multiple
         // literals. Reassemble only initialized integer bytes, little-endian.
-        if !ordered || *dirty_lost {
-            return None;
-        }
+        if !ordered || *dirty_lost { return None; }
         let kfrc_body::TypeShape::Int { signed, .. } = f.types.shape(ty) else { return None };
         let mut bytes = [0; 8];
         for i in 0..n {
             if let Some(src) = last(off + i, 1) {
-                if !matches!(f.types.shape(src.ty), kfrc_body::TypeShape::Int { .. }) {
-                    return None;
-                }
+                if !matches!(f.types.shape(src.ty), kfrc_body::TypeShape::Int { .. }) { return None; }
                 bytes[i as usize] = f.scalar_literal(src.val)?.to_le_bytes()[(off + i - src.off) as usize];
             } else if !zeroed {
                 return None;
@@ -189,7 +177,10 @@ impl DerivedPtr {
 // An owned argument can wrap its pointer in a larger type. A fresh
 // allocation has a known bound and only admits transparent word wrappers.
 fn collect_derived_ptrs(
-    f: &Function, block: BlockId, root: ValueId, size: Option<u32>,
+    f: &Function,
+    block: BlockId,
+    root: ValueId,
+    size: Option<u32>,
 ) -> HashMap<ValueId, DerivedPtr> {
     let mut map = HashMap::default();
     map.insert(root, DerivedPtr { offset: Some(0), ty: f.ty(root), def_bb: block });
@@ -199,30 +190,35 @@ fn collect_derived_ptrs(
         let before = map.len();
         for (i, b) in f.blocks.iter().enumerate() {
             for (v, r) in f.live_insts(&b.insts) {
-                if map.contains_key(&v) {
-                    continue;
-                }
+                if map.contains_key(&v) { continue; }
                 let base = ValueId(r.a);
                 let arg = match r.op {
                     Opcode::Copy => base,
                     Opcode::Cast if r.cast_kind() == Some(CastKind::PtrToPtr) => base,
-                    Opcode::Cast if r.cast_kind() == Some(CastKind::Transmute)
-                        && word(v) && (size.is_none() || word(base)) => base,
+                    Opcode::Cast
+                        if r.cast_kind() == Some(CastKind::Transmute) && word(v) && (size.is_none() || word(base)) =>
+                    {
+                        base
+                    }
                     Opcode::MakeAggregate if size.is_some() && word(v) => {
                         // A pointer field plus zero-sized fields, in any order.
-                        let mut fields = f.extra_slice(r.a, r.b).iter().copied().map(ValueId)
+                        let mut fields = f
+                            .extra_slice(r.a, r.b)
+                            .iter()
+                            .copied()
+                            .map(ValueId)
                             .filter(|&arg| f.types.size_of(f.ty(arg)) != Some(0));
                         let Some(arg) = fields.next() else { continue };
-                        if fields.next().is_some() || f.types.size_of(f.ty(arg)).unwrap_or(8) != 8 {
-                            continue;
-                        }
+                        if fields.next().is_some() || f.types.size_of(f.ty(arg)).unwrap_or(8) != 8 { continue; }
                         arg
                     }
                     Opcode::Field if word(v) => {
                         let transparent = if size.is_some() {
                             word(base)
                         } else {
-                            f.types.aggregate(f.ty(base)).and_then(|a| a.fields.get(r.aux as usize))
+                            f.types
+                                .aggregate(f.ty(base))
+                                .and_then(|a| a.fields.get(r.aux as usize))
                                 .is_some_and(|field| field.offset == 0)
                         };
                         if !transparent { continue; }
@@ -237,10 +233,13 @@ fn collect_derived_ptrs(
                     let delta = if r.op == Opcode::FieldAddr {
                         Some(r.aux)
                     } else {
-                        const_u64(f, ValueId(r.b)).and_then(|n| n.checked_mul(u64::from(r.aux)))
+                        const_u64(f, ValueId(r.b))
+                            .and_then(|n| n.checked_mul(u64::from(r.aux)))
                             .and_then(|n| u32::try_from(n).ok())
                     };
-                    offset = offset.zip(delta).and_then(|(o, d)| o.checked_add(d))
+                    offset = offset
+                        .zip(delta)
+                        .and_then(|(o, d)| o.checked_add(d))
                         .filter(|&o| size.is_none_or(|limit| o <= limit));
                 }
                 map.insert(v, DerivedPtr { offset, ty: f.ty(v), def_bb: BlockId(i as u32) });
@@ -320,13 +319,17 @@ fn replace_load(f: &mut Function, v: ValueId, stored: Forwarded) {
 }
 
 fn call_captures<C: CalleeProvider + ?Sized>(
-    f: &Function, r: InstRec, callees: &C, derived: &HashMap<ValueId, DerivedPtr>,
+    f: &Function,
+    r: InstRec,
+    callees: &C,
+    derived: &HashMap<ValueId, DerivedPtr>,
 ) -> bool {
     let symbol = &f.callees[r.aux as usize].symbol;
     let nocapture = callees.get_summary(symbol).map_or(0, |s| s.nocapture_mask);
-    f.extra_slice(r.a, r.b).iter().enumerate().any(|(i, &raw)| {
-        derived.contains_key(&ValueId(raw)) && (i >= 64 || nocapture & (1 << i) == 0)
-    })
+    f.extra_slice(r.a, r.b)
+        .iter()
+        .enumerate()
+        .any(|(i, &raw)| derived.contains_key(&ValueId(raw)) && (i >= 64 || nocapture & (1 << i) == 0))
 }
 
 // This value may be reconstructed later only if every use lies strictly
@@ -348,10 +351,10 @@ fn used_below(f: &Function, dom: &DomTree, bb: BlockId, v: ValueId) -> bool {
 fn oom_target(f: &Function, check: ValueId, nonnull: bool) -> Option<BlockId> {
     let mut oom = None;
     for b in &f.blocks {
-        if f.live_insts(&b.insts).any(|(_, r)| f.any_operand(r, |op| op == check)) {
-            return None;
-        }
-        if let Some((cond, yes, no)) = b.term.as_branch() && cond == check {
+        if f.live_insts(&b.insts).any(|(_, r)| f.any_operand(r, |op| op == check)) { return None; }
+        if let Some((cond, yes, no)) = b.term.as_branch()
+            && cond == check
+        {
             let target = if nonnull { no.block } else { yes.block };
             let exit = &f.blocks[target.index()];
             if !exit.params.is_empty() || !matches!(exit.term, Terminator::Unreachable | Terminator::Trap { .. }) {
@@ -362,7 +365,6 @@ fn oom_target(f: &Function, check: ValueId, nonnull: bool) -> Option<BlockId> {
     }
     oom
 }
-
 
 /// Emit inline zero-initialization stores for a promoted stack slot when `decl.zeroed == true`.
 fn emit_slot_zero_init(
@@ -393,10 +395,7 @@ fn emit_slot_zero_init(
 }
 
 /// Run Two-Phase Partial Escape Analysis (PEA) + Allocation Sinking on `func`.
-pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
-    func: &mut Function,
-    callees: &C,
-) -> PeaStats {
+pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(func: &mut Function, callees: &C) -> PeaStats {
     let mut stats = PeaStats::default();
     let mut any_changed = run_owned_move_param_opt(func, callees, &mut stats);
 
@@ -404,17 +403,10 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
     let mut candidates = Vec::new();
     for (bi, blk) in func.blocks.iter().enumerate() {
         for (v, rec) in func.live_insts(&blk.insts) {
-            if rec.op != Opcode::HeapAlloc {
-                continue;
-            }
+            if rec.op != Opcode::HeapAlloc { continue; }
             let decl = func.heap_alloc_decl(rec.aux);
-            if !decl.elidable_std_alloc {
-                continue;
-            }
-            let (Some(sz), Some(al)) = (
-                const_u64(func, ValueId(rec.a)),
-                const_u64(func, ValueId(rec.b)),
-            ) else {
+            if !decl.elidable_std_alloc { continue; }
+            let (Some(sz), Some(al)) = (const_u64(func, ValueId(rec.a)), const_u64(func, ValueId(rec.b))) else {
                 continue;
             };
             if sz == 0
@@ -443,9 +435,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
 
     for cand in candidates {
         // Re-check candidate liveness (earlier transformation could have touched the block).
-        if func.inst(cand.alloc_v).is_dead() || func.inst(cand.alloc_v).op != Opcode::HeapAlloc {
-            continue;
-        }
+        if func.inst(cand.alloc_v).is_dead() || func.inst(cand.alloc_v).op != Opcode::HeapAlloc { continue; }
         let (dom, preds) = DomTree::build_with_predecessors(func);
         let n_blks = func.blocks.len();
         let alloc_depth = func.blocks[cand.alloc_bb.index()].loop_depth;
@@ -456,11 +446,10 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         let mut deferred_wrappers = HashMap::default();
         let mut deferred_order = Vec::new();
         for &bb in &dom.rpo {
-            if !dom.dominates(cand.alloc_bb, bb) {
-                continue;
-            }
+            if !dom.dominates(cand.alloc_bb, bb) { continue; }
             for (v, r) in func.live_insts(&func.blocks[bb.index()].insts) {
-                if r.uses != 0 && matches!(r.op, Opcode::MakeVariant | Opcode::MakeAggregate | Opcode::PackWords)
+                if r.uses != 0
+                    && matches!(r.op, Opcode::MakeVariant | Opcode::MakeAggregate | Opcode::PackWords)
                     && !derived.contains_key(&v)
                     && func.any_operand(r, |op| derived.contains_key(&op) || deferred_wrappers.contains_key(&op))
                     && used_below(func, &dom, bb, v)
@@ -470,9 +459,8 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 }
             }
         }
-        let is_loop_header: Vec<_> = preds.iter().enumerate().map(|(i, ps)| {
-            ps.iter().any(|&p| dom.dominates(BlockId(i as u32), p))
-        }).collect();
+        let is_loop_header: Vec<_> =
+            preds.iter().enumerate().map(|(i, ps)| ps.iter().any(|&p| dom.dominates(BlockId(i as u32), p))).collect();
         let alias_of = |op: ValueId| derived.contains_key(&op);
         let carries_ptr = |op: ValueId| alias_of(op) || deferred_wrappers.contains_key(&op);
 
@@ -502,9 +490,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
 
             for &bb in &dom.rpo {
                 let bi = bb.index();
-                if !dom.dominates(cand.alloc_bb, bb) {
-                    continue;
-                }
+                if !dom.dominates(cand.alloc_bb, bb) { continue; }
                 let mut state = merge_states(preds[bi].iter().filter_map(|&p| {
                     if bb == cand.alloc_bb || (round == 0 && is_loop_header[bi] && dom.dominates(bb, p)) {
                         None
@@ -528,9 +514,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     }
                     // Derived pointer projection instructions and deferred pure escape wrappers
                     // do not escape on their own.
-                    if carries_ptr(v) {
-                        continue;
-                    }
+                    if carries_ptr(v) { continue; }
 
                     // Check OOM null check (`ptr == 0` / `ptr != 0`).
                     if let Some(res_bool) = classify_null_check(func, v, &derived) {
@@ -557,7 +541,9 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                             let dp = derived[&ValueId(rec.a)];
                             let val = ValueId(rec.b);
                             let ty = func.ty(val);
-                            if let Some((off, n)) = dp.access(func, rec, ty) && off + n <= cand.size {
+                            if let Some((off, n)) = dp.access(func, rec, ty)
+                                && off + n <= cand.size
+                            {
                                 state.write_field(off, n, val, ty);
                             } else {
                                 has_mem_access = true;
@@ -597,7 +583,9 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     }
                 }
                 let term = &func.blocks[bi].term;
-                if let Terminator::Return(Some(rv)) = *term && carries_ptr(rv) {
+                if let Terminator::Return(Some(rv)) = *term
+                    && carries_ptr(rv)
+                {
                     state = ObjState::Escaped;
                     escape_blocks.insert(bb);
                 }
@@ -634,9 +622,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 stats.loop_rewalk_aborts += 1;
                 break;
             }
-            if !backedge_changed {
-                break;
-            }
+            if !backedge_changed { break; }
             if round == MAX_LOOP_REWALK_ROUNDS {
                 // Did not converge within 2 loop re-walks -> fall back to stack/preheader (S2).
                 has_mem_access = true;
@@ -684,11 +670,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             func.set_fact(cand.alloc_v, ValueFact::NonNull);
 
             if cand.decl.zeroed {
-                if let Some(pos) = func.blocks[cand.alloc_bb.index()]
-                    .insts
-                    .iter()
-                    .position(|&x| x == cand.alloc_v)
-                {
+                if let Some(pos) = func.blocks[cand.alloc_bb.index()].insts.iter().position(|&x| x == cand.alloc_v) {
                     emit_slot_zero_init(func, cand.alloc_bb, pos, cand.alloc_v, alias, cand.size);
                 }
             }
@@ -737,13 +719,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         // - There is at least one non-escaping path (a hot `HeapFree` or return outside escape subtrees),
         // - No non-scalarized memory access (`!has_mem_access`) and no load in an escape block relies
         //   on un-materialized state.
-        if loop_escape_abort
-            || any_ptr_in_edge_args
-            || has_mem_access
-            || escape_blocks.is_empty()
-        {
-            continue;
-        }
+        if loop_escape_abort || any_ptr_in_edge_args || has_mem_access || escape_blocks.is_empty() { continue; }
         // If the allocation has OOM null-checks (as emitted by `Box::new`), verify every null-check
         // is strictly an OOM guard leading to a cold diverging OOM block (`oom_bb`) that never
         // returns; when we sink `HeapAlloc` to `eb`, we fold the pre-branch OOM check on the hot
@@ -762,20 +738,10 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             eb != cand.alloc_bb
                 && dom.dominates(cand.alloc_bb, eb)
                 && func.blocks[eb.index()].loop_depth <= alloc_depth
-                && matches!(
-                    in_state[eb.index()],
-                    Some(ObjState::Virtual {
-                        dirty_lost: false,
-                        ..
-                    })
-                )
-                && !sink_bbs
-                    .iter()
-                    .any(|&other| other != eb && dom.dominates(other, eb))
+                && matches!(in_state[eb.index()], Some(ObjState::Virtual { dirty_lost: false, .. }))
+                && !sink_bbs.iter().any(|&other| other != eb && dom.dominates(other, eb))
         });
-        if !all_sinks_valid {
-            continue;
-        }
+        if !all_sinks_valid { continue; }
 
         let in_any_sink_subtree = |bb: BlockId| sink_bbs.iter().any(|&eb| dom.dominates(eb, bb));
 
@@ -787,9 +753,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                     && !in_any_sink_subtree(bb)
                     && matches!(func.blocks[bb.index()].term, Terminator::Return(_))
             });
-        if !has_hot_non_escape_path {
-            continue;
-        }
+        if !has_hot_non_escape_path { continue; }
 
         // Verify all field values needed at each sink block are defined in blocks dominating `eb`,
         // and no load inside a sink subtree was missed.
@@ -806,8 +770,9 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         if replay {
             deferred_order.clear();
             for &bb in &dom.rpo {
-                deferred_order.extend(func.blocks[bb.index()].insts.iter().copied()
-                    .filter(|v| deferred_wrappers.contains_key(v)));
+                deferred_order.extend(
+                    func.blocks[bb.index()].insts.iter().copied().filter(|v| deferred_wrappers.contains_key(v)),
+                );
             }
         }
         let def_block = func.definition_blocks(func.block_ids());
@@ -817,10 +782,14 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         if !sink_bbs.iter().all(|&eb| {
             let available = |v: ValueId| def_block[v.index()].is_some_and(|db| dom.dominates(db, eb));
             let Some(ObjState::Virtual { fields, .. }) = &in_state[eb.index()] else { return false };
-            available(ValueId(orig.a)) && available(ValueId(orig.b)) && fields.iter().all(|f| available(f.val))
-                && deferred_order.iter().all(|&wv| !func.any_operand(func.inst(wv), |op| {
-                    !derived.contains_key(&op) && !deferred_wrappers.contains_key(&op) && !available(op)
-                }))
+            available(ValueId(orig.a))
+                && available(ValueId(orig.b))
+                && fields.iter().all(|f| available(f.val))
+                && deferred_order.iter().all(|&wv| {
+                    !func.any_operand(func.inst(wv), |op| {
+                        !derived.contains_key(&op) && !deferred_wrappers.contains_key(&op) && !available(op)
+                    })
+                })
         }) {
             continue;
         }
@@ -838,14 +807,10 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
         // 2. Materialize `HeapAlloc` + live field `Store`s at the top of each sink block `eb`,
         //    and rewrite all uses of `alloc_v` and pre-sink derived pointers inside `eb`'s subtree.
         for &eb in &sink_bbs {
-            let Some(ObjState::Virtual { mut fields, ordered, .. }) = in_state[eb.index()].take() else {
-                continue;
-            };
+            let Some(ObjState::Virtual { mut fields, ordered, .. }) = in_state[eb.index()].take() else { continue; };
             let mut prefix_insts = Vec::new();
-            let new_alloc = func.alloc_value(
-                InstRec::new(Opcode::HeapAlloc, orig_alias, orig.aux, orig.a, orig.b),
-                orig_ty,
-            );
+            let new_alloc =
+                func.alloc_value(InstRec::new(Opcode::HeapAlloc, orig_alias, orig.aux, orig.a, orig.b), orig_ty);
             prefix_insts.push(new_alloc);
 
             // Keep the established layout order only for disjoint fields.
@@ -881,9 +846,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             // `dom` describes the original CFG. Earlier sibling sinks may
             // append continuation blocks while preserving those block IDs.
             for (bi, blk) in func.blocks.iter().take(n_blks).enumerate() {
-                if !dom.dominates(eb, BlockId(bi as u32)) {
-                    continue;
-                }
+                if !dom.dominates(eb, BlockId(bi as u32)) { continue; }
                 let mut record = |op| note(op, &mut used_pre_wrappers);
                 for &v in &blk.insts {
                     func.for_each_operand(v, &mut record);
@@ -913,9 +876,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
                 remap.insert(old_dv, new_dv);
             }
             for &wv in &deferred_order {
-                if !used_pre_wrappers.contains(&wv) {
-                    continue;
-                }
+                if !used_pre_wrappers.contains(&wv) { continue; }
                 let r = func.clone_record(wv, |op| remap.get(&op).copied().unwrap_or(op));
                 let rec = InstRec::new(r.op, r.alias, r.aux, r.a, r.b);
                 let new_wv = func.alloc_inst(rec, func.ty(wv), func.fact(wv));
@@ -925,9 +886,7 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
 
             // Rewrite uses inside `eb`'s dominated subtree.
             for bi in 0..n_blks {
-                if !dom.dominates(eb, BlockId(bi as u32)) {
-                    continue;
-                }
+                if !dom.dominates(eb, BlockId(bi as u32)) { continue; }
                 func.remap_block_operands(BlockId(bi as u32), |v| remap.get(&v).copied().unwrap_or(v));
             }
 
@@ -937,21 +896,14 @@ pub fn run_partial_escape_analysis<C: CalleeProvider + ?Sized>(
             if let Some(oom_bb) = oom_guard_target {
                 let bool_ty = func.types.intern_bool();
                 let zero_ptr = func.alloc_scalar(0, orig_ty);
-                let is_null = func.alloc_value(
-                    InstRec::binop(BinaryOp::Eq, false, new_alloc.0, zero_ptr.0),
-                    bool_ty,
-                );
+                let is_null = func.alloc_value(InstRec::binop(BinaryOp::Eq, false, new_alloc.0, zero_ptr.0), bool_ty);
                 let bb_after_oom = func.new_block();
                 func.blocks[bb_after_oom.index()].loop_depth = func.blocks[eb.index()].loop_depth;
                 func.blocks[bb_after_oom.index()].is_cold = func.blocks[eb.index()].is_cold;
                 let orig_eb_insts = std::mem::take(&mut func.blocks[eb.index()].insts);
                 let orig_eb_term = std::mem::replace(
                     &mut func.blocks[eb.index()].term,
-                    Terminator::branch(
-                        is_null,
-                        JumpTarget::empty(oom_bb),
-                        JumpTarget::empty(bb_after_oom),
-                    ),
+                    Terminator::branch(is_null, JumpTarget::empty(oom_bb), JumpTarget::empty(bb_after_oom)),
                 );
                 // `prefix_insts[0]` is `new_alloc`; emit `[new_alloc, zero_ptr, is_null]` in `eb`,
                 // and the field writebacks + original `eb` body in `bb_after_oom`.
@@ -1023,9 +975,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
     callees: &C,
     stats: &mut PeaStats,
 ) -> bool {
-    if func.owned_move_params == 0 || func.blocks.is_empty() {
-        return false;
-    }
+    if func.owned_move_params == 0 || func.blocks.is_empty() { return false; }
 
     let rpo = func.compute_rpo();
     let preds = func.predecessors();
@@ -1038,24 +988,15 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
     let param_count = func.param_values.len().min(64);
 
     for pi in 0..param_count {
-        if (func.owned_move_params & (1u64 << pi)) == 0 {
-            continue;
-        }
+        if (func.owned_move_params & (1u64 << pi)) == 0 { continue; }
         let param_v = func.param_values[pi];
-        if func.types.size_of(func.ty(param_v)) != Some(8)
-        {
-            continue;
-        }
+        if func.types.size_of(func.ty(param_v)) != Some(8) { continue; }
         let derived = collect_derived_ptrs(func, BlockId(0), param_v, None);
 
         let inst_escapes = |func: &Function, v: ValueId| -> bool {
             let rec = func.inst(v);
-            if rec.is_dead() || derived.contains_key(&v) {
-                return false;
-            }
-            if !func.any_operand(rec, |op| derived.contains_key(&op)) {
-                return false;
-            }
+            if rec.is_dead() || derived.contains_key(&v) { return false; }
+            if !func.any_operand(rec, |op| derived.contains_key(&op)) { return false; }
             match rec.op {
                 Opcode::Load => false,
                 Opcode::Store => derived.contains_key(&ValueId(rec.b)),
@@ -1065,8 +1006,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                 }
                 Opcode::CopyBytes => {
                     let args = func.extra_slice(rec.a, rec.b);
-                    args.get(2)
-                        .is_some_and(|&raw| derived.contains_key(&ValueId(raw)))
+                    args.get(2).is_some_and(|&raw| derived.contains_key(&ValueId(raw)))
                 }
                 Opcode::Call => call_captures(func, rec, callees, &derived),
                 Opcode::BinOp if classify_null_check(func, v, &derived).is_some() => false,
@@ -1099,20 +1039,19 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
         // and eliminate dead stores strictly overwritten or followed by `HeapFree(param_v)`.
         let mut out_fields: Vec<Option<Vec<FieldEntry>>> = vec![None; n_blks];
         for &bb in &rpo {
-            if esc_in[bb.index()] {
-                continue;
-            }
+            if esc_in[bb.index()] { continue; }
             let mut incoming = preds[bb.index()].iter().copied().filter(|p| rpo_pos[p.index()] != u32::MAX);
-            let mut fields = incoming.next().filter(|_| incoming.next().is_none())
-                .and_then(|p| out_fields[p.index()].clone()).unwrap_or_default();
+            let mut fields = incoming
+                .next()
+                .filter(|_| incoming.next().is_none())
+                .and_then(|p| out_fields[p.index()].clone())
+                .unwrap_or_default();
             let mut pending_stores: Vec<(ValueId, u32, u32)> = Vec::new();
             let mut escaped = false;
             for i in 0..func.blocks[bb.index()].insts.len() {
                 let v = func.blocks[bb.index()].insts[i];
                 let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+                if rec.is_dead() { continue; }
                 if inst_escapes(func, v) {
                     escaped = true;
                     fields.clear();
@@ -1149,10 +1088,8 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                         if let Some(dp) = derived.get(&ValueId(rec.a)).copied() {
                             let load_ty = func.ty(v);
                             if let Some((off, len)) = dp.access(func, rec, load_ty) {
-                                if let Some(fe) = fields
-                                    .iter()
-                                    .find(|f| f.off == off && f.len == len && f.ty == load_ty)
-                                    .copied()
+                                if let Some(fe) =
+                                    fields.iter().find(|f| f.off == off && f.len == len && f.ty == load_ty).copied()
                                 {
                                     replace_load(func, v, Forwarded::Value(fe.val));
                                     stats.owned_param_loads_forwarded += 1;
@@ -1194,9 +1131,7 @@ fn run_owned_move_param_opt<C: CalleeProvider + ?Sized>(
                     }
                     Opcode::Call => {
                         let args = func.extra_slice(rec.a, rec.b);
-                        let touches_d = args
-                            .iter()
-                            .any(|&raw| derived.contains_key(&ValueId(raw)));
+                        let touches_d = args.iter().any(|&raw| derived.contains_key(&ValueId(raw)));
                         if touches_d {
                             // `nocapture` callee may read or mutate `derived`.
                             fields.clear();

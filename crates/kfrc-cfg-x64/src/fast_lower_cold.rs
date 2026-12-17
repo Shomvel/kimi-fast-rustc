@@ -23,25 +23,10 @@ use crate::ra_bridge::expand_fixed_ops;
 use crate::regalloc::{RegAllocStats, allocate_registers_with_ipra};
 
 /// ABI-disjoint GPR scratch/cache pool (`R10` first so tiny SysV cold fns avoid callee-saved pushes).
-const GPR_POOL: [PReg; 6] = [
-    PReg::R10,
-    PReg::Rbx,
-    PReg::R12,
-    PReg::R13,
-    PReg::R14,
-    PReg::R15,
-];
+const GPR_POOL: [PReg; 6] = [PReg::R10, PReg::Rbx, PReg::R12, PReg::R13, PReg::R14, PReg::R15];
 
 /// ABI-disjoint Bank-1 XMM scratch/cache pool (`Xmm8..=Xmm14`, keeping `Xmm0..=Xmm7` & `Xmm15` free).
-const XMM_POOL: [XmmReg; 7] = [
-    XmmReg(8),
-    XmmReg(9),
-    XmmReg(10),
-    XmmReg(11),
-    XmmReg(12),
-    XmmReg(13),
-    XmmReg(14),
-];
+const XMM_POOL: [XmmReg; 7] = [XmmReg(8), XmmReg(9), XmmReg(10), XmmReg(11), XmmReg(12), XmmReg(13), XmmReg(14)];
 
 /// Tier 0 (`ColdGlue`) streaming x86-64 lowering entrypoint.
 ///
@@ -65,21 +50,18 @@ pub(crate) fn fast_lower_cold_with_ipra(
     };
     let ipra_clobber = compute_ipra_clobber_mask(&mfunc, callee_ipra);
     let encoded = encode_x86_64(&mfunc);
-    LoweredMachine {
-        mfunc,
-        encoded,
-        regalloc,
-        ipra_clobber,
-    }
+    LoweredMachine { mfunc, encoded, regalloc, ipra_clobber }
 }
 
 fn is_fast_alloc_eligible(mfunc: &MFunc) -> bool {
     mfunc.max_local_slot_align <= 16
         && !matches!(mfunc.calling_conv, CallingConv::WideMultiRegReturn { .. })
         && !mfunc.uses_wide_vectors()
-        && !mfunc.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
-            matches!(inst, MInst::InlineAsm { .. } | MInst::InlineAsmRendered(_) | MInst::DivRem { .. })
-        })
+        && !mfunc
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .any(|inst| matches!(inst, MInst::InlineAsm { .. } | MInst::InlineAsmRendered(_) | MInst::DivRem { .. }))
 }
 
 /// Only memory transfers, scratch choices and register numbers depend on
@@ -296,9 +278,7 @@ impl<R: Physical, const N: usize> Cache<R, N> {
         let mut first = None;
         for k in 0..N {
             let i = (self.next + k) % N;
-            if pinned & self.pool[i].bit() != 0 {
-                continue;
-            }
+            if pinned & self.pool[i].bit() != 0 { continue; }
             first.get_or_insert(i);
             if matches!(self.slots[i], Some((_, false))) {
                 first = Some(i);
@@ -313,18 +293,17 @@ impl<R: Physical, const N: usize> Cache<R, N> {
 
     fn load_uses(&mut self, ops: &mut Operands, frame: &Frame, out: &mut Vec<MInst>) {
         for (v, idx) in &mut ops.uses {
-            *idx = (0..N).find(|&i| {
-                self.slots[i].is_some_and(|(other, _)| other == *v)
-                    && ops.pinned & self.pool[i].bit() == 0
-            }).unwrap_or_else(|| {
-                let i = self.allocate(ops.pinned, frame, out);
-                let reg = self.pool[i];
-                let (mem, wide) = frame.home(*v);
-                out.push(reg.load(mem, wide));
-                self.touched |= reg.bit();
-                self.slots[i] = Some((*v, false));
-                i
-            });
+            *idx = (0..N)
+                .find(|&i| self.slots[i].is_some_and(|(other, _)| other == *v) && ops.pinned & self.pool[i].bit() == 0)
+                .unwrap_or_else(|| {
+                    let i = self.allocate(ops.pinned, frame, out);
+                    let reg = self.pool[i];
+                    let (mem, wide) = frame.home(*v);
+                    out.push(reg.load(mem, wide));
+                    self.touched |= reg.bit();
+                    self.slots[i] = Some((*v, false));
+                    i
+                });
             ops.pinned |= self.pool[*idx].bit();
         }
     }
@@ -355,16 +334,9 @@ impl<R: Physical, const N: usize> Cache<R, N> {
         }
     }
 
-    fn parallel_copy(
-        &mut self,
-        pairs: &[(R::Operand, R::Operand)],
-        frame: &Frame,
-        out: &mut Vec<MInst>,
-    ) {
+    fn parallel_copy(&mut self, pairs: &[(R::Operand, R::Operand)], frame: &Frame, out: &mut Vec<MInst>) {
         self.flush(u16::MAX, frame, out);
-        if pairs.is_empty() {
-            return;
-        }
+        if pairs.is_empty() { return; }
         self.touched |= R::SCRATCH.bit();
         if pairs.len() > 1 && pairs.iter().any(|&(_, s)| pairs.iter().any(|&(d, _)| s == d)) {
             let temp = |k: usize| Location::<R>::Temp(frame.copy_tmp_disp - k as i32 * R::TEMP_BYTES);
@@ -450,9 +422,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
     let mut home_disp = vec![0i32; nv];
     let mut spilled_count = 0u32;
     for i in 0..nv {
-        if !vreg_used[i] {
-            continue;
-        }
+        if !vreg_used[i] { continue; }
         spilled_count += 1;
         if is_vec128[i] {
             frame_off = align_up(frame_off, 16) + 16;
@@ -526,33 +496,15 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
 
             if is_cold_preserve_most {
                 match &inst {
-                    MInst::CallDirect {
-                        preserve_most: false,
-                        ..
-                    }
-                    | MInst::CallIndirect { .. } => {
-                        for &pr in &[
-                            PReg::Rcx,
-                            PReg::Rdx,
-                            PReg::Rsi,
-                            PReg::Rdi,
-                            PReg::R8,
-                            PReg::R9,
-                            PReg::R10,
-                        ] {
+                    MInst::CallDirect { preserve_most: false, .. } | MInst::CallIndirect { .. } => {
+                        for &pr in &[PReg::Rcx, PReg::Rdx, PReg::Rsi, PReg::Rdi, PReg::R8, PReg::R9, PReg::R10] {
                             extra_preserved_mask |= 1u16 << (pr as u8);
                         }
                     }
-                    MInst::Div { .. }
-                    | MInst::DivRem { .. }
-                    | MInst::MulHi { .. }
-                    | MInst::MulWide { .. } => {
+                    MInst::Div { .. } | MInst::DivRem { .. } | MInst::MulHi { .. } | MInst::MulWide { .. } => {
                         extra_preserved_mask |= 1u16 << (PReg::Rdx as u8);
                     }
-                    MInst::AluRR {
-                        op: AluOp::Shl | AluOp::Shr | AluOp::Sar,
-                        ..
-                    }
+                    MInst::AluRR { op: AluOp::Shl | AluOp::Shr | AluOp::Sar, .. }
                     | MInst::RotateCl { .. }
                     | MInst::ShrdCl { .. } => {
                         extra_preserved_mask |= 1u16 << (PReg::Rcx as u8);
@@ -597,10 +549,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
             // Mirror `apply_inst_allocs`: unary and bitmask `Simd128Xmm` leave
             // dummy `rhs` (and `dst` for bitmask) skipped by `for_each_*_xmm`,
             // while `encode_x86_64` calls `.to_phys()` on all three fields.
-            if let MInst::Simd128Xmm {
-                op, dst, lhs, rhs, ..
-            } = &mut inst
-            {
+            if let MInst::Simd128Xmm { op, dst, lhs, rhs, .. } = &mut inst {
                 if op.is_bitmask() {
                     *dst = *lhs;
                     *rhs = *lhs;
@@ -622,9 +571,7 @@ fn fast_alloc_cold(mfunc: &mut MFunc) -> RegAllocStats {
     let all_touched = gprs.touched | extra_preserved_mask;
     let mut used_callee = Vec::new();
     for bit in 0..16u8 {
-        if (all_touched & (1u16 << bit)) == 0 {
-            continue;
-        }
+        if (all_touched & (1u16 << bit)) == 0 { continue; }
         let pr = PReg::from_u8(bit);
         let must_save = if is_cold_preserve_most {
             !matches!(pr, PReg::Rax | PReg::R11 | PReg::Rsp | PReg::Rbp)

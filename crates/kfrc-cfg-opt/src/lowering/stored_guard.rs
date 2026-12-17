@@ -3,9 +3,7 @@
 //! Other predecessors still execute the original join.
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, JumpTarget, Opcode, Terminator, ValueId,
-};
+use kfrc_cfg_ir::ir::{BlockId, ConstData, Function, JumpTarget, Opcode, Terminator, ValueId};
 
 enum Source {
     Reload(ValueId),
@@ -21,21 +19,19 @@ struct Guard {
 
 fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
     let b = &f.blocks[bb.index()];
-    if b.is_feature_guard || b.insts.len() > 32 {
-        return None;
-    }
+    if b.is_feature_guard || b.insts.len() > 32 { return None; }
     let branch = crate::util::EqualityBranch::read(f, bb)?;
     let (cond, equal, other) = (branch.cond, branch.equal, branch.other);
-    if equal.block == other.block || !b.insts.contains(&cond)
-        || [bb, BlockId(0)].contains(&equal.block) || [bb, BlockId(0)].contains(&other.block)
+    if equal.block == other.block
+        || !b.insts.contains(&cond)
+        || [bb, BlockId(0)].contains(&equal.block)
+        || [bb, BlockId(0)].contains(&other.block)
     {
         return None;
     }
     let (mut load, literal) = branch.with_literal(f)?;
     let ty = f.ty(literal);
-    if !matches!(f.types.shape(ty), TypeShape::Int { .. })
-        || !matches!(f.scalar_int_info(ty)?.0, 8 | 16 | 32 | 64)
-    {
+    if !matches!(f.types.shape(ty), TypeShape::Int { .. }) || !matches!(f.scalar_int_info(ty)?.0, 8 | 16 | 32 | 64) {
         return None;
     }
     if !b.params.is_empty() {
@@ -52,36 +48,21 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
         {
             return None;
         }
-        return Some(Guard {
-            tag: Source::Argument(lane),
-            literal,
-            equal,
-            other,
-        });
+        return Some(Guard { tag: Source::Argument(lane), literal, equal, other });
     }
-    if f.ty(load) != ty {
-        return None;
-    }
+    if f.ty(load) != ty { return None; }
     // CFG coalescing represents the former join parameter as a Copy.
     if f.inst(load).op == Opcode::Copy {
         load = ValueId(f.inst(load).a);
     }
     let tag = f.inst(load);
-    if !b.insts.contains(&load) || f.ty(load) != ty || tag.op != Opcode::Load {
-        return None;
-    }
+    if !b.insts.contains(&load) || f.ty(load) != ty || tag.op != Opcode::Load { return None; }
     let addr = f.inst(ValueId(tag.a));
-    if addr.op != Opcode::SlotAddr || !tag.alias.is_local() {
-        return None;
-    }
+    if addr.op != Opcode::SlotAddr || !tag.alias.is_local() { return None; }
     let slot = &f.slots[addr.aux as usize];
-    if slot.is_indirect_ret || slot.alias != tag.alias {
-        return None;
-    }
+    if slot.is_indirect_ret || slot.alias != tag.alias { return None; }
     for (v, r) in f.live_insts(&b.insts) {
-        if r.is_pinned() {
-            return None;
-        }
+        if r.is_pinned() { return None; }
         match r.op {
             Opcode::Copy | Opcode::Const => (),
             Opcode::BinOp if v == cond => (),
@@ -89,20 +70,14 @@ fn guard(f: &Function, bb: BlockId) -> Option<Guard> {
                 if r.a == tag.a
                     && r.alias == tag.alias
                     && matches!(f.types.shape(f.ty(v)), TypeShape::Int { .. })
-                    && u64::from(r.aux).checked_add(f.types.size_of(f.ty(v))?)?
-                        <= u64::from(slot.size) =>
+                    && u64::from(r.aux).checked_add(f.types.size_of(f.ty(v))?)? <= u64::from(slot.size) =>
             {
                 ()
             }
             _ => return None,
         }
     }
-    Some(Guard {
-        tag: Source::Reload(load),
-        literal,
-        equal,
-        other,
-    })
+    Some(Guard { tag: Source::Reload(load), literal, equal, other })
 }
 
 // A successful return often branches on a single byte of its payload.
@@ -112,9 +87,13 @@ fn branch_lane(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -> 
     let dst = g.equal.block;
     let ok = &f.blocks[dst.index()];
     if !matches!(g.tag, Source::Argument(_))
-        || dst == BlockId(0) || dst == bb || preds[dst.index()] != [bb]
-        || g.equal.args.len != 0 || !ok.params.is_empty()
-        || ok.is_feature_guard || ok.required_features != f.blocks[bb.index()].required_features
+        || dst == BlockId(0)
+        || dst == bb
+        || preds[dst.index()] != [bb]
+        || g.equal.args.len != 0
+        || !ok.params.is_empty()
+        || ok.is_feature_guard
+        || ok.required_features != f.blocks[bb.index()].required_features
     {
         return None;
     }
@@ -129,13 +108,7 @@ fn branch_lane(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>]) -> 
 
 // Every definition we skip must remain available at every surviving use.
 // Count uses in the join, on the untaken arm and the forwarded test only.
-fn uses_confined(
-    f: &Function,
-    bb: BlockId,
-    g: &Guard,
-    preds: &[Vec<BlockId>],
-    lane: Option<usize>,
-) -> bool {
+fn uses_confined(f: &Function, bb: BlockId, g: &Guard, preds: &[Vec<BlockId>], lane: Option<usize>) -> bool {
     let b = &f.blocks[bb.index()];
     let mut counts: HashMap<_, u32> = b
         .insts
@@ -150,9 +123,7 @@ fn uses_confined(
             *n += 1;
         }
     };
-    let Terminator::Branch { cond, .. } = b.term else {
-        return false;
-    };
+    let Terminator::Branch { cond, .. } = b.term else { return false; };
     count(cond);
     if let Some(i) = lane {
         count(b.params[i]);
@@ -179,9 +150,7 @@ fn uses_confined(
 }
 
 pub(super) fn thread(f: &mut Function) -> bool {
-    if f.slots.is_empty() && !f.blocks.iter().any(|b| b.params.len() >= 2) {
-        return false;
-    }
+    if f.slots.is_empty() && !f.blocks.iter().any(|b| b.params.len() >= 2) { return false; }
     let mut sites: Vec<_> = f
         .blocks
         .iter()
@@ -191,9 +160,7 @@ pub(super) fn thread(f: &mut Function) -> bool {
             guard(f, bb).map(|g| (bb, g))
         })
         .collect();
-    if sites.is_empty() {
-        return false;
-    }
+    if sites.is_empty() { return false; }
     // Only reachable instructions contribute to recompute_uses().
     let mut live = vec![false; f.blocks.len()];
     let rpo = f.compute_rpo();
@@ -209,9 +176,7 @@ pub(super) fn thread(f: &mut Function) -> bool {
     for (bb, g) in sites {
         let lane = branch_lane(f, bb, &g, &preds);
         let before = edits.len();
-        if !uses_confined(f, bb, &g, &preds, lane) {
-            continue;
-        }
+        if !uses_confined(f, bb, &g, &preds, lane) { continue; }
         for &p in &preds[bb.index()] {
             let b = &f.blocks[p.index()];
             if !live[p.index()]
@@ -224,12 +189,14 @@ pub(super) fn thread(f: &mut Function) -> bool {
             }
             let target = match b.term {
                 Terminator::Goto(t) if t.block == bb => t,
-                Terminator::Branch {
-                    then_target: a,
-                    else_target: z,
-                    ..
-                } if a.block != z.block && matches!(g.tag, Source::Argument(_)) => {
-                    if a.block == bb { a } else { z }
+                Terminator::Branch { then_target: a, else_target: z, .. }
+                    if a.block != z.block && matches!(g.tag, Source::Argument(_)) =>
+                {
+                    if a.block == bb {
+                        a
+                    } else {
+                        z
+                    }
                 }
                 _ => continue,
             };
@@ -239,24 +206,17 @@ pub(super) fn thread(f: &mut Function) -> bool {
                     // The final store and first reload address the identical bytes;
                     // no call, alias write or lifetime transition intervenes.
                     target.args.len == 0
-                        && b.insts
-                            .iter()
-                            .rev()
-                            .map(|&v| f.inst(v))
-                            .find(|r| !r.is_dead())
-                            .is_some_and(|store| {
-                                store.op == Opcode::Store
-                                    && store.a == tag.a
-                                    && store.aux == tag.aux
-                                    && store.alias == tag.alias
-                                    && ValueId(store.b) == g.literal
-                            })
+                        && b.insts.iter().rev().map(|&v| f.inst(v)).find(|r| !r.is_dead()).is_some_and(|store| {
+                            store.op == Opcode::Store
+                                && store.a == tag.a
+                                && store.aux == tag.aux
+                                && store.alias == tag.alias
+                                && ValueId(store.b) == g.literal
+                        })
                 }
                 Source::Argument(lane) => {
                     let args = f.edge_arg_slice(target.args);
-                    if args.len() != f.blocks[bb.index()].params.len() {
-                        continue;
-                    }
+                    if args.len() != f.blocks[bb.index()].params.len() { continue; }
                     let arg = args[lane];
                     let r = f.inst(arg);
                     r.op == Opcode::Const
@@ -273,14 +233,14 @@ pub(super) fn thread(f: &mut Function) -> bool {
                     continue;
                 }
                 edits.push((p, target, g.equal, payload));
-                if matches!(g.tag, Source::Argument(_))
-                    && matches!(b.term, Terminator::Branch { .. })
-                {
+                if matches!(g.tag, Source::Argument(_)) && matches!(b.term, Terminator::Branch { .. }) {
                     rechecks.push((p, bb));
                 }
             }
         }
-        if before != edits.len() && let Some(i) = lane {
+        if before != edits.len()
+            && let Some(i) = lane
+        {
             carried.push((bb, g.equal, f.blocks[bb.index()].params[i]));
         }
     }
@@ -293,9 +253,7 @@ pub(super) fn thread(f: &mut Function) -> bool {
                 t.args = args;
             }
         });
-        let Terminator::Branch { cond, .. } = &mut f.blocks[target.block.index()].term else {
-            unreachable!()
-        };
+        let Terminator::Branch { cond, .. } = &mut f.blocks[target.block.index()].term else { unreachable!() };
         *cond = param;
     }
     for (p, old, mut dest, payload) in edits {

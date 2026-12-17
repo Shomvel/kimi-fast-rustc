@@ -13,8 +13,7 @@ impl BlockLowerCtx<'_> {
     ) -> Result<(), BuildError> {
         use BinaryOp::*;
         let tuple = self.place_ty(dst);
-        let [Some(value), Some(flag)] = [0, 1].map(|i| self.func.types.field(tuple, None, i))
-        else {
+        let [Some(value), Some(flag)] = [0, 1].map(|i| self.func.types.field(tuple, None, i)) else {
             return Err(BuildError::new("missing wide checked result layout"));
         };
         let ty = value.ty;
@@ -46,8 +45,7 @@ impl BlockLowerCtx<'_> {
         let (base, alias) = self.place_address(dst)?;
         for (field, v) in [(value, result), (flag, overflow)] {
             let addr = self.field_addr(base, alias, field.offset, field.ty);
-            self.func
-                .emit_store(self.bb, alias, addr, 0, v, self.unit_ty);
+            self.func.emit_store(self.bb, alias, addr, 0, v, self.unit_ty);
         }
         Ok(())
     }

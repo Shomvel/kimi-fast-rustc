@@ -29,11 +29,7 @@ pub struct ShapeKey {
 
 impl ShapeKey {
     pub fn compute(func: &Function) -> Self {
-        let param_sizes = func
-            .param_tys
-            .iter()
-            .map(|&ty| func.types.size_align(ty))
-            .collect();
+        let param_sizes = func.param_tys.iter().map(|&ty| func.types.size_align(ty)).collect();
         let ret_size = func.types.size_align(func.return_ty);
 
         // Hash the normalized IR structure independent of nominal ADT names or symbol name,
@@ -81,22 +77,20 @@ impl ShapeKey {
                 feed!(rec.flags);
                 feed!(rec.alias.0);
                 match rec.op {
-                    Opcode::Const => {
-                        match &func.consts[rec.aux as usize] {
-                            crate::ir::ConstData::SymbolAddress { symbol, addend } => {
-                                0x5Au8.hash(&mut h);
-                                0x5Au8.hash(&mut h2);
-                                func.symbols[symbol.index()].hash(&mut h);
-                                func.symbols[symbol.index()].hash(&mut h2);
-                                addend.hash(&mut h);
-                                addend.hash(&mut h2);
-                            }
-                            other => {
-                                other.hash(&mut h);
-                                other.hash(&mut h2);
-                            }
+                    Opcode::Const => match &func.consts[rec.aux as usize] {
+                        crate::ir::ConstData::SymbolAddress { symbol, addend } => {
+                            0x5Au8.hash(&mut h);
+                            0x5Au8.hash(&mut h2);
+                            func.symbols[symbol.index()].hash(&mut h);
+                            func.symbols[symbol.index()].hash(&mut h2);
+                            addend.hash(&mut h);
+                            addend.hash(&mut h2);
                         }
-                    }
+                        other => {
+                            other.hash(&mut h);
+                            other.hash(&mut h2);
+                        }
+                    },
                     Opcode::Call => {
                         let callee = &func.callees[rec.aux as usize];
                         callee.symbol.hash(&mut h);
@@ -181,11 +175,7 @@ impl ShapeKey {
                     ea.hash(&mut h);
                     ea.hash(&mut h2);
                 }
-                Terminator::Branch {
-                    cond,
-                    then_target,
-                    else_target,
-                } => {
+                Terminator::Branch { cond, then_target, else_target } => {
                     feed!(1u8);
                     feed!(cond.0);
                     feed!(then_target.block.0);
@@ -197,11 +187,7 @@ impl ShapeKey {
                     ea.hash(&mut h);
                     ea.hash(&mut h2);
                 }
-                Terminator::Switch {
-                    discriminant,
-                    cases,
-                    otherwise,
-                } => {
+                Terminator::Switch { discriminant, cases, otherwise } => {
                     feed!(2u8);
                     feed!(discriminant.0);
                     feed!(cases.len());
@@ -265,11 +251,7 @@ pub struct TrackedQueryOracle<'a> {
 
 impl<'a> TrackedQueryOracle<'a> {
     pub fn new(types: &'a RecordedTypes, summaries: &'a HashMap<String, FunctionSummary>) -> Self {
-        Self {
-            types,
-            summaries,
-            deps: RefCell::new(QueryDeps::default()),
-        }
+        Self { types, summaries, deps: RefCell::new(QueryDeps::default()) }
     }
 
     pub fn size_align(&self, ty: TyId) -> Option<SizeAlign> {
@@ -281,7 +263,6 @@ impl<'a> TrackedQueryOracle<'a> {
     pub fn field_offset(&self, ty: TyId, variant: Option<u32>, field: u32) -> u64 {
         let off = self
             .types
-            
             .aggregate(ty)
             .and_then(|agg| {
                 if let Some(v) = variant {
@@ -291,20 +272,14 @@ impl<'a> TrackedQueryOracle<'a> {
                 }
             })
             .map_or(u64::from(field) * 8, |fl| fl.offset);
-        self.deps
-            .borrow_mut()
-            .field_offset_queries
-            .push((ty.0, variant, field, off));
+        self.deps.borrow_mut().field_offset_queries.push((ty.0, variant, field, off));
         off
     }
 
     pub fn callee_summary(&self, symbol: &str) -> Option<&'a FunctionSummary> {
         let sum = self.summaries.get(symbol);
         let fp = sum.map_or(0, |s| s.fingerprint);
-        self.deps
-            .borrow_mut()
-            .callee_summaries
-            .push((symbol.to_owned(), fp));
+        self.deps.borrow_mut().callee_summaries.push((symbol.to_owned(), fp));
         sum
     }
 
@@ -368,13 +343,10 @@ impl CodeCache {
     }
 
     pub fn insert(&mut self, key: CacheKey, shape: ShapeKey, encoded: EncodedFunction) {
-        self.shape_canonical
-            .entry(shape)
-            .or_insert_with(|| encoded.symbol.clone());
+        self.shape_canonical.entry(shape).or_insert_with(|| encoded.symbol.clone());
         self.entries.insert(key, encoded);
     }
 }
-
 
 /// Compute a Safe-ICF fingerprint of an encoded function's exact machine bytes + relocations.
 pub fn safe_icf_fingerprint(encoded: &EncodedFunction) -> u64 {
@@ -389,4 +361,3 @@ pub fn safe_icf_fingerprint(encoded: &EncodedFunction) -> u64 {
     }
     h.finish()
 }
-

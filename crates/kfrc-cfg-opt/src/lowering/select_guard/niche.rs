@@ -23,9 +23,7 @@ fn width(f: &Function, v: ValueId) -> Option<u8> {
 // width of the *comparison result* may differ from both operands.
 fn test(f: &Function, v: ValueId) -> Option<(ValueId, u64, bool)> {
     let r = f.inst(v);
-    if r.op != Opcode::BinOp || r.is_pinned() || r.is_dead() {
-        return None;
-    }
+    if r.op != Opcode::BinOp || r.is_pinned() || r.is_dead() { return None; }
     let ne = match decode_binop(r.aux) {
         BinaryOp::Eq => false,
         BinaryOp::Ne => true,
@@ -48,17 +46,10 @@ impl Guard {
     fn new(f: &Function, tag: ValueId, literal: u64) -> Option<Self> {
         let r = f.inst(tag);
         let predicate = ValueId(r.aux);
-        if r.is_pinned()
-            || r.is_dead()
-            || !matches!(f.types.shape(f.ty(predicate)), TypeShape::Bool)
-        {
-            return None;
-        }
+        if r.is_pinned() || r.is_dead() || !matches!(f.types.shape(f.ty(predicate)), TypeShape::Bool) { return None; }
         let bits = width(f, tag)?;
         let (a, b) = (ValueId(r.a), ValueId(r.b));
-        if width(f, a)? != bits || width(f, b)? != bits {
-            return None;
-        }
+        if width(f, a)? != bits || width(f, b)? != bits { return None; }
         let (present_if, payload) = if scalar_const_u64(f, b) == Some(literal) {
             (true, a)
         } else if scalar_const_u64(f, a) == Some(literal) {
@@ -68,30 +59,20 @@ impl Guard {
         };
         // A raw pointer type alone never implies a nonzero value.
         let can_bypass = match f.fact(payload) {
-            ValueFact::UnsignedRange { min, max }
-                if min <= max && max <= u64::MAX >> (64 - bits) =>
-            {
+            ValueFact::UnsignedRange { min, max } if min <= max && max <= u64::MAX >> (64 - bits) => {
                 !(min..=max).contains(&literal)
             }
             ValueFact::NonNull => bits == 64 && literal == 0,
             ValueFact::Const(k) => k <= u64::MAX >> (64 - bits) && k != literal,
             _ => false,
         };
-        Some(Self {
-            tag,
-            predicate,
-            present_if,
-            literal,
-            can_bypass,
-        })
+        Some(Self { tag, predicate, present_if, literal, can_bypass })
     }
 
     fn payload(self, f: &Function, mut v: ValueId) -> ValueId {
         for _ in 0..4 {
             let r = f.inst(v);
-            if r.op != Opcode::Select || r.is_dead() || r.is_pinned() {
-                break;
-            }
+            if r.op != Opcode::Select || r.is_dead() || r.is_pinned() { break; }
             let p = ValueId(r.aux);
             let take = if p == self.predicate {
                 self.present_if
@@ -104,9 +85,7 @@ impl Guard {
                 break;
             };
             let arm = ValueId(if take { r.a } else { r.b });
-            if width(f, v).is_none() || width(f, v) != width(f, arm) {
-                break;
-            }
+            if width(f, v).is_none() || width(f, v) != width(f, arm) { break; }
             v = arm;
         }
         v
@@ -118,13 +97,9 @@ impl Guard {
 /// width, *before* extending; signed and truncating casts are excluded.
 fn bounded_case(f: &Function, tag: ValueId, k: u64) -> Option<(ValueId, u64)> {
     let pick = f.inst(tag);
-    if pick.is_dead() || pick.is_pinned() {
-        return None;
-    }
+    if pick.is_dead() || pick.is_pinned() { return None; }
     let check = f.inst(ValueId(pick.aux));
-    if check.op != Opcode::BinOp || check.is_signed() || check.is_dead() || check.is_pinned() {
-        return None;
-    }
+    if check.op != Opcode::BinOp || check.is_signed() || check.is_dead() || check.is_pinned() { return None; }
     let (a, b) = (ValueId(pick.a), ValueId(pick.b));
     let (payload, other) = match decode_binop(check.aux) {
         BinaryOp::Le => (a, b),
@@ -179,15 +154,9 @@ pub(crate) fn fold(f: &mut Function) -> bool {
     let mut stack = Vec::new();
     for i in 0..f.blocks.len() {
         let block = &f.blocks[i];
-        let Some((cond, then_target, else_target)) = block.term.as_branch() else {
-            continue;
-        };
-        if block.is_feature_guard || then_target.block == else_target.block {
-            continue;
-        }
-        let Some((tag, key, ne)) = test(f, cond) else {
-            continue;
-        };
+        let Some((cond, then_target, else_target)) = block.term.as_branch() else { continue; };
+        if block.is_feature_guard || then_target.block == else_target.block { continue; }
+        let Some((tag, key, ne)) = test(f, cond) else { continue; };
         let Some(g) = Guard::new(f, tag, key) else {
             if let Some((src, k)) = bounded_case(f, tag, key)
                 && let Some(pos) = block.insts.iter().position(|&v| v == cond)
@@ -201,11 +170,7 @@ pub(crate) fn fold(f: &mut Function) -> bool {
             }
             continue;
         };
-        let (yes, no) = if ne {
-            (then_target, else_target)
-        } else {
-            (else_target, then_target)
-        };
+        let (yes, no) = if ne { (then_target, else_target) } else { (else_target, then_target) };
         let parent = BlockId(i as u32);
         if g.can_bypass {
             let (then_target, else_target) = if g.present_if { (yes, no) } else { (no, yes) };
@@ -217,26 +182,18 @@ pub(crate) fn fold(f: &mut Function) -> bool {
         // of edges, so this dominance tree is valid for the whole sweep.
         let (dom, preds) = analysis.get_or_insert_with(|| DomTree::build_with_predecessors(f));
         let root = yes.block;
-        if root == BlockId(0)
-            || root == parent
-            || preds[root.index()] != [parent]
-            || dom.idom[root.index()] != parent
-        {
+        if root == BlockId(0) || root == parent || preds[root.index()] != [parent] || dom.idom[root.index()] != parent {
             continue;
         }
         stack.clear();
         stack.push(root);
         for _ in 0..8 {
             let Some(bb) = stack.pop() else { break };
-            if f.blocks[bb.index()].is_feature_guard {
-                continue;
-            }
+            if f.blocks[bb.index()].is_feature_guard { continue; }
             for j in 0..f.blocks[bb.index()].insts.len() {
                 let v = f.blocks[bb.index()].insts[j];
                 let r = f.inst(v);
-                if r.is_dead() {
-                    continue;
-                }
+                if r.is_dead() { continue; }
                 let mut new = r;
                 match r.op {
                     Opcode::Store => new.b = g.payload(f, ValueId(r.b)).0,

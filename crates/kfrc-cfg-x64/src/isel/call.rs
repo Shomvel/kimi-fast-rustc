@@ -3,12 +3,7 @@ use kfrc_cfg_regalloc::RegClass;
 use super::*;
 
 impl<'a> IselCtx<'a> {
-    pub(super) fn lower_call_inst(
-        &mut self,
-        v: ValueId,
-        rec: kfrc_cfg_ir::ir::InstRec,
-        out: &mut Vec<MInst>,
-    ) {
+    pub(super) fn lower_call_inst(&mut self, v: ValueId, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
         let callee = &self.func.callees[rec.aux as usize];
         let raw_args = self.func.extra_slice(rec.a, rec.b);
         if let Some(desc_str) = callee.symbol.strip_prefix(crate::asm::X86_ASM_PREFIX)
@@ -20,9 +15,7 @@ impl<'a> IselCtx<'a> {
             let mut inputs: Vec<(PReg, Reg)> = Vec::new();
             let mut sym_names: Vec<Option<String>> = vec![None; desc.args.len()];
             for (ai, &arg_spec) in desc.args.iter().enumerate() {
-                let Some(&arg_raw) = raw_args.get(ai) else {
-                    continue;
-                };
+                let Some(&arg_raw) = raw_args.get(ai) else { continue; };
                 let arg_v = ValueId(arg_raw);
                 match arg_spec {
                     crate::asm::AsmArg::Gpr { reg, .. } => {
@@ -35,16 +28,13 @@ impl<'a> IselCtx<'a> {
                             let arec = self.func.inst(cur);
                             match arec.op {
                                 Opcode::SymbolAddr => {
-                                    sym_names[ai] =
-                                        Some(self.func.symbols[arec.aux as usize].clone());
+                                    sym_names[ai] = Some(self.func.symbols[arec.aux as usize].clone());
                                     break;
                                 }
                                 Opcode::Const => {
-                                    if let ConstData::SymbolAddress { symbol, .. } =
-                                        self.func.consts[arec.aux as usize]
+                                    if let ConstData::SymbolAddress { symbol, .. } = self.func.consts[arec.aux as usize]
                                     {
-                                        sym_names[ai] =
-                                            Some(self.func.symbols[symbol.index()].clone());
+                                        sym_names[ai] = Some(self.func.symbols[symbol.index()].clone());
                                     }
                                     break;
                                 }
@@ -89,32 +79,19 @@ impl<'a> IselCtx<'a> {
                 out.push(MInst::MFence);
                 return;
             }
-            Some(kfrc_cfg_ir::ir::AtomicCallKind::Load { bytes, signed })
-                if raw_args.len() == 1 =>
-            {
+            Some(kfrc_cfg_ir::ir::AtomicCallKind::Load { bytes, signed }) if raw_args.len() == 1 => {
                 let dst = self.vreg_of(v);
                 let mem = self.select_mem_op(ValueId(raw_args[0]), 0);
-                out.push(MInst::AtomicLoad {
-                    dst: Reg::Virt(dst),
-                    mem,
-                    bytes,
-                });
+                out.push(MInst::AtomicLoad { dst: Reg::Virt(dst), mem, bytes });
                 if signed && bytes < 8 {
                     self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
                 }
                 return;
             }
-            Some(kfrc_cfg_ir::ir::AtomicCallKind::Store { bytes, seq_cst })
-                if raw_args.len() == 2 =>
-            {
+            Some(kfrc_cfg_ir::ir::AtomicCallKind::Store { bytes, seq_cst }) if raw_args.len() == 2 => {
                 let mem = self.select_mem_op(ValueId(raw_args[0]), 0);
                 let src = self.ensure_gpr_vreg(ValueId(raw_args[1]), out);
-                out.push(MInst::AtomicStore {
-                    mem,
-                    src: Reg::Virt(src),
-                    bytes,
-                    seq_cst,
-                });
+                out.push(MInst::AtomicStore { mem, src: Reg::Virt(src), bytes, seq_cst });
                 return;
             }
             _ => {}
@@ -127,8 +104,8 @@ impl<'a> IselCtx<'a> {
         if let Some(gprs) = callee.wide_return_gprs()
             && !raw_args.is_empty()
         {
-            let dst_ptr = (!self.wide_edges.calls.contains_key(&v))
-                .then(|| self.ensure_gpr_vreg(ValueId(raw_args[0]), out));
+            let dst_ptr =
+                (!self.wide_edges.calls.contains_key(&v)).then(|| self.ensure_gpr_vreg(ValueId(raw_args[0]), out));
             let modes = callee.abi.args.get(1..).unwrap_or_default();
             let expanded = self.expand_call_args_abi(&raw_args[1..], modes, callee.abi.c_variadic, out);
             let mut extra_rets: Vec<(PReg, Reg)> = Vec::with_capacity(usize::from(gprs));
@@ -167,16 +144,16 @@ impl<'a> IselCtx<'a> {
             return;
         }
         self.emit_call_with_ret(
-            v, CallTarget::Direct(callee.symbol.clone()), raw_args, Some(&callee.abi), callee.calling_conv, out,
+            v,
+            CallTarget::Direct(callee.symbol.clone()),
+            raw_args,
+            Some(&callee.abi),
+            callee.calling_conv,
+            out,
         );
     }
 
-    pub(super) fn lower_call_indirect_inst(
-        &mut self,
-        v: ValueId,
-        rec: kfrc_cfg_ir::ir::InstRec,
-        out: &mut Vec<MInst>,
-    ) {
+    pub(super) fn lower_call_indirect_inst(&mut self, v: ValueId, rec: kfrc_cfg_ir::ir::InstRec, out: &mut Vec<MInst>) {
         self.has_calls = true;
         let slice = self.func.extra_slice(rec.a, rec.b);
         let abi = self.func.indirect_abis.get(rec.aux as usize);

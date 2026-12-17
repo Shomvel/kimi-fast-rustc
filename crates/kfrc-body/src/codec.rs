@@ -9,18 +9,17 @@
 use std::sync::Arc;
 
 use crate::body::{
-    AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BitCountKind, DataBinding,
-    DataObject, DataRelocation, FunctionAbi, FunnelDirection, IntegerIntrinsic,
+    AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BitCountKind, DataBinding, DataObject,
+    DataRelocation, FunctionAbi, FunnelDirection, IntegerIntrinsic,
 };
 use crate::fx_hash::{HashMap, HashSet};
 use crate::oracle::{
-    AggregateLayout, CastAbi, CastExtension, CastLane, EnumLayout, FieldLayout, FieldPerm,
-    PassMode, RecordedTypes, ScalarAbi, SemanticAggregate, SizeAlign, TagEncoding, VectorLayout,
+    AggregateLayout, CastAbi, CastExtension, CastLane, EnumLayout, FieldLayout, FieldPerm, PassMode, RecordedTypes,
+    ScalarAbi, SemanticAggregate, SizeAlign, TagEncoding, VectorLayout,
 };
 use crate::scalar_range::{ScalarValidRange, ScalarValidity};
 use crate::types::{
-    HeapAllocDecl, HeapAllocKind, IntegerWidth, Mutability, SemanticLoopHint, SemanticLoopKind,
-    TyId, TypeShape,
+    HeapAllocDecl, HeapAllocKind, IntegerWidth, Mutability, SemanticLoopHint, SemanticLoopKind, TyId, TypeShape,
 };
 
 /// Wire magic + format version for `.kfrc.ir` sections embedded inside `.rlib` ELF objects.
@@ -50,11 +49,7 @@ pub struct BinWriter {
 
 impl BinWriter {
     pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            body: Vec::with_capacity(cap),
-            strings: Vec::with_capacity(256),
-            str_map: HashMap::default(),
-        }
+        Self { body: Vec::with_capacity(cap), strings: Vec::with_capacity(256), str_map: HashMap::default() }
     }
 
     #[inline]
@@ -156,9 +151,7 @@ fn write_var_u64_raw(buf: &mut Vec<u8>, mut v: u64) {
             byte |= 0x80;
         }
         buf.push(byte);
-        if v == 0 {
-            break;
-        }
+        if v == 0 { break; }
     }
 }
 
@@ -178,35 +171,23 @@ impl<'a> BinReader<'a> {
         if &bytes[..KFRC_IR_MAGIC.len()] != KFRC_IR_MAGIC {
             return Err("kfrc-ir codec: magic/version mismatch".to_owned());
         }
-        let expected_ck = u64::from_le_bytes(
-            bytes[8..16]
-                .try_into()
-                .map_err(|_| "kfrc-ir codec: bad checksum header".to_owned())?,
-        );
+        let expected_ck =
+            u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| "kfrc-ir codec: bad checksum header".to_owned())?);
         let payload = &bytes[16..];
         let actual_ck = fnv1a_64(payload);
         if actual_ck != expected_ck {
-            return Err(format!(
-                "kfrc-ir codec: checksum mismatch (expected {expected_ck:#x}, got {actual_ck:#x})"
-            ));
+            return Err(format!("kfrc-ir codec: checksum mismatch (expected {expected_ck:#x}, got {actual_ck:#x})"));
         }
 
-        let mut reader = Self {
-            buf: payload,
-            pos: 0,
-            strings: Vec::new(),
-        };
+        let mut reader = Self { buf: payload, pos: 0, strings: Vec::new() };
         let n_strings = reader.read_usize()?;
         if n_strings > 1_000_000 {
-            return Err(format!(
-                "kfrc-ir codec: unreasonable string table size {n_strings}"
-            ));
+            return Err(format!("kfrc-ir codec: unreasonable string table size {n_strings}"));
         }
         let mut strings = Vec::with_capacity(n_strings);
         for _ in 0..n_strings {
             let raw = reader.read_bytes_slice()?;
-            let s = std::str::from_utf8(raw)
-                .map_err(|e| format!("kfrc-ir codec: invalid UTF-8 string: {e}"))?;
+            let s = std::str::from_utf8(raw).map_err(|e| format!("kfrc-ir codec: invalid UTF-8 string: {e}"))?;
             strings.push(s.to_owned());
         }
         reader.strings = strings;
@@ -220,10 +201,7 @@ impl<'a> BinReader<'a> {
 
     #[inline]
     pub fn read_u8(&mut self) -> Result<u8, String> {
-        let b = *self
-            .buf
-            .get(self.pos)
-            .ok_or_else(|| "kfrc-ir codec: unexpected EOF (u8)".to_owned())?;
+        let b = *self.buf.get(self.pos).ok_or_else(|| "kfrc-ir codec: unexpected EOF (u8)".to_owned())?;
         self.pos += 1;
         Ok(b)
     }
@@ -254,14 +232,9 @@ impl<'a> BinReader<'a> {
 
     #[inline]
     pub fn read_u64_fixed(&mut self) -> Result<u64, String> {
-        let end = self
-            .pos
-            .checked_add(8)
-            .ok_or_else(|| "kfrc-ir codec: offset overflow".to_owned())?;
-        let slice = self
-            .buf
-            .get(self.pos..end)
-            .ok_or_else(|| "kfrc-ir codec: unexpected EOF (u64_fixed)".to_owned())?;
+        let end = self.pos.checked_add(8).ok_or_else(|| "kfrc-ir codec: offset overflow".to_owned())?;
+        let slice =
+            self.buf.get(self.pos..end).ok_or_else(|| "kfrc-ir codec: unexpected EOF (u64_fixed)".to_owned())?;
         self.pos = end;
         Ok(u64::from_le_bytes(slice.try_into().unwrap()))
     }
@@ -281,8 +254,7 @@ impl<'a> BinReader<'a> {
 
     #[inline]
     pub fn read_usize(&mut self) -> Result<usize, String> {
-        usize::try_from(self.read_var_u64()?)
-            .map_err(|_| "kfrc-ir codec: usize overflow".to_owned())
+        usize::try_from(self.read_var_u64()?).map_err(|_| "kfrc-ir codec: usize overflow".to_owned())
     }
 
     #[inline]
@@ -305,14 +277,8 @@ impl<'a> BinReader<'a> {
     #[inline]
     pub fn read_bytes_slice(&mut self) -> Result<&'a [u8], String> {
         let len = self.read_usize()?;
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| "kfrc-ir codec: byte slice overflow".to_owned())?;
-        let slice = self
-            .buf
-            .get(self.pos..end)
-            .ok_or_else(|| "kfrc-ir codec: unexpected EOF (bytes)".to_owned())?;
+        let end = self.pos.checked_add(len).ok_or_else(|| "kfrc-ir codec: byte slice overflow".to_owned())?;
+        let slice = self.buf.get(self.pos..end).ok_or_else(|| "kfrc-ir codec: unexpected EOF (bytes)".to_owned())?;
         self.pos = end;
         Ok(slice)
     }
@@ -325,10 +291,7 @@ impl<'a> BinReader<'a> {
     #[inline]
     pub fn read_str(&mut self) -> Result<String, String> {
         let id = self.read_u32()? as usize;
-        self.strings
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("kfrc-ir codec: string id {id} out of bounds"))
+        self.strings.get(id).cloned().ok_or_else(|| format!("kfrc-ir codec: string id {id} out of bounds"))
     }
 }
 
@@ -601,9 +564,8 @@ impl Wire for ScalarValidRange {
         let bits = r.read_u8()?;
         let start = r.read_u128()?;
         let end = r.read_u128()?;
-        Self::new(bits, start, end).ok_or_else(|| {
-            format!("kfrc-ir codec: invalid ScalarValidRange ({bits}, {start}, {end})")
-        })
+        Self::new(bits, start, end)
+            .ok_or_else(|| format!("kfrc-ir codec: invalid ScalarValidRange ({bits}, {start}, {end})"))
     }
 }
 
@@ -649,11 +611,7 @@ macro_rules! packed {
     };
 }
 
-packed!(
-    HeapAllocDecl,
-    encode_heap_alloc_decl,
-    decode_heap_alloc_decl
-);
+packed!(HeapAllocDecl, encode_heap_alloc_decl, decode_heap_alloc_decl);
 packed!(AsmOptions, encode_asm_options, decode_asm_options);
 
 impl Wire for AsmTemplatePiece {
@@ -670,9 +628,7 @@ pub fn encode_data_object(w: &mut BinWriter, obj: &DataObject) {
     encode_data_binding(w, obj.binding);
     w.write_bytes(&obj.bytes);
     w.write_u64(obj.align);
-    let flags = u8::from(obj.writable)
-        | (u8::from(obj.thread_local) << 1)
-        | (u8::from(obj.unnamed_address) << 2);
+    let flags = u8::from(obj.writable) | (u8::from(obj.thread_local) << 1) | (u8::from(obj.unnamed_address) << 2);
     w.write_u8(flags);
     obj.relocations.encode(w);
 }
@@ -699,9 +655,7 @@ pub fn decode_data_object(r: &mut BinReader<'_>) -> Result<DataObject, String> {
 pub fn encode_heap_alloc_decl(w: &mut BinWriter, d: HeapAllocDecl) {
     d.kind.encode(w);
     d.elem_ty.encode(w);
-    let flags = u8::from(d.zeroed)
-        | (u8::from(d.elem_needs_drop) << 1)
-        | (u8::from(d.elidable_std_alloc) << 2);
+    let flags = u8::from(d.zeroed) | (u8::from(d.elem_needs_drop) << 1) | (u8::from(d.elidable_std_alloc) << 2);
     w.write_u8(flags);
     d.alloc_sym.encode(w);
 }
@@ -727,10 +681,7 @@ pub fn encode_asm_template_piece(w: &mut BinWriter, p: &AsmTemplatePiece) {
             w.write_u8(0);
             w.write_str(s);
         }
-        AsmTemplatePiece::Placeholder {
-            operand_idx,
-            modifier,
-        } => {
+        AsmTemplatePiece::Placeholder { operand_idx, modifier } => {
             w.write_u8(1);
             w.write_u16(*operand_idx);
             match modifier {
@@ -750,15 +701,9 @@ pub fn decode_asm_template_piece(r: &mut BinReader<'_>) -> Result<AsmTemplatePie
             let modifier = if raw_m == 0 {
                 None
             } else {
-                Some(
-                    char::from_u32(raw_m)
-                        .ok_or_else(|| format!("kfrc-ir codec: invalid char {raw_m}"))?,
-                )
+                Some(char::from_u32(raw_m).ok_or_else(|| format!("kfrc-ir codec: invalid char {raw_m}"))?)
             };
-            Ok(AsmTemplatePiece::Placeholder {
-                operand_idx,
-                modifier,
-            })
+            Ok(AsmTemplatePiece::Placeholder { operand_idx, modifier })
         }
         t => Err(format!("kfrc-ir codec: bad AsmTemplatePiece {t}")),
     }

@@ -10,8 +10,8 @@ pub fn next_graph_id() -> u64 {
 
 pub use kfrc_body::{HeapAllocDecl, HeapAllocKind};
 use kfrc_body::{
-    AsmOptions, AsmRegSpec, AsmTemplatePiece, CastKind, DataObject, FunctionAbi, IntegerIntrinsic,
-    RecordedTypes, TyId, TypeOracle, TypeShape,
+    AsmOptions, AsmRegSpec, AsmTemplatePiece, CastKind, DataObject, FunctionAbi, IntegerIntrinsic, RecordedTypes, TyId,
+    TypeOracle, TypeShape,
 };
 
 use crate::alias::{AliasDomain, EscapeState};
@@ -93,20 +93,14 @@ pub enum CallingConv {
     #[default]
     SysV,
     /// Specialized internal convention for `Result<T, E>`-shaped returns.
-    DualChannelResult {
-        ok_variant: u32,
-        err_variant: u32,
-    },
+    DualChannelResult { ok_variant: u32, err_variant: u32 },
     /// Pillar 2 cold slow-path convention (strictly gated on crate-internal, non-address-taken,
     /// and `is_nounwind == true`): callee preserves all GPRs except `rax`/`r11` so hot callers
     /// incur zero caller-saved GPR spills across cold branches.
     ColdPreserveMost,
     /// Pillar 2 wide multi-register return convention (crate-internal, non-address-taken):
     /// returns 24B–48B aggregates directly in up to 6 GPRs (`rax,rdx,rcx,rsi,rdi,r8`) + 2 XMMs.
-    WideMultiRegReturn {
-        gprs: u8,
-        xmms: u8,
-    },
+    WideMultiRegReturn { gprs: u8, xmms: u8 },
 }
 
 /// Constant payload stored in `Function::consts`.
@@ -116,7 +110,10 @@ pub enum ConstData {
     /// All-zero first-class SSA SIMD vector (`Vec128` / `Vec256` / `Vec512`); width from `func.ty(v)`.
     VecZero,
     ZeroSized,
-    SymbolAddress { symbol: SymbolId, addend: i64 },
+    SymbolAddress {
+        symbol: SymbolId,
+        addend: i64,
+    },
 }
 
 /// Jump target with explicit SSA block arguments (`edge_args[args.start..args.end]`).
@@ -167,17 +164,9 @@ pub enum Terminator {
     /// Unconditional branch passing block arguments.
     Goto(JumpTarget),
     /// Conditional branch on boolean/integer `cond != 0`.
-    Branch {
-        cond: ValueId,
-        then_target: JumpTarget,
-        else_target: JumpTarget,
-    },
+    Branch { cond: ValueId, then_target: JumpTarget, else_target: JumpTarget },
     /// Multi-way integer switch.
-    Switch {
-        discriminant: ValueId,
-        cases: Vec<(u64, JumpTarget)>,
-        otherwise: JumpTarget,
-    },
+    Switch { discriminant: ValueId, cases: Vec<(u64, JumpTarget)>, otherwise: JumpTarget },
     /// Return optional SSA value (`None` for unit/ZST).
     Return(Option<ValueId>),
     /// Explicit trap / panic abort (always classified as cold).
@@ -206,9 +195,7 @@ impl Terminator {
     #[inline]
     pub fn as_branch(&self) -> Option<(ValueId, JumpTarget, JumpTarget)> {
         match *self {
-            Self::Branch { cond, then_target, else_target } => {
-                Some((cond, then_target, else_target))
-            }
+            Self::Branch { cond, then_target, else_target } => Some((cond, then_target, else_target)),
             _ => None,
         }
     }
@@ -216,11 +203,7 @@ impl Terminator {
     /// Take `hit` when the condition has the expected polarity.
     #[inline]
     pub fn branch_on(cond: ValueId, expected: bool, hit: JumpTarget, miss: JumpTarget) -> Self {
-        if expected {
-            Self::branch(cond, hit, miss)
-        } else {
-            Self::branch(cond, miss, hit)
-        }
+        if expected { Self::branch(cond, hit, miss) } else { Self::branch(cond, miss, hit) }
     }
 
     /// Successors in execution encoding order, including parallel edges.
@@ -274,9 +257,7 @@ impl Terminator {
     #[inline]
     pub fn remap_operand(&mut self, mut map: impl FnMut(ValueId) -> ValueId) {
         match self {
-            Self::Branch { cond: v, .. }
-            | Self::Switch { discriminant: v, .. }
-            | Self::Return(Some(v)) => *v = map(*v),
+            Self::Branch { cond: v, .. } | Self::Switch { discriminant: v, .. } | Self::Return(Some(v)) => *v = map(*v),
             _ => {}
         }
     }
@@ -558,12 +539,7 @@ impl FuncFlags {
 pub type FunctionData = Function;
 
 impl Function {
-    pub fn new(
-        symbol: impl Into<String>,
-        abi: FunctionAbi,
-        return_ty: TyId,
-        types: RecordedTypes,
-    ) -> Self {
+    pub fn new(symbol: impl Into<String>, abi: FunctionAbi, return_ty: TyId, types: RecordedTypes) -> Self {
         Self {
             symbol: symbol.into(),
             calling_conv: CallingConv::SysV,
@@ -617,9 +593,7 @@ impl Function {
     /// directly derived address / `Load` / `Store` instructions whose alias domain is
     /// still `SHARED_UNKNOWN` or `NONE`, then refresh flow-sensitive `EscapeState`.
     pub fn propagate_param_alias_domains(&mut self) {
-        if self.frozen_ref_params == 0 && self.owned_move_params == 0 {
-            return;
-        }
+        if self.frozen_ref_params == 0 && self.owned_move_params == 0 { return; }
         let mut next_unique: u32 = 0;
         let mut next_frozen: u32 = 0;
         for i in 0..self.inst_table.len() {
@@ -637,9 +611,7 @@ impl Function {
         let mut stamped_unique = false;
 
         for (pi, &pv) in self.param_values.iter().take(64).enumerate() {
-            if pv.index() >= self.inst_table.len() {
-                continue;
-            }
+            if pv.index() >= self.inst_table.len() { continue; }
             let bit = 1u64 << pi;
             let cur = self.inst_table.get(pv).alias;
             if (self.frozen_ref_params & bit) != 0 {
@@ -656,17 +628,13 @@ impl Function {
                 derived.insert(pv, (dom, true));
             } else if (self.owned_move_params & bit) != 0 {
                 let is_word_ptr = self.types.size_of(self.ty(pv)) == Some(8);
-                if !is_word_ptr {
-                    continue;
-                }
+                if !is_word_ptr { continue; }
                 let dom = if cur.unique_index().is_some() {
                     cur
                 } else if cur.is_shared_unknown() || cur.is_none() {
                     let d = AliasDomain::unique(next_unique);
                     next_unique = next_unique.saturating_add(1);
-                    if d.unique_index().is_none() {
-                        continue;
-                    }
+                    if d.unique_index().is_none() { continue; }
                     self.inst_table.get_mut(pv).alias = d;
                     stamped_unique = true;
                     d
@@ -677,9 +645,7 @@ impl Function {
             }
         }
 
-        if derived.is_empty() {
-            return;
-        }
+        if derived.is_empty() { return; }
 
         let rpo = self.compute_rpo();
         for &bb in &rpo {
@@ -687,9 +653,7 @@ impl Function {
             for ii in 0..insts_len {
                 let v = self.blocks[bb.index()].insts[ii];
                 let rec = self.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
+                if rec.is_dead() { continue; }
                 match rec.op {
                     Opcode::Copy => {
                         if let Some(&(dom, is_frozen)) = derived.get(&ValueId(rec.a)) {
@@ -733,9 +697,7 @@ impl Function {
                             // 2) Owned move param (`Box<T>` -> `Unique<T>` -> `NonNull<T>` -> `*const T`)
                             //    unwraps zero-offset 8B wrapper fields.
                             let ok = if is_frozen {
-                                rec.aux == 0
-                                    && is_8b
-                                    && self.types.shape(src_ty).is_shared_ref()
+                                rec.aux == 0 && is_8b && self.types.shape(src_ty).is_shared_ref()
                             } else {
                                 is_8b
                                     && self
@@ -789,10 +751,12 @@ impl Function {
     #[inline]
     pub fn has_opcode_flag(&self, mask: u16) -> bool {
         assert_eq!(mask & (FuncFlags::HAS_I128 | FuncFlags::HAS_LOOPS | FuncFlags::HAS_SWITCH), 0);
-        self.blocks.iter().any(|b| b.insts.iter().any(|&v| {
-            let r = self.inst(v);
-            !r.is_dead() && FuncFlags::for_opcode(r.op) & mask != 0
-        }))
+        self.blocks.iter().any(|b| {
+            b.insts.iter().any(|&v| {
+                let r = self.inst(v);
+                !r.is_dead() && FuncFlags::for_opcode(r.op) & mask != 0
+            })
+        })
     }
 
     /// Compute 16-bit `FuncFlags` in one O(N) scan over live instructions.
@@ -893,16 +857,11 @@ impl Function {
     #[inline]
     pub fn mark_dead(&mut self, v: ValueId) {
         let rec = self.inst_table.get_mut(v);
-        if rec.is_dead() {
-            return;
-        }
+        if rec.is_dead() { return; }
         let op = rec.op;
         rec.mark_dead();
         self.bump_def_epoch();
-        if matches!(
-            op,
-            Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect
-        ) {
+        if matches!(op, Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect) {
             self.bump_mem_epoch();
         }
         if matches!(op, Opcode::HeapAlloc | Opcode::HeapFree) {
@@ -951,12 +910,7 @@ impl Function {
     #[inline]
     pub fn slots_have_verified_conflict(&self, a: usize, b: usize) -> Option<bool> {
         if *self.slot_liveness_verified.get(a)? && *self.slot_liveness_verified.get(b)? {
-            let word = self
-                .slot_conflict_bits
-                .get(a)?
-                .get(b / 64)
-                .copied()
-                .unwrap_or(0);
+            let word = self.slot_conflict_bits.get(a)?.get(b / 64).copied().unwrap_or(0);
             Some((word & (1u64 << (b % 64))) != 0)
         } else {
             None
@@ -969,7 +923,8 @@ impl Function {
             for &v in &block.insts {
                 let rec = self.inst_table.get_mut(v);
                 if (rec.op == Opcode::StorageDead || (include_live && rec.op == Opcode::StorageLive))
-                    && !rec.is_dead() && selected(SlotId(rec.aux))
+                    && !rec.is_dead()
+                    && selected(SlotId(rec.aux))
                 {
                     rec.mark_dead();
                     erased = true;
@@ -1007,9 +962,7 @@ impl Function {
         }
         let mut erased = Vec::new();
         self.erase_markers(true, |s| {
-            if used.get(s.index()) != Some(&false) {
-                return false;
-            }
+            if used.get(s.index()) != Some(&false) { return false; }
             if erased.is_empty() {
                 erased.resize(used.len(), false);
             }
@@ -1032,9 +985,7 @@ impl Function {
     /// Narrow integers must also have the same signedness because `iN` values are sign-extended
     /// while `uN` values are zero-extended.
     pub fn same_bank_and_scalar_width(&self, dst_ty: TyId, src_ty: TyId) -> bool {
-        if dst_ty == src_ty {
-            return true;
-        }
+        if dst_ty == src_ty { return true; }
         let dv = self.vec_width_bits(dst_ty);
         let sv = self.vec_width_bits(src_ty);
         if dv.is_some() || sv.is_some() {
@@ -1047,10 +998,12 @@ impl Function {
                 let bits = a.bits(64);
                 bits == b.bits(64) && !self.needs_integer_extension_cast(dst_ty, src_ty)
             }
-            (TypeShape::Bool, TypeShape::Int { width, .. })
-            | (TypeShape::Int { width, .. }, TypeShape::Bool) => width.bits(64) == 8,
-            (TypeShape::Char, TypeShape::Int { width, .. })
-            | (TypeShape::Int { width, .. }, TypeShape::Char) => width.bits(64) == 32,
+            (TypeShape::Bool, TypeShape::Int { width, .. }) | (TypeShape::Int { width, .. }, TypeShape::Bool) => {
+                width.bits(64) == 8
+            }
+            (TypeShape::Char, TypeShape::Int { width, .. }) | (TypeShape::Int { width, .. }, TypeShape::Char) => {
+                width.bits(64) == 32
+            }
             (TypeShape::Bool, TypeShape::Char) | (TypeShape::Char, TypeShape::Bool) => false,
             _ => {
                 let ds = self.types.size_of(dst_ty);
@@ -1091,9 +1044,7 @@ impl Function {
 
     #[inline]
     pub fn live_slot_count(&self) -> usize {
-        (0..self.slots.len())
-            .filter(|&i| !self.is_slot_retired(SlotId(i as u32)))
-            .count()
+        (0..self.slots.len()).filter(|&i| !self.is_slot_retired(SlotId(i as u32))).count()
     }
 
     #[inline]
@@ -1121,10 +1072,7 @@ impl Function {
     /// Resolve the `HeapAllocDecl` for an `Opcode::HeapAlloc` instruction's `rec.aux`.
     #[inline]
     pub fn heap_alloc_decl(&self, aux: u32) -> HeapAllocDecl {
-        self.heap_allocs
-            .get(aux as usize)
-            .copied()
-            .unwrap_or_else(|| HeapAllocDecl::legacy(aux == 1))
+        self.heap_allocs.get(aux as usize).copied().unwrap_or_else(|| HeapAllocDecl::legacy(aux == 1))
     }
 
     #[inline]
@@ -1247,7 +1195,8 @@ impl Function {
     #[inline]
     pub fn scalar_literal(&self, v: ValueId) -> Option<u128> {
         let r = self.insts().get(v.index())?;
-        if r.op == Opcode::Const && !r.is_dead()
+        if r.op == Opcode::Const
+            && !r.is_dead()
             && let ConstData::Scalar(bits) = self.consts.get(r.aux as usize)?
         {
             return Some(*bits);
@@ -1267,17 +1216,13 @@ impl Function {
 
     #[inline]
     pub fn is_weak_extern_symbol(&self, sid: SymbolId) -> bool {
-        self.symbols
-            .get(sid.index())
-            .is_some_and(|name| self.weak_extern_symbols.contains(name))
+        self.symbols.get(sid.index()).is_some_and(|name| self.weak_extern_symbols.contains(name))
     }
 
     /// Bytes safe for compile-time table evaluation. A symbol must denote a
     /// single, non-interposable definition without relocations or TLS.
     pub fn readonly_table(&self, name: &str) -> Option<&[u8]> {
-        if !cfg!(target_endian = "little") || self.weak_extern_symbols.contains(name) {
-            return None;
-        }
+        if !cfg!(target_endian = "little") || self.weak_extern_symbols.contains(name) { return None; }
         let mut defs = self.data_objects.iter().filter(|o| o.symbol == name);
         let data = defs.next()?;
         (data.shareable_table() && defs.next().is_none()).then_some(data.bytes.as_slice())
@@ -1287,12 +1232,11 @@ impl Function {
     /// data can establish this domain; other symbols may alias writable memory.
     pub fn symbol_alias(&self, sid: SymbolId) -> AliasDomain {
         let name = &self.symbols[sid.index()];
-        if self.data_objects.iter().any(|o| {
-            o.symbol == *name
-                && o.binding == kfrc_body::DataBinding::Local
-                && !o.writable
-                && !o.thread_local
-        }) {
+        if self
+            .data_objects
+            .iter()
+            .any(|o| o.symbol == *name && o.binding == kfrc_body::DataBinding::Local && !o.writable && !o.thread_local)
+        {
             AliasDomain::READONLY_CONST
         } else {
             AliasDomain::SHARED_UNKNOWN
@@ -1304,11 +1248,7 @@ impl Function {
     pub fn alloc_symbol_address(&mut self, name: &str, addend: i64, ty: TyId) -> ValueId {
         let symbol = self.intern_symbol(name);
         let alias = self.symbol_alias(symbol);
-        let fact = if self.is_weak_extern_symbol(symbol) {
-            ValueFact::Unknown
-        } else {
-            ValueFact::NonNull
-        };
+        let fact = if self.is_weak_extern_symbol(symbol) { ValueFact::Unknown } else { ValueFact::NonNull };
         let rec = if addend == 0 {
             InstRec::new(Opcode::SymbolAddr, alias, symbol.0, 0, 0)
         } else {
@@ -1362,10 +1302,7 @@ impl Function {
     #[inline]
     pub fn alloc_inst(&mut self, rec: InstRec, ty: TyId, fact: ValueFact) -> ValueId {
         self.bump_def_epoch();
-        if matches!(
-            rec.op,
-            Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect
-        ) {
+        if matches!(rec.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect) {
             self.bump_mem_epoch();
         }
         if matches!(rec.op, Opcode::HeapAlloc | Opcode::HeapFree) {
@@ -1406,13 +1343,7 @@ impl Function {
     }
 
     #[inline]
-    pub fn append_inst(
-        &mut self,
-        block: BlockId,
-        rec: InstRec,
-        ty: TyId,
-        fact: ValueFact,
-    ) -> ValueId {
+    pub fn append_inst(&mut self, block: BlockId, rec: InstRec, ty: TyId, fact: ValueFact) -> ValueId {
         let id = self.alloc_inst(rec, ty, fact);
         self.blocks[block.index()].insts.push(id);
         id
@@ -1483,9 +1414,7 @@ impl Function {
     pub fn strip_copies(&self, mut v: ValueId, depth: usize) -> ValueId {
         for _ in 0..depth {
             let Some(r) = self.get_inst(v) else { break };
-            if r.op != Opcode::Copy {
-                break;
-            }
+            if r.op != Opcode::Copy { break; }
             v = ValueId(r.a);
         }
         v
@@ -1505,24 +1434,17 @@ impl Function {
         &'a self,
         ids: &'a [ValueId],
     ) -> impl DoubleEndedIterator<Item = (usize, ValueId, InstRec)> + 'a {
-        ids.iter().enumerate().filter_map(move |(pos, &v)| {
-            self.live_inst(v).map(|rec| (pos, v, rec))
-        })
+        ids.iter().enumerate().filter_map(move |(pos, &v)| self.live_inst(v).map(|rec| (pos, v, rec)))
     }
 
     #[inline]
-    pub fn live_insts<'a>(
-        &'a self,
-        ids: &'a [ValueId],
-    ) -> impl DoubleEndedIterator<Item = (ValueId, InstRec)> + 'a {
+    pub fn live_insts<'a>(&'a self, ids: &'a [ValueId]) -> impl DoubleEndedIterator<Item = (ValueId, InstRec)> + 'a {
         self.live_positions(ids).map(|(_, v, rec)| (v, rec))
     }
 
     /// Count of live (non-dead) instructions across all blocks.
     pub fn live_inst_count(&self) -> usize {
-        self.blocks.iter()
-            .map(|b| b.params.len() + self.live_insts(&b.insts).count())
-            .sum()
+        self.blocks.iter().map(|b| b.params.len() + self.live_insts(&b.insts).count()).sum()
     }
 
     /// Iterate all operand `ValueId`s referenced by instruction `v`.
@@ -1726,11 +1648,7 @@ impl Function {
 
     /// Collect additional per-use information in the same traversal as
     /// saturated SSA use counts. Edges belong to their source block.
-    pub fn recompute_uses_and_visit(
-        &mut self,
-        rpo: &[BlockId],
-        visit: impl FnMut(BlockId, ValueId),
-    ) {
+    pub fn recompute_uses_and_visit(&mut self, rpo: &[BlockId], visit: impl FnMut(BlockId, ValueId)) {
         let counts = self.use_counts_and_visit(rpo, visit);
         for (rec, c) in self.insts_mut().iter_mut().zip(counts) {
             rec.uses = c;
@@ -1739,11 +1657,7 @@ impl Function {
 
     /// Saturating counts for a read-only snapshot of the reachable blocks.
     /// Discard after changing instructions or edges.
-    pub fn use_counts_and_visit(
-        &self,
-        rpo: &[BlockId],
-        mut visit: impl FnMut(BlockId, ValueId),
-    ) -> Vec<u8> {
+    pub fn use_counts_and_visit(&self, rpo: &[BlockId], mut visit: impl FnMut(BlockId, ValueId)) -> Vec<u8> {
         let mut counts = vec![0u8; self.num_insts()];
         for &bb in rpo {
             let block = &self.blocks[bb.index()];
@@ -1784,14 +1698,10 @@ impl Function {
                 visited[bb.index()] = true;
                 let (first, rest) = match &self.blocks[bb.index()].term {
                     Terminator::Goto(t) => (t.block, Pending::Finish),
-                    Terminator::Branch {
-                        then_target,
-                        else_target,
-                        ..
-                    } => (then_target.block, Pending::Second(else_target.block)),
-                    Terminator::Switch {
-                        cases, otherwise, ..
-                    } => match cases.first() {
+                    Terminator::Branch { then_target, else_target, .. } => {
+                        (then_target.block, Pending::Second(else_target.block))
+                    }
+                    Terminator::Switch { cases, otherwise, .. } => match cases.first() {
                         Some((_, t)) => (t.block, Pending::Cases(1)),
                         None => (otherwise.block, Pending::Finish),
                     },
@@ -1805,9 +1715,7 @@ impl Function {
                 next = Some(first);
                 continue;
             }
-            let Some((bb, rest)) = stack.last_mut() else {
-                break;
-            };
+            let Some((bb, rest)) = stack.last_mut() else { break; };
             next = match rest {
                 Pending::Finish => {
                     order.push(*bb);
@@ -1820,10 +1728,7 @@ impl Function {
                     Some(target)
                 }
                 Pending::Cases(i) => {
-                    let Terminator::Switch {
-                        cases, otherwise, ..
-                    } = &self.blocks[bb.index()].term
-                    else {
+                    let Terminator::Switch { cases, otherwise, .. } = &self.blocks[bb.index()].term else {
                         unreachable!()
                     };
                     if let Some((_, t)) = cases.get(*i) {
@@ -1877,7 +1782,9 @@ impl Function {
         let mut outside = vec![false; defs.len()];
         for &bb in rpo {
             self.for_each_block_operand(&self.blocks[bb.index()], |op| {
-                if let Some(Some(db)) = defs.get(op.index()) && *db != bb {
+                if let Some(Some(db)) = defs.get(op.index())
+                    && *db != bb
+                {
                     outside[op.index()] = true;
                 }
             });
@@ -1931,12 +1838,7 @@ impl Function {
         self.analyze_cfg_order(rpo, &rpo_pos, None);
     }
 
-    fn analyze_cfg_order(
-        &mut self,
-        rpo: &[BlockId],
-        rpo_pos: &[u32],
-        preds: Option<&[Vec<BlockId>]>,
-    ) {
+    fn analyze_cfg_order(&mut self, rpo: &[BlockId], rpo_pos: &[u32], preds: Option<&[Vec<BlockId>]>) {
         // 1. Detect back-edges (`succ_rpo <= cur_rpo`) and loop headers.
         let mut has_loops = false;
         for bb in &mut self.blocks {
@@ -1954,8 +1856,8 @@ impl Function {
             });
         }
         self.has_loops = has_loops;
-        self.single_natural_loop = back_edges.first().is_some_and(|&(_, header)|
-            back_edges.iter().all(|&(_, target)| target == header));
+        self.single_natural_loop =
+            back_edges.first().is_some_and(|&(_, header)| back_edges.iter().all(|&(_, target)| target == header));
 
         // Mark natural loop bodies by walking predecessors from back-edge tail to header.
         if has_loops {
@@ -2018,9 +1920,7 @@ impl Function {
                     }
                     self.mark_term_escapes(bb, &mut eout);
                 } else {
-                    if ein == block.escape_in {
-                        continue;
-                    }
+                    if ein == block.escape_in { continue; }
                     eout = eout.merge(block.escape_out);
                 }
                 if eout != block.escape_out {
@@ -2036,9 +1936,7 @@ impl Function {
                 }
                 self.blocks[i].escape_in = ein;
             }
-            if !revisit {
-                break;
-            }
+            if !revisit { break; }
             first = false;
         }
 
@@ -2048,9 +1946,7 @@ impl Function {
             b.is_cold = b.term.is_cold_exit() || b.returns_err;
         }
         for &bb in rpo.iter().rev() {
-            if self.blocks[bb.index()].is_cold {
-                continue;
-            }
+            if self.blocks[bb.index()].is_cold { continue; }
             let mut has_succ = false;
             let mut all_cold = true;
             self.blocks[bb.index()].term.for_each_target(|t| {
@@ -2075,11 +1971,7 @@ impl Function {
         let idx = v.index();
         if idx < self.num_insts() {
             let r = self.inst(v);
-            if matches!(r.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes) {
-                AliasDomain::NONE
-            } else {
-                r.alias
-            }
+            if matches!(r.op, Opcode::Load | Opcode::Store | Opcode::CopyBytes) { AliasDomain::NONE } else { r.alias }
         } else {
             AliasDomain::NONE
         }
@@ -2092,11 +1984,7 @@ impl Function {
     #[inline]
     pub fn ptr_access_alias(&self, v: ValueId) -> AliasDomain {
         let dom = self.value_ptr_alias(v);
-        if dom.is_none() {
-            AliasDomain::SHARED_UNKNOWN
-        } else {
-            dom
-        }
+        if dom.is_none() { AliasDomain::SHARED_UNKNOWN } else { dom }
     }
 
     /// Reconcile an access with its rewritten pointer. A load's tag describes
@@ -2141,19 +2029,10 @@ impl Function {
 
     /// Like `mark_inst_escapes`, but for `Opcode::Call` skips marking argument `i` escaped
     /// when bit `i` of `nocapture_mask` is set (proven non-capturing by interprocedural `fnattr`).
-    pub fn mark_inst_escapes_with_nocapture(
-        &self,
-        v: ValueId,
-        esc: &mut EscapeState,
-        nocapture_mask: u64,
-    ) {
-        if !v.is_valid() || v.index() >= self.num_insts() {
-            return;
-        }
+    pub fn mark_inst_escapes_with_nocapture(&self, v: ValueId, esc: &mut EscapeState, nocapture_mask: u64) {
+        if !v.is_valid() || v.index() >= self.num_insts() { return; }
         let rec = self.inst(v);
-        if rec.is_dead() {
-            return;
-        }
+        if rec.is_dead() { return; }
         let alias_of = |raw: u32| -> AliasDomain { self.value_ptr_alias(ValueId(raw)) };
         match rec.op {
             Opcode::Escape => {
@@ -2260,15 +2139,9 @@ impl Function {
     /// True if `v` has type `&T` where `T: Freeze` (guaranteed immutable shared borrow,
     /// eligible for `EscapeState::mark_ro_escaped`, `rust-semantics.md` §B1).
     pub fn is_freeze_shared_ref_val(&self, v: ValueId) -> bool {
-        if !v.is_valid() || v.index() >= self.num_insts() {
-            return false;
-        }
+        if !v.is_valid() || v.index() >= self.num_insts() { return false; }
         let ty = self.ty(v);
-        if let TypeShape::Reference {
-            mutability: kfrc_body::Mutability::Not,
-            pointee,
-        } = self.types.shape(ty)
-        {
+        if let TypeShape::Reference { mutability: kfrc_body::Mutability::Not, pointee } = self.types.shape(ty) {
             self.is_type_guaranteed_freeze(*pointee)
         } else {
             false
@@ -2277,9 +2150,7 @@ impl Function {
 
     /// True if `ty` is proven `Freeze` (via `RecordedTypes::is_freeze` or structural primitives).
     pub fn is_type_guaranteed_freeze(&self, ty: TyId) -> bool {
-        if self.types.is_freeze(ty) {
-            return true;
-        }
+        if self.types.is_freeze(ty) { return true; }
         match self.types.shape(ty) {
             TypeShape::Bool
             | TypeShape::Char
@@ -2289,9 +2160,9 @@ impl Function {
             | TypeShape::Str
             | TypeShape::Reference { .. }
             | TypeShape::RawPointer { .. } => true,
-            TypeShape::Array { element, .. }
-            | TypeShape::Slice { element }
-            | TypeShape::Simd { element, .. } => self.is_type_guaranteed_freeze(*element),
+            TypeShape::Array { element, .. } | TypeShape::Slice { element } | TypeShape::Simd { element, .. } => {
+                self.is_type_guaranteed_freeze(*element)
+            }
             TypeShape::Tuple(elems) => elems.iter().all(|&e| self.is_type_guaranteed_freeze(e)),
             _ => false,
         }
@@ -2301,9 +2172,7 @@ impl Function {
     /// Required before assigning `AliasDomain::Unique` to `&mut T` or `Box<T>` (Rust `noalias`
     /// is unsound for `!Unpin` self-referential types such as `Pin<&mut Generator>`).
     pub fn is_type_guaranteed_unpin(&self, ty: TyId) -> bool {
-        if self.types.is_unpin(ty) {
-            return true;
-        }
+        if self.types.is_unpin(ty) { return true; }
         match self.types.shape(ty) {
             TypeShape::Bool
             | TypeShape::Char
@@ -2316,9 +2185,9 @@ impl Function {
             | TypeShape::Reference { .. }
             | TypeShape::RawPointer { .. }
             | TypeShape::PlaceAddress { .. } => true,
-            TypeShape::Array { element, .. }
-            | TypeShape::Slice { element }
-            | TypeShape::Simd { element, .. } => self.is_type_guaranteed_unpin(*element),
+            TypeShape::Array { element, .. } | TypeShape::Slice { element } | TypeShape::Simd { element, .. } => {
+                self.is_type_guaranteed_unpin(*element)
+            }
             TypeShape::Tuple(elems) => elems.iter().all(|&e| self.is_type_guaranteed_unpin(e)),
             _ => false,
         }
@@ -2375,21 +2244,8 @@ impl Function {
             let align = size.next_power_of_two().clamp(1, 64);
             Some(kfrc_body::SizeAlign { size, align })
         });
-        let ty = self.types.intern(
-            TypeShape::Simd {
-                element,
-                lanes,
-                nominal: None,
-            },
-            layout,
-        );
-        self.types.record_vector(
-            ty,
-            kfrc_body::VectorLayout {
-                element,
-                lanes: u32::from(lanes),
-            },
-        );
+        let ty = self.types.intern(TypeShape::Simd { element, lanes, nominal: None }, layout);
+        self.types.record_vector(ty, kfrc_body::VectorLayout { element, lanes: u32::from(lanes) });
         ty
     }
 }
@@ -2417,21 +2273,14 @@ pub fn scalar_int_info_in(types: &RecordedTypes, ty: TyId) -> Option<(u8, bool)>
         TypeShape::Bool => Some((1, false)),
         TypeShape::Char => Some((32, false)),
         TypeShape::Int { width, signed } => Some((width.bits(64), *signed)),
-        TypeShape::Reference { .. }
-        | TypeShape::RawPointer { .. }
-        | TypeShape::PlaceAddress { .. } => {
-            if types.semantic().is_product(ty) {
-                None
-            } else {
-                Some((64, false))
-            }
+        TypeShape::Reference { .. } | TypeShape::RawPointer { .. } | TypeShape::PlaceAddress { .. } => {
+            if types.semantic().is_product(ty) { None } else { Some((64, false)) }
         }
         _ => None,
     }
 }
 
-impl Function {
-}
+impl Function {}
 
 /// Cooper-Harvey-Kennedy fast iterative dominator tree over RPO blocks.
 #[derive(Clone, Debug)]
@@ -2481,14 +2330,8 @@ impl DomTree {
             for &bb in rpo.iter().skip(1) {
                 let mut new_idom = BlockId::NONE;
                 for &p in &preds[bb.index()] {
-                    if rpo_pos[p.index()] == u32::MAX || !idom[p.index()].is_valid() {
-                        continue;
-                    }
-                    new_idom = if !new_idom.is_valid() {
-                        p
-                    } else {
-                        intersect(p, new_idom, &idom)
-                    };
+                    if rpo_pos[p.index()] == u32::MAX || !idom[p.index()].is_valid() { continue; }
+                    new_idom = if !new_idom.is_valid() { p } else { intersect(p, new_idom, &idom) };
                 }
                 if new_idom.is_valid() && idom[bb.index()] != new_idom {
                     idom[bb.index()] = new_idom;
@@ -2508,12 +2351,7 @@ impl DomTree {
             idom[rpo[0].index()] = BlockId::NONE;
         }
 
-        let dom = Self {
-            rpo,
-            rpo_pos,
-            idom,
-            children,
-        };
+        let dom = Self { rpo, rpo_pos, idom, children };
         (dom, preds)
     }
 
@@ -2525,22 +2363,15 @@ impl DomTree {
     }
 
     pub fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {
-        if self.rpo_pos[a.index()] == u32::MAX || self.rpo_pos[b.index()] == u32::MAX {
-            return false;
-        }
+        if self.rpo_pos[a.index()] == u32::MAX || self.rpo_pos[b.index()] == u32::MAX { return false; }
         while b.is_valid() {
-            if b == a {
-                return true;
-            }
-            if self.rpo_pos[b.index()] < self.rpo_pos[a.index()] {
-                return false;
-            }
+            if b == a { return true; }
+            if self.rpo_pos[b.index()] < self.rpo_pos[a.index()] { return false; }
             b = self.idom[b.index()];
         }
         false
     }
 }
-
 
 #[test]
 fn live_positions_keep_slice_indices_and_allow_snapshot_rewrites() {

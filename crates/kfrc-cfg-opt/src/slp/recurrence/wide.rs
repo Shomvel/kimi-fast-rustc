@@ -22,9 +22,7 @@ impl Countdown {
     pub(super) fn recognize(f: &Function, m: &Pack) -> Option<Self> {
         let h = &f.blocks[m.head.index()];
         let first = m.lanes[0];
-        if h.params.len() != 2 * LANES + 2 || first.offset != 0 {
-            return None;
-        }
+        if h.params.len() != 2 * LANES + 2 || first.offset != 0 { return None; }
         // Do not elide memory accesses in iterations replaced by the wide loop.
         if h.insts.iter().any(|&v| {
             let r = f.inst(v);
@@ -33,19 +31,13 @@ impl Countdown {
             return None;
         }
         let cmp = f.inst(m.cond);
-        if cmp.op != Opcode::BinOp || cmp.is_signed() {
-            return None;
-        }
+        if cmp.op != Opcode::BinOp || cmp.is_signed() { return None; }
         let op = decode_binop(cmp.aux);
         let rem = match (m.self_on_true, op) {
-            (true, BinaryOp::Ge) | (false, BinaryOp::Lt)
-                if scalar_const_u64(f, ValueId(cmp.b)) == Some(4) =>
-            {
+            (true, BinaryOp::Ge) | (false, BinaryOp::Lt) if scalar_const_u64(f, ValueId(cmp.b)) == Some(4) => {
                 ValueId(cmp.a)
             }
-            (true, BinaryOp::Le) | (false, BinaryOp::Gt)
-                if scalar_const_u64(f, ValueId(cmp.a)) == Some(4) =>
-            {
+            (true, BinaryOp::Le) | (false, BinaryOp::Gt) if scalar_const_u64(f, ValueId(cmp.a)) == Some(4) => {
                 ValueId(cmp.b)
             }
             _ => return None,
@@ -57,71 +49,35 @@ impl Countdown {
         {
             return None;
         }
-        let scalar: Vec<_> = (0..h.params.len())
-            .filter(|&i| !m.lanes.iter().any(|l| i == l.accum || i == l.sum))
-            .collect();
-        let len = scalar
-            .iter()
-            .position(|&i| h.params[i].0 == sub.a && m.next[i] == rem)?;
+        let scalar: Vec<_> =
+            (0..h.params.len()).filter(|&i| !m.lanes.iter().any(|l| i == l.accum || i == l.sum)).collect();
+        let len = scalar.iter().position(|&i| h.params[i].0 == sub.a && m.next[i] == rem)?;
         let ptr = 1 - len;
         let base = first.base;
         let br = f.inst(base);
         let param = h.params[scalar[ptr]];
         // ABI lowering may type the loop phi as a machine word and restore the pointer via PtrToPtr.
-        if base != param
-            && !(br.cast_kind() == Some(CastKind::PtrToPtr)
-                && br.a == param.0)
-        {
-            return None;
-        }
+        if base != param && !(br.cast_kind() == Some(CastKind::PtrToPtr) && br.a == param.0) { return None; }
         let bump = f.inst(m.next[scalar[ptr]]);
-        if bump.op != Opcode::FieldAddr || bump.a != base.0 || bump.aux != 4 {
-            return None;
-        }
-        Some(Self {
-            ptr,
-            len,
-            ptr_ty: f.ty(base),
-            flag: f.ty(m.cond),
-            alias: first.alias,
-        })
+        if bump.op != Opcode::FieldAddr || bump.a != base.0 || bump.aux != 4 { return None; }
+        Some(Self { ptr, len, ptr_ty: f.ty(base), flag: f.ty(m.cond), alias: first.alias })
     }
 
     fn cursor(&self, f: &mut Function, block: BlockId, ptr: ValueId) -> ValueId {
-        if f.ty(ptr) == self.ptr_ty {
-            ptr
-        } else {
-            f.emit_cast(block, CastKind::PtrToPtr, ptr, self.ptr_ty)
-        }
+        if f.ty(ptr) == self.ptr_ty { ptr } else { f.emit_cast(block, CastKind::PtrToPtr, ptr, self.ptr_ty) }
     }
 
-    fn advance(
-        &self,
-        f: &mut Function,
-        block: BlockId,
-        ptr: ValueId,
-        n: ValueId,
-        step: ValueId,
-    ) -> [ValueId; 2] {
+    fn advance(&self, f: &mut Function, block: BlockId, ptr: ValueId, n: ValueId, step: ValueId) -> [ValueId; 2] {
         let p = f.emit(block, InstRec::field_addr(AliasDomain::NONE, ptr, STEP), self.ptr_ty);
         let rem = f.emit_binop(block, BinaryOp::Sub, n, step, f.ty(n));
         if self.ptr == 0 { [p, rem] } else { [rem, p] }
     }
 
-    pub(super) fn add_prefix(
-        &self,
-        f: &mut Function,
-        tail: BlockId,
-        pre: BlockId,
-        seeds: &[ValueId],
-        zero: ValueId,
-    ) {
+    pub(super) fn add_prefix(&self, f: &mut Function, tail: BlockId, pre: BlockId, seeds: &[ValueId], zero: ValueId) {
         let pre = self.phased_prefix(f, tail, pre, seeds, zero);
         let wide = f.new_block();
         let vec_ty = f.ty(zero);
-        let params: Vec<_> = (0..4)
-            .map(|i| f.add_block_param(wide, f.ty(f.blocks[tail.index()].params[i])))
-            .collect();
+        let params: Vec<_> = (0..4).map(|i| f.add_block_param(wide, f.ty(f.blocks[tail.index()].params[i]))).collect();
         let n = params[self.len];
         let step = emit_scalar_const(f, pre, STEP.into(), f.ty(n));
         let limit = emit_scalar_const(f, pre, (STEP + 4).into(), f.ty(n));

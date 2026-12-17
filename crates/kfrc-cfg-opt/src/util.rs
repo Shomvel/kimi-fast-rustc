@@ -2,9 +2,7 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, Simd128Op, TypeOracle, TypeShape};
-use kfrc_cfg_ir::ir::{
-    BlockId, DomTree, Function, JumpTarget, Opcode, ValueFact, ValueId, decode_binop,
-};
+use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, JumpTarget, Opcode, ValueFact, ValueId, decode_binop};
 
 pub(crate) fn map_binop_to_simd(bop: BinaryOp, elem_bytes: u32) -> Option<Simd128Op> {
     match (bop, elem_bytes) {
@@ -47,9 +45,7 @@ impl EqualityBranch {
     pub fn read(f: &Function, bb: BlockId) -> Option<Self> {
         let (cond, then_target, else_target) = f.blocks[bb.index()].term.as_branch()?;
         let cmp = f.inst(cond);
-        if cmp.op != Opcode::BinOp {
-            return None;
-        }
+        if cmp.op != Opcode::BinOp { return None; }
         let (equal, other) = match decode_binop(cmp.aux) {
             BinaryOp::Eq => (then_target, else_target),
             BinaryOp::Ne => (else_target, then_target),
@@ -102,9 +98,7 @@ pub(crate) fn const_scalar_of(func: &Function, v: ValueId) -> Option<u64> {
         ValueFact::Const(c) => *c,
         _ => func.scalar_literal(v)?.try_into().ok()?,
     };
-    if func.types.is_wider_than_word(func.ty(v)) {
-        return None;
-    }
+    if func.types.is_wider_than_word(func.ty(v)) { return None; }
     Some(bits)
 }
 
@@ -121,9 +115,7 @@ pub(crate) fn collect_natural_loop(
     visited.insert(header);
     let mut work: Vec<BlockId> = back_preds.to_vec();
     while let Some(b) = work.pop() {
-        if !dom.dominates(header, b) {
-            return None;
-        }
+        if !dom.dominates(header, b) { return None; }
         if visited.insert(b) {
             for &p in &preds[b.index()] {
                 if !visited.contains(&p) {
@@ -141,9 +133,7 @@ pub(crate) fn collect_natural_loop(
 #[inline]
 pub(crate) fn resolve_remap_chain(map: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
     while let Some(&nv) = map.get(&v) {
-        if nv == v {
-            break;
-        }
+        if nv == v { break; }
         v = nv;
     }
     v

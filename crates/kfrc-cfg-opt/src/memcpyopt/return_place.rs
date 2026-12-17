@@ -22,9 +22,8 @@ pub(crate) fn forward_return_stores(f: &mut Function) -> bool {
 /// Keep a shared epilogue for inlining and aggregate simplification in S-IR.
 /// Once layout is fixed, a full-copy predecessor can return independently.
 pub(crate) fn forward_final_return(f: &mut Function) -> bool {
-    return_place(f).is_some_and(|(slot, dst)| {
-        forward_whole_return(f, slot, dst, true) || super::return_relay::fold(f, slot, dst)
-    })
+    return_place(f)
+        .is_some_and(|(slot, dst)| forward_whole_return(f, slot, dst, true) || super::return_relay::fold(f, slot, dst))
 }
 
 // Both words of a by-value ABI pair are captured at the definition,
@@ -49,9 +48,7 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
     let is_addr = |v| offset(v).is_some();
     let mut matched = None;
     for (bi, b) in f.blocks.iter().enumerate() {
-        if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) {
-            continue;
-        }
+        if !matches!(b.term, Terminator::Return(Some(v)) if v == dst) { continue; }
         for (v, r) in f.live_insts(&b.insts) {
             match r.op {
                 Opcode::Const | Opcode::SlotAddr => {}
@@ -71,9 +68,7 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
             }
         }
     }
-    let Some((exit, copy)) = matched else {
-        return false;
-    };
+    let Some((exit, copy)) = matched else { return false; };
 
     // The slot cannot escape or be observed except by the final copy. Every
     // construction block jumps straight to that copy. Delay its stores until
@@ -87,35 +82,24 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
             return false;
         }
         let mut escapes = false;
-        b.term
-            .for_each_target(|t| escapes |= f.edge_arg_slice(t.args).iter().copied().any(is_addr));
-        if escapes {
-            return false;
-        }
+        b.term.for_each_target(|t| escapes |= f.edge_arg_slice(t.args).iter().copied().any(is_addr));
+        if escapes { return false; }
         let mut block_writes = Vec::new();
         let mut copying = false;
         for (v, r) in f.live_insts(&b.insts) {
-            if v == copy {
-                continue;
-            }
+            if v == copy { continue; }
             if is_addr(v) {
                 addresses.push(v);
             } else if r.op == Opcode::Store && is_addr(ValueId(r.a)) {
-                if is_addr(ValueId(r.b))
-                    || !matches!(b.term, Terminator::Goto(t) if t.block == exit)
-                {
-                    return false;
-                }
-                let Some(sa) = f.types.size_align(f.ty(ValueId(r.b))) else {
-                    return false;
-                };
+                if is_addr(ValueId(r.b)) || !matches!(b.term, Terminator::Goto(t) if t.block == exit) { return false; }
+                let Some(sa) = f.types.size_align(f.ty(ValueId(r.b))) else { return false; };
                 let off = offset(ValueId(r.a)).unwrap() + u64::from(r.aux);
                 // After ABI lowering a scalar pair is an SSA snapshot, just
                 // like a vector. Neither word is read from the slot at commit.
                 let pair = lowered && sa.size == 16 && pair_snapshot(f, ValueId(r.b));
-                if !(matches!(sa.size, 1 | 2 | 4 | 8) || pair
-                    || f.vec_width_bits(f.ty(ValueId(r.b))).is_some()
-                        && matches!(sa.size, 16 | 32 | 64))
+                if !(matches!(sa.size, 1 | 2 | 4 | 8)
+                    || pair
+                    || f.vec_width_bits(f.ty(ValueId(r.b))).is_some() && matches!(sa.size, 16 | 32 | 64))
                     || off + sa.size > u64::from(f.slots[si].size)
                 {
                     return false;
@@ -141,31 +125,23 @@ fn forward_whole_return(f: &mut Function, slot: SlotId, dst: ValueId, lowered: b
                 // A copy's source bytes, unlike a scalar store's SSA value,
                 // are read when the copy executes. Do not delay that read
                 // across a call, a store, a trap or a lifetime boundary.
-                if copying && !matches!(r.op, Opcode::Const | Opcode::SlotAddr) {
-                    return false;
-                }
+                if copying && !matches!(r.op, Opcode::Const | Opcode::SlotAddr) { return false; }
                 f.for_each_operand(v, |op| escapes |= is_addr(op));
-                if escapes {
-                    return false;
-                }
+                if escapes { return false; }
             }
         }
         // A lifetime restart between stores can discard their contents.
         if !block_writes.is_empty() {
             if b.insts.iter().any(|&v| {
                 let r = f.inst(v);
-                !r.is_dead()
-                    && matches!(r.op, Opcode::StorageLive | Opcode::StorageDead)
-                    && r.aux == slot.0
+                !r.is_dead() && matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) && r.aux == slot.0
             }) {
                 return false;
             }
             writes.push((bi, block_writes));
         }
     }
-    if writes.is_empty() {
-        return false;
-    }
+    if writes.is_empty() { return false; }
     for (bi, stores) in writes {
         let alias = f.ptr_access_alias(dst);
         for &v in &stores {

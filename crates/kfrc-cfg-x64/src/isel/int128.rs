@@ -28,11 +28,7 @@ impl<'a> IselCtx<'a> {
                     out.push(MInst::cmp_imm64(orv, 0));
                     out.push(MInst::SetCc {
                         dst: Reg::Virt(dst),
-                        cc: if op == BinaryOp::Eq {
-                            CondCode::E
-                        } else {
-                            CondCode::Ne
-                        },
+                        cc: if op == BinaryOp::Eq { CondCode::E } else { CondCode::Ne },
                     });
                 }
                 BinaryOp::Cmp => {
@@ -88,10 +84,7 @@ impl<'a> IselCtx<'a> {
         }
 
         let hi_dead = self.u128_hi_dead.contains(&v)
-            && matches!(
-                op,
-                BinaryOp::Shr | BinaryOp::ShrUnchecked | BinaryOp::Shl | BinaryOp::ShlUnchecked
-            );
+            && matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked | BinaryOp::Shl | BinaryOp::ShlUnchecked);
         let dst_hi = if hi_dead {
             VReg(0)
         } else {
@@ -116,8 +109,7 @@ impl<'a> IselCtx<'a> {
             BinaryOp::Add | BinaryOp::AddUnchecked => {
                 let a_hi_zero = self.remat_consts.get(&a_hi) == Some(&0);
                 let b_hi_opt = self.val_to_vreg_hi[rhs_id.index()];
-                let b_hi_zero = b_hi_opt.is_none()
-                    || b_hi_opt.is_some_and(|h| self.remat_consts.get(&h) == Some(&0));
+                let b_hi_zero = b_hi_opt.is_none() || b_hi_opt.is_some_and(|h| self.remat_consts.get(&h) == Some(&0));
                 let carry = self.alloc_vreg();
                 out.push(MInst::AddCarry {
                     dst_lo: Reg::Virt(dst),
@@ -157,25 +149,17 @@ impl<'a> IselCtx<'a> {
                             self.func.consts.get(r.aux as usize),
                             Some(&ConstData::Scalar(c)) if (c >> 64) == 0
                         ),
-                        Opcode::PackWords => {
-                            kfrc_cfg_ir::pointer::scalar_const_u64(self.func, ValueId(r.b))
-                                == Some(0)
-                        }
-                        Opcode::Cast
-                            if decode_cast(r.aux) == CastKind::IntToInt =>
-                        {
-                            self.func
-                                .scalar_int_info(self.func.ty(ValueId(r.a)))
-                                .is_some_and(|(bits, signed)| !signed && bits <= 64)
-                        }
+                        Opcode::PackWords => kfrc_cfg_ir::pointer::scalar_const_u64(self.func, ValueId(r.b)) == Some(0),
+                        Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => self
+                            .func
+                            .scalar_int_info(self.func.ty(ValueId(r.a)))
+                            .is_some_and(|(bits, signed)| !signed && bits <= 64),
                         _ => false,
                     }
                 };
                 let b_hi = self.vreg_hi_or_zero(rhs_id, out);
-                let a_hi_zero =
-                    self.remat_consts.get(&a_hi) == Some(&0) || ir_hi_zero(lhs_id);
-                let b_hi_zero =
-                    self.remat_consts.get(&b_hi) == Some(&0) || ir_hi_zero(rhs_id);
+                let a_hi_zero = self.remat_consts.get(&a_hi) == Some(&0) || ir_hi_zero(lhs_id);
+                let b_hi_zero = self.remat_consts.get(&b_hi) == Some(&0) || ir_hi_zero(rhs_id);
                 if a_hi_zero && b_hi_zero {
                     // Exact 64×64→128 widening multiply in ONE hardware `mul` (`rax` + `rdx`)!
                     out.push(MInst::MulWide {
@@ -221,12 +205,7 @@ impl<'a> IselCtx<'a> {
                 self.reg_hints.insert(dst_hi, PReg::Rdx);
                 out.push(MInst::CallDirect {
                     symbol: sym.to_owned(),
-                    args: vec![
-                        Reg::Virt(a_lo),
-                        Reg::Virt(a_hi),
-                        Reg::Virt(b_lo),
-                        Reg::Virt(b_hi),
-                    ],
+                    args: vec![Reg::Virt(a_lo), Reg::Virt(a_hi), Reg::Virt(b_lo), Reg::Virt(b_hi)],
                     stack_args: Vec::new(),
                     ret: Some(Reg::Virt(dst)),
                     ret2: Some(Reg::Virt(dst_hi)),
@@ -269,11 +248,7 @@ impl<'a> IselCtx<'a> {
                     let lo_sm = self.alloc_vreg();
                     out.push(MInst::alu64(AluOp::Shl, lo_sm, a_lo, b_lo));
                     let zero = self.constant_reg(0, out);
-                    out.push(MInst::TestRI {
-                        lhs: Reg::Virt(b_lo),
-                        imm: 64,
-                        is_32: true,
-                    });
+                    out.push(MInst::TestRI { lhs: Reg::Virt(b_lo), imm: 64, is_32: true });
                     out.push(MInst::cmov64(dst, CondCode::Ne, zero, lo_sm));
                     return;
                 }
@@ -328,11 +303,7 @@ impl<'a> IselCtx<'a> {
                     });
                     let hi_sm = self.alloc_vreg();
                     out.push(MInst::alu64(r_op, hi_sm, a_hi, b_lo));
-                    out.push(MInst::TestRI {
-                        lhs: Reg::Virt(b_lo),
-                        imm: 64,
-                        is_32: true,
-                    });
+                    out.push(MInst::TestRI { lhs: Reg::Virt(b_lo), imm: 64, is_32: true });
                     out.push(MInst::cmov64(dst, CondCode::Ne, hi_sm, lo_sm));
                     if !hi_dead {
                         let hi_lg = if signed {
@@ -342,11 +313,7 @@ impl<'a> IselCtx<'a> {
                         } else {
                             self.constant_reg(0, out)
                         };
-                        out.push(MInst::TestRI {
-                            lhs: Reg::Virt(b_lo),
-                            imm: 64,
-                            is_32: true,
-                        });
+                        out.push(MInst::TestRI { lhs: Reg::Virt(b_lo), imm: 64, is_32: true });
                         out.push(MInst::cmov64(dst_hi, CondCode::Ne, hi_lg, hi_sm));
                     }
                     return;
@@ -369,11 +336,8 @@ impl<'a> IselCtx<'a> {
         op: AluOp,
     ) {
         let left = op == AluOp::Shl;
-        let (first, second, logical, inverse) = if left {
-            (lo, hi, AluOp::Shl, AluOp::Shr)
-        } else {
-            (hi, lo, AluOp::Shr, AluOp::Shl)
-        };
+        let (first, second, logical, inverse) =
+            if left { (lo, hi, AluOp::Shl, AluOp::Shr) } else { (hi, lo, AluOp::Shr, AluOp::Shl) };
         let amt = self.alloc_vreg();
         out.push(MInst::alu_imm32(AluOp::And, amt, count, 127));
         let s = self.alloc_vreg();
@@ -401,11 +365,8 @@ impl<'a> IselCtx<'a> {
         } else {
             zero
         };
-        let (small, large) = if left {
-            ([shifted, merged], [fill, shifted])
-        } else {
-            ([merged, shifted], [shifted, fill])
-        };
+        let (small, large) =
+            if left { ([shifted, merged], [fill, shifted]) } else { ([merged, shifted], [shifted, fill]) };
         for (i, dst) in [dst, dst_hi].into_iter().enumerate() {
             out.push(MInst::TestRI { lhs: amt.into(), imm: 64, is_32: true });
             out.push(MInst::cmov64(dst, CondCode::Ne, large[i], small[i]));
@@ -417,10 +378,7 @@ impl<'a> IselCtx<'a> {
         let op = decode_binop(rec.aux);
         let lhs_id = ValueId(rec.a);
         let rhs_id = ValueId(rec.b);
-        let (bits, signed) = self
-            .func
-            .scalar_int_info(self.func.ty(lhs_id))
-            .unwrap_or((64, rec.is_signed()));
+        let (bits, signed) = self.func.scalar_int_info(self.func.ty(lhs_id)).unwrap_or((64, rec.is_signed()));
         let lhs = self.vreg_of(lhs_id);
         let rhs = self.vreg_of(rhs_id);
         let dst = self.vreg_of(v);
@@ -437,18 +395,13 @@ impl<'a> IselCtx<'a> {
                 if !is_sub && !signed && bits == 64 {
                     // ADD r64, imm32 sign-extends. Keep shared large constants
                     // in registers rather than duplicating four literal bytes.
-                    let immediate = |v| self.const_i32(v).filter(|&n| {
-                        i8::try_from(n).is_ok() || self.func.inst(v).uses <= 1
-                    });
-                    if let Some((lhs, imm)) = immediate(rhs_id).map(|k| (a, k))
-                        .or_else(|| immediate(lhs_id).map(|k| (b, k)))
+                    let immediate =
+                        |v| self.const_i32(v).filter(|&n| i8::try_from(n).is_ok() || self.func.inst(v).uses <= 1);
+                    if let Some((lhs, imm)) =
+                        immediate(rhs_id).map(|k| (a, k)).or_else(|| immediate(lhs_id).map(|k| (b, k)))
                         && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_carry_imm")
                     {
-                        out.push(MInst::AddCarryImm {
-                            dst: Reg::Virt(dst),
-                            lhs: Reg::Virt(lhs),
-                            imm,
-                        });
+                        out.push(MInst::AddCarryImm { dst: Reg::Virt(dst), lhs: Reg::Virt(lhs), imm });
                     } else {
                         out.push(MInst::AddCarry {
                             dst_lo: Reg::Virt(dst),
@@ -534,10 +487,7 @@ impl<'a> IselCtx<'a> {
         let op0 = ValueId(ops[0]);
         let op0_ty = self.func.ty(op0);
         let is_128 = self.is_128_int(op0_ty).is_some();
-        let (bits, signed) = self
-            .func
-            .scalar_int_info(op0_ty)
-            .unwrap_or((if is_128 { 128 } else { 64 }, false));
+        let (bits, signed) = self.func.scalar_int_info(op0_ty).unwrap_or((if is_128 { 128 } else { 64 }, false));
 
         match intr {
             IntegerIntrinsic::BitCount { kind, zero_poison } => {
@@ -578,13 +528,7 @@ impl<'a> IselCtx<'a> {
                             ValueFact::UnsignedRange { min, .. } => min >= 1,
                             _ => false,
                         };
-                    out.push(MInst::BitOp {
-                        kind,
-                        bits,
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(s),
-                        nonzero: is_nz,
-                    });
+                    out.push(MInst::BitOp { kind, bits, dst: Reg::Virt(dst), src: Reg::Virt(s), nonzero: is_nz });
                 }
             }
             IntegerIntrinsic::ByteSwap => {
@@ -596,34 +540,18 @@ impl<'a> IselCtx<'a> {
                         self.val_to_vreg_hi[v.index()] = Some(h);
                         h
                     });
-                    out.push(MInst::Bswap {
-                        bits: 64,
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(hi),
-                    });
-                    out.push(MInst::Bswap {
-                        bits: 64,
-                        dst: Reg::Virt(d_hi),
-                        src: Reg::Virt(lo),
-                    });
+                    out.push(MInst::Bswap { bits: 64, dst: Reg::Virt(dst), src: Reg::Virt(hi) });
+                    out.push(MInst::Bswap { bits: 64, dst: Reg::Virt(d_hi), src: Reg::Virt(lo) });
                 } else {
                     let s = self.vreg_of(op0);
-                    out.push(MInst::Bswap {
-                        bits,
-                        dst: Reg::Virt(dst),
-                        src: Reg::Virt(s),
-                    });
+                    out.push(MInst::Bswap { bits, dst: Reg::Virt(dst), src: Reg::Virt(s) });
                 }
             }
             IntegerIntrinsic::BitReverse => {
                 // Reverse bits via bswap + 3 SWAR nibble/2-bit/1-bit swaps.
                 let rev64 = |this: &mut Self, x: VReg, w: u8, out: &mut Vec<MInst>| -> VReg {
                     let bsw = this.alloc_vreg();
-                    out.push(MInst::Bswap {
-                        bits: w,
-                        dst: Reg::Virt(bsw),
-                        src: Reg::Virt(x),
-                    });
+                    out.push(MInst::Bswap { bits: w, dst: Reg::Virt(bsw), src: Reg::Virt(x) });
                     let mut cur = bsw;
                     for (shift, mask) in [
                         (4i32, 0x0F0F_0F0F_0F0F_0F0Fu64 as i64),
@@ -749,11 +677,7 @@ impl<'a> IselCtx<'a> {
                 let combined = self.alloc_vreg();
                 out.push(MInst::alu64(AluOp::Or, combined, p1, p2));
                 let masked = self.emit_mask_bits(combined, bits, out);
-                out.push(MInst::CmpRI {
-                    lhs: Reg::Virt(s),
-                    imm: 0,
-                    is_32: true,
-                });
+                out.push(MInst::CmpRI { lhs: Reg::Virt(s), imm: 0, is_32: true });
                 out.push(MInst::cmov64(dst, CondCode::E, zero_case, masked));
             }
             IntegerIntrinsic::SaturatingAdd | IntegerIntrinsic::SaturatingSub => {
@@ -781,15 +705,8 @@ impl<'a> IselCtx<'a> {
                 if !signed {
                     let res = self.emit_mask_bits(raw, bits, out);
                     let sat_val = self.alloc_vreg();
-                    let sat_imm: i64 = if is_add {
-                        if bits >= 64 {
-                            -1i64
-                        } else {
-                            ((1u64 << bits) - 1) as i64
-                        }
-                    } else {
-                        0
-                    };
+                    let sat_imm: i64 =
+                        if is_add { if bits >= 64 { -1i64 } else { ((1u64 << bits) - 1) as i64 } } else { 0 };
                     self.remat_consts.insert(sat_val, sat_imm);
                     out.push(MInst::mov_imm(sat_val, sat_imm));
                     if is_add {
@@ -833,5 +750,4 @@ impl<'a> IselCtx<'a> {
             }
         }
     }
-
 }

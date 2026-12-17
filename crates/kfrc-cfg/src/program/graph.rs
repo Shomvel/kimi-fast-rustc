@@ -101,11 +101,7 @@ pub enum FuncStage {
     Sir(SirFunction),
     Lir(LirFunction),
     Encoded(EncodedFunction),
-    Adapter {
-        code: EncodedFunction,
-        owned_data: Vec<DataObject>,
-        shard_affinity: Option<GlobalSymId>,
-    },
+    Adapter { code: EncodedFunction, owned_data: Vec<DataObject>, shard_affinity: Option<GlobalSymId> },
     Dropped,
 }
 
@@ -162,20 +158,13 @@ impl SymbolNode {
     #[inline]
     pub fn is_weak_undefined(&self) -> bool {
         matches!(self.kind, SymbolKind::Extern)
-            && matches!(
-                self.linkage,
-                SymbolLinkage::External {
-                    binding: RefBinding::Weak,
-                    ..
-                }
-            )
+            && matches!(self.linkage, SymbolLinkage::External { binding: RefBinding::Weak, .. })
     }
 
     #[inline]
     pub fn set_defined_linkage(&mut self, linkage: SymbolLinkage) {
         debug_assert!(
-            !matches!(self.kind, SymbolKind::Extern)
-                && !matches!(linkage, SymbolLinkage::External { .. }),
+            !matches!(self.kind, SymbolKind::Extern) && !matches!(linkage, SymbolLinkage::External { .. }),
             "set_defined_linkage requires a defined node and non-External linkage"
         );
         self.linkage = linkage;
@@ -252,20 +241,12 @@ impl ProgramGraph {
     }
 
     /// Declare an undefined external reference (`Extern` paired strictly with `External`, L51).
-    pub fn declare_extern(
-        &mut self,
-        name: impl Into<String>,
-        binding: RefBinding,
-        hidden: bool,
-    ) -> GlobalSymId {
+    pub fn declare_extern(&mut self, name: impl Into<String>, binding: RefBinding, hidden: bool) -> GlobalSymId {
         let name = name.into();
         if let Some(&id) = self.by_name.get(&name) {
             let node = &mut self.nodes[id.index()];
             if matches!(node.kind, SymbolKind::Extern)
-                && let SymbolLinkage::External {
-                    binding: cur_b,
-                    hidden: cur_h,
-                } = node.linkage
+                && let SymbolLinkage::External { binding: cur_b, hidden: cur_h } = node.linkage
             {
                 // A Required ref strengthens a Weak ref.
                 let merged_b = if cur_b == RefBinding::Required || binding == RefBinding::Required {
@@ -273,10 +254,7 @@ impl ProgramGraph {
                 } else {
                     RefBinding::Weak
                 };
-                node.linkage = SymbolLinkage::External {
-                    binding: merged_b,
-                    hidden: cur_h && hidden,
-                };
+                node.linkage = SymbolLinkage::External { binding: merged_b, hidden: cur_h && hidden };
             }
             return id;
         }
@@ -331,22 +309,13 @@ impl ProgramGraph {
                     return Ok(id);
                 }
                 _ => {
-                    return Err(format!(
-                        "symbol kind conflict redefining `{name}` as function"
-                    ));
+                    return Err(format!("symbol kind conflict redefining `{name}` as function"));
                 }
             }
         }
         let id = GlobalSymId(self.nodes.len() as u32);
         self.by_name.insert(name.clone(), id);
-        self.nodes.push(SymbolNode {
-            id,
-            name,
-            linkage,
-            origin,
-            flags,
-            kind: SymbolKind::Func(func),
-        });
+        self.nodes.push(SymbolNode { id, name, linkage, origin, flags, kind: SymbolKind::Func(func) });
         Ok(id)
     }
 
@@ -396,23 +365,12 @@ impl ProgramGraph {
         }
         let id = GlobalSymId(self.nodes.len() as u32);
         self.by_name.insert(name.clone(), id);
-        self.nodes.push(SymbolNode {
-            id,
-            name,
-            linkage,
-            origin,
-            flags,
-            kind: SymbolKind::Data(obj),
-        });
+        self.nodes.push(SymbolNode { id, name, linkage, origin, flags, kind: SymbolKind::Data(obj) });
         Ok(id)
     }
 
     /// Define a lazily materialized runtime routine stub (atomic/volatile/clmul).
-    pub fn define_runtime(
-        &mut self,
-        name: impl Into<String>,
-        spec: RuntimeRoutineSpec,
-    ) -> GlobalSymId {
+    pub fn define_runtime(&mut self, name: impl Into<String>, spec: RuntimeRoutineSpec) -> GlobalSymId {
         let name = name.into();
         if let Some(&id) = self.by_name.get(&name) {
             return id;
@@ -433,8 +391,7 @@ impl ProgramGraph {
     /// True if `id` is conservatively protected by unresolved raw inline asm (L50).
     #[inline]
     pub fn is_protected_by_pending_asm(&self, id: GlobalSymId) -> bool {
-        self.asm_refs.pending
-            && (self.asm_refs.conservative_all || self.asm_refs.protected.contains(&id))
+        self.asm_refs.pending && (self.asm_refs.conservative_all || self.asm_refs.protected.contains(&id))
     }
 
     /// Return all undefined external symbol names carrying `RefBinding::Weak` (L51).
@@ -462,27 +419,16 @@ impl ProgramGraph {
                             kfrc_body::CodeRelocationKind::Call => RefEdgeKind::DirectCall,
                             _ => RefEdgeKind::AddressTaken,
                         };
-                        edges.push(RefEdge {
-                            target: reloc.target.clone(),
-                            kind,
-                        });
+                        edges.push(RefEdge { target: reloc.target.clone(), kind });
                     }
                 }
-                FuncStage::Adapter {
-                    code, owned_data, ..
-                } => {
+                FuncStage::Adapter { code, owned_data, .. } => {
                     for reloc in &code.relocations {
-                        edges.push(RefEdge {
-                            target: reloc.target.clone(),
-                            kind: RefEdgeKind::AddressTaken,
-                        });
+                        edges.push(RefEdge { target: reloc.target.clone(), kind: RefEdgeKind::AddressTaken });
                     }
                     for obj in owned_data {
                         for reloc in &obj.relocations {
-                            edges.push(RefEdge {
-                                target: reloc.target.clone(),
-                                kind: RefEdgeKind::DataReloc,
-                            });
+                            edges.push(RefEdge { target: reloc.target.clone(), kind: RefEdgeKind::DataReloc });
                         }
                     }
                 }
@@ -490,10 +436,7 @@ impl ProgramGraph {
             },
             SymbolKind::Data(obj) => {
                 for reloc in &obj.relocations {
-                    edges.push(RefEdge {
-                        target: reloc.target.clone(),
-                        kind: RefEdgeKind::DataReloc,
-                    });
+                    edges.push(RefEdge { target: reloc.target.clone(), kind: RefEdgeKind::DataReloc });
                 }
             }
             SymbolKind::Runtime(_) | SymbolKind::Extern => {}
@@ -507,9 +450,7 @@ impl ProgramGraph {
         let mut asm_ref_ids: Vec<GlobalSymId> = Vec::new();
         for i in 0..self.nodes.len() {
             let id = GlobalSymId(i as u32);
-            if !self.nodes[i].is_live() {
-                continue;
-            }
+            if !self.nodes[i].is_live() { continue; }
             // Check L50 pending raw inline asm templates in IR functions.
             let is_pending = match self.nodes[i].kind() {
                 SymbolKind::Func(f) => match &f.stage {
@@ -542,37 +483,25 @@ impl ProgramGraph {
             self.nodes[tid.index()].flags.set(SymbolFlags::ADDR_TAKEN);
         }
         for tid in asm_ref_ids {
-            self.nodes[tid.index()]
-                .flags
-                .set(SymbolFlags::ASM_REFERENCED);
+            self.nodes[tid.index()].flags.set(SymbolFlags::ASM_REFERENCED);
             self.roots.insert(tid);
         }
     }
 }
 
 /// Extract all outgoing symbol references from an S-IR or L-IR `Function` (`program-graph.md` §2).
-pub(crate) fn collect_ir_outgoing_refs(
-    func: &Function,
-    include_sir_implicit: bool,
-    out: &mut Vec<RefEdge>,
-) {
+pub(crate) fn collect_ir_outgoing_refs(func: &Function, include_sir_implicit: bool, out: &mut Vec<RefEdge>) {
     for c in &func.consts {
         if let ConstData::SymbolAddress { symbol, .. } = c
             && let Some(name) = func.symbols.get(symbol.index())
         {
-            out.push(RefEdge {
-                target: name.clone(),
-                kind: RefEdgeKind::AddressTaken,
-            });
+            out.push(RefEdge { target: name.clone(), kind: RefEdgeKind::AddressTaken });
         }
     }
     for asm in &func.inline_asms {
         for op in &asm.operands {
             if let IrAsmOperand::SymFn(sym) | IrAsmOperand::SymStatic(sym) = op {
-                out.push(RefEdge {
-                    target: sym.clone(),
-                    kind: RefEdgeKind::AsmRef,
-                });
+                out.push(RefEdge { target: sym.clone(), kind: RefEdgeKind::AsmRef });
             }
         }
     }
@@ -593,65 +522,37 @@ pub(crate) fn collect_ir_outgoing_refs(
                                             func.consts.get(ar.aux as usize)
                                         && let Some(name) = func.symbols.get(symbol.index())
                                     {
-                                        out.push(RefEdge {
-                                            target: name.clone(),
-                                            kind: RefEdgeKind::AsmRef,
-                                        });
+                                        out.push(RefEdge { target: name.clone(), kind: RefEdgeKind::AsmRef });
                                     } else if ar.op == Opcode::SymbolAddr
                                         && let Some(name) = func.symbols.get(ar.aux as usize)
                                     {
-                                        out.push(RefEdge {
-                                            target: name.clone(),
-                                            kind: RefEdgeKind::AsmRef,
-                                        });
+                                        out.push(RefEdge { target: name.clone(), kind: RefEdgeKind::AsmRef });
                                     }
                                 }
                             }
                         } else {
-                            out.push(RefEdge {
-                                target: c.symbol.clone(),
-                                kind: RefEdgeKind::DirectCall,
-                            });
+                            out.push(RefEdge { target: c.symbol.clone(), kind: RefEdgeKind::DirectCall });
                         }
                     }
                 }
                 Opcode::SymbolAddr | Opcode::TlsAddr => {
                     if let Some(name) = func.symbols.get(rec.aux as usize) {
-                        out.push(RefEdge {
-                            target: name.clone(),
-                            kind: RefEdgeKind::AddressTaken,
-                        });
+                        out.push(RefEdge { target: name.clone(), kind: RefEdgeKind::AddressTaken });
                     }
                 }
                 Opcode::HeapAlloc if include_sir_implicit => {
-                    let sym = if rec.aux == 1 {
-                        "__rust_alloc_zeroed"
-                    } else {
-                        "__rust_alloc"
-                    };
-                    out.push(RefEdge {
-                        target: sym.to_owned(),
-                        kind: RefEdgeKind::ImplicitRuntime,
-                    });
+                    let sym = if rec.aux == 1 { "__rust_alloc_zeroed" } else { "__rust_alloc" };
+                    out.push(RefEdge { target: sym.to_owned(), kind: RefEdgeKind::ImplicitRuntime });
                 }
                 Opcode::HeapFree if include_sir_implicit => {
-                    out.push(RefEdge {
-                        target: "__rust_dealloc".to_owned(),
-                        kind: RefEdgeKind::ImplicitRuntime,
-                    });
+                    out.push(RefEdge { target: "__rust_dealloc".to_owned(), kind: RefEdgeKind::ImplicitRuntime });
                 }
                 Opcode::CopyBytes if include_sir_implicit => {
-                    out.push(RefEdge {
-                        target: "memcpy".to_owned(),
-                        kind: RefEdgeKind::ImplicitRuntime,
-                    });
+                    out.push(RefEdge { target: "memcpy".to_owned(), kind: RefEdgeKind::ImplicitRuntime });
                 }
                 Opcode::FloatIntrinsic if include_sir_implicit => {
                     let intr = decode_float_intrinsic(rec.aux);
-                    let is_f32 = matches!(
-                        func.types.shape(func.ty(v)),
-                        kfrc_body::TypeShape::Float { bits: 32 }
-                    );
+                    let is_f32 = matches!(func.types.shape(func.ty(v)), kfrc_body::TypeShape::Float { bits: 32 });
                     let libm = match (intr, is_f32) {
                         (kfrc_body::FloatIntrinsic::Floor, true) => Some("floorf"),
                         (kfrc_body::FloatIntrinsic::Floor, false) => Some("floor"),
@@ -668,10 +569,7 @@ pub(crate) fn collect_ir_outgoing_refs(
                         _ => None,
                     };
                     if let Some(sym) = libm {
-                        out.push(RefEdge {
-                            target: sym.to_owned(),
-                            kind: RefEdgeKind::ImplicitRuntime,
-                        });
+                        out.push(RefEdge { target: sym.to_owned(), kind: RefEdgeKind::ImplicitRuntime });
                     }
                 }
                 Opcode::BinOp if include_sir_implicit => {
@@ -694,10 +592,7 @@ pub(crate) fn collect_ir_outgoing_refs(
                             (_, false) => "__udivti3",
                             (_, true) => "__divti3",
                         };
-                        out.push(RefEdge {
-                            target: sym.to_owned(),
-                            kind: RefEdgeKind::ImplicitRuntime,
-                        });
+                        out.push(RefEdge { target: sym.to_owned(), kind: RefEdgeKind::ImplicitRuntime });
                     }
                 }
                 _ => {}
@@ -766,19 +661,13 @@ pub fn alpha_rename_unit_locals(
         return Ok(rename_map);
     }
     if fns.values().any(has_pending_raw_asm_template) {
-        return Err(
-            "L50: cannot safely alpha-rename STB_LOCAL symbols in unit with Pending raw inline asm"
-                .into(),
-        );
+        return Err("L50: cannot safely alpha-rename STB_LOCAL symbols in unit with Pending raw inline asm".into());
     }
 
     // Rewrite functions & their internal references.
     let old_fns = std::mem::take(fns);
     for (old_name, mut func) in old_fns {
-        let new_name = rename_map
-            .get(&old_name)
-            .cloned()
-            .unwrap_or(old_name);
+        let new_name = rename_map.get(&old_name).cloned().unwrap_or(old_name);
         func.symbol = new_name.clone();
         for c in &mut func.callees {
             if let Some(rn) = rename_map.get(&c.symbol) {
@@ -818,10 +707,7 @@ pub fn alpha_rename_unit_locals(
     // Rewrite module data objects & their relocations.
     let old_data = std::mem::take(data);
     for (old_name, mut obj) in old_data {
-        let new_name = rename_map
-            .get(&old_name)
-            .cloned()
-            .unwrap_or(old_name);
+        let new_name = rename_map.get(&old_name).cloned().unwrap_or(old_name);
         obj.symbol = new_name.clone();
         for r in &mut obj.relocations {
             if let Some(rn) = rename_map.get(&r.target) {
@@ -903,8 +789,7 @@ impl ProgramGraph {
                     }
                     if matches!(fnode.stage, FuncStage::Sir(_)) {
                         let placeholder = FuncStage::Dropped;
-                        if let FuncStage::Sir(sir) = std::mem::replace(&mut fnode.stage, placeholder)
-                        {
+                        if let FuncStage::Sir(sir) = std::mem::replace(&mut fnode.stage, placeholder) {
                             sym_to_id.insert(node.name.clone(), node.id);
                             s_irs.insert(node.name.clone(), sir.into_inner());
                         }

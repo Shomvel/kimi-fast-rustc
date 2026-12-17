@@ -4,9 +4,7 @@
 //! conservative read/write barriers so the optimizer never drops, forwards, merges, or reorders
 //! them. Only referenced routines are emitted into the final ELF object.
 
-use kfrc_body::{
-    CodeRelocation, CodeRelocationKind, CodeSectionTier, DataBinding, DataObject, EncodedFunction,
-};
+use kfrc_body::{CodeRelocation, CodeRelocationKind, CodeSectionTier, DataBinding, DataObject, EncodedFunction};
 
 /// Global runtime CPU capability bitmask symbol (`Weak { hidden: true }` `.bss` byte).
 pub const CPU_CAPS_SYMBOL: &str = "__kfrc_cpu_caps";
@@ -309,15 +307,12 @@ pub fn lower_atomic_runtime(
                 AtomicOperation::Xor => {
                     code.extend_from_slice(&[0x48, 0x31, 0xf1]); // xorq %rsi, %rcx
                 }
-                AtomicOperation::Smax
-                | AtomicOperation::Smin
-                | AtomicOperation::Umax
-                | AtomicOperation::Umin => {
+                AtomicOperation::Smax | AtomicOperation::Smin | AtomicOperation::Umax | AtomicOperation::Umin => {
                     // Compare at exact width (rax - rsi), then cmov rsi -> rcx if rsi wins.
                     match bits {
-                        8 => code.extend_from_slice(&[0x40, 0x38, 0xf0]), // cmpb %sil, %al
+                        8 => code.extend_from_slice(&[0x40, 0x38, 0xf0]),  // cmpb %sil, %al
                         16 => code.extend_from_slice(&[0x66, 0x39, 0xf0]), // cmpw %si, %ax
-                        32 => code.extend_from_slice(&[0x39, 0xf0]),      // cmpl %esi, %eax
+                        32 => code.extend_from_slice(&[0x39, 0xf0]),       // cmpl %esi, %eax
                         64 => code.extend_from_slice(&[0x48, 0x39, 0xf0]), // cmpq %rsi, %rax
                         _ => unreachable!(),
                     }
@@ -428,13 +423,8 @@ pub fn lower_clmul_u64(symbol: &str) -> EncodedFunction {
     // movq %xmm0, %rdx          (66 48 0f 7e c2)
     // ret                       (c3)
     const CODE: &[u8] = &[
-        0x66, 0x48, 0x0f, 0x6e, 0xc7,
-        0x66, 0x48, 0x0f, 0x6e, 0xce,
-        0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00,
-        0x66, 0x48, 0x0f, 0x7e, 0xc0,
-        0x66, 0x0f, 0x73, 0xd8, 0x08,
-        0x66, 0x48, 0x0f, 0x7e, 0xc2,
-        0xc3,
+        0x66, 0x48, 0x0f, 0x6e, 0xc7, 0x66, 0x48, 0x0f, 0x6e, 0xce, 0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00, 0x66, 0x48,
+        0x0f, 0x7e, 0xc0, 0x66, 0x0f, 0x73, 0xd8, 0x08, 0x66, 0x48, 0x0f, 0x7e, 0xc2, 0xc3,
     ];
     EncodedFunction {
         symbol: symbol.to_owned(),

@@ -61,21 +61,13 @@ fn const_i32_of(func: &Function, v: ValueId) -> Option<i32> {
 #[inline]
 fn match_scaled_index(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     let rec = func.inst(v);
-    if rec.is_dead() || rec.is_pinned() || rec.op != Opcode::BinOp {
-        return None;
-    }
+    if rec.is_dead() || rec.is_pinned() || rec.op != Opcode::BinOp { return None; }
     let (bits, _) = func.scalar_int_info(func.ty(v))?;
-    if bits != 64 {
-        return None;
-    }
+    if bits != 64 { return None; }
     match decode_binop(rec.aux) {
         BinaryOp::Shl => {
             let sh = const_i32_of(func, ValueId(rec.b))?;
-            if (1..=3).contains(&sh) {
-                Some((ValueId(rec.a), 1u8 << (sh as u8)))
-            } else {
-                None
-            }
+            if (1..=3).contains(&sh) { Some((ValueId(rec.a), 1u8 << (sh as u8))) } else { None }
         }
         BinaryOp::Mul | BinaryOp::MulUnchecked => {
             if let Some(k) = const_i32_of(func, ValueId(rec.b))
@@ -105,15 +97,21 @@ fn constant_step(f: &Function, r: InstRec, disp: i32, rebasing: bool) -> Option<
         Opcode::FieldAddr => (a, i32::try_from(r.aux).ok()?),
         // The original address walk accepts arbitrary constant strides only
         // under wave6_algebra. Rebasing a SIB base always accepts them.
-        Opcode::IndexAddr if rebasing || matches!(r.aux, 1 | 2 | 4 | 8)
-            || !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra") =>
+        Opcode::IndexAddr
+            if rebasing
+                || matches!(r.aux, 1 | 2 | 4 | 8)
+                || !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra") =>
         {
             let scaled = i64::from(const_i32_of(f, b)?) * i64::from(r.aux);
             (a, i32::try_from(scaled).ok()?)
         }
         Opcode::BinOp => match decode_binop(r.aux) {
             BinaryOp::Add | BinaryOp::AddUnchecked => {
-                if let Some(k) = const_i32_of(f, b) { (a, k) } else { (b, const_i32_of(f, a)?) }
+                if let Some(k) = const_i32_of(f, b) {
+                    (a, k)
+                } else {
+                    (b, const_i32_of(f, a)?)
+                }
             }
             BinaryOp::Offset => (a, const_i32_of(f, b)?),
             BinaryOp::Sub | BinaryOp::SubUnchecked => (a, const_i32_of(f, b)?.checked_neg()?),
@@ -124,29 +122,19 @@ fn constant_step(f: &Function, r: InstRec, disp: i32, rebasing: bool) -> Option<
     Some((base, disp.checked_add(delta)?))
 }
 
-
 /// Prefer a scaled term in the right operand. Only addition can exchange
 /// base and index; the left operand of Offset is always the base.
-fn add_index(
-    f: &Function,
-    addr: ValueId,
-    r: InstRec,
-    absorbed: &mut Vec<ValueId>,
-) -> Option<(ValueId, ValueId, u8)> {
+fn add_index(f: &Function, addr: ValueId, r: InstRec, absorbed: &mut Vec<ValueId>) -> Option<(ValueId, ValueId, u8)> {
     let word = |v| f.types.size_of(f.ty(v)) == Some(8);
     let op = decode_binop(r.aux);
-    if !matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset) || !word(addr) {
-        return None;
-    }
+    if !matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset) || !word(addr) { return None; }
     let (a, b) = (ValueId(r.a), ValueId(r.b));
     for (base, term) in [(a, b), (b, a)] {
         if let Some((index, scale)) = match_scaled_index(f, term) {
             absorbed.extend([addr, term]);
             return Some((base, index, scale));
         }
-        if op == BinaryOp::Offset {
-            break;
-        }
+        if op == BinaryOp::Offset { break; }
     }
     if const_i32_of(f, a).is_none() && const_i32_of(f, b).is_none() && word(a) && word(b) {
         absorbed.push(addr);
@@ -154,7 +142,6 @@ fn add_index(
     }
     None
 }
-
 
 /// Fold [base + index * scale + disp] in consumer-to-producer order.
 /// Once an index is selected, the remaining walk can only rebase it:
@@ -171,9 +158,7 @@ pub(super) fn resolve_mem_addr(
     while remaining != 0 {
         remaining -= 1;
         let arec = func.inst(addr);
-        if arec.is_pinned() {
-            break;
-        }
+        if arec.is_pinned() { break; }
         if let Some((base, disp)) = constant_step(func, arec, extra_disp, index.is_some()) {
             absorbed.push(addr);
             addr = base;
@@ -185,18 +170,11 @@ pub(super) fn resolve_mem_addr(
                 && (index.is_none() || slot < 0)
             {
                 absorbed.push(addr);
-                return ResolvedMemAddr {
-                    base: ResolvedMemBase::RbpSlot(slot),
-                    index,
-                    disp: 0,
-                    absorbed,
-                };
+                return ResolvedMemAddr { base: ResolvedMemBase::RbpSlot(slot), index, disp: 0, absorbed };
             }
             break;
         }
-        if index.is_some() {
-            break;
-        }
+        if index.is_some() { break; }
         let (base, idx, scale) = match arec.op {
             Opcode::BinOp => {
                 let Some(parts) = add_index(func, addr, arec, &mut absorbed) else { break };
@@ -215,9 +193,7 @@ pub(super) fn resolve_mem_addr(
                     let op = decode_binop(irec.aux);
                     let delta = match op {
                         BinaryOp::Add | BinaryOp::AddUnchecked => k.checked_mul(stride),
-                        BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                            k.checked_neg().and_then(|nk| nk.checked_mul(stride))
-                        }
+                        BinaryOp::Sub | BinaryOp::SubUnchecked => k.checked_neg().and_then(|nk| nk.checked_mul(stride)),
                         _ => None,
                     };
                     if let Some(d) = delta
@@ -245,14 +221,11 @@ pub(super) fn resolve_mem_addr(
         };
         addr = base;
         index = Some((idx, scale));
-        if kfrc_cfg_ir::PassEnv::get().is_disabled("x64_rebase") {
-            break;
-        }
+        if kfrc_cfg_ir::PassEnv::get().is_disabled("x64_rebase") { break; }
         remaining = 6;
     }
     ResolvedMemAddr { base: ResolvedMemBase::VReg(addr), index, disp: extra_disp, absorbed }
 }
-
 
 /// Block-local memory effect epoch and 1B `AliasDomain` writer table (Backend v3 S4).
 pub(super) struct BlockEffectMap<'a> {
@@ -269,8 +242,7 @@ pub(super) struct BlockEffectMap<'a> {
 impl<'a> BlockEffectMap<'a> {
     pub(super) fn build(func: &Function, block: &'a BlockData, shared_offsets: &'a [i32]) -> Self {
         let n = block.insts.len();
-        let mut inst_pos: HashMap<ValueId, usize> =
-            HashMap::with_capacity_and_hasher(n, Default::default());
+        let mut inst_pos: HashMap<ValueId, usize> = HashMap::with_capacity_and_hasher(n, Default::default());
         let mut epoch = Vec::with_capacity(n + 1);
         let mut writers = Vec::new();
         let mut cur_epoch = 0u32;
@@ -279,9 +251,7 @@ impl<'a> BlockEffectMap<'a> {
             inst_pos.insert(iv, pi);
             epoch.push(cur_epoch);
             let rec = func.inst(iv);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             match rec.op {
                 Opcode::Store => {
                     cur_epoch += 1;
@@ -296,14 +266,7 @@ impl<'a> BlockEffectMap<'a> {
         }
         epoch.push(cur_epoch);
 
-        Self {
-            insts: &block.insts,
-            shared_offsets,
-            inst_pos,
-            epoch,
-            writers,
-            escape_out: block.escape_out,
-        }
+        Self { insts: &block.insts, shared_offsets, inst_pos, epoch, writers, escape_out: block.escape_out }
     }
 
     /// S4 Memory Alias Epoch guard: returns `true` iff sinking a `Load` with `load_alias`
@@ -322,22 +285,14 @@ impl<'a> BlockEffectMap<'a> {
         load: kfrc_cfg_ir::ir::InstRec,
     ) -> bool {
         debug_assert!(load_pos < consumer_pos);
-        if load.is_pinned() {
-            return false;
-        }
-        if self.epoch[load_pos + 1] == self.epoch[consumer_pos] {
-            return true;
-        }
+        if load.is_pinned() { return false; }
+        if self.epoch[load_pos + 1] == self.epoch[consumer_pos] { return true; }
         let load_alias = func.memory_access_alias(load);
         // Binary search first writer with `w_pos > load_pos`.
         let start = self.writers.partition_point(|&(wp, _, _)| wp <= load_pos);
         for &(wp, w_alias, hard_barrier) in &self.writers[start..] {
-            if wp >= consumer_pos {
-                break;
-            }
-            if hard_barrier {
-                return false;
-            }
+            if wp >= consumer_pos { break; }
+            if hard_barrier { return false; }
             if write_may_clobber_read(w_alias, load_alias, self.escape_out)
                 || (!self.shared_offsets.is_empty()
                     && frame_overlap(func, self.shared_offsets, load.a, func.inst(self.insts[wp]).a))
@@ -375,10 +330,19 @@ fn frame_overlap(f: &Function, offsets: &[i32], a: u32, b: u32) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DagMatch {
     /// A narrow store already discards all high bits of its source register.
-    StoreLow { src: ValueId, bytes: u8 },
+    StoreLow {
+        src: ValueId,
+        bytes: u8,
+    },
     /// Only the low bytes of this operation reach its sole consumer.
-    LowBinOp { lhs: ValueId, rhs: ValueId },
-    XmmLoad { load: ValueId, kind: crate::mir::XmmIntLoad },
+    LowBinOp {
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    XmmLoad {
+        load: ValueId,
+        kind: crate::mir::XmmIntLoad,
+    },
     /// `Store(addr, BinOp(Load(addr), imm32))` -> `MInst::AluMI`
     RmwImm {
         op: AluOp,
@@ -464,16 +428,14 @@ fn cover_absorbed_chain(
 // discards the same high bits. Never bypass a signed widening cast.
 fn truncation_source(func: &Function, v: ValueId, bits: u8) -> Option<ValueId> {
     let r = func.inst(v);
-    if r.op != Opcode::Cast || r.is_dead() || r.is_pinned() || r.uses != 1
-        || decode_cast(r.aux) != CastKind::IntToInt
-    {
+    if r.op != Opcode::Cast || r.is_dead() || r.is_pinned() || r.uses != 1 || decode_cast(r.aux) != CastKind::IntToInt {
         return None;
     }
     let src = ValueId(r.a);
     let TypeShape::Int { width: to, .. } = func.types.shape(func.ty(v)) else { return None };
     let TypeShape::Int { width: from, .. } = func.types.shape(func.ty(src)) else { return None };
-    (to.bits(64) == bits && from.bits(64) > bits && from.bits(64) <= 64
-        && func.inst(src).op != Opcode::Const).then_some(src)
+    (to.bits(64) == bits && from.bits(64) > bits && from.bits(64) <= 64 && func.inst(src).op != Opcode::Const)
+        .then_some(src)
 }
 
 mod xmm;
@@ -501,14 +463,13 @@ pub(super) fn match_block_dag(
     for pi in (0..block.insts.len()).rev() {
         let v = block.insts[pi];
         let rec = func.inst(v);
-        if rec.is_dead() || pre_skipped.contains(&v) || plan.covered.contains(&v) {
-            continue;
-        }
+        if rec.is_dead() || pre_skipped.contains(&v) || plan.covered.contains(&v) { continue; }
 
         match rec.op {
             Opcode::VecUnary | Opcode::VecBinOp => {
                 if let Some((kind, load, unpack)) = xmm::match_load(func, v, effects)
-                    && std::iter::once(&load).chain(unpack.iter().flatten())
+                    && std::iter::once(&load)
+                        .chain(unpack.iter().flatten())
                         .all(|n| !pre_skipped.contains(n) && !plan.covered.contains(n))
                 {
                     plan.covered.insert(load);
@@ -532,14 +493,16 @@ pub(super) fn match_block_dag(
                 {
                     let brec = func.inst(val_id);
                     if matches!(bits, 8 | 16 | 32)
-                        && !pre_skipped.contains(&val_id) && !plan.covered.contains(&val_id)
+                        && !pre_skipped.contains(&val_id)
+                        && !plan.covered.contains(&val_id)
                         && let Some(src) = truncation_source(func, val_id, bits)
                         && !kfrc_cfg_ir::PassEnv::get().is_disabled("store_low")
                     {
                         plan.covered.insert(val_id);
                         plan.matches.insert(v, DagMatch::StoreLow { src, bytes: bits / 8 });
                     }
-                    if !brec.is_dead() && !brec.is_pinned()
+                    if !brec.is_dead()
+                        && !brec.is_pinned()
                         && brec.op == Opcode::BinOp
                         && brec.uses == 1
                         && !pre_skipped.contains(&val_id)
@@ -564,14 +527,8 @@ pub(super) fn match_block_dag(
                                 return None;
                             }
                             let (lbits, _) = func.scalar_int_info(func.ty(cand))?;
-                            if lbits != bits {
-                                return None;
-                            }
-                            if effects.mem_safe_between(func, lpos, pi, lrec) {
-                                Some(lpos)
-                            } else {
-                                None
-                            }
+                            if lbits != bits { return None; }
+                            if effects.mem_safe_between(func, lpos, pi, lrec) { Some(lpos) } else { None }
                         };
                         let found = if check_load(blhs).is_some() {
                             Some((blhs, brhs))
@@ -617,22 +574,33 @@ pub(super) fn match_block_dag(
                     // Prefer RMW and memory-source operations. Otherwise do the
                     // arithmetic modulo the store width. The selected ALU ops
                     // cannot move an input high bit into the low result.
-                    if !matched_rmw && matches!(bits, 8 | 16)
-                        && brec.op == Opcode::BinOp && brec.uses == 1
-                        && !brec.is_dead() && !brec.is_pinned()
-                        && !pre_skipped.contains(&val_id) && !plan.covered.contains(&val_id)
+                    if !matched_rmw
+                        && matches!(bits, 8 | 16)
+                        && brec.op == Opcode::BinOp
+                        && brec.uses == 1
+                        && !brec.is_dead()
+                        && !brec.is_pinned()
+                        && !pre_skipped.contains(&val_id)
+                        && !plan.covered.contains(&val_id)
                         && matches!(func.types.shape(func.ty(val_id)), TypeShape::Int { .. })
-                        && matches!(super::binop_to_alu(decode_binop(brec.aux), brec.is_signed()),
-                            Some(AluOp::Add | AluOp::Sub | AluOp::Imul | AluOp::And | AluOp::Or | AluOp::Xor))
-                        && [brec.a,brec.b].iter().all(|&x| func.inst(ValueId(x)).op != Opcode::Load)
+                        && matches!(
+                            super::binop_to_alu(decode_binop(brec.aux), brec.is_signed()),
+                            Some(AluOp::Add | AluOp::Sub | AluOp::Imul | AluOp::And | AluOp::Or | AluOp::Xor)
+                        )
+                        && [brec.a, brec.b].iter().all(|&x| func.inst(ValueId(x)).op != Opcode::Load)
                         && !kfrc_cfg_ir::PassEnv::get().is_disabled("store_low")
                     {
                         let [lhs, rhs] = [brec.a, brec.b].map(|raw| {
                             let arg = ValueId(raw);
                             if let Some(src) = truncation_source(func, arg, bits)
                                 && effects.inst_pos.contains_key(&arg)
-                                && !pre_skipped.contains(&arg) && plan.covered.insert(arg)
-                            { src } else { arg }
+                                && !pre_skipped.contains(&arg)
+                                && plan.covered.insert(arg)
+                            {
+                                src
+                            } else {
+                                arg
+                            }
                         });
                         plan.matches.insert(val_id, DagMatch::LowBinOp { lhs, rhs });
                     }
@@ -670,12 +638,7 @@ pub(super) fn match_block_dag(
                         plan.covered.insert(src_id);
                         plan.matches.insert(
                             v,
-                            DagMatch::LoadExt {
-                                mem_ptr,
-                                mem_off,
-                                src_bytes: (src_bits / 8) as u8,
-                                signed: src_signed,
-                            },
+                            DagMatch::LoadExt { mem_ptr, mem_off, src_bytes: (src_bits / 8) as u8, signed: src_signed },
                         );
                         let res = resolve_mem_addr(func, slot_offsets, mem_ptr, mem_off);
                         cover_absorbed_chain(func, effects, &res.absorbed, &mut plan.covered);
@@ -698,25 +661,14 @@ pub(super) fn match_block_dag(
                             // `Load + AluRI` is already compact when the other operand is imm32.
                             return false;
                         }
-                        let Some(&lpos) = effects.inst_pos.get(&load_cand) else {
-                            return false;
-                        };
-                        if lpos >= pi
-                            || pre_skipped.contains(&load_cand)
-                            || plan.covered.contains(&load_cand)
-                        {
+                        let Some(&lpos) = effects.inst_pos.get(&load_cand) else { return false; };
+                        if lpos >= pi || pre_skipped.contains(&load_cand) || plan.covered.contains(&load_cand) {
                             return false;
                         }
                         let lrec = func.inst(load_cand);
-                        if lrec.is_dead() || lrec.op != Opcode::Load || lrec.uses != 1 {
-                            return false;
-                        }
-                        let Some((lbits, _)) = func.scalar_int_info(func.ty(load_cand)) else {
-                            return false;
-                        };
-                        if lbits != bits {
-                            return false;
-                        }
+                        if lrec.is_dead() || lrec.op != Opcode::Load || lrec.uses != 1 { return false; }
+                        let Some((lbits, _)) = func.scalar_int_info(func.ty(load_cand)) else { return false; };
+                        if lbits != bits { return false; }
                         effects.mem_safe_between(func, lpos, pi, lrec)
                     };
                     let alu_mem = if check_mem_src(rhs_id, lhs_id) {
@@ -733,13 +685,7 @@ pub(super) fn match_block_dag(
                         plan.covered.insert(load_v);
                         plan.matches.insert(
                             v,
-                            DagMatch::AluMem {
-                                op: alu_op,
-                                lhs_val: other_v,
-                                mem_ptr,
-                                mem_off,
-                                bytes: bits / 8,
-                            },
+                            DagMatch::AluMem { op: alu_op, lhs_val: other_v, mem_ptr, mem_off, bytes: bits / 8 },
                         );
                         let res = resolve_mem_addr(func, slot_offsets, mem_ptr, mem_off);
                         cover_absorbed_chain(func, effects, &res.absorbed, &mut plan.covered);
@@ -758,7 +704,8 @@ pub(super) fn match_block_dag(
                 {
                     let a_id = ValueId(rec.a);
                     let b_id = ValueId(rec.b);
-                    if let Some(lea) = try_match_lea_3op(func, effects, pre_skipped, &mut plan.covered, pi, a_id, b_id) {
+                    if let Some(lea) = try_match_lea_3op(func, effects, pre_skipped, &mut plan.covered, pi, a_id, b_id)
+                    {
                         plan.matches.insert(v, lea);
                     }
                 }
@@ -787,10 +734,7 @@ fn try_match_lea_3op(
     b_id: ValueId,
 ) -> Option<DagMatch> {
     let can_absorb = |cand: ValueId, covered: &HashSet<ValueId>| -> bool {
-        effects
-            .inst_pos
-            .get(&cand)
-            .is_some_and(|&pos| pos < outer_pos)
+        effects.inst_pos.get(&cand).is_some_and(|&pos| pos < outer_pos)
             && !func.inst(cand).is_pinned()
             && func.inst(cand).uses == 1
             && !pre_skipped.contains(&cand)
@@ -812,10 +756,7 @@ fn try_match_lea_3op(
         let irec = func.inst(iv);
         if !irec.is_dead()
             && irec.op == Opcode::BinOp
-            && matches!(
-                decode_binop(irec.aux),
-                BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset
-            )
+            && matches!(decode_binop(irec.aux), BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset)
             && func.scalar_int_info(func.ty(iv)).is_some_and(|(bits, _)| bits == 64)
         {
             let ia = ValueId(irec.a);
@@ -827,12 +768,7 @@ fn try_match_lea_3op(
             {
                 covered.insert(iv);
                 covered.insert(ib);
-                return Some(DagMatch::Lea3Op {
-                    base_val: ia,
-                    idx_val: idx_v,
-                    scale,
-                    disp,
-                });
+                return Some(DagMatch::Lea3Op { base_val: ia, idx_val: idx_v, scale, disp });
             }
             if can_absorb(ia, covered)
                 && let Some((idx_v, scale)) = match_scaled_index(func, ia)
@@ -840,22 +776,12 @@ fn try_match_lea_3op(
             {
                 covered.insert(iv);
                 covered.insert(ia);
-                return Some(DagMatch::Lea3Op {
-                    base_val: ib,
-                    idx_val: idx_v,
-                    scale,
-                    disp,
-                });
+                return Some(DagMatch::Lea3Op { base_val: ib, idx_val: idx_v, scale, disp });
             }
             // `Add(Add(a, b), disp)` -> `lea [a + b*1 + disp]`
             if const_i32_of(func, ia).is_none() && const_i32_of(func, ib).is_none() {
                 covered.insert(iv);
-                return Some(DagMatch::Lea3Op {
-                    base_val: ia,
-                    idx_val: ib,
-                    scale: 1,
-                    disp,
-                });
+                return Some(DagMatch::Lea3Op { base_val: ia, idx_val: ib, scale: 1, disp });
             }
         }
     }
@@ -866,24 +792,14 @@ fn try_match_lea_3op(
         && const_i32_of(func, a_id).is_none()
     {
         covered.insert(b_id);
-        return Some(DagMatch::Lea3Op {
-            base_val: a_id,
-            idx_val: idx_v,
-            scale,
-            disp: 0,
-        });
+        return Some(DagMatch::Lea3Op { base_val: a_id, idx_val: idx_v, scale, disp: 0 });
     }
     if can_absorb(a_id, covered)
         && let Some((idx_v, scale)) = match_scaled_index(func, a_id)
         && const_i32_of(func, b_id).is_none()
     {
         covered.insert(a_id);
-        return Some(DagMatch::Lea3Op {
-            base_val: b_id,
-            idx_val: idx_v,
-            scale,
-            disp: 0,
-        });
+        return Some(DagMatch::Lea3Op { base_val: b_id, idx_val: idx_v, scale, disp: 0 });
     }
 
     // Case C: `Add(Add(a, disp), b)` or `Add(b, Add(a, disp))` -> `lea [a + b*1 + disp]`
@@ -905,10 +821,8 @@ fn try_match_lea_3op(
                             None
                         }
                     }
-                    BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                        const_i32_of(func, ValueId(crec.b))
-                            .and_then(|k| k.checked_neg().map(|nk| (ValueId(crec.a), nk)))
-                    }
+                    BinaryOp::Sub | BinaryOp::SubUnchecked => const_i32_of(func, ValueId(crec.b))
+                        .and_then(|k| k.checked_neg().map(|nk| (ValueId(crec.a), nk))),
                     _ => None,
                 };
                 if let Some((base_v, disp)) = base_and_disp
@@ -916,12 +830,7 @@ fn try_match_lea_3op(
                     && const_i32_of(func, base_v).is_none()
                 {
                     covered.insert(cand);
-                    return Some(DagMatch::Lea3Op {
-                        base_val: base_v,
-                        idx_val: other,
-                        scale: 1,
-                        disp,
-                    });
+                    return Some(DagMatch::Lea3Op { base_val: base_v, idx_val: other, scale: 1, disp });
                 }
             }
         }
@@ -935,7 +844,7 @@ impl<'a> IselCtx<'a> {
     pub(super) fn lower_dag_match(&mut self, v: ValueId, m: DagMatch, out: &mut Vec<MInst>) {
         match m {
             DagMatch::LowBinOp { lhs, rhs } => {
-                self.lower_inst(v, None, None, Some((lhs,rhs)), out);
+                self.lower_inst(v, None, None, Some((lhs, rhs)), out);
             }
             DagMatch::StoreLow { src, bytes } => {
                 let store = self.func.inst(v);
@@ -943,36 +852,14 @@ impl<'a> IselCtx<'a> {
                 let src = Reg::Virt(self.ensure_gpr_vreg(src, out));
                 out.push(MInst::store(mem, src, bytes));
             }
-            DagMatch::RmwImm {
-                op,
-                mem_ptr,
-                mem_off,
-                imm,
-                bytes,
-            } => {
+            DagMatch::RmwImm { op, mem_ptr, mem_off, imm, bytes } => {
                 let mem = self.select_mem_op(mem_ptr, mem_off);
-                out.push(MInst::AluMI {
-                    op,
-                    mem,
-                    imm,
-                    bytes,
-                });
+                out.push(MInst::AluMI { op, mem, imm, bytes });
             }
-            DagMatch::RmwReg {
-                op,
-                mem_ptr,
-                mem_off,
-                src_val,
-                bytes,
-            } => {
+            DagMatch::RmwReg { op, mem_ptr, mem_off, src_val, bytes } => {
                 let mem = self.select_mem_op(mem_ptr, mem_off);
                 let src = self.ensure_gpr_vreg(src_val, out);
-                out.push(MInst::AluMR {
-                    op,
-                    mem,
-                    src: Reg::Virt(src),
-                    bytes,
-                });
+                out.push(MInst::AluMR { op, mem, src: Reg::Virt(src), bytes });
             }
             DagMatch::XmmLoad { load, kind } => {
                 let lr = self.func.inst(load);
@@ -980,56 +867,29 @@ impl<'a> IselCtx<'a> {
                 let xmm = crate::mir::XmmOperand::Virt(self.vreg_of(v));
                 out.push(MInst::LoadXmmInt { xmm, mem, kind });
             }
-            DagMatch::LoadExt {
-                mem_ptr,
-                mem_off,
-                src_bytes,
-                signed,
-            } => {
+            DagMatch::LoadExt { mem_ptr, mem_off, src_bytes, signed } => {
                 let mem = self.select_mem_op(mem_ptr, mem_off);
                 let dst = self.vreg_of(v);
                 if signed {
-                    out.push(MInst::LoadSx {
-                        dst: Reg::Virt(dst),
-                        mem,
-                        src_bytes,
-                    });
+                    out.push(MInst::LoadSx { dst: Reg::Virt(dst), mem, src_bytes });
                 } else {
                     out.push(MInst::load(dst, mem, src_bytes));
                 }
             }
-            DagMatch::AluMem {
-                op,
-                lhs_val,
-                mem_ptr,
-                mem_off,
-                bytes,
-            } => {
+            DagMatch::AluMem { op, lhs_val, mem_ptr, mem_off, bytes } => {
                 let mem = self.select_mem_op(mem_ptr, mem_off);
                 let lhs = self.ensure_gpr_vreg(lhs_val, out);
                 let dst = self.vreg_of(v);
-                out.push(MInst::AluRM {
-                    op,
-                    dst: Reg::Virt(dst),
-                    lhs: Reg::Virt(lhs),
-                    mem,
-                    bytes,
-                });
-                if bytes < 4 { self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out); }
+                out.push(MInst::AluRM { op, dst: Reg::Virt(dst), lhs: Reg::Virt(lhs), mem, bytes });
+                if bytes < 4 {
+                    self.emit_canonicalize_narrow_in_place(dst, self.func.ty(v), out);
+                }
             }
-            DagMatch::Lea3Op {
-                base_val,
-                idx_val,
-                scale,
-                disp,
-            } => {
+            DagMatch::Lea3Op { base_val, idx_val, scale, disp } => {
                 let base = self.ensure_gpr_vreg(base_val, out);
                 let idx = self.ensure_gpr_vreg(idx_val, out);
                 let dst = self.vreg_of(v);
-                out.push(MInst::lea(
-                    dst,
-                    MemOp { base: Reg::Virt(base), index: Some((Reg::Virt(idx), scale)), disp, },
-                ));
+                out.push(MInst::lea(dst, MemOp { base: Reg::Virt(base), index: Some((Reg::Virt(idx), scale)), disp }));
             }
         }
     }

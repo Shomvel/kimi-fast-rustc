@@ -15,19 +15,16 @@ use std::fmt;
 
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
-    AggregateKind, AssertKind, BinaryOp, BlockId as BodyBlockId, Body, Callee, CastKind,
-    ConstantKind, FunctionAbi, LocalId, Mutability, Operand, PassMode, Place, ProjectionElem,
-    Rvalue, StatementKind, TagEncoding, Terminator as BodyTerm, TyId, TypeOracle,
-    TypeShape, UnaryOp,
+    AggregateKind, AssertKind, BinaryOp, BlockId as BodyBlockId, Body, Callee, CastKind, ConstantKind, FunctionAbi,
+    LocalId, Mutability, Operand, PassMode, Place, ProjectionElem, Rvalue, StatementKind, TagEncoding,
+    Terminator as BodyTerm, TyId, TypeOracle, TypeShape, UnaryOp,
 };
 
 use crate::alias::AliasDomain;
 use crate::ir::{
-    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
-    SlotId, StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_binop, encode_cast,
-    encode_unop, inst_flags,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, SlotId, StackSlotDecl, Terminator, TrapKind,
+    ValueFact, ValueId, encode_binop, encode_cast, encode_unop, inst_flags,
 };
-
 
 mod place;
 mod rvalue;
@@ -52,9 +49,7 @@ impl std::error::Error for BuildError {}
 
 impl BuildError {
     fn new(msg: impl Into<String>) -> Self {
-        Self {
-            message: msg.into(),
-        }
+        Self { message: msg.into() }
     }
 }
 
@@ -67,21 +62,12 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let orig_abi = &body.abi;
     let norm_abi = normalize_abi(orig_abi);
     let has_sret = orig_abi.ret == PassMode::Indirect;
-    let mut func = Function::new(
-        body.symbol.clone(),
-        norm_abi,
-        return_ty,
-        body.types.clone(),
-    );
+    let mut func = Function::new(body.symbol.clone(), norm_abi, return_ty, body.types.clone());
     func.data_objects = body.data_objects.clone();
-    func.weak_extern_symbols
-        .clone_from(&body.weak_extern_symbols);
+    func.weak_extern_symbols.clone_from(&body.weak_extern_symbols);
     func.container_elem_info = body.container_elem_info;
 
-    let usize_ty = func.types.intern_shape(TypeShape::Int {
-        width: kfrc_body::IntegerWidth::Pointer,
-        signed: false,
-    });
+    let usize_ty = func.types.intern_shape(TypeShape::Int { width: kfrc_body::IntegerWidth::Pointer, signed: false });
     let unit_ty = func.types.intern_shape(TypeShape::Unit);
 
     // 1. Classify locals: only locals whose address is taken, dynamically indexed,
@@ -91,10 +77,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let mut local_slots: Vec<Option<SlotId>> = vec![None; body.locals.len()];
     for (li, decl) in body.locals.iter().enumerate() {
         if needs_slot[li] {
-            let sa = body
-                .types
-                .size_align(decl.ty)
-                .unwrap_or(kfrc_body::SizeAlign { size: 8, align: 8 });
+            let sa = body.types.size_align(decl.ty).unwrap_or(kfrc_body::SizeAlign { size: 8, align: 8 });
             let slot_idx = func.slots.len() as u32;
             let alias = AliasDomain::local(slot_idx);
             let slot = func.add_slot(StackSlotDecl {
@@ -118,9 +101,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     let mut initial_ssa_env: Vec<Option<ValueId>> = vec![None; body.locals.len()];
 
     let sret_param = if has_sret {
-        let sret_ty = func.types.intern_shape(TypeShape::PlaceAddress {
-            pointee: return_ty,
-        });
+        let sret_ty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: return_ty });
         func.return_ty = sret_ty;
         let alias = AliasDomain::unique(unique_counter);
         if enable_protectors && unique_counter < 64 {
@@ -131,10 +112,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         let val = func.alloc_inst(rec, sret_ty, ValueFact::NonNull);
         func.param_values.push(val);
         func.param_tys.push(sret_ty);
-        let deref_bytes = func
-            .types
-            .size_align(return_ty)
-            .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32);
+        let deref_bytes = func.types.size_align(return_ty).map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32);
         func.deref_args.push(deref_bytes);
         Some(val)
     } else {
@@ -156,10 +134,9 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             } else {
                 let al = assign_param_alias(&func, ty, &mut unique_counter, &mut frozen_counter);
                 let db = match func.types.shape(ty) {
-                    TypeShape::Reference { pointee, .. } => func
-                        .types
-                        .size_align(*pointee)
-                        .map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32),
+                    TypeShape::Reference { pointee, .. } => {
+                        func.types.size_align(*pointee).map_or(0, |sa| sa.size.min(u64::from(u32::MAX)) as u32)
+                    }
                     _ => 0,
                 };
                 (ty, al, param_fact(&func, ty), db)
@@ -176,9 +153,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         func.param_values.push(val);
         func.param_tys.push(param_ty);
         func.deref_args.push(deref_bytes);
-        if local_slots[local_idx].is_none()
-            && !matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack)
-        {
+        if local_slots[local_idx].is_none() && !matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
             initial_ssa_env[local_idx] = Some(val);
         }
     }
@@ -203,10 +178,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     for &mbb in &mir_rpo {
         let cbb = mir_to_cfg[mbb.index()].unwrap();
-        let reachable_preds = mir_preds[mbb.index()]
-            .iter()
-            .filter(|p| mir_to_cfg[p.index()].is_some())
-            .count();
+        let reachable_preds = mir_preds[mbb.index()].iter().filter(|p| mir_to_cfg[p.index()].is_some()).count();
         if reachable_preds >= 2 || (mbb.index() == 0 && reachable_preds >= 1) {
             let base = mbb.index() * live_words;
             for w in 0..live_words {
@@ -228,15 +200,11 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
     for arg_i in 0..body.arg_count {
         let local_idx = arg_i + 1;
         let orig_mode = orig_abi.args.get(arg_i).copied().unwrap_or(PassMode::Direct);
-        if orig_mode == PassMode::Ignore {
-            continue;
-        }
+        if orig_mode == PassMode::Ignore { continue; }
         let pval = func.param_values[arg_i + usize::from(has_sret)];
         if let Some(slot) = local_slots[local_idx] {
             let arg_ty = body.locals[local_idx].ty;
-            let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
-                pointee: arg_ty,
-            });
+            let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: arg_ty });
             let alias = func.slots[slot.index()].alias;
             let addr = func.emit_slot_addr(entry_bb, slot, alias, addr_ty);
             if matches!(orig_mode, PassMode::Indirect | PassMode::IndirectOnStack) {
@@ -315,10 +283,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             vec![None; body.locals.len()]
         };
         // Override with this block's own BlockParams (for join blocks / loop headers).
-        for (&local, &pval) in block_param_locals[cbb.index()]
-            .iter()
-            .zip(&func.blocks[cbb.index()].params)
-        {
+        for (&local, &pval) in block_param_locals[cbb.index()].iter().zip(&func.blocks[cbb.index()].params) {
             env[local.index()] = Some(pval);
         }
 
@@ -347,10 +312,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         ctx.lower_terminator_prefix(&body.block(mbb).terminator)?;
 
         exit_envs[cbb.index()] = Some(env);
-        pending_terms.push(PendingTerm {
-            src_cfg: cbb,
-            mir_block: mbb,
-        });
+        pending_terms.push(PendingTerm { src_cfg: cbb, mir_block: mbb });
     }
 
     // 5. Wire all terminators and block-argument edges using final exit environments.
@@ -360,31 +322,26 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
         // now has exclusive ownership of its source block's environment.
         let mut env = exit_envs[pt.src_cfg.index()].take().expect("lowered source block");
 
-        let make_target = |func: &mut Function,
-                           env: &mut [Option<ValueId>],
-                           src_bb: BlockId,
-                           dst_mir: BodyBlockId|
-         -> JumpTarget {
-            let dst_cfg = mir_to_cfg[dst_mir.index()].expect("reachable successor");
-            let needed = &block_param_locals[dst_cfg.index()];
-            if needed.is_empty() {
-                return JumpTarget::empty(dst_cfg);
-            }
-            let mut args = Vec::with_capacity(needed.len());
-            for &local in needed {
-                let val = env[local.index()].unwrap_or_else(|| {
-                    let ty = body.locals[local.index()].ty;
-                    emit_undef_or_zero(func, src_bb, ty)
-                });
-                args.push(val);
-            }
-            func.edge(dst_cfg, &args)
-        };
+        let make_target =
+            |func: &mut Function, env: &mut [Option<ValueId>], src_bb: BlockId, dst_mir: BodyBlockId| -> JumpTarget {
+                let dst_cfg = mir_to_cfg[dst_mir.index()].expect("reachable successor");
+                let needed = &block_param_locals[dst_cfg.index()];
+                if needed.is_empty() {
+                    return JumpTarget::empty(dst_cfg);
+                }
+                let mut args = Vec::with_capacity(needed.len());
+                for &local in needed {
+                    let val = env[local.index()].unwrap_or_else(|| {
+                        let ty = body.locals[local.index()].ty;
+                        emit_undef_or_zero(func, src_bb, ty)
+                    });
+                    args.push(val);
+                }
+                func.edge(dst_cfg, &args)
+            };
 
         let term = match mterm {
-            BodyTerm::Goto(target) => {
-                Terminator::Goto(make_target(&mut func, &mut env, pt.src_cfg, *target))
-            }
+            BodyTerm::Goto(target) => Terminator::Goto(make_target(&mut func, &mut env, pt.src_cfg, *target)),
             BodyTerm::Return => {
                 let ret_val = if matches!(body.types.shape(return_ty), TypeShape::Unit | TypeShape::Never)
                     || orig_abi.ret == PassMode::Ignore
@@ -395,32 +352,23 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         let sz = func.types.size_of(return_ty).unwrap_or(0);
                         if sz > 0 {
                             let alias = func.slots[slot.index()].alias;
-                            let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
-                                pointee: return_ty,
-                            });
+                            let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: return_ty });
                             let src_addr = func.emit_slot_addr(pt.src_cfg, slot, alias, addr_ty);
                             let cnt = func.emit_scalar(pt.src_cfg, u128::from(sz), usize_ty);
                             let (start, len) = func.push_extra(&[sret_ptr.0, src_addr.0, cnt.0]);
                             let dst_alias = func.ptr_access_alias(sret_ptr);
-                            func.emit(
-                                pt.src_cfg,
-                                InstRec::new(Opcode::CopyBytes, dst_alias, 1, start, len),
-                                unit_ty,
-                            );
+                            func.emit(pt.src_cfg, InstRec::new(Opcode::CopyBytes, dst_alias, 1, start, len), unit_ty);
                         }
                     } else {
                         // Pure-SSA `TypeShape::Simd` returned via `sret`: direct vector `Store`!
-                        let val = env[0]
-                            .unwrap_or_else(|| emit_undef_or_zero(&mut func, pt.src_cfg, return_ty));
+                        let val = env[0].unwrap_or_else(|| emit_undef_or_zero(&mut func, pt.src_cfg, return_ty));
                         let dst_alias = func.ptr_access_alias(sret_ptr);
                         func.emit_store(pt.src_cfg, dst_alias, sret_ptr, 0, val, unit_ty);
                     }
                     Some(sret_ptr)
                 } else if let Some(slot) = local_slots[0] {
                     let alias = func.slots[slot.index()].alias;
-                    let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress {
-                        pointee: return_ty,
-                    });
+                    let addr_ty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: return_ty });
                     let addr = func.emit_slot_addr(pt.src_cfg, slot, alias, addr_ty);
                     if matches!(orig_abi.ret, PassMode::ScalarPair(_) | PassMode::Pair)
                         && let Some([f0, f1]) = func.types.abi_pair(return_ty)
@@ -461,13 +409,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 Terminator::Return(ret_val)
             }
             BodyTerm::Unreachable => Terminator::Unreachable,
-            BodyTerm::UnwindResume | BodyTerm::UnwindTerminate => Terminator::Trap {
-                reason: TrapKind::UnwindAbort,
-            },
-            BodyTerm::SwitchInt {
-                discriminant,
-                targets,
-            } => {
+            BodyTerm::UnwindResume | BodyTerm::UnwindTerminate => Terminator::Trap { reason: TrapKind::UnwindAbort },
+            BodyTerm::SwitchInt { discriminant, targets } => {
                 let disc_val = {
                     let mut ctx = BlockLowerCtx {
                         body,
@@ -480,7 +423,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         frozen_counter: &mut frozen_counter,
                         expectations: &mut expectations,
                         field_unique_domains: &mut field_unique_domains,
-            field_frozen_domains: &mut field_frozen_domains,
+                        field_frozen_domains: &mut field_frozen_domains,
                         usize_ty,
                         unit_ty,
                     };
@@ -497,13 +440,10 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         && matches!(ob.terminator, BodyTerm::Unreachable)
                 };
                 let disc_int = func.scalar_int_info(func.ty(disc_val));
-                let disc_is_bool =
-                    matches!(func.types.shape(func.ty(disc_val)), TypeShape::Bool);
+                let disc_is_bool = matches!(func.types.shape(func.ty(disc_val)), TypeShape::Bool);
                 let norm_case_key = |val: u128| -> u64 {
                     match disc_int {
-                        Some((bits, signed)) if bits < 64 => {
-                            crate::eval::mask_or_sext(val as u64, bits, signed)
-                        }
+                        Some((bits, signed)) if bits < 64 => crate::eval::mask_or_sext(val as u64, bits, signed),
                         _ => val as u64,
                     }
                 };
@@ -525,9 +465,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         }
                         cases => Terminator::Switch {
                             discriminant: disc_val,
-                            cases: cases.iter()
-                                .map(|&(val, dst)| (norm_case_key(val), edge(&mut func, dst)))
-                                .collect(),
+                            cases: cases.iter().map(|&(val, dst)| (norm_case_key(val), edge(&mut func, dst))).collect(),
                             otherwise: edge(&mut func, targets.otherwise),
                         },
                     }
@@ -537,18 +475,10 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 if let Some(dst) = target {
                     Terminator::Goto(make_target(&mut func, &mut env, pt.src_cfg, *dst))
                 } else {
-                    Terminator::Trap {
-                        reason: TrapKind::AssertFailed,
-                    }
+                    Terminator::Trap { reason: TrapKind::AssertFailed }
                 }
             }
-            BodyTerm::Assert {
-                condition,
-                expected,
-                message,
-                target,
-                ..
-            } => {
+            BodyTerm::Assert { condition, expected, message, target, .. } => {
                 let cond_val = {
                     let mut ctx = BlockLowerCtx {
                         body,
@@ -561,7 +491,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                         frozen_counter: &mut frozen_counter,
                         expectations: &mut expectations,
                         field_unique_domains: &mut field_unique_domains,
-            field_frozen_domains: &mut field_frozen_domains,
+                        field_frozen_domains: &mut field_frozen_domains,
                         usize_ty,
                         unit_ty,
                     };
@@ -569,9 +499,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 };
                 // Recognize `Assert(BoundsCheck)` on `Lt(idx, len)` directly as a first-class
                 // semantic `BoundsCheck(idx, len)` instruction (eliminable in Phase 2 BCE!).
-                let lowered_as_semantic_bce = if matches!(message, AssertKind::BoundsCheck)
-                    && *expected
-                {
+                let lowered_as_semantic_bce = if matches!(message, AssertKind::BoundsCheck) && *expected {
                     let crec = func.inst(cond_val);
                     if crec.binary_op() == Some(BinaryOp::Lt) {
                         func.emit(
@@ -595,9 +523,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     let reason = match message {
                         AssertKind::BoundsCheck => TrapKind::BoundsCheck,
                         AssertKind::Overflow(_) | AssertKind::OverflowNeg => TrapKind::Overflow,
-                        AssertKind::DivisionByZero | AssertKind::RemainderByZero => {
-                            TrapKind::DivByZero
-                        }
+                        AssertKind::DivisionByZero | AssertKind::RemainderByZero => TrapKind::DivByZero,
                         AssertKind::Other(_) => TrapKind::AssertFailed,
                     };
                     func.blocks[trap_bb.index()].term = Terminator::Trap { reason };
@@ -614,9 +540,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                 if let Some(dst) = asm.target {
                     Terminator::Goto(make_target(&mut func, &mut env, pt.src_cfg, dst))
                 } else {
-                    Terminator::Trap {
-                        reason: TrapKind::AssertFailed,
-                    }
+                    Terminator::Trap { reason: TrapKind::AssertFailed }
                 }
             }
         };
@@ -625,15 +549,8 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
 
     apply_branch_expectations(&mut func, &expectations);
     if body.callee_hints.values().any(|hint| hint.cold) {
-        let cold: Vec<_> = func
-            .callees
-            .iter()
-            .map(|c| {
-                body.callee_hints
-                    .get(&c.symbol)
-                    .is_some_and(|hint| hint.cold)
-            })
-            .collect();
+        let cold: Vec<_> =
+            func.callees.iter().map(|c| body.callee_hints.get(&c.symbol).is_some_and(|hint| hint.cold)).collect();
         for block in &mut func.blocks {
             block.cold_path_hint |= block.insts.iter().any(|&v| {
                 let inst = func.inst_table.get(v);
@@ -641,18 +558,9 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             });
         }
     }
-    if body.callee_hints.values().any(|hint| hint.noreturn)
-        && !crate::PassEnv::get().is_disabled("callee_noreturn")
-    {
-        let noreturn: Vec<_> = func
-            .callees
-            .iter()
-            .map(|c| {
-                body.callee_hints
-                    .get(&c.symbol)
-                    .is_some_and(|hint| hint.noreturn)
-            })
-            .collect();
+    if body.callee_hints.values().any(|hint| hint.noreturn) && !crate::PassEnv::get().is_disabled("callee_noreturn") {
+        let noreturn: Vec<_> =
+            func.callees.iter().map(|c| body.callee_hints.get(&c.symbol).is_some_and(|hint| hint.noreturn)).collect();
         for bi in 0..func.blocks.len() {
             let cut_pos = func.blocks[bi].insts.iter().position(|&v| {
                 let inst = func.inst_table.get(v);
@@ -678,10 +586,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
             && *bits != 32
             && *bits != 64
         {
-            return Err(BuildError::new(format!(
-                "unsupported float width f{bits} in `{}`",
-                func.symbol
-            )));
+            return Err(BuildError::new(format!("unsupported float width f{bits} in `{}`", func.symbol)));
         }
         Ok(())
     };
@@ -715,44 +620,25 @@ fn wide_switch(
     if targets.cases.is_empty() {
         return Terminator::Goto(edge(f, targets.otherwise));
     }
-    let [lo, hi] = [0, 1].map(|lane| {
-        f.emit(src, InstRec::extract_word(disc, lane), word)
-    });
+    let [lo, hi] = [0, 1].map(|lane| f.emit(src, InstRec::extract_word(disc, lane), word));
     let mut groups = std::collections::BTreeMap::new();
     for &(key, dst) in &targets.cases {
-        groups.entry((key >> 64) as u64).or_insert_with(Vec::new)
-            .push((key as u64, edge(f, dst)));
+        groups.entry((key >> 64) as u64).or_insert_with(Vec::new).push((key as u64, edge(f, dst)));
     }
     let mut cases = Vec::with_capacity(groups.len());
     for (high, lows) in groups {
         let block = f.new_block();
         f.blocks[block.index()].cold_path_hint = f.blocks[src.index()].cold_path_hint;
         let otherwise = edge(f, targets.otherwise);
-        f.set_term(block, Terminator::Switch {
-            discriminant: lo,
-            cases: lows,
-            otherwise,
-        });
+        f.set_term(block, Terminator::Switch { discriminant: lo, cases: lows, otherwise });
         cases.push((high, JumpTarget::empty(block)));
     }
-    Terminator::Switch {
-        discriminant: hi,
-        cases,
-        otherwise: edge(f, targets.otherwise),
-    }
+    Terminator::Switch { discriminant: hi, cases, otherwise: edge(f, targets.otherwise) }
 }
 
-fn assign_param_alias(
-    func: &Function,
-    ty: TyId,
-    unique_counter: &mut u32,
-    frozen_counter: &mut u32,
-) -> AliasDomain {
+fn assign_param_alias(func: &Function, ty: TyId, unique_counter: &mut u32, frozen_counter: &mut u32) -> AliasDomain {
     match func.types.shape(ty) {
-        TypeShape::Reference {
-            mutability: Mutability::Mut,
-            pointee,
-        } => {
+        TypeShape::Reference { mutability: Mutability::Mut, pointee } => {
             // Only assign Unique if the pointee is proven Unpin (mirrors rustc's `noalias`
             // rule: `&mut T` where `T: !Unpin` may alias self-referential pointers).
             if func.is_type_guaranteed_unpin(*pointee) {
@@ -763,10 +649,7 @@ fn assign_param_alias(
                 AliasDomain::SHARED_UNKNOWN
             }
         }
-        TypeShape::Reference {
-            mutability: Mutability::Not,
-            pointee,
-        } => {
+        TypeShape::Reference { mutability: Mutability::Not, pointee } => {
             // Only assign Frozen if the pointee is a known Freeze primitive/slice/tuple.
             // Conservatively fall back to SharedUnknown for opaque ADTs that may wrap UnsafeCell.
             if is_guaranteed_freeze(func, *pointee) {
@@ -798,9 +681,8 @@ fn is_unsigned_scalar_ty(func: &Function, ty: TyId, depth: u8) -> bool {
             if let Some(layout) = func.types.aggregate(ty)
                 && let Some(sa) = func.types.size_align(ty)
             {
-                let mut non_zst = layout.fields.iter().filter(|f| {
-                    func.types.size_of(f.ty).is_some_and(|size| size > 0)
-                });
+                let mut non_zst =
+                    layout.fields.iter().filter(|f| func.types.size_of(f.ty).is_some_and(|size| size > 0));
                 if let (Some(f0), None) = (non_zst.next(), non_zst.next())
                     && f0.offset == 0
                     && func.types.size_of(f0.ty) == Some(sa.size)
@@ -826,10 +708,7 @@ fn param_fact(func: &Function, ty: TyId) -> ValueFact {
         && vr.start() <= vr.end()
     {
         if is_unsigned_scalar_ty(func, ty, 4) {
-            return ValueFact::UnsignedRange {
-                min: vr.start() as u64,
-                max: vr.end() as u64,
-            };
+            return ValueFact::UnsignedRange { min: vr.start() as u64, max: vr.end() as u64 };
         }
         // L19: Signed narrow types (e.g. NonZeroI32) sign-extend in 64-bit regs:
         // emit NonNull ONLY when 0 is strictly excluded, NEVER UnsignedRange!
@@ -840,10 +719,7 @@ fn param_fact(func: &Function, ty: TyId) -> ValueFact {
     match func.types.shape(ty) {
         TypeShape::Reference { .. } => ValueFact::NonNull,
         TypeShape::Bool => ValueFact::UnsignedRange { min: 0, max: 1 },
-        TypeShape::Char => ValueFact::UnsignedRange {
-            min: 0,
-            max: 0x10_FFFF,
-        },
+        TypeShape::Char => ValueFact::UnsignedRange { min: 0, max: 0x10_FFFF },
         _ => ValueFact::Unknown,
     }
 }
@@ -854,24 +730,14 @@ fn normalize_abi(orig: &FunctionAbi) -> FunctionAbi {
         args.push(PassMode::Direct);
     }
     for &m in &orig.args {
-        args.push(if m == PassMode::Indirect {
-            PassMode::Direct
-        } else {
-            m
-        });
+        args.push(if m == PassMode::Indirect { PassMode::Direct } else { m });
     }
     FunctionAbi {
         args,
-        ret: if orig.ret == PassMode::Indirect {
-            PassMode::Direct
-        } else {
-            orig.ret
-        },
+        ret: if orig.ret == PassMode::Indirect { PassMode::Direct } else { orig.ret },
         c_variadic: orig.c_variadic,
     }
 }
-
-
 
 fn emit_undef_or_zero(func: &mut Function, bb: BlockId, ty: TyId) -> ValueId {
     if func.vec_width_bits(ty).is_some() {
@@ -882,12 +748,7 @@ fn emit_undef_or_zero(func: &mut Function, bb: BlockId, ty: TyId) -> ValueId {
         TypeShape::Unit | TypeShape::Never => func.add_const(ConstData::ZeroSized),
         _ => func.add_const(ConstData::Scalar(0)),
     };
-    func.append_inst(
-        bb,
-        InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
-        ty,
-        ValueFact::Const(0),
-    )
+    func.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0), ty, ValueFact::Const(0))
 }
 
 struct BlockLowerCtx<'a> {
@@ -906,14 +767,15 @@ struct BlockLowerCtx<'a> {
     pub(super) unit_ty: TyId,
 }
 
-
-
 impl BlockLowerCtx<'_> {
     fn expect_bool(&mut self, input: ValueId, expected: bool) -> ValueId {
         // Give the hint its own SSA use: two hints on the same input may disagree.
-        let value = self.func.append_inst(self.bb,
+        let value = self.func.append_inst(
+            self.bb,
             InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, input.0, 0),
-            self.func.ty(input), self.func.fact(input));
+            self.func.ty(input),
+            self.func.fact(input),
+        );
         self.expectations.insert(value, expected);
         value
     }
@@ -923,9 +785,7 @@ fn apply_branch_expectations(func: &mut Function, expectations: &HashMap<ValueId
     if expectations.is_empty() { return; }
     let preds = func.predecessors();
     for bi in 0..func.blocks.len() {
-        let Some((mut value, then_target, else_target)) = func.blocks[bi].term.as_branch() else {
-            continue;
-        };
+        let Some((mut value, then_target, else_target)) = func.blocks[bi].term.as_branch() else { continue; };
         let mut inverted = false;
         for _ in 0..16 {
             if let Some(&expected) = expectations.get(&value) {

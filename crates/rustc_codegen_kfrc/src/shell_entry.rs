@@ -2,8 +2,8 @@
 //! contract, including runtime initialization and `Termination::report`.
 
 use kfrc_body::{
-    BodyBuilder, CodeRelocation, CodeRelocationKind, ConstantKind, DataObject, EncodedFunction,
-    FunctionAbi, PassMode, RecordedTypes,
+    BodyBuilder, CodeRelocation, CodeRelocationKind, ConstantKind, DataObject, EncodedFunction, FunctionAbi, PassMode,
+    RecordedTypes,
 };
 use kfrc_object::{ObjectFunction, SymbolBinding};
 use rustc_hir::LangItem;
@@ -45,19 +45,14 @@ impl<'tcx> UnitEntryPlan<'tcx> {
             return Ok(None);
         };
         let main_ret_ty = tcx.fn_sig(main_def_id).no_bound_vars().unwrap().output();
-        let main_ret_ty = tcx.normalize_erasing_regions(
-            TypingEnv::fully_monomorphized(),
-            main_ret_ty.no_bound_vars().unwrap(),
-        );
+        let main_ret_ty =
+            tcx.normalize_erasing_regions(TypingEnv::fully_monomorphized(), main_ret_ty.no_bound_vars().unwrap());
         let ret_kind = if main_ret_ty.is_unit() {
             MainRetKind::Unit
         } else if let ty::Adt(adt, _) = main_ret_ty.kind()
             && tcx.crate_name(adt.did().krate).as_str() == "std"
             && tcx.item_name(adt.did()).as_str() == "ExitCode"
-            && tcx
-                .lang_items()
-                .start_fn()
-                .is_some_and(|start| start.krate == adt.did().krate)
+            && tcx.lang_items().start_fn().is_some_and(|start| start.krate == adt.did().krate)
             && crate::type_identity::in_root_module(tcx, adt.did(), "process")
             && tcx
                 .layout_of(TypingEnv::fully_monomorphized().as_query_input(main_ret_ty))
@@ -91,9 +86,9 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                         mir::Rvalue::Cast(_, _, target) => {
                             let target = monomorphize(tcx, start, *target);
                             if let ty::Dynamic(predicates, _) = target.peel_refs().kind() {
-                                principal = predicates.principal().map(|principal| {
-                                    tcx.instantiate_bound_regions_with_erased(principal)
-                                });
+                                principal = predicates
+                                    .principal()
+                                    .map(|principal| tcx.instantiate_bound_regions_with_erased(principal));
                             }
                         }
                         _ => {}
@@ -105,19 +100,15 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                 if let ty::FnDef(def_id, args) = *ty.kind()
                     && tcx.item_name(def_id).as_str() == "lang_start_internal"
                 {
-                    internal = Some(Instance::expect_resolve(
-                        tcx,
-                        TypingEnv::fully_monomorphized(),
-                        def_id,
-                        args,
-                        DUMMY_SP,
-                    ));
+                    internal =
+                        Some(Instance::expect_resolve(tcx, TypingEnv::fully_monomorphized(), def_id, args, DUMMY_SP));
                 }
             }
         }
-        let (Some(closure_ty), Some(principal), Some(internal)) = (closure_ty, principal, internal)
-        else {
-            return Err("kfrc: rustc's unit `lang_start` MIR does not match the supported runtime adapter contract".into());
+        let (Some(closure_ty), Some(principal), Some(internal)) = (closure_ty, principal, internal) else {
+            return Err(
+                "kfrc: rustc's unit `lang_start` MIR does not match the supported runtime adapter contract".into()
+            );
         };
         let ty::Closure(closure, _) = *closure_ty.kind() else {
             return Err("kfrc: `lang_start` capture is not a closure".into());
@@ -126,82 +117,52 @@ impl<'tcx> UnitEntryPlan<'tcx> {
             .layout_of(TypingEnv::fully_monomorphized().as_query_input(closure_ty))
             .map_err(|error| format!("kfrc: unit entry capture layout: {error:?}"))?;
         if layout.size.bytes() != 8 || layout.align.abi.bytes() > 8 {
-            return Err(
-                "kfrc: unit `lang_start` capture must contain exactly one function pointer".into(),
-            );
+            return Err("kfrc: unit `lang_start` capture must contain exactly one function pointer".into());
         }
-        let abi = crate::abi::instance_abi(tcx, internal)
-            .map_err(|error| format!("kfrc: unit runtime ABI: {error}"))?;
+        let abi =
+            crate::abi::instance_abi(tcx, internal).map_err(|error| format!("kfrc: unit runtime ABI: {error}"))?;
         if abi.args.len() != 4
             || !abi.args[0].is_pair()
             || !abi.args[1..].iter().all(|mode| mode.is_direct())
             || abi.ret != PassMode::Direct
         {
-            return Err(format!(
-                "kfrc: unsupported lang_start_internal ABI: {abi:?}"
-            ));
+            return Err(format!("kfrc: unsupported lang_start_internal ABI: {abi:?}"));
         }
         let vtable = tcx.vtable_allocation((closure_ty, Some(principal)));
-        Ok(Some(Self {
-            start,
-            internal,
-            closure,
-            vtable,
-            ret_kind,
-        }))
+        Ok(Some(Self { start, internal, closure, vtable, ret_kind }))
     }
 
-    pub(crate) fn compile(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        instance: Instance<'tcx>,
-    ) -> Option<CompiledFunction> {
+    pub(crate) fn compile(&self, tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<CompiledFunction> {
         if instance == self.start {
             return Some(self.compile_start(tcx));
         }
         let is_closure = instance.def_id() == self.closure
             || instance.args.iter().any(|arg| {
-                arg.as_type().is_some_and(|ty| ty.walk().any(|arg| {
+                arg.as_type().is_some_and(|ty| {
+                    ty.walk().any(|arg| {
                     matches!(arg.as_type().map(|ty| *ty.kind()), Some(ty::Closure(def_id, _)) if def_id == self.closure)
-                }))
+                })
+                })
             });
-        if !is_closure || self.ret_kind == MainRetKind::Other {
-            return None;
-        }
+        if !is_closure || self.ret_kind == MainRetKind::Other { return None; }
         let symbol = tcx.symbol_name(instance).name.to_owned();
         let abi = tcx
-            .fn_abi_of_instance(
-                TypingEnv::fully_monomorphized().as_query_input((instance, ty::List::empty())),
-            )
-            .unwrap_or_else(|error| {
-                tcx.dcx()
-                    .fatal(format!("kfrc: unit entry closure ABI: {error:?}"))
-            });
+            .fn_abi_of_instance(TypingEnv::fully_monomorphized().as_query_input((instance, ty::List::empty())))
+            .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: unit entry closure ABI: {error:?}")));
         let mut bytes = Vec::with_capacity(24);
         if abi.ret.layout.ty.is_unit() {
             // The capture is a function pointer, so its drop glue is empty.
             if !matches!(instance.def, ty::InstanceKind::DropGlue(..)) {
-                tcx.dcx().fatal(format!(
-                    "kfrc: unsupported unit entry closure helper `{instance}`"
-                ));
+                tcx.dcx().fatal(format!("kfrc: unsupported unit entry closure helper `{instance}`"));
             }
             bytes.push(0xc3); // ret
         } else {
             if abi.ret.layout.ty != tcx.types.i32
                 || abi.args.is_empty()
-                || !matches!(
-                    abi.args[0].mode,
-                    rustc_target::callconv::PassMode::Direct(_)
-                )
-                || abi
-                    .args
-                    .iter()
-                    .skip(1)
-                    .any(|arg| !matches!(arg.mode, rustc_target::callconv::PassMode::Ignore))
+                || !matches!(abi.args[0].mode, rustc_target::callconv::PassMode::Direct(_))
+                || abi.args.iter().skip(1).any(|arg| !matches!(arg.mode, rustc_target::callconv::PassMode::Ignore))
             {
-                tcx.dcx().fatal(format!(
-                    "kfrc: unsupported unit entry closure helper ABI `{instance}`"
-                ));
+                tcx.dcx().fatal(format!("kfrc: unsupported unit entry closure helper ABI `{instance}`"));
             }
             bytes.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]); // push %rbp; mov %rsp, %rbp
             match abi.args[0].layout.ty.kind() {
@@ -211,9 +172,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
                 ty::Closure(def_id, _) if *def_id == self.closure => {
                     bytes.extend_from_slice(&[0x48, 0x89, 0xf8]); // movq %rdi, %rax
                 }
-                _ => tcx.dcx().fatal(format!(
-                    "kfrc: unsupported receiver of unit entry helper `{instance}`"
-                )),
+                _ => tcx.dcx().fatal(format!("kfrc: unsupported receiver of unit entry helper `{instance}`")),
             }
             bytes.extend_from_slice(&[0xff, 0xd0]); // call *%rax
             match self.ret_kind {
@@ -241,22 +200,14 @@ impl<'tcx> UnitEntryPlan<'tcx> {
 
     fn compile_start(&self, tcx: TyCtxt<'tcx>) -> CompiledFunction {
         let symbol = tcx.symbol_name(self.start).name.to_owned();
-        let mut builder = BodyBuilder::new(
-            &symbol,
-            FunctionAbi::fixed(Vec::new(), PassMode::Ignore),
-            RecordedTypes::new(),
-        );
+        let mut builder =
+            BodyBuilder::new(&symbol, FunctionAbi::fixed(Vec::new(), PassMode::Ignore), RecordedTypes::new());
         let mut constants = crate::constants::ConstantCx::new(tcx, &symbol);
         let address = constants
             .address(self.vtable, 0, &mut builder)
             .unwrap_or_else(|error| tcx.dcx().fatal(format!("kfrc: unit entry vtable: {error}")));
-        let ConstantKind::Address {
-            symbol: vtable_symbol,
-            addend,
-        } = address
-        else {
-            tcx.dcx()
-                .fatal("kfrc: unit entry vtable did not produce a symbol address");
+        let ConstantKind::Address { symbol: vtable_symbol, addend } = address else {
+            tcx.dcx().fatal("kfrc: unit entry vtable did not produce a symbol address");
         };
         let internal_symbol = tcx.symbol_name(self.internal).name.to_owned();
         let mut bytes = Vec::with_capacity(48);
@@ -287,13 +238,7 @@ impl<'tcx> UnitEntryPlan<'tcx> {
         bytes.extend_from_slice(&[0x48, 0x83, 0xc4, 0x10]); // add $16, %rsp
         bytes.extend_from_slice(&[0x5d, 0xc3]); // pop %rbp; ret
         (
-            EncodedFunction {
-                symbol,
-                bytes,
-                align: 16,
-                relocations,
-                section_tier: kfrc_body::CodeSectionTier::Normal,
-            },
+            EncodedFunction { symbol, bytes, align: 16, relocations, section_tier: kfrc_body::CodeSectionTier::Normal },
             builder.finish().data_objects,
         )
     }
@@ -313,19 +258,15 @@ where
 /// Pre-build the executable entry wrapper on the `rustc` main thread so async
 /// `codegen_crate_cfg` can attach it to the primary object without holding `tcx`.
 /// Returns `(local_main_symbol_if_local, entry_name, wrapper)`.
-pub(crate) fn prepare_entry_wrapper<'tcx>(
-    tcx: TyCtxt<'tcx>,
-) -> Option<(Option<String>, String, ObjectFunction)> {
+pub(crate) fn prepare_entry_wrapper<'tcx>(tcx: TyCtxt<'tcx>) -> Option<(Option<String>, String, ObjectFunction)> {
     let (main_def_id, EntryFnType::Main { sigpipe }) = tcx.entry_fn(())?;
     let main_instance = Instance::mono(tcx, main_def_id);
     let main_symbol = tcx.symbol_name(main_instance).name.to_owned();
     let local_main = main_def_id.is_local().then(|| main_symbol.clone());
 
     let main_ret_ty = tcx.fn_sig(main_def_id).no_bound_vars().unwrap().output();
-    let main_ret_ty = tcx.normalize_erasing_regions(
-        ty::TypingEnv::fully_monomorphized(),
-        main_ret_ty.no_bound_vars().unwrap(),
-    );
+    let main_ret_ty =
+        tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), main_ret_ty.no_bound_vars().unwrap());
     let start_def_id = tcx.require_lang_item(LangItem::Start, DUMMY_SP);
     let start_instance = Instance::expect_resolve(
         tcx,

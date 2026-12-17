@@ -20,9 +20,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 
 use kfrc_body::{CastKind, IntegerWidth, Simd128Op, TypeOracle};
 use kfrc_cfg_ir::alias::{AliasDomain, EscapeState, may_alias};
-use kfrc_cfg_ir::ir::{
-    BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueId, decode_binop,
-};
+use kfrc_cfg_ir::ir::{BlockId, CallingConv, ConstData, Function, InstRec, Opcode, ValueId, decode_binop};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlpStats {
@@ -52,12 +50,8 @@ fn mem_range_may_alias(
     escape: EscapeState,
 ) -> bool {
     let rb = func.inst(inst_b);
-    if !matches!(rb.op, Opcode::Load | Opcode::Store) {
-        return true;
-    }
-    if !may_alias(alias_a, func.memory_access_alias(rb), escape) {
-        return false;
-    }
+    if !matches!(rb.op, Opcode::Load | Opcode::Store) { return true; }
+    if !may_alias(alias_a, func.memory_access_alias(rb), escape) { return false; }
     let size_b = if rb.op == Opcode::Load {
         func.types.size_of(func.ty(inst_b)).unwrap_or(8) as i64
     } else {
@@ -68,9 +62,7 @@ fn mem_range_may_alias(
         // Exact non-overlapping byte ranges off the same base pointer never alias!
         let end_a = off_a.saturating_add(size_a);
         let end_b = off_b.saturating_add(size_b);
-        if end_a <= off_b || end_b <= off_a {
-            return false;
-        }
+        if end_a <= off_b || end_b <= off_a { return false; }
     }
     true
 }
@@ -100,16 +92,8 @@ fn is_mem_access_or_barrier(rec: &InstRec) -> bool {
 enum SlpNode {
     Const(u128),
     Splat(ValueId),
-    Load {
-        lane0_addr: ValueId,
-        lane0_off: u32,
-        alias: AliasDomain,
-    },
-    BinOp {
-        simd_op: Simd128Op,
-        lhs: Box<SlpNode>,
-        rhs: Box<SlpNode>,
-    },
+    Load { lane0_addr: ValueId, lane0_off: u32, alias: AliasDomain },
+    BinOp { simd_op: Simd128Op, lhs: Box<SlpNode>, rhs: Box<SlpNode> },
 }
 
 struct TreeMetrics {
@@ -128,9 +112,7 @@ fn build_tree(
     escape: EscapeState,
     depth: u32,
 ) -> Option<(SlpNode, TreeMetrics)> {
-    if depth > MAX_TREE_DEPTH {
-        return None;
-    }
+    if depth > MAX_TREE_DEPTH { return None; }
     let l = lanes.len();
 
     // 1. All lanes identical -> Splat (or packed constant if constant!).
@@ -144,21 +126,10 @@ fn build_tree(
             }
             return Some((
                 SlpNode::Const(u128::from_le_bytes(bytes)),
-                TreeMetrics {
-                    scalar_ops: 1,
-                    vec_ops: 1,
-                    has_compute_or_load: false,
-                },
+                TreeMetrics { scalar_ops: 1, vec_ops: 1, has_compute_or_load: false },
             ));
         }
-        return Some((
-            SlpNode::Splat(lanes[0]),
-            TreeMetrics {
-                scalar_ops: 0,
-                vec_ops: 1,
-                has_compute_or_load: false,
-            },
-        ));
+        return Some((SlpNode::Splat(lanes[0]), TreeMetrics { scalar_ops: 0, vec_ops: 1, has_compute_or_load: false }));
     }
 
     // 2. All lanes scalar constants -> packed 128-bit constant.
@@ -171,11 +142,7 @@ fn build_tree(
         }
         return Some((
             SlpNode::Const(u128::from_le_bytes(bytes)),
-            TreeMetrics {
-                scalar_ops: l as u32,
-                vec_ops: 1,
-                has_compute_or_load: false,
-            },
+            TreeMetrics { scalar_ops: l as u32, vec_ops: 1, has_compute_or_load: false },
         ));
     }
 
@@ -183,9 +150,7 @@ fn build_tree(
     let mut positions = Vec::with_capacity(l);
     for &v in lanes {
         let &p = pos_map.get(&v)?;
-        if p >= store_max_pos || positions.contains(&p) {
-            return None;
-        }
+        if p >= store_max_pos || positions.contains(&p) { return None; }
         positions.push(p);
     }
 
@@ -223,12 +188,8 @@ fn build_tree(
             let safe = (min_pos..store_max_pos).all(|idx| {
                 let u = block_insts[idx];
                 let r = func.inst(u);
-                if r.is_dead() || !is_mem_write_or_barrier(&r) {
-                    return true;
-                }
-                if r.op == Opcode::Store
-                    && !mem_range_may_alias(func, base0, off0, 16, combined_alias, u, escape)
-                {
+                if r.is_dead() || !is_mem_write_or_barrier(&r) { return true; }
+                if r.op == Opcode::Store && !mem_range_may_alias(func, base0, off0, 16, combined_alias, u, escape) {
                     return true;
                 }
                 false
@@ -236,16 +197,8 @@ fn build_tree(
             if safe {
                 let r0 = func.inst(lanes[0]);
                 return Some((
-                    SlpNode::Load {
-                        lane0_addr: ValueId(r0.a),
-                        lane0_off: r0.aux,
-                        alias: combined_alias,
-                    },
-                    TreeMetrics {
-                        scalar_ops: l as u32,
-                        vec_ops: 1,
-                        has_compute_or_load: true,
-                    },
+                    SlpNode::Load { lane0_addr: ValueId(r0.a), lane0_off: r0.aux, alias: combined_alias },
+                    TreeMetrics { scalar_ops: l as u32, vec_ops: 1, has_compute_or_load: true },
                 ));
             }
         }
@@ -266,33 +219,11 @@ fn build_tree(
             let lhs_lanes: Vec<ValueId> = lanes.iter().map(|&v| ValueId(func.inst(v).a)).collect();
             let rhs_lanes: Vec<ValueId> = lanes.iter().map(|&v| ValueId(func.inst(v).b)).collect();
             if let (Some((ln, lm)), Some((rn, rm))) = (
-                build_tree(
-                    func,
-                    &lhs_lanes,
-                    elem_bytes,
-                    pos_map,
-                    block_insts,
-                    store_max_pos,
-                    escape,
-                    depth + 1,
-                ),
-                build_tree(
-                    func,
-                    &rhs_lanes,
-                    elem_bytes,
-                    pos_map,
-                    block_insts,
-                    store_max_pos,
-                    escape,
-                    depth + 1,
-                ),
+                build_tree(func, &lhs_lanes, elem_bytes, pos_map, block_insts, store_max_pos, escape, depth + 1),
+                build_tree(func, &rhs_lanes, elem_bytes, pos_map, block_insts, store_max_pos, escape, depth + 1),
             ) {
                 return Some((
-                    SlpNode::BinOp {
-                        simd_op,
-                        lhs: Box::new(ln),
-                        rhs: Box::new(rn),
-                    },
+                    SlpNode::BinOp { simd_op, lhs: Box::new(ln), rhs: Box::new(rn) },
                     TreeMetrics {
                         scalar_ops: lm.scalar_ops + rm.scalar_ops + l as u32,
                         vec_ops: lm.vec_ops + rm.vec_ops + 1,
@@ -316,16 +247,14 @@ fn emit_tree(
     match node {
         SlpNode::Const(0) => {
             let cid = func.add_const(ConstData::VecZero);
-            let v =
-                func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), vec16_ty);
+            let v = func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), vec16_ty);
             emitted.push(v);
             v
         }
         SlpNode::Const(raw) => {
             let u128_ty = func.types.intern_int(IntegerWidth::W128, false);
             let cid = func.add_const(ConstData::Scalar(*raw));
-            let cv =
-                func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u128_ty);
+            let cv = func.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), u128_ty);
             let v = func.alloc_value(InstRec::cast(CastKind::Transmute, cv), vec16_ty);
             emitted.push(cv);
             emitted.push(v);
@@ -336,12 +265,7 @@ fn emit_tree(
             emitted.push(v);
             v
         }
-        SlpNode::Load {
-            lane0_addr,
-            lane0_off,
-            alias,
-            ..
-        } => {
+        SlpNode::Load { lane0_addr, lane0_off, alias, .. } => {
             let v = func.alloc_value(InstRec::load(*alias, *lane0_addr, *lane0_off), vec16_ty);
             emitted.push(v);
             v
@@ -356,14 +280,7 @@ fn emit_tree(
     }
 }
 
-fn simd(
-    f: &mut Function,
-    b: BlockId,
-    ty: kfrc_body::TyId,
-    op: Simd128Op,
-    a: ValueId,
-    rhs: Option<ValueId>,
-) -> ValueId {
+fn simd(f: &mut Function, b: BlockId, ty: kfrc_body::TyId, op: Simd128Op, a: ValueId, rhs: Option<ValueId>) -> ValueId {
     let rec = match rhs {
         Some(rhs) => InstRec::vec_binary(op, a, rhs),
         None => InstRec::vec_unary(op, a),
@@ -401,22 +318,15 @@ fn vectorize_block(
     // Iterate up to 8 packs per block (re-scanning after each pack so indices stay exact).
     for _ in 0..8 {
         let insts = func.blocks[bb.index()].insts.clone();
-        if insts.len() < 4 || insts.len() > MAX_BLOCK_INSTS {
-            break;
-        }
-        let mut pos_map: HashMap<ValueId, usize> =
-            HashMap::with_capacity_and_hasher(insts.len(), Default::default());
+        if insts.len() < 4 || insts.len() > MAX_BLOCK_INSTS { break; }
+        let mut pos_map: HashMap<ValueId, usize> = HashMap::with_capacity_and_hasher(insts.len(), Default::default());
         let mut stores: Vec<StoreCand> = Vec::new();
         for (pos, &v) in insts.iter().enumerate() {
             pos_map.insert(v, pos);
             let rec = func.inst(v);
-            if rec.is_dead() || rec.op != Opcode::Store {
-                continue;
-            }
+            if rec.is_dead() || rec.op != Opcode::Store { continue; }
             let val = ValueId(rec.b);
-            let Some((bits, _)) = func.scalar_int_info(func.ty(val)) else {
-                continue;
-            };
+            let Some((bits, _)) = func.scalar_int_info(func.ty(val)) else { continue; };
             let elem_bytes = match bits {
                 8 => 1,
                 16 => 2,
@@ -437,9 +347,7 @@ fn vectorize_block(
                 alias: func.memory_access_alias(rec),
             });
         }
-        if stores.len() < 2 {
-            break;
-        }
+        if stores.len() < 2 { break; }
 
         // Group by `(base, elem_bytes)`.
         let mut groups: HashMap<(ValueId, u32), Vec<StoreCand>> = HashMap::default();
@@ -450,33 +358,24 @@ fn vectorize_block(
         let mut chosen: Option<(Vec<StoreCand>, SlpNode, usize)> = None;
         for ((base, elem_bytes), mut group) in groups {
             if no_stlf {
-                if Some(base) == wide_sret_param {
-                    continue;
-                }
+                if Some(base) == wide_sret_param { continue; }
                 if elem_bytes == 8 {
                     let brec = func.inst(base);
-                    if !brec.is_dead()
-                        && brec.op == Opcode::SlotAddr
-                        && narrow_loaded_slots.contains(&brec.aux)
-                    {
+                    if !brec.is_dead() && brec.op == Opcode::SlotAddr && narrow_loaded_slots.contains(&brec.aux) {
                         continue;
                     }
                 }
             }
             let lanes = (16 / elem_bytes) as usize;
-            if group.len() < lanes {
-                continue;
-            }
+            if group.len() < lanes { continue; }
             group.sort_by_key(|s| (s.off, s.pos));
             // Deduplicate overwritten offsets: keep the latest store per offset only if no earlier
             // conflicting store sits between. Simply scan contiguous windows of unique offsets.
             let mut start = 0usize;
             while start + lanes <= group.len() {
                 let win = &group[start..start + lanes];
-                let contiguous = win
-                    .iter()
-                    .enumerate()
-                    .all(|(k, s)| s.off == win[0].off + (k as i64) * i64::from(elem_bytes));
+                let contiguous =
+                    win.iter().enumerate().all(|(k, s)| s.off == win[0].off + (k as i64) * i64::from(elem_bytes));
                 if !contiguous {
                     start += 1;
                     continue;
@@ -496,13 +395,9 @@ fn vectorize_block(
                 let win_off = win[0].off;
                 let store_safe = (min_pos..max_pos).all(|idx| {
                     let u = insts[idx];
-                    if win_insts.contains(&u) {
-                        return true;
-                    }
+                    if win_insts.contains(&u) { return true; }
                     let r = func.inst(u);
-                    if r.is_dead() || !is_mem_access_or_barrier(&r) {
-                        return true;
-                    }
+                    if r.is_dead() || !is_mem_access_or_barrier(&r) { return true; }
                     if matches!(r.op, Opcode::Load | Opcode::Store)
                         && !mem_range_may_alias(func, win_base, win_off, 16, combined_alias, u, escape)
                     {
@@ -516,16 +411,9 @@ fn vectorize_block(
                 }
 
                 let val_lanes: Vec<ValueId> = win.iter().map(|s| s.val).collect();
-                if let Some((tree, metrics)) = build_tree(
-                    func,
-                    &val_lanes,
-                    elem_bytes,
-                    &pos_map,
-                    &insts,
-                    max_pos,
-                    escape,
-                    0,
-                ) {
+                if let Some((tree, metrics)) =
+                    build_tree(func, &val_lanes, elem_bytes, &pos_map, &insts, max_pos, escape, 0)
+                {
                     let total_scalar = metrics.scalar_ops + lanes as u32;
                     let total_vec = metrics.vec_ops + 1;
                     // Profitable if we have vectorizable compute/loads AND strictly reduce inst count.
@@ -536,23 +424,16 @@ fn vectorize_block(
                 }
                 start += 1;
             }
-            if chosen.is_some() {
-                break;
-            }
+            if chosen.is_some() { break; }
         }
 
-        let Some((win, tree, max_pos)) = chosen else {
-            break;
-        };
+        let Some((win, tree, max_pos)) = chosen else { break; };
 
         let elem_bytes = win[0].elem_bytes;
         let vec16_ty = intern_vec16(func);
         let mut emitted = Vec::new();
         let vec_val = emit_tree(func, &tree, elem_bytes, vec16_ty, &mut emitted);
-        let vec_store = func.alloc_value(
-            InstRec::store(win[0].alias, win[0].addr, win[0].raw_aux, vec_val),
-            vec16_ty,
-        );
+        let vec_store = func.alloc_value(InstRec::store(win[0].alias, win[0].addr, win[0].raw_aux, vec_val), vec16_ty);
         emitted.push(vec_store);
 
         // Insert emitted vector instructions immediately after `max_pos`, then remove the `L` scalar stores.
@@ -564,9 +445,7 @@ fn vectorize_block(
         for &ds in &dead_stores {
             func.insts_mut()[ds.index()].mark_dead();
         }
-        func.blocks[bb.index()]
-            .insts
-            .retain(|v| !dead_stores.contains(v));
+        func.blocks[bb.index()].insts.retain(|v| !dead_stores.contains(v));
 
         packs += 1;
     }
@@ -580,8 +459,7 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
     let no_stlf = !kfrc_cfg_ir::PassEnv::get().is_disabled("wide_ret_no_slp_stlf");
     let wide_sret_param = if no_stlf
         && (matches!(func.calling_conv, CallingConv::WideMultiRegReturn { .. })
-            || kfrc_cfg_ir::abi::sret_return_size(func)
-                .is_some_and(|sz| (24..=48).contains(&sz) && sz % 8 == 0))
+            || kfrc_cfg_ir::abi::sret_return_size(func).is_some_and(|sz| (24..=48).contains(&sz) && sz % 8 == 0))
     {
         func.param_values.first().copied()
     } else {
@@ -591,9 +469,7 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
     if no_stlf && !func.slots.is_empty() {
         for bi in 0..func.blocks.len() {
             for (v, rec) in func.live_insts(&func.blocks[bi].insts) {
-                if rec.op != Opcode::Load {
-                    continue;
-                }
+                if rec.op != Opcode::Load { continue; }
                 let load_bytes = func.types.size_of(func.ty(v)).unwrap_or(8);
                 if load_bytes <= 8 {
                     let (base, _) = decompose_addr(func, ValueId(rec.a), rec.aux);
@@ -606,16 +482,9 @@ pub fn run_slp(func: &mut Function) -> SlpStats {
         }
     }
     for bi in 0..func.blocks.len() {
-        if func.blocks[bi].is_cold {
-            continue;
-        }
-        stats.store_packs_vectorized += vectorize_block(
-            func,
-            BlockId(bi as u32),
-            wide_sret_param,
-            &narrow_loaded_slots,
-            no_stlf,
-        );
+        if func.blocks[bi].is_cold { continue; }
+        stats.store_packs_vectorized +=
+            vectorize_block(func, BlockId(bi as u32), wide_sret_param, &narrow_loaded_slots, no_stlf);
     }
     if stats.store_packs_vectorized > 0 {
         func.recompute_uses();

@@ -11,9 +11,7 @@ pub struct ScalarValidRange {
 
 impl ScalarValidRange {
     pub fn new(bits: u8, start: u128, end: u128) -> Option<Self> {
-        if bits == 0 || bits > 128 {
-            return None;
-        }
+        if bits == 0 || bits > 128 { return None; }
         let mask = u128::MAX >> (128 - bits);
         (start <= mask && end <= mask).then_some(Self { bits, start, end })
     }
@@ -48,25 +46,16 @@ impl ScalarValidRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarValidity {
     Scalar(ScalarValidRange),
-    Pair {
-        first: Option<ScalarValidRange>,
-        second: Option<ScalarValidRange>,
-        second_offset: u64,
-    },
+    Pair { first: Option<ScalarValidRange>, second: Option<ScalarValidRange>, second_offset: u64 },
 }
 
 impl ScalarValidity {
     pub fn lanes(self) -> impl Iterator<Item = (u64, ScalarValidRange)> {
         let lanes = match self {
             Self::Scalar(range) => [Some((0, range)), None],
-            Self::Pair {
-                first,
-                second,
-                second_offset,
-            } => [
-                first.map(|range| (0, range)),
-                second.map(|range| (second_offset, range)),
-            ],
+            Self::Pair { first, second, second_offset } => {
+                [first.map(|range| (0, range)), second.map(|range| (second_offset, range))]
+            }
         };
         lanes.into_iter().flatten()
     }

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kfrc_body::codec::{
-    BinReader, BinWriter, Wire, decode_data_object, decode_recorded_types_layer,
-    encode_data_object, encode_recorded_types_layer,
+    BinReader, BinWriter, Wire, decode_data_object, decode_recorded_types_layer, encode_data_object,
+    encode_recorded_types_layer,
 };
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{DataObject, RecordedTypes};
@@ -62,9 +62,7 @@ pub fn encode_crate_unit(unit: &InMemCrateUnit) -> Vec<u8> {
     // 3. Shared `Arc<RecordedTypes>` base (encoded ONCE per crate instead of per function!).
     let mut fn_keys: Vec<&String> = unit.s_irs.keys().collect();
     fn_keys.sort();
-    let shared_base: Option<Arc<RecordedTypes>> = fn_keys
-        .iter()
-        .find_map(|k| unit.s_irs[*k].types.base_arc().cloned());
+    let shared_base: Option<Arc<RecordedTypes>> = fn_keys.iter().find_map(|k| unit.s_irs[*k].types.base_arc().cloned());
     match &shared_base {
         None => w.write_u8(0),
         Some(base) => {
@@ -86,10 +84,7 @@ pub fn encode_crate_unit(unit: &InMemCrateUnit) -> Vec<u8> {
 
 /// Decode a `.kfrc.ir` binary payload into an [`InMemCrateUnit`], verifying integrity checksum
 /// and recomputing `summaries` + crate-level `fnattrs`.
-pub fn decode_crate_unit(
-    bytes: &[u8],
-    rlib_path: Option<PathBuf>,
-) -> Result<InMemCrateUnit, String> {
+pub fn decode_crate_unit(bytes: &[u8], rlib_path: Option<PathBuf>) -> Result<InMemCrateUnit, String> {
     let mut r = BinReader::open_framed(bytes)?;
 
     let crate_name = r.read_str()?;
@@ -98,8 +93,7 @@ pub fn decode_crate_unit(
 
     let data_order = Vec::decode(&mut r)?;
     let n_data = r.read_usize()?;
-    let mut all_data: HashMap<String, DataObject> =
-        HashMap::with_capacity_and_hasher(n_data, Default::default());
+    let mut all_data: HashMap<String, DataObject> = HashMap::with_capacity_and_hasher(n_data, Default::default());
     for _ in 0..n_data {
         let obj = decode_data_object(&mut r)?;
         all_data.insert(obj.symbol.clone(), obj);
@@ -139,10 +133,8 @@ pub fn decode_crate_unit(
     };
 
     let n_fns = r.read_usize()?;
-    let mut s_irs: HashMap<String, Function> =
-        HashMap::with_capacity_and_hasher(n_fns, Default::default());
-    let mut summaries: HashMap<String, FunctionSummary> =
-        HashMap::with_capacity_and_hasher(n_fns, Default::default());
+    let mut s_irs: HashMap<String, Function> = HashMap::with_capacity_and_hasher(n_fns, Default::default());
+    let mut summaries: HashMap<String, FunctionSummary> = HashMap::with_capacity_and_hasher(n_fns, Default::default());
     for _ in 0..n_fns {
         let sym = r.read_str()?;
         let func = decode_function(&mut r, shared_base.as_ref(), &all_data)?;
@@ -152,10 +144,7 @@ pub fn decode_crate_unit(
     }
 
     if r.remaining() != 0 {
-        return Err(format!(
-            "kfrc-ir codec: {} trailing unread bytes",
-            r.remaining()
-        ));
+        return Err(format!("kfrc-ir codec: {} trailing unread bytes", r.remaining()));
     }
 
     compute_module_fnattrs(&s_irs, &mut summaries);
@@ -225,20 +214,14 @@ fn encode_runtime_spec(w: &mut BinWriter, spec: RuntimeRoutineSpec) {
     match spec {
         RuntimeRoutineSpec::Atomic(op, bits, signed) => {
             w.write_u8(0);
-            let op_idx = AtomicOperation::ALL
-                .iter()
-                .position(|&x| x == op)
-                .unwrap_or(0) as u8;
+            let op_idx = AtomicOperation::ALL.iter().position(|&x| x == op).unwrap_or(0) as u8;
             w.write_u8(op_idx);
             w.write_u8(bits);
             w.write_bool(signed);
         }
         RuntimeRoutineSpec::Volatile(op, bits, signed) => {
             w.write_u8(1);
-            let op_idx = VolatileOperation::ALL
-                .iter()
-                .position(|&x| x == op)
-                .unwrap_or(0) as u8;
+            let op_idx = VolatileOperation::ALL.iter().position(|&x| x == op).unwrap_or(0) as u8;
             w.write_u8(op_idx);
             w.write_u8(bits);
             w.write_bool(signed);
@@ -252,9 +235,8 @@ fn decode_runtime_spec(r: &mut BinReader<'_>) -> Result<RuntimeRoutineSpec, Stri
     match r.read_u8()? {
         0 => {
             let idx = usize::from(r.read_u8()?);
-            let op = *AtomicOperation::ALL
-                .get(idx)
-                .ok_or_else(|| format!("kfrc-ir codec: bad AtomicOperation {idx}"))?;
+            let op =
+                *AtomicOperation::ALL.get(idx).ok_or_else(|| format!("kfrc-ir codec: bad AtomicOperation {idx}"))?;
             Ok(RuntimeRoutineSpec::Atomic(op, r.read_u8()?, r.read_bool()?))
         }
         1 => {
@@ -262,11 +244,7 @@ fn decode_runtime_spec(r: &mut BinReader<'_>) -> Result<RuntimeRoutineSpec, Stri
             let op = *VolatileOperation::ALL
                 .get(idx)
                 .ok_or_else(|| format!("kfrc-ir codec: bad VolatileOperation {idx}"))?;
-            Ok(RuntimeRoutineSpec::Volatile(
-                op,
-                r.read_u8()?,
-                r.read_bool()?,
-            ))
+            Ok(RuntimeRoutineSpec::Volatile(op, r.read_u8()?, r.read_bool()?))
         }
         2 => Ok(RuntimeRoutineSpec::VolatileCopy),
         3 => Ok(RuntimeRoutineSpec::Clmul),
@@ -336,9 +314,7 @@ fn encode_function(
 
     f.semantic_loops.encode(w);
     f.container_elem_info.encode(w);
-    let fflags = u8::from(f.has_loops)
-        | (u8::from(f.single_natural_loop) << 1)
-        | (u8::from(f.is_nounwind) << 2);
+    let fflags = u8::from(f.has_loops) | (u8::from(f.single_natural_loop) << 1) | (u8::from(f.is_nounwind) << 2);
     w.write_u8(fflags);
     f.compile_tier.encode(w);
     f.deref_args.encode(w);
@@ -380,9 +356,8 @@ fn decode_function(
     let types = match r.read_u8()? {
         0 => decode_recorded_types_layer(r, None)?,
         1 => {
-            let base = shared_base
-                .cloned()
-                .ok_or_else(|| "kfrc-ir codec: missing shared RecordedTypes base".to_owned())?;
+            let base =
+                shared_base.cloned().ok_or_else(|| "kfrc-ir codec: missing shared RecordedTypes base".to_owned())?;
             decode_recorded_types_layer(r, Some(base))?
         }
         2 => {

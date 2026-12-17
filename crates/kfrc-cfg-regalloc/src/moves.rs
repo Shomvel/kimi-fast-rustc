@@ -116,18 +116,14 @@ fn sequence<T: Copy + std::fmt::Debug>(
                 i += 1;
             }
         }
-        if progressed {
-            continue;
-        }
+        if progressed { continue; }
         // The remaining moves are cycles with one reader of each
         // destination. A completed fanout still holds the initial value
         // of that source, and its destination will not be written again.
         // Only search small bundles to bound the extra work.
         if moves.len() <= 32
             && let Some((reader, backup)) = out[start..].iter().find_map(|&(src, dst, tag)| {
-                if !matches!(dst, Loc::Reg(_)) {
-                    return None;
-                }
+                if !matches!(dst, Loc::Reg(_)) { return None; }
                 let reader = work.iter().position(|m| m.0 == src && can_reuse(tag, m.2))?;
                 Some((reader, dst))
             })

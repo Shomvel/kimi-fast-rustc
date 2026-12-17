@@ -16,18 +16,11 @@ enum Shuffle {
 
 fn halves(indices: &[u32]) -> Option<(usize, usize)> {
     let len = indices.len() / 2;
-    if len == 0 || indices.len() != 2 * len {
-        return None;
-    }
+    if len == 0 || indices.len() != 2 * len { return None; }
     let select = |part: &[u32]| {
         let base = part[0] as usize;
-        (base.is_multiple_of(len)
-            && base / len < 4
-            && part
-                .iter()
-                .enumerate()
-                .all(|(i, &x)| x as usize == base + i))
-        .then_some(base / len)
+        (base.is_multiple_of(len) && base / len < 4 && part.iter().enumerate().all(|(i, &x)| x as usize == base + i))
+            .then_some(base / len)
     };
     Some((select(&indices[..len])?, select(&indices[len..])?))
 }
@@ -42,13 +35,7 @@ fn native_shuffle(bits: u64, indices: &[u32], wide: bool, align: bool) -> Option
             return Some(Binary(Perm2x128((lo | hi << 4) as u8), 0, 1));
         }
         let (lo, hi) = indices.split_at(indices.len() / 2);
-        if !lo
-            .iter()
-            .zip(hi)
-            .all(|(&a, &b)| a.checked_add(lo.len() as u32) == Some(b))
-        {
-            return None;
-        }
+        if !lo.iter().zip(hi).all(|(&a, &b)| a.checked_add(lo.len() as u32) == Some(b)) { return None; }
         lo
     } else {
         indices
@@ -74,10 +61,7 @@ fn native_shuffle(bits: u64, indices: &[u32], wide: bool, align: bool) -> Option
         for src in 0..2 {
             let base = src * lanes;
             if lane.iter().all(|&x| (base..base + 4).contains(&x)) {
-                let imm = lane
-                    .iter()
-                    .rev()
-                    .fold(0, |acc, &x| (acc << 2) | (x - base) as u8);
+                let imm = lane.iter().rev().fold(0, |acc, &x| (acc << 2) | (x - base) as u8);
                 return Some(Unary(Pshufd(imm), src as usize));
             }
         }
@@ -86,9 +70,7 @@ fn native_shuffle(bits: u64, indices: &[u32], wide: bool, align: bool) -> Option
     // Recognize aligned 64-bit halves even for narrower SSE elements.
     // YMM admits just the per-lane u64 cases supported by the backend.
     let (lo, hi) = if wide {
-        if bits != 64 {
-            return None;
-        }
+        if bits != 64 { return None; }
         let q = |i: u32| match i {
             0 | 1 => Some(i as usize),
             4 | 5 => Some(i as usize - 2),
@@ -127,10 +109,7 @@ impl<'tcx> Converter<'tcx> {
             return Err("SIMD shuffle changes its lane type".to_owned());
         }
         let indices = if args.len() == 3 {
-            let operand = &mir_args
-                .get(2)
-                .ok_or("SIMD shuffle has no index operand")?
-                .node;
+            let operand = &mir_args.get(2).ok_or("SIMD shuffle has no index operand")?.node;
             self.shuffle_indices(operand)?
         } else {
             let value = self.monomorphize(instance.args.const_at(2));
@@ -142,9 +121,7 @@ impl<'tcx> Converter<'tcx> {
                     index
                         .try_to_leaf()
                         .map(|index| index.to_u32())
-                        .ok_or_else(|| {
-                            "SIMD shuffle const generic has a nonscalar index".to_owned()
-                        })
+                        .ok_or_else(|| "SIMD shuffle const generic has a nonscalar index".to_owned())
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
@@ -155,8 +132,7 @@ impl<'tcx> Converter<'tcx> {
             let bits = input.lanes.saturating_mul(input.bits);
             let wide = bits == 256 && self.cfg_supports_simd_wide(256);
             if wide || bits == 128 {
-                let align =
-                    wide || (input.bits == 8 && self.effective_target_features().has_ssse3());
+                let align = wide || (input.bits == 8 && self.effective_target_features().has_ssse3());
                 if let Some(plan) = native_shuffle(input.bits, &indices, wide, align) {
                     let (op, mut operands, rhs_shuffle) = match plan {
                         Shuffle::Unary(op, a) => (op, vec![args[a]], None),
@@ -164,14 +140,7 @@ impl<'tcx> Converter<'tcx> {
                         Shuffle::Mixed(op, a, b, imm) => (op, vec![args[a], args[b]], Some(imm)),
                     };
                     if wide {
-                        self.builder.assign(
-                            destination,
-                            Rvalue::SimdWide {
-                                bits: 256,
-                                op,
-                                args: operands,
-                            },
-                        );
+                        self.builder.assign(destination, Rvalue::SimdWide { bits: 256, op, args: operands });
                         return Ok(());
                     }
                     let ty = self.simd_vec128_ty_id();
@@ -179,8 +148,7 @@ impl<'tcx> Converter<'tcx> {
                         *arg = self.simd_read_chunks_128(*arg, 1)[0];
                     }
                     if let Some(imm) = rhs_shuffle {
-                        operands[1] = self
-                            .intrinsic_temp_id(ty, Rvalue::Simd128(Pshufd(imm), vec![operands[1]]));
+                        operands[1] = self.intrinsic_temp_id(ty, Rvalue::Simd128(Pshufd(imm), vec![operands[1]]));
                     }
                     let result_chunk = self.intrinsic_temp_id(ty, Rvalue::Simd128(op, operands));
                     return self.simd_write_chunks_128(destination, result, &[result_chunk]);
@@ -192,24 +160,15 @@ impl<'tcx> Converter<'tcx> {
         // 8-byte `u64` or 16-byte Bank-1 `Vec128` chunk instead of scalar lane-by-lane STLF copies.
         if !indices.is_empty() {
             let start = u64::from(indices[0]);
-            let is_contig = indices
-                .iter()
-                .enumerate()
-                .all(|(i, &idx)| u64::from(idx) == start + i as u64);
+            let is_contig = indices.iter().enumerate().all(|(i, &idx)| u64::from(idx) == start + i as u64);
             let elem_bytes = u64::from(input.bits) / 8;
             let input_bytes = input.lanes.saturating_mul(elem_bytes);
             let result_bytes = result.lanes.saturating_mul(elem_bytes);
             let from_arg0 = is_contig && start + result.lanes <= input.lanes;
-            let from_arg1 = is_contig
-                && start >= input.lanes
-                && start + result.lanes <= input.lanes.saturating_mul(2);
+            let from_arg1 = is_contig && start >= input.lanes && start + result.lanes <= input.lanes.saturating_mul(2);
             if from_arg0 || from_arg1 {
                 let src_arg = if from_arg0 { args[0] } else { args[1] };
-                let lane_off = if from_arg0 {
-                    start
-                } else {
-                    start - input.lanes
-                };
+                let lane_off = if from_arg0 { start } else { start - input.lanes };
                 let byte_off = lane_off.saturating_mul(elem_bytes);
                 if result_bytes == 16
                     && byte_off % 16 == 0
@@ -221,8 +180,7 @@ impl<'tcx> Converter<'tcx> {
                         // register. Keep the source width for ISA checks and
                         // register allocation; only the result is narrow.
                         let bits = (chunks_in * 128) as u16;
-                        if self.cfg_supports_simd_wide(bits)
-                            && !kfrc_cfg::PassEnv::get().is_disabled("simd_lane_view")
+                        if self.cfg_supports_simd_wide(bits) && !kfrc_cfg::PassEnv::get().is_disabled("simd_lane_view")
                         {
                             self.builder.assign(
                                 destination,
@@ -235,23 +193,13 @@ impl<'tcx> Converter<'tcx> {
                             return Ok(());
                         }
                         let chunks = self.simd_read_chunks_128(src_arg, chunks_in);
-                        return self.simd_write_chunks_128(
-                            destination,
-                            result,
-                            &[chunks[chunk_idx]],
-                        );
+                        return self.simd_write_chunks_128(destination, result, &[chunks[chunk_idx]]);
                     }
-                } else if result_bytes == 8
-                    && input_bytes >= 8
-                    && input_bytes % 8 == 0
-                    && byte_off % 8 == 0
-                {
+                } else if result_bytes == 8 && input_bytes >= 8 && input_bytes % 8 == 0 && byte_off % 8 == 0 {
                     let n_u64 = input_bytes / 8;
                     let word_idx = byte_off / 8;
                     let snapshot = self.intrinsic_temp(input.ty, Rvalue::Use(src_arg));
-                    let Operand::Copy(snapshot_place) = snapshot else {
-                        unreachable!()
-                    };
+                    let Operand::Copy(snapshot_place) = snapshot else { unreachable!() };
                     let u64_ty = self.tcx.types.u64;
                     let src_raw = self.intrinsic_temp(
                         Ty::new_mut_ptr(self.tcx, input.ty),
@@ -260,26 +208,17 @@ impl<'tcx> Converter<'tcx> {
                     let src_arr_ty = Ty::new_array(self.tcx, u64_ty, n_u64);
                     let src_arr_ptr_ty = Ty::new_mut_ptr(self.tcx, src_arr_ty);
                     let src_arr_ptr_id = self.ty(src_arr_ptr_ty);
-                    let src_arr_ptr = self.intrinsic_temp(
-                        src_arr_ptr_ty,
-                        Rvalue::Cast(CastKind::PtrToPtr, src_raw, src_arr_ptr_id),
-                    );
-                    let Operand::Copy(src_arr_ptr_place) = src_arr_ptr else {
-                        unreachable!()
-                    };
+                    let src_arr_ptr =
+                        self.intrinsic_temp(src_arr_ptr_ty, Rvalue::Cast(CastKind::PtrToPtr, src_raw, src_arr_ptr_id));
+                    let Operand::Copy(src_arr_ptr_place) = src_arr_ptr else { unreachable!() };
                     let src_word_place = Place {
                         local: src_arr_ptr_place.local,
                         projection: self.builder.add_projection(vec![
                             ProjectionElem::Deref,
-                            ProjectionElem::ConstantIndex {
-                                offset: word_idx,
-                                min_length: n_u64,
-                                from_end: false,
-                            },
+                            ProjectionElem::ConstantIndex { offset: word_idx, min_length: n_u64, from_end: false },
                         ]),
                     };
-                    let word_val =
-                        self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(src_word_place)));
+                    let word_val = self.intrinsic_temp(u64_ty, Rvalue::Use(Operand::Copy(src_word_place)));
                     let dst_raw = self.intrinsic_temp(
                         Ty::new_mut_ptr(self.tcx, result.ty),
                         Rvalue::RawPointer(Mutability::Mut, destination),
@@ -292,26 +231,24 @@ impl<'tcx> Converter<'tcx> {
         }
         // Pure bit-copy lane shuffle: reinterpret `f16` elements as `u16` so hardware F16C
         // helpers (`_mm_cvtph_ps`) never materialize unsupported scalar `f16` IR values (L20).
-        let (read_input, write_result) =
-            if matches!(input.element.kind(), ty::Float(ty::FloatTy::F16)) {
-                let mut ri = input;
-                let mut wr = result;
-                ri.element = self.tcx.types.u16;
-                wr.element = self.tcx.types.u16;
-                (ri, wr)
-            } else {
-                (input, result)
-            };
+        let (read_input, write_result) = if matches!(input.element.kind(), ty::Float(ty::FloatTy::F16)) {
+            let mut ri = input;
+            let mut wr = result;
+            ri.element = self.tcx.types.u16;
+            wr.element = self.tcx.types.u16;
+            (ri, wr)
+        } else {
+            (input, result)
+        };
         let mut joined = self.simd_read_lanes(args[0], read_input);
         joined.extend(self.simd_read_lanes(args[1], read_input));
         let mut values = Vec::with_capacity(indices.len());
         for index in indices {
-            values.push(*joined.get(index as usize).ok_or_else(|| {
-                format!(
-                    "SIMD shuffle index {index} exceeds {} lanes",
-                    input.lanes * 2
-                )
-            })?);
+            values.push(
+                *joined
+                    .get(index as usize)
+                    .ok_or_else(|| format!("SIMD shuffle index {index} exceeds {} lanes", input.lanes * 2))?,
+            );
         }
         self.simd_write_lanes(destination, write_result, &values)
     }
@@ -343,12 +280,7 @@ impl<'tcx> Converter<'tcx> {
         let size = Size::from_bytes(4);
         let end = offset
             .bytes()
-            .checked_add(
-                index_type
-                    .lanes
-                    .checked_mul(size.bytes())
-                    .ok_or("SIMD shuffle index byte length overflow")?,
-            )
+            .checked_add(index_type.lanes.checked_mul(size.bytes()).ok_or("SIMD shuffle index byte length overflow")?)
             .ok_or("SIMD shuffle index allocation offset overflow")?;
         if end > allocation.size().bytes() {
             return Err("SIMD shuffle indices extend beyond their CTFE allocation".to_owned());
@@ -378,28 +310,19 @@ impl<'tcx> Converter<'tcx> {
         destination: Place,
     ) -> Result<(), String> {
         let snapshot = self.intrinsic_temp(vector.ty, Rvalue::Use(args[0]));
-        let Operand::Copy(snapshot) = snapshot else {
-            unreachable!()
-        };
+        let Operand::Copy(snapshot) = snapshot else { unreachable!() };
         let array = self.simd_array_view(snapshot, vector);
         let index = self.intrinsic_cast(args[1], self.tcx.types.usize);
-        let Operand::Copy(index) = index else {
-            unreachable!()
-        };
+        let Operand::Copy(index) = index else { unreachable!() };
         let mut projection = self.builder.projection(array.projection).to_vec();
         projection.push(ProjectionElem::Index(index.local));
-        let lane = Place {
-            local: array.local,
-            projection: self.builder.add_projection(projection),
-        };
+        let lane = Place { local: array.local, projection: self.builder.add_projection(projection) };
         if insert {
             let value = self.intrinsic_temp(vector.element, Rvalue::Use(args[2]));
             self.builder.assign(lane, Rvalue::Use(value));
-            self.builder
-                .assign(destination, Rvalue::Use(Operand::Copy(snapshot)));
+            self.builder.assign(destination, Rvalue::Use(Operand::Copy(snapshot)));
         } else {
-            self.builder
-                .assign(destination, Rvalue::Use(Operand::Copy(lane)));
+            self.builder.assign(destination, Rvalue::Use(Operand::Copy(lane)));
         }
         Ok(())
     }

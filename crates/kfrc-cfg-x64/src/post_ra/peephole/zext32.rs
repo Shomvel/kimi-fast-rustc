@@ -46,12 +46,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
             && let Some(prev) = narrowed.last()
         {
             let flags_already_set = match *prev {
-                MInst::AluRR {
-                    op,
-                    dst,
-                    is_32: a32,
-                    ..
-                } => {
+                MInst::AluRR { op, dst, is_32: a32, .. } => {
                     dst == lhs
                         && a32 == is_32
                         && matches!(
@@ -62,13 +57,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                                 | crate::isel::AluOp::Xor
                         )
                 }
-                MInst::AluRI {
-                    op,
-                    dst,
-                    lhs: alhs,
-                    imm,
-                    is_32: a32,
-                } => {
+                MInst::AluRI { op, dst, lhs: alhs, imm, is_32: a32 } => {
                     let eff_32 = a32 || (op == crate::isel::AluOp::And && imm >= 0);
                     dst == lhs
                         && dst == alhs
@@ -84,24 +73,15 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 }
                 _ => false,
             };
-            if flags_already_set {
-                continue;
-            }
+            if flags_already_set { continue; }
         }
 
         // The value may already be narrow while the mask still sets live flags.
         if allow_narrow_and
             && flags == FlagDemand::Dead
-            && let MInst::AluRI {
-                op: crate::isel::AluOp::And,
-                dst,
-                lhs,
-                imm,
-                ..
-            } = cur
+            && let MInst::AluRI { op: crate::isel::AluOp::And, dst, lhs, imm, .. } = cur
             && dst == lhs
-            && ((imm == 0xff && is_z(zext8, dst))
-                || (imm == 0xffff && (is_z(zext8, dst) || is_z(zext16, dst))))
+            && ((imm == 0xff && is_z(zext8, dst)) || (imm == 0xffff && (is_z(zext8, dst) || is_z(zext16, dst))))
         {
             continue;
         }
@@ -127,24 +107,14 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 set_z(&mut zext8, *dst, true);
                 set_z(&mut zext16, *dst, true);
             }
-            MInst::AluRI {
-                op: crate::isel::AluOp::And,
-                dst,
-                imm,
-                ..
-            } => {
+            MInst::AluRI { op: crate::isel::AluOp::And, dst, imm, .. } => {
                 set_z(&mut zext8, *dst, *imm >= 0 && *imm <= 0xff);
                 set_z(&mut zext16, *dst, *imm >= 0 && *imm <= 0xffff);
             }
-            MInst::Simd128Xmm {
-                op, bitmask_dst, ..
-            } => {
+            MInst::Simd128Xmm { op, bitmask_dst, .. } => {
                 clear_narrow(&mut zext8, &mut zext16, Reg::Phys(PReg::R11));
                 if let Some(dst) = bitmask_dst {
-                    let is_16 = matches!(
-                        op,
-                        kfrc_body::Simd128Op::Bitmask8 | kfrc_body::Simd128Op::Bitmask16
-                    );
+                    let is_16 = matches!(op, kfrc_body::Simd128Op::Bitmask8 | kfrc_body::Simd128Op::Bitmask16);
                     set_z(&mut zext8, *dst, false);
                     set_z(&mut zext16, *dst, is_16);
                 }
@@ -182,9 +152,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 set_z(&mut zext32, *dst, false);
             }
             MInst::Mov32 { dst, src } => {
-                if dst == src && is_z(zext32, *src) {
-                    continue;
-                }
+                if dst == src && is_z(zext32, *src) { continue; }
                 set_z(&mut zext32, *dst, true);
             }
             MInst::MovImm { dst, imm } => {
@@ -197,21 +165,10 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
             MInst::SetCc { dst, .. } => {
                 set_z(&mut zext32, *dst, true);
             }
-            MInst::AluRR {
-                op,
-                dst,
-                lhs,
-                rhs,
-                is_32,
-            } => {
+            MInst::AluRR { op, dst, lhs, rhs, is_32 } => {
                 if !*is_32
                     && flags <= FlagDemand::Unsigned
-                    && matches!(
-                        op,
-                        crate::isel::AluOp::And
-                            | crate::isel::AluOp::Or
-                            | crate::isel::AluOp::Xor
-                    )
+                    && matches!(op, crate::isel::AluOp::And | crate::isel::AluOp::Or | crate::isel::AluOp::Xor)
                     && is_z(zext32, *lhs)
                     && is_z(zext32, *rhs)
                 {
@@ -223,22 +180,11 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
                 set_z(&mut zext32, *dst, *is_32);
             }
-            MInst::AluRI {
-                op,
-                dst,
-                lhs,
-                imm,
-                is_32,
-            } => {
+            MInst::AluRI { op, dst, lhs, imm, is_32 } => {
                 if !*is_32
                     && flags <= FlagDemand::Unsigned
                     && *imm >= 0
-                    && matches!(
-                        op,
-                        crate::isel::AluOp::And
-                            | crate::isel::AluOp::Or
-                            | crate::isel::AluOp::Xor
-                    )
+                    && matches!(op, crate::isel::AluOp::And | crate::isel::AluOp::Or | crate::isel::AluOp::Xor)
                     && is_z(zext32, *lhs)
                 {
                     *is_32 = true;
@@ -247,17 +193,10 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 set_z(&mut zext32, *dst, eff_z);
             }
             MInst::AluRM { dst, bytes, .. } => set_z(&mut zext32, *dst, *bytes == 4),
-            MInst::UnaryNeg { dst, is_32, .. }
-            | MInst::UnaryNot { dst, is_32, .. } => {
+            MInst::UnaryNeg { dst, is_32, .. } | MInst::UnaryNot { dst, is_32, .. } => {
                 set_z(&mut zext32, *dst, *is_32);
             }
-            MInst::CMov {
-                dst,
-                src,
-                fallback,
-                is_32,
-                ..
-            } => {
+            MInst::CMov { dst, src, fallback, is_32, .. } => {
                 if !*is_32 && is_z(zext32, *src) && is_z(zext32, *fallback) {
                     *is_32 = true;
                 }
@@ -275,7 +214,8 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 }
             }
             MInst::Lea { dst, .. }
-            | MInst::LeaSymbol { dst, .. } | MInst::LeaTable { dst, .. }
+            | MInst::LeaSymbol { dst, .. }
+            | MInst::LeaTable { dst, .. }
             | MInst::SlotAddr { dst, .. }
             | MInst::LoadSx { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
@@ -286,12 +226,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
                 set_z(&mut zext32, *dst, *is_32);
             }
-            MInst::DivRem {
-                dst_q,
-                dst_r,
-                is_32,
-                ..
-            } => {
+            MInst::DivRem { dst_q, dst_r, is_32, .. } => {
                 set_z(&mut zext32, Reg::Phys(PReg::Rax), false);
                 set_z(&mut zext32, Reg::Phys(PReg::Rdx), false);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
@@ -327,12 +262,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                 set_z(&mut zext32, Reg::Phys(PReg::Rcx), false);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
             }
-            MInst::AluOverflow {
-                dst,
-                ovf,
-                is_32,
-                ..
-            } => {
+            MInst::AluOverflow { dst, ovf, is_32, .. } => {
                 set_z(&mut zext32, *dst, *is_32);
                 set_z(&mut zext32, *ovf, true);
                 set_z(&mut zext32, Reg::Phys(PReg::R11), false);
@@ -347,14 +277,10 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                     set_z(&mut zext32, *c, true);
                 }
             }
-            MInst::AddCarryImm { dst, .. }
-            | MInst::AdcRR { dst, .. }
-            | MInst::AdcRI { dst, .. } => {
+            MInst::AddCarryImm { dst, .. } | MInst::AdcRR { dst, .. } | MInst::AdcRI { dst, .. } => {
                 set_z(&mut zext32, *dst, false);
             }
-            MInst::InlineAsm {
-                outputs, clobbers, ..
-            } => {
+            MInst::InlineAsm { outputs, clobbers, .. } => {
                 for &mut (dst, pr) in outputs {
                     set_z(&mut zext32, dst, false);
                     set_z(&mut zext32, Reg::Phys(pr), false);
@@ -392,8 +318,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
             MInst::FloatCmpXmm { dst, .. } => {
                 set_z(&mut zext32, *dst, true);
             }
-            MInst::Simd128Xmm { bitmask_dst, .. }
-            | MInst::SimdWideXmm { bitmask_dst, .. } => {
+            MInst::Simd128Xmm { bitmask_dst, .. } | MInst::SimdWideXmm { bitmask_dst, .. } => {
                 if let Some(dst) = bitmask_dst {
                     set_z(&mut zext32, *dst, true);
                 }

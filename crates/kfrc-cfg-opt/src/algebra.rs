@@ -23,16 +23,9 @@ pub enum AlgebraRewrite {
     /// Fold the whole expression directly to an integer/bool scalar constant.
     Const(u64),
     /// Replace with `BinOp(op, lhs_from_inner, Const(new_rhs))`.
-    BinOpConst {
-        op: BinaryOp,
-        new_rhs: u64,
-    },
+    BinOpConst { op: BinaryOp, new_rhs: u64 },
     /// Replace `(x >= A) & (x < B)` / `(x >= A) & (x <= B)` with `(x - A) <op> (B - A)`.
-    RangeSubCmp {
-        sub_const: u64,
-        cmp_op: BinaryOp,
-        cmp_const: u64,
-    },
+    RangeSubCmp { sub_const: u64, cmp_op: BinaryOp, cmp_const: u64 },
 }
 
 #[inline]
@@ -51,32 +44,20 @@ pub fn unsigned_type_max(bits: u32) -> u128 {
 /// Soundness: for all non-negative integers `x`, `floor(floor(x / c1) / c2) == floor(x / (c1 * c2))`.
 /// If `c1 * c2 > type_max(bits)`, then `x < c1 * c2` for every representable `x`, so the result is `0`.
 pub fn simplify_unsigned_div_div(c1: u64, c2: u64, bits: u32) -> Option<AlgebraRewrite> {
-    if c1 == 0 || c2 == 0 || bits == 0 || bits > 64 {
-        return None;
-    }
+    if c1 == 0 || c2 == 0 || bits == 0 || bits > 64 { return None; }
     let prod = u128::from(c1) * u128::from(c2);
     let max_val = unsigned_type_max(bits);
     if prod > max_val {
         Some(AlgebraRewrite::Const(0))
     } else {
-        Some(AlgebraRewrite::BinOpConst {
-            op: BinaryOp::Div,
-            new_rhs: prod as u64,
-        })
+        Some(AlgebraRewrite::BinOpConst { op: BinaryOp::Div, new_rhs: prod as u64 })
     }
 }
 
 /// Simplify unsigned `(x / c) <cmp> k` into a direct comparison on `x` (or a constant bool),
 /// eliminating data dependencies on the division latency before conditional branches!
-pub fn simplify_unsigned_div_cmp(
-    c: u64,
-    cmp: BinaryOp,
-    k: u64,
-    bits: u32,
-) -> Option<AlgebraRewrite> {
-    if c <= 1 || bits == 0 || bits > 64 {
-        return None;
-    }
+pub fn simplify_unsigned_div_cmp(c: u64, cmp: BinaryOp, k: u64, bits: u32) -> Option<AlgebraRewrite> {
+    if c <= 1 || bits == 0 || bits > 64 { return None; }
     // Use a single exclusive boundary. The full product fits u128 even
     // at (u64::MAX + 1) * u64::MAX.
     let (op, round_up) = match cmp {
@@ -96,22 +77,11 @@ pub fn simplify_unsigned_div_cmp(
 
 /// Fuse unsigned range checks `(x >= lo) & (x < hi)` -> `(x - lo) < (hi - lo)`
 /// and `(x >= lo) & (x <= hi)` -> `(x - lo) <= (hi - lo)` (wrapping unsigned subtraction!).
-pub fn simplify_unsigned_range_and(
-    lo: u64,
-    upper_op: BinaryOp,
-    hi: u64,
-    bits: u32,
-) -> Option<AlgebraRewrite> {
-    if lo == 0 || bits == 0 || bits > 64 {
-        return None;
-    }
+pub fn simplify_unsigned_range_and(lo: u64, upper_op: BinaryOp, hi: u64, bits: u32) -> Option<AlgebraRewrite> {
+    if lo == 0 || bits == 0 || bits > 64 { return None; }
     let max_val = unsigned_type_max(bits) as u64;
-    if lo > max_val || hi > max_val {
-        return None;
-    }
-    if !matches!(upper_op, BinaryOp::Lt | BinaryOp::Le) {
-        return None;
-    }
+    if lo > max_val || hi > max_val { return None; }
+    if !matches!(upper_op, BinaryOp::Lt | BinaryOp::Le) { return None; }
     Some(if upper_op.compare(lo, hi)? {
         AlgebraRewrite::RangeSubCmp { sub_const: lo, cmp_op: upper_op, cmp_const: hi - lo }
     } else {

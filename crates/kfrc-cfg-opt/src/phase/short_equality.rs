@@ -6,17 +6,11 @@ use kfrc_cfg_ir::ir::{CallingConv, decode_binop};
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
 fn edge_length(f: &Function, preds: &[Vec<BlockId>], bb: BlockId, len: ValueId) -> Option<u64> {
-    if bb == BlockId(0) {
-        return None;
-    }
-    let [pred] = preds[bb.index()][..] else {
-        return None;
-    };
+    if bb == BlockId(0) { return None; }
+    let [pred] = preds[bb.index()][..] else { return None; };
     let (cond, then_target, else_target) = f.blocks[pred.index()].term.as_branch()?;
     let r = f.inst(cond);
-    if then_target.block == else_target.block || r.op != Opcode::BinOp {
-        return None;
-    }
+    if then_target.block == else_target.block || r.op != Opcode::BinOp { return None; }
     match decode_binop(r.aux) {
         BinaryOp::Eq if then_target.block == bb => {}
         BinaryOp::Ne if else_target.block == bb => {}
@@ -30,9 +24,7 @@ fn edge_length(f: &Function, preds: &[Vec<BlockId>], bb: BlockId, len: ValueId) 
     } else {
         return None;
     };
-    if f.ty(k) != f.ty(len) {
-        return None;
-    }
+    if f.ty(k) != f.ty(len) { return None; }
     scalar_const_u64(f, k)
 }
 
@@ -40,13 +32,9 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
     let mut sites = HashMap::default();
     let mut preds = None;
     for (bi, block) in f.blocks.iter().enumerate() {
-        if block.is_cold {
-            continue;
-        }
+        if block.is_cold { continue; }
         for (v, r) in f.live_insts(&block.insts) {
-            if r.op != Opcode::Call || r.b != 3 {
-                continue;
-            }
+            if r.op != Opcode::Call || r.b != 3 { continue; }
             let c = &f.callees[r.aux as usize];
             // The frontend marks its RuntimeComparison call readonly and
             // emits one direct SysV register per argument. A same-named
@@ -64,7 +52,8 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
             }
             let args = f.extra_slice(r.a, r.b);
             let len = ValueId(args[2]);
-            if !f.types.shape(f.ty(len)).is_unsigned_int() || f.scalar_int_info(f.ty(len)) != Some((64, false))
+            if !f.types.shape(f.ty(len)).is_unsigned_int()
+                || f.scalar_int_info(f.ty(len)) != Some((64, false))
                 || !args[..2].iter().all(|&p| {
                     let ty = f.ty(ValueId(p));
                     f.types.shape(ty).is_address() && f.types.size_of(ty) == Some(8)
@@ -72,14 +61,8 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
             {
                 continue;
             }
-            let n = scalar_const_u64(f, len).or_else(|| {
-                edge_length(
-                    f,
-                    preds.get_or_insert_with(|| f.predecessors()),
-                    BlockId(bi as u32),
-                    len,
-                )
-            });
+            let n = scalar_const_u64(f, len)
+                .or_else(|| edge_length(f, preds.get_or_insert_with(|| f.predecessors()), BlockId(bi as u32), len));
             if let Some(n @ 0..=8) = n {
                 sites.insert(v, n as u8);
             }
@@ -94,8 +77,7 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
     for block in &f.blocks {
         for (v, r) in f.live_insts(&block.insts) {
             if matches!(r.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
-                && (scalar_const_u64(f, ValueId(r.a)) == Some(0)
-                    || scalar_const_u64(f, ValueId(r.b)) == Some(0))
+                && (scalar_const_u64(f, ValueId(r.a)) == Some(0) || scalar_const_u64(f, ValueId(r.b)) == Some(0))
             {
                 continue;
             }
@@ -106,9 +88,7 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
         match block.term {
             Terminator::Branch { cond: x, .. }
             | Terminator::Return(Some(x))
-            | Terminator::Switch {
-                discriminant: x, ..
-            } => {
+            | Terminator::Switch { discriminant: x, .. } => {
                 sites.remove(&x);
             }
             _ => {}
@@ -123,9 +103,7 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
 }
 
 pub(super) fn byte_slice(f: &Function, v: ValueId) -> bool {
-    let TypeShape::Reference { pointee, .. } = f.types.shape(f.ty(v)) else {
-        return false;
-    };
+    let TypeShape::Reference { pointee, .. } = f.types.shape(f.ty(v)) else { return false; };
     match f.types.shape(*pointee) {
         TypeShape::Str => true,
         TypeShape::Slice { element } => f.scalar_int_info(*element) == Some((8, false)),
@@ -143,9 +121,7 @@ fn literal_word(f: &Function, ptr: ValueId, offset: u8, bytes: u8) -> Option<u64
         let r = f.inst(v);
         match r.op {
             Opcode::Cast
-                if decode_cast(r.aux) == CastKind::PtrToPtr
-                    && !slice
-                    && f.types.size_of(f.ty(ValueId(r.a)))? == 8 =>
+                if decode_cast(r.aux) == CastKind::PtrToPtr && !slice && f.types.size_of(f.ty(ValueId(r.a)))? == 8 =>
             {
                 v = ValueId(r.a)
             }
@@ -157,9 +133,7 @@ fn literal_word(f: &Function, ptr: ValueId, offset: u8, bytes: u8) -> Option<u64
             {
                 v = ValueId(r.a)
             }
-            Opcode::Field | Opcode::SlicePtr
-                if !slice && r.aux == 0 && byte_slice(f, ValueId(r.a)) =>
-            {
+            Opcode::Field | Opcode::SlicePtr if !slice && r.aux == 0 && byte_slice(f, ValueId(r.a)) => {
                 slice = true;
                 v = ValueId(r.a);
             }
@@ -168,14 +142,9 @@ fn literal_word(f: &Function, ptr: ValueId, offset: u8, bytes: u8) -> Option<u64
                 v = ValueId(r.a);
             }
             Opcode::Const if !slice => {
-                let ConstData::SymbolAddress { symbol, addend } = f.consts[r.aux as usize] else {
-                    return None;
-                };
+                let ConstData::SymbolAddress { symbol, addend } = f.consts[r.aux as usize] else { return None; };
                 let name = &f.symbols[symbol.index()];
-                let obj = f
-                    .data_objects
-                    .iter()
-                    .find(|o| o.symbol == *name && o.shareable_table())?;
+                let obj = f.data_objects.iter().find(|o| o.symbol == *name && o.shareable_table())?;
                 let start = usize::try_from(addend.checked_add(i64::from(offset))?).ok()?;
                 let mut word = [0; 8];
                 let n = usize::from(bytes);
@@ -188,13 +157,7 @@ fn literal_word(f: &Function, ptr: ValueId, offset: u8, bytes: u8) -> Option<u64
     None
 }
 
-pub(super) fn emit(
-    ctx: &mut CopyCtx<'_>,
-    a: ValueId,
-    b: ValueId,
-    n: u8,
-    ret_ty: kfrc_body::TyId,
-) -> ValueId {
+pub(super) fn emit(ctx: &mut CopyCtx<'_>, a: ValueId, b: ValueId, n: u8, ret_ty: kfrc_body::TyId) -> ValueId {
     let bb = ctx.cur_out_blk;
     if n == 0 {
         return ctx.emit_scalar_const(bb, 0, ret_ty);

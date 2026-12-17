@@ -1,8 +1,7 @@
 //! Typed construction shared by builders, detached instruction lists and
 //! simple block emission. Passes can still supply their own alias and fact.
 use super::{
-    BlockId, ConstData, Function, InstRec, Opcode, SlotId, ValueFact, ValueId, encode_cast,
-    encode_simd_op, encode_unop,
+    BlockId, ConstData, Function, InstRec, Opcode, SlotId, ValueFact, ValueId, encode_cast, encode_simd_op, encode_unop,
 };
 use crate::alias::AliasDomain;
 use kfrc_body::{BinaryOp, CastKind, Simd128Op, TyId, UnaryOp};
@@ -15,13 +14,7 @@ impl InstRec {
 
     #[inline]
     pub fn unary(op: UnaryOp, src: ValueId) -> Self {
-        Self::new(
-            Opcode::UnaryOp,
-            AliasDomain::NONE,
-            encode_unop(op),
-            src.0,
-            0,
-        )
+        Self::new(Opcode::UnaryOp, AliasDomain::NONE, encode_unop(op), src.0, 0)
     }
 
     #[inline]
@@ -61,24 +54,12 @@ impl InstRec {
 
     #[inline]
     pub fn vec_unary(op: Simd128Op, src: ValueId) -> Self {
-        Self::new(
-            Opcode::VecUnary,
-            AliasDomain::NONE,
-            encode_simd_op(op),
-            src.0,
-            0,
-        )
+        Self::new(Opcode::VecUnary, AliasDomain::NONE, encode_simd_op(op), src.0, 0)
     }
 
     #[inline]
     pub fn vec_binary(op: Simd128Op, lhs: ValueId, rhs: ValueId) -> Self {
-        Self::new(
-            Opcode::VecBinOp,
-            AliasDomain::NONE,
-            encode_simd_op(op),
-            lhs.0,
-            rhs.0,
-        )
+        Self::new(Opcode::VecBinOp, AliasDomain::NONE, encode_simd_op(op), lhs.0, rhs.0)
     }
 }
 
@@ -111,14 +92,7 @@ impl Function {
     }
 
     #[inline]
-    pub fn emit_binop(
-        &mut self,
-        block: BlockId,
-        op: BinaryOp,
-        lhs: ValueId,
-        rhs: ValueId,
-        ty: TyId,
-    ) -> ValueId {
+    pub fn emit_binop(&mut self, block: BlockId, op: BinaryOp, lhs: ValueId, rhs: ValueId, ty: TyId) -> ValueId {
         self.emit(block, InstRec::binop(op, false, lhs.0, rhs.0), ty)
     }
 
@@ -128,26 +102,13 @@ impl Function {
     }
 
     #[inline]
-    pub fn emit_slot_addr(
-        &mut self,
-        block: BlockId,
-        slot: SlotId,
-        domain: AliasDomain,
-        ty: TyId,
-    ) -> ValueId {
+    pub fn emit_slot_addr(&mut self, block: BlockId, slot: SlotId, domain: AliasDomain, ty: TyId) -> ValueId {
         let rec = InstRec::new(Opcode::SlotAddr, domain, slot.0, 0, 0);
         self.append_inst(block, rec, ty, ValueFact::NonNull)
     }
 
     #[inline]
-    pub fn emit_load(
-        &mut self,
-        block: BlockId,
-        domain: AliasDomain,
-        addr: ValueId,
-        offset: u32,
-        ty: TyId,
-    ) -> ValueId {
+    pub fn emit_load(&mut self, block: BlockId, domain: AliasDomain, addr: ValueId, offset: u32, ty: TyId) -> ValueId {
         self.emit(block, InstRec::load(domain, addr, offset), ty)
     }
 

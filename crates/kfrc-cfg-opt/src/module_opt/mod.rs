@@ -18,9 +18,7 @@ pub use self::ipcp::{IpLattice, run_module_ipcp, run_module_ipsccp};
 
 use kfrc_body::fx_hash::{HashMap as FxHashMap, HashSet};
 use kfrc_body::{CastKind, TypeOracle};
-use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, Opcode, ValueId, decode_cast,
-};
+use kfrc_cfg_ir::ir::{BlockId, ConstData, Function, Opcode, ValueId, decode_cast};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpcpStats {
@@ -54,14 +52,10 @@ pub(crate) fn peel_copy_cast(func: &Function, mut v: ValueId) -> ValueId {
         match rec.op {
             Opcode::Copy => v = ValueId(rec.a),
             Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) && func.types.size_align(func.ty(v)).is_some_and(|dst| {
-                    func.types
-                        .size_align(func.ty(ValueId(rec.a)))
-                        .is_some_and(|src| src.size == dst.size)
-                }) =>
+                if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute)
+                    && func.types.size_align(func.ty(v)).is_some_and(|dst| {
+                        func.types.size_align(func.ty(ValueId(rec.a))).is_some_and(|src| src.size == dst.size)
+                    }) =>
             {
                 v = ValueId(rec.a);
             }
@@ -82,9 +76,7 @@ pub(crate) fn symbol_addr_of(func: &Function, v: ValueId) -> Option<(String, i64
         },
         _ => return None,
     };
-    if func.is_weak_extern_symbol(sid) {
-        return None;
-    }
+    if func.is_weak_extern_symbol(sid) { return None; }
     Some((func.symbols.get(sid.index())?.clone(), off))
 }
 
@@ -126,8 +118,7 @@ pub(super) fn collect_ir_addr_taken(funcs: &FxHashMap<String, Function>) -> Hash
                         }
                     }
                     Opcode::Const => {
-                        if let Some(ConstData::SymbolAddress { symbol, .. }) =
-                            f.consts.get(rec.aux as usize)
+                        if let Some(ConstData::SymbolAddress { symbol, .. }) = f.consts.get(rec.aux as usize)
                             && let Some(s) = f.symbols.get(symbol.index())
                             && funcs.contains_key(s)
                         {
@@ -141,4 +132,3 @@ pub(super) fn collect_ir_addr_taken(funcs: &FxHashMap<String, Function>) -> Hash
     }
     taken
 }
-

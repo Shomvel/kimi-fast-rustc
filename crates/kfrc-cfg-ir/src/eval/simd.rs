@@ -5,12 +5,7 @@ use kfrc_body::Simd128Op::{self, *};
 
 /// Pack the sign bit of each little-endian element, lowest lane first.
 pub fn bitmask(input: &[u8], element: usize) -> u64 {
-    input
-        .chunks_exact(element)
-        .enumerate()
-        .fold(0, |bits, (i, lane)| {
-            bits | (u64::from(lane[element - 1] >> 7) << i)
-        })
+    input.chunks_exact(element).enumerate().fold(0, |bits, (i, lane)| bits | (u64::from(lane[element - 1] >> 7) << i))
 }
 
 pub(super) fn splat(a: &[u8], bits: u8, out: &mut [u8]) {
@@ -38,11 +33,7 @@ pub fn apply(op: Simd128Op, a: &[u8], b: &[u8], out: &mut [u8]) -> bool {
             low[..size].copy_from_slice(bytes);
             u64::from_le_bytes(low)
         };
-        for ((dst, x), y) in out
-            .chunks_exact_mut(size)
-            .zip(a.chunks_exact(size))
-            .zip(b.chunks_exact(size))
-        {
+        for ((dst, x), y) in out.chunks_exact_mut(size).zip(a.chunks_exact(size)).zip(b.chunks_exact(size)) {
             let res = f(read(x), read(y));
             dst.copy_from_slice(&res.to_le_bytes()[..size]);
         }
@@ -104,9 +95,7 @@ pub fn apply(op: Simd128Op, a: &[u8], b: &[u8], out: &mut [u8]) -> bool {
         }
         PsadBw => {
             for (i, dst) in out.chunks_exact_mut(8).enumerate() {
-                let sum: u64 = (8 * i..8 * i + 8)
-                    .map(|j| u64::from(a[j].abs_diff(b[j])))
-                    .sum();
+                let sum: u64 = (8 * i..8 * i + 8).map(|j| u64::from(a[j].abs_diff(b[j]))).sum();
                 dst.copy_from_slice(&sum.to_le_bytes());
             }
         }
@@ -121,21 +110,13 @@ pub fn apply(op: Simd128Op, a: &[u8], b: &[u8], out: &mut [u8]) -> bool {
                 let mut bytes = [0; 8];
                 bytes[..size].copy_from_slice(src);
                 let v = u64::from_le_bytes(bytes);
-                let shifted = if left {
-                    v.checked_shl(n.into())
-                } else {
-                    v.checked_shr(n.into())
-                };
+                let shifted = if left { v.checked_shl(n.into()) } else { v.checked_shr(n.into()) };
                 dst.copy_from_slice(&shifted.unwrap_or(0).to_le_bytes()[..size]);
             }
         }
-        Pshufb | Palignr(_) | Pshufd(_) | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackHi8
-        | UnpackLo16 | UnpackHi16 | PunpcklQdq | PunpckhQdq => {
-            for ((dst, x), y) in out
-                .chunks_exact_mut(16)
-                .zip(a.chunks_exact(16))
-                .zip(b.chunks_exact(16))
-            {
+        Pshufb | Palignr(_) | Pshufd(_) | Pslldq(_) | Psrldq(_) | UnpackLo8 | UnpackHi8 | UnpackLo16 | UnpackHi16
+        | PunpcklQdq | PunpckhQdq => {
+            for ((dst, x), y) in out.chunks_exact_mut(16).zip(a.chunks_exact(16)).zip(b.chunks_exact(16)) {
                 shuffle(op, x, y, dst);
             }
         }
@@ -149,11 +130,7 @@ fn shuffle(op: Simd128Op, a: &[u8], b: &[u8], dst: &mut [u8]) {
     match op {
         Pshufb => {
             for (d, &ctl) in dst.iter_mut().zip(b) {
-                *d = if ctl & 0x80 == 0 {
-                    a[usize::from(ctl & 15)]
-                } else {
-                    0
-                };
+                *d = if ctl & 0x80 == 0 { a[usize::from(ctl & 15)] } else { 0 };
             }
         }
         Palignr(imm) => {

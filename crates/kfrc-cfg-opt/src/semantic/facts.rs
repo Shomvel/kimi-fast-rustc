@@ -11,9 +11,7 @@ use kfrc_body::{BinaryOp, ScalarValidRange, TypeShape};
 /// Decide a predicate only if every pair from the inclusive input
 /// intervals agrees. Equality needs singleton or disjoint intervals.
 #[inline]
-pub(crate) fn compare_ranges<T: Ord + Copy>(
-    op: BinaryOp, (lo, hi): (T, T), (bl, bh): (T, T),
-) -> Option<bool> {
+pub(crate) fn compare_ranges<T: Ord + Copy>(op: BinaryOp, (lo, hi): (T, T), (bl, bh): (T, T)) -> Option<bool> {
     let (yes, no) = match op {
         BinaryOp::Lt => (hi < bl, lo >= bh),
         BinaryOp::Ge => (lo >= bh, hi < bl),
@@ -244,11 +242,7 @@ impl SemanticFacts {
     /// If exactly one enum variant bit is set, returns that active variant index.
     #[inline]
     pub const fn as_single_variant(self) -> Option<u32> {
-        if self.variant_mask.is_power_of_two() {
-            Some(self.variant_mask.trailing_zeros())
-        } else {
-            None
-        }
+        if self.variant_mask.is_power_of_two() { Some(self.variant_mask.trailing_zeros()) } else { None }
     }
 
     /// Extract signed inclusive bounds `[smin, smax]` at integer width `bits` (`1..=64`),
@@ -282,10 +276,7 @@ impl SemanticFacts {
             return kfrc_cfg_ir::ir::ValueFact::KnownVariant(v);
         }
         if allow_unsigned_range && (self.umin > 0 || self.umax < u64::MAX) {
-            return kfrc_cfg_ir::ir::ValueFact::UnsignedRange {
-                min: self.umin,
-                max: self.umax,
-            };
+            return kfrc_cfg_ir::ir::ValueFact::UnsignedRange { min: self.umin, max: self.umax };
         }
         if self.non_null {
             return kfrc_cfg_ir::ir::ValueFact::NonNull;
@@ -319,11 +310,7 @@ impl SemanticFacts {
 
         // 4. Alignment -> KnownBits low zeros.
         if self.align_log2 > 0 {
-            let shift = if self.align_log2 > 12 {
-                12
-            } else {
-                self.align_log2
-            };
+            let shift = if self.align_log2 > 12 { 12 } else { self.align_log2 };
             let align_mask = (1u64 << shift) - 1;
             if (self.known_one & align_mask) == 0 {
                 self.known_zero |= align_mask;
@@ -387,9 +374,7 @@ impl SemanticFacts {
                 self.umax = su_max;
             }
         }
-        if self.umax <= i64::MAX as u64
-            && ((self.smin == i64::MIN && self.smax == i64::MAX) || self.smin >= 0)
-        {
+        if self.umax <= i64::MAX as u64 && ((self.smin == i64::MIN && self.smax == i64::MAX) || self.smin >= 0) {
             let us_min = self.umin as i64;
             let us_max = self.umax as i64;
             if us_min > self.smin && us_min <= self.smax {
@@ -427,10 +412,7 @@ impl SemanticFacts {
             k += 1;
         }
         // Advance `umin` past excluded small values if contiguous from `umin`.
-        while self.umin < 8
-            && self.umin < self.umax
-            && (self.excluded_small & (1u8 << (self.umin as u8))) != 0
-        {
+        while self.umin < 8 && self.umin < self.umax && (self.excluded_small & (1u8 << (self.umin as u8))) != 0 {
             self.umin += 1;
         }
 
@@ -452,20 +434,12 @@ impl SemanticFacts {
     /// True if `self` proves `val != k`.
     #[inline]
     pub const fn excludes_const(self, k: u64) -> bool {
-        if k < self.umin || k > self.umax {
-            return true;
-        }
-        if (k & self.known_zero) != 0 || ((!k) & self.known_one) != 0 {
-            return true;
-        }
-        if k < 8 && (self.excluded_small & (1u8 << (k as u8))) != 0 {
-            return true;
-        }
+        if k < self.umin || k > self.umax { return true; }
+        if (k & self.known_zero) != 0 || ((!k) & self.known_one) != 0 { return true; }
+        if k < 8 && (self.excluded_small & (1u8 << (k as u8))) != 0 { return true; }
         if self.smin <= self.smax && self.smin >= -128 && self.smax <= 127 && k < 128 {
             let ki = k as i64;
-            if ki < self.smin || ki > self.smax {
-                return true;
-            }
+            if ki < self.smin || ki > self.smax { return true; }
         }
         false
     }
@@ -485,17 +459,13 @@ impl SemanticFacts {
     /// Self-consistency assertion (`verify.rs` / `KFRC_VERIFY=1` defense §6.2).
     #[inline]
     pub const fn is_consistent(self) -> bool {
-        (self.known_zero & self.known_one) == 0
-            && self.umin <= self.umax
-            && self.smin <= self.smax
+        (self.known_zero & self.known_one) == 0 && self.umin <= self.umax && self.smin <= self.smax
     }
 
     /// Self-consistency check with IR type (Floats must never carry integer range / NonNull facts).
     #[inline]
     pub fn is_consistent_for_shape(self, shape: &TypeShape) -> bool {
-        if !self.is_consistent() {
-            return false;
-        }
+        if !self.is_consistent() { return false; }
         if matches!(shape, TypeShape::Float { .. }) {
             return self.known_zero == 0
                 && self.known_one == 0
@@ -510,41 +480,14 @@ impl SemanticFacts {
     /// Monotone join (`⊔`) at CFG merge points.
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        let vm = if self.variant_mask != 0 && other.variant_mask != 0 {
-            self.variant_mask | other.variant_mask
-        } else {
-            0
-        };
-        let umin = if self.umin < other.umin {
-            self.umin
-        } else {
-            other.umin
-        };
-        let umax = if self.umax > other.umax {
-            self.umax
-        } else {
-            other.umax
-        };
-        let smin = if self.smin < other.smin {
-            self.smin
-        } else {
-            other.smin
-        };
-        let smax = if self.smax > other.smax {
-            self.smax
-        } else {
-            other.smax
-        };
-        let align_log2 = if self.align_log2 < other.align_log2 {
-            self.align_log2
-        } else {
-            other.align_log2
-        };
-        let deref_bytes = if self.deref_bytes < other.deref_bytes {
-            self.deref_bytes
-        } else {
-            other.deref_bytes
-        };
+        let vm =
+            if self.variant_mask != 0 && other.variant_mask != 0 { self.variant_mask | other.variant_mask } else { 0 };
+        let umin = if self.umin < other.umin { self.umin } else { other.umin };
+        let umax = if self.umax > other.umax { self.umax } else { other.umax };
+        let smin = if self.smin < other.smin { self.smin } else { other.smin };
+        let smax = if self.smax > other.smax { self.smax } else { other.smax };
+        let align_log2 = if self.align_log2 < other.align_log2 { self.align_log2 } else { other.align_log2 };
+        let deref_bytes = if self.deref_bytes < other.deref_bytes { self.deref_bytes } else { other.deref_bytes };
         Self {
             known_zero: self.known_zero & other.known_zero,
             known_one: self.known_one & other.known_one,
@@ -567,55 +510,23 @@ impl SemanticFacts {
     pub const fn meet(self, other: Self) -> Option<Self> {
         let kz = self.known_zero | other.known_zero;
         let ko = self.known_one | other.known_one;
-        if (kz & ko) != 0 {
-            return None;
-        }
-        let umin = if self.umin > other.umin {
-            self.umin
-        } else {
-            other.umin
-        };
-        let umax = if self.umax < other.umax {
-            self.umax
-        } else {
-            other.umax
-        };
-        if umin > umax {
-            return None;
-        }
-        let smin = if self.smin > other.smin {
-            self.smin
-        } else {
-            other.smin
-        };
-        let smax = if self.smax < other.smax {
-            self.smax
-        } else {
-            other.smax
-        };
-        if smin > smax {
-            return None;
-        }
+        if (kz & ko) != 0 { return None; }
+        let umin = if self.umin > other.umin { self.umin } else { other.umin };
+        let umax = if self.umax < other.umax { self.umax } else { other.umax };
+        if umin > umax { return None; }
+        let smin = if self.smin > other.smin { self.smin } else { other.smin };
+        let smax = if self.smax < other.smax { self.smax } else { other.smax };
+        if smin > smax { return None; }
         let vm = match (self.variant_mask, other.variant_mask) {
             (0, x) | (x, 0) => x,
             (a, b) => {
                 let inter = a & b;
-                if inter == 0 {
-                    return None;
-                }
+                if inter == 0 { return None; }
                 inter
             }
         };
-        let align_log2 = if self.align_log2 > other.align_log2 {
-            self.align_log2
-        } else {
-            other.align_log2
-        };
-        let deref_bytes = if self.deref_bytes > other.deref_bytes {
-            self.deref_bytes
-        } else {
-            other.deref_bytes
-        };
+        let align_log2 = if self.align_log2 > other.align_log2 { self.align_log2 } else { other.align_log2 };
+        let deref_bytes = if self.deref_bytes > other.deref_bytes { self.deref_bytes } else { other.deref_bytes };
         let res = Self {
             known_zero: kz,
             known_one: ko,
@@ -631,8 +542,7 @@ impl SemanticFacts {
         }
         .normalize();
         if let Some(c) = res.as_const()
-            && ((c < 8 && (res.excluded_small & (1u8 << (c as u8))) != 0)
-                || (res.non_null && c == 0))
+            && ((c < 8 && (res.excluded_small & (1u8 << (c as u8))) != 0) || (res.non_null && c == 0))
         {
             return None;
         }
@@ -667,11 +577,7 @@ impl SemanticFacts {
         if range_grew || (self.known_zero & new_val.known_zero) != self.known_zero {
             let shared_zero = self.known_zero & new_val.known_zero;
             let low_shift = shared_zero.trailing_ones();
-            let low_stable_zeros = if low_shift >= 12 {
-                (1u64 << 12) - 1
-            } else {
-                (1u64 << low_shift) - 1
-            };
+            let low_stable_zeros = if low_shift >= 12 { (1u64 << 12) - 1 } else { (1u64 << low_shift) - 1 };
             out.known_zero = shared_zero & (type_bound.known_zero | low_stable_zeros);
         }
         if range_grew || (self.known_one & new_val.known_one) != self.known_one {

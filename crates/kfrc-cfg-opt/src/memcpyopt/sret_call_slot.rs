@@ -30,27 +30,12 @@ impl ElideDest {
     }
 }
 
-pub(super) fn run_sret_call_slot_elision(
-    func: &mut Function,
-    stats: &mut MemcpyOptStats,
-    rpo: &[BlockId],
-) -> bool {
-    if kfrc_cfg_ir::PassEnv::get().is_disabled("sret_call_slot_elision") {
-        return false;
-    }
-    if func.slots.is_empty() {
-        return false;
-    }
+pub(super) fn run_sret_call_slot_elision(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId]) -> bool {
+    if kfrc_cfg_ir::PassEnv::get().is_disabled("sret_call_slot_elision") || func.slots.is_empty() { return false; }
     let mut any_changed = false;
-    let max_rounds = if kfrc_cfg_ir::PassEnv::get().is_disabled("sret_multi_arm") {
-        4
-    } else {
-        16
-    };
+    let max_rounds = if kfrc_cfg_ir::PassEnv::get().is_disabled("sret_multi_arm") { 4 } else { 16 };
     for _round in 0..max_rounds {
-        if !run_one_round(func, stats, rpo) {
-            break;
-        }
+        if !run_one_round(func, stats, rpo) { break; }
         any_changed = true;
     }
     any_changed
@@ -97,15 +82,12 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
             }
         };
         func.for_each_term_operand(&block.term, |op| {
-            if !matches!(block.term, Terminator::Return(_)) || caller_sret.is_none_or(|c| c.0 != op)
-            {
+            if !matches!(block.term, Terminator::Return(_)) || caller_sret.is_none_or(|c| c.0 != op) {
                 escape(op, block.insts.len(), &mut slot_uses, &mut sret_escaped);
             }
         });
         for (ii, v, rec) in func.live_positions(&block.insts) {
-            if projection_offset(rec).is_some() {
-                continue;
-            }
+            if projection_offset(rec).is_some() { continue; }
             match rec.op {
                 Opcode::SlotAddr | Opcode::Escape | Opcode::StorageDead => {}
                 Opcode::StorageLive => {
@@ -116,8 +98,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 }
                 Opcode::Call => {
                     let args = func.extra_slice(rec.a, rec.b);
-                    let is_sret_call =
-                        matches!(func.types.shape(func.ty(v)), TypeShape::PlaceAddress { .. });
+                    let is_sret_call = matches!(func.types.shape(func.ty(v)), TypeShape::PlaceAddress { .. });
                     for (ai, &raw) in args.iter().enumerate() {
                         let op = ValueId(raw);
                         let output = is_sret_call && ai == 0;
@@ -156,8 +137,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                         if let Some((ssid, soff)) = offsets.slot(src_v) {
                             let su = &mut slot_uses[ssid.index()];
                             su.reads.push((bb, ii));
-                            let same_slot =
-                                offsets.slot(dst_v).is_some_and(|(dsid, _)| dsid == ssid);
+                            let same_slot = offsets.slot(dst_v).is_some_and(|(dsid, _)| dsid == ssid);
                             if !same_slot
                                 && soff == 0
                                 && su.copy_read.is_none()
@@ -214,11 +194,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
 
     for (si, su) in slot_uses.iter().enumerate() {
         let slot_a = SlotId(si as u32);
-        if su.other_use
-            || func.slots[si].is_indirect_ret
-            || func.is_slot_retired(slot_a)
-            || func.slots[si].size < 16
-        {
+        if su.other_use || func.slots[si].is_indirect_ret || func.is_slot_retired(slot_a) || func.slots[si].size < 16 {
             continue;
         }
         let (Some((bb_call, call_pos, call_v)), Some((bb_copy, copy_pos, copy_v, dst_v, copy_len))) =
@@ -226,35 +202,21 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
         else {
             continue;
         };
-        if used[call_v.index()] {
-            continue;
-        }
-        let TypeShape::PlaceAddress { pointee } = func.types.shape(func.ty(call_v)) else {
-            continue;
-        };
-        let Some(sret_sa) = func.types.size_align(*pointee) else {
-            continue;
-        };
-        if sret_sa.size != u64::from(func.slots[si].size) || copy_len != sret_sa.size {
-            continue;
-        }
+        if used[call_v.index()] { continue; }
+        let TypeShape::PlaceAddress { pointee } = func.types.shape(func.ty(call_v)) else { continue; };
+        let Some(sret_sa) = func.types.size_align(*pointee) else { continue; };
+        if sret_sa.size != u64::from(func.slots[si].size) || copy_len != sret_sa.size { continue; }
 
         // Verify straight-line or single-predecessor Goto chain from bb_call to bb_copy.
         let mut chain = vec![bb_call];
         let mut cur = bb_call;
         while cur != bb_copy && chain.len() <= 4 {
-            let Terminator::Goto(jt) = func.blocks[cur.index()].term else {
-                break;
-            };
-            if pred_cnt[jt.block.index()] != 1 || chain.contains(&jt.block) {
-                break;
-            }
+            let Terminator::Goto(jt) = func.blocks[cur.index()].term else { break; };
+            if pred_cnt[jt.block.index()] != 1 || chain.contains(&jt.block) { break; }
             cur = jt.block;
             chain.push(cur);
         }
-        if cur != bb_copy || (bb_call == bb_copy && call_pos >= copy_pos) {
-            continue;
-        }
+        if cur != bb_copy || (bb_call == bb_copy && call_pos >= copy_pos) { continue; }
 
         // Classify destination `dst_v`.
         let call_rec = func.inst(call_v);
@@ -266,35 +228,23 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 || func.is_slot_retired(ds)
                 || used_dest_slots.contains(&ds)
                 || u32::try_from(doff).is_err()
-                || doff
-                    .checked_add(copy_len)
-                    .is_none_or(|e| e > u64::from(func.slots[ds.index()].size))
+                || doff.checked_add(copy_len).is_none_or(|e| e > u64::from(func.slots[ds.index()].size))
                 || u64::from(func.slots[ds.index()].align) < sret_sa.align
                 || !doff.is_multiple_of(sret_sa.align)
             {
                 continue;
             }
             // `ds` must NOT be passed in `call_args[1..]`.
-            if call_args[1..]
-                .iter()
-                .any(|&raw| offsets.slot(ValueId(raw)).is_some_and(|(s, _)| s == ds))
-            {
-                continue;
-            }
+            if call_args[1..].iter().any(|&raw| offsets.slot(ValueId(raw)).is_some_and(|(s, _)| s == ds)) { continue; }
             let dsu = &slot_uses[ds.index()];
             // `ds` must NOT have escaped before `call_v`.
             if !dsu.escapes.is_empty() {
-                if func.blocks[bb_call.index()].loop_depth != 0 {
-                    continue;
-                }
+                if func.blocks[bb_call.index()].loop_depth != 0 { continue; }
                 let dom = dom_opt.get_or_insert_with(|| DomTree::build(func));
                 let all_after_copy = dsu.escapes.iter().all(|&(eb, epos)| {
-                    (eb == bb_copy && epos > copy_pos)
-                        || (eb != bb_copy && eb != bb_call && dom.dominates(bb_copy, eb))
+                    (eb == bb_copy && epos > copy_pos) || (eb != bb_copy && eb != bb_call && dom.dominates(bb_copy, eb))
                 });
-                if !all_after_copy {
-                    continue;
-                }
+                if !all_after_copy { continue; }
             }
             // Unwind safety: if callee may unwind, ensure `ds` is never read outside the normal
             // post-copy region (never read in cold/cleanup blocks or non-dominated blocks).
@@ -302,12 +252,9 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 let dom = dom_opt.get_or_insert_with(|| DomTree::build(func));
                 let reads_safe = dsu.reads.iter().all(|&(rb, rpos)| {
                     !func.blocks[rb.index()].is_cold
-                        && ((rb == bb_copy && rpos > copy_pos)
-                            || (rb != bb_copy && dom.dominates(bb_copy, rb)))
+                        && ((rb == bb_copy && rpos > copy_pos) || (rb != bb_copy && dom.dominates(bb_copy, rb)))
                 });
-                if !reads_safe {
-                    continue;
-                }
+                if !reads_safe { continue; }
             }
             // Check StorageLive(ds) between call_v and copy_v:
             let mut sl_between_bad = false;
@@ -328,9 +275,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                     }
                 }
             }
-            if sl_between_bad {
-                continue;
-            }
+            if sl_between_bad { continue; }
             ElideDest::LocalSlot { sid: ds, off: doff }
         } else if let Some(doff) = offsets.caller(dst_v)
             && let Some((sp, sret_sz, sret_align)) = caller_sret
@@ -344,16 +289,8 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
             {
                 continue;
             }
-            if call_args[1..]
-                .iter()
-                .any(|&raw| offsets.caller(ValueId(raw)).is_some())
-            {
-                continue;
-            }
-            ElideDest::CallerSret {
-                sret_p: sp,
-                off: doff,
-            }
+            if call_args[1..].iter().any(|&raw| offsets.caller(ValueId(raw)).is_some()) { continue; }
+            ElideDest::CallerSret { sret_p: sp, off: doff }
         } else {
             continue;
         };
@@ -364,11 +301,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
         let hazard = chain.iter().any(|&bb| {
             let block = &func.blocks[bb.index()];
             let start = if bb == bb_call { call_pos + 1 } else { 0 };
-            let end = if bb == bb_copy {
-                copy_pos
-            } else {
-                block.insts.len()
-            };
+            let end = if bb == bb_copy { copy_pos } else { block.insts.len() };
             let touches = |ptr: ValueId, alias: AliasDomain, write: bool| {
                 match dest {
                     ElideDest::LocalSlot { sid, .. } => {
@@ -381,35 +314,25 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 }
                 // A read can observe the new destination. A write can
                 // overwrite it. Alias checks are directional.
-                let (writer, reader) = if write {
-                    (alias, dst_dom)
-                } else {
-                    (dst_dom, alias)
-                };
-                alias.is_shared_unknown()
-                    || write_may_clobber_read(writer, reader, block.escape_out)
+                let (writer, reader) = if write { (alias, dst_dom) } else { (dst_dom, alias) };
+                alias.is_shared_unknown() || write_may_clobber_read(writer, reader, block.escape_out)
             };
             block.insts[start..end].iter().any(|&v| {
                 let r = func.inst(v);
-                if r.is_dead() {
-                    return false;
-                }
+                if r.is_dead() { return false; }
                 match r.op {
                     Opcode::StorageDead => {
                         matches!(dest, ElideDest::LocalSlot { sid, .. } if sid.0 == r.aux)
                     }
-                    Opcode::Load | Opcode::Store => touches(
-                        ValueId(r.a),
-                        func.memory_access_alias(r),
-                        r.op == Opcode::Store,
-                    ),
+                    Opcode::Load | Opcode::Store => {
+                        touches(ValueId(r.a), func.memory_access_alias(r), r.op == Opcode::Store)
+                    }
                     Opcode::CopyBytes => {
                         let args = func.extra_slice(r.a, r.b);
-                        args.first().is_some_and(|&a| {
-                            touches(ValueId(a), func.memory_access_alias(r), true)
-                        }) || args.get(1).is_some_and(|&a| {
-                            touches(ValueId(a), func.ptr_access_alias(ValueId(a)), false)
-                        })
+                        args.first().is_some_and(|&a| touches(ValueId(a), func.memory_access_alias(r), true))
+                            || args
+                                .get(1)
+                                .is_some_and(|&a| touches(ValueId(a), func.ptr_access_alias(ValueId(a)), false))
                     }
                     Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::HeapFree => {
                         !crate::is_allocation(func, v)
@@ -418,32 +341,24 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 }
             })
         });
-        if hazard {
-            continue;
-        }
+        if hazard { continue; }
 
         // Hoisting StorageLive must not extend a previous lifetime.
         if move_storage_live.is_some()
             && let ElideDest::LocalSlot { sid, .. } = dest
         {
-            let used_before = func.blocks[bb_call.index()].insts[..call_pos]
-                .iter()
-                .any(|&pv| {
-                    let pr = func.inst(pv);
-                    if pr.is_dead() {
-                        return false;
+            let used_before = func.blocks[bb_call.index()].insts[..call_pos].iter().any(|&pv| {
+                let pr = func.inst(pv);
+                if pr.is_dead() { return false; }
+                let mut hit = pr.op == Opcode::StorageDead && pr.aux == sid.0;
+                func.for_each_operand(pv, |op| {
+                    if offsets.slot(op).is_some_and(|(s, _)| s == sid) {
+                        hit = true;
                     }
-                    let mut hit = pr.op == Opcode::StorageDead && pr.aux == sid.0;
-                    func.for_each_operand(pv, |op| {
-                        if offsets.slot(op).is_some_and(|(s, _)| s == sid) {
-                            hit = true;
-                        }
-                    });
-                    hit
                 });
-            if used_before {
-                continue;
-            }
+                hit
+            });
+            if used_before { continue; }
         }
 
         match dest {
@@ -454,27 +369,15 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 used_caller_sret = true;
             }
         }
-        planned.push(PlannedRewrite {
-            slot_a,
-            bb_call,
-            call_v,
-            call_pos,
-            copy_v,
-            dest,
-            move_storage_live,
-        });
+        planned.push(PlannedRewrite { slot_a, bb_call, call_v, call_pos, copy_v, dest, move_storage_live });
     }
 
-    if planned.is_empty() {
-        return false;
-    }
+    if planned.is_empty() { return false; }
 
     // 4. Apply all planned rewrites grouped by `bb_call`.
     let unit_ty = func.types.intern_unit();
     let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
-    let ptr_u8_ty = func
-        .types
-        .intern_thin_ptr(u8_ty, kfrc_body::Mutability::Mut);
+    let ptr_u8_ty = func.types.intern_thin_ptr(u8_ty, kfrc_body::Mutability::Mut);
 
     // Emit in original block/instruction order so newly allocated ValueIds
     // remain deterministic. Each call has at most one return slot.
@@ -505,9 +408,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                             new_insts.push(sl);
                         }
                         let slot_ty = func.slots[sid.index()].ty;
-                        let sa_ty = func
-                            .types
-                            .intern_shape(TypeShape::PlaceAddress { pointee: slot_ty });
+                        let sa_ty = func.types.intern_shape(TypeShape::PlaceAddress { pointee: slot_ty });
                         let sa = func.alloc_inst(
                             InstRec::new(Opcode::SlotAddr, base_dom, sid.0, 0, 0),
                             sa_ty,
@@ -533,13 +434,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                     ptr_v
                 } else {
                     let cast = func.alloc_inst(
-                        InstRec::new(
-                            Opcode::Cast,
-                            base_dom,
-                            encode_cast(CastKind::PtrToPtr),
-                            ptr_v.0,
-                            0,
-                        ),
+                        InstRec::new(Opcode::Cast, base_dom, encode_cast(CastKind::PtrToPtr), ptr_v.0, 0),
                         old_arg0_ty,
                         ValueFact::NonNull,
                     );

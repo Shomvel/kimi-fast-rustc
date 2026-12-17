@@ -24,9 +24,7 @@ pub(crate) fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOu
     const MAX_WORDS: usize = 1 << 17;
     const MAX_ROUNDS: usize = 16;
     let nslots = out.num_spill_slots as usize;
-    if nslots == 0 {
-        return;
-    }
+    if nslots == 0 { return; }
     // Slots still in use, by their first unit: 1, 2, 4, or 8 units.
     let mut width = vec![0u8; nslots];
     for e in &out.edits {
@@ -94,7 +92,14 @@ pub(crate) fn color_spill_slots(f: &RaFunc, block_weight: &[u32], out: &mut RaOu
 
 /// The slots (as `cell` numbers the `nc` of them) that interfere, as a
 /// symmetric bit matrix. `None` when liveness did not settle in `rounds`.
-pub(crate) fn slot_interference(f: &RaFunc, edits: &[Edit], ranges: &[(u32, u32)], nc: usize, cell: impl Fn(Loc) -> Option<usize>, rounds: usize) -> Option<Vec<u64>> {
+pub(crate) fn slot_interference(
+    f: &RaFunc,
+    edits: &[Edit],
+    ranges: &[(u32, u32)],
+    nc: usize,
+    cell: impl Fn(Loc) -> Option<usize>,
+    rounds: usize,
+) -> Option<Vec<u64>> {
     let nb = f.blocks.len();
     let w = nc.div_ceil(64);
     let set = |s: &mut [u64], c: usize| s[c / 64] |= 1 << (c % 64);
@@ -133,15 +138,11 @@ pub(crate) fn slot_interference(f: &RaFunc, edits: &[Edit], ranges: &[(u32, u32)
             break;
         }
     }
-    if !settled {
-        return None;
-    }
+    if !settled { return None; }
     let mut interfere = vec![0u64; nc * w];
     let mut live = vec![0u64; w];
     for b in 0..nb {
-        if ranges[b].0 == ranges[b].1 {
-            continue;
-        }
+        if ranges[b].0 == ranges[b].1 { continue; }
         live.fill(0);
         for &s in f.block_succs(b) {
             for k in 0..w {
@@ -268,9 +269,7 @@ pub(crate) fn place_slots(
         *u = (*u).max(at + 1);
         todo.push(c);
         while let Some(c) = todo.pop() {
-            if place[c] != NONE || !free(c, at, blocked) {
-                continue;
-            }
+            if place[c] != NONE || !free(c, at, blocked) { continue; }
             place[c] = at;
             for k in 0..w {
                 let mut bits = interfere[c * w + k];
@@ -318,7 +317,10 @@ pub(crate) fn place_slots(
             }
             (NONE, p) | (p, NONE) => {
                 let c = if place[x] == NONE { x } else { y };
-                let at = [Some(p + 1), p.checked_sub(1)].into_iter().flatten().find(|&q| q >= used[0] || free(c, q, &blocked));
+                let at = [Some(p + 1), p.checked_sub(1)]
+                    .into_iter()
+                    .flatten()
+                    .find(|&q| q >= used[0] || free(c, q, &blocked));
                 if let Some(q) = at {
                     put(c, q, place, used, &mut blocked);
                 }
@@ -329,9 +331,7 @@ pub(crate) fn place_slots(
     let mut order: Vec<usize> = (0..nc).collect();
     order.sort_by_key(|&c| std::cmp::Reverse(weight[c]));
     for c in order {
-        if place[c] != NONE {
-            continue;
-        }
+        if place[c] != NONE { continue; }
         let n = used[bucket(c)];
         let at = (0..n).find(|&p| free(c, p, &blocked)).unwrap_or(n);
         put(c, at, place, used, &mut blocked);
@@ -360,9 +360,7 @@ pub(crate) fn sort_spill_runs(edits: &mut [Edit]) {
         let n = spill_run(&edits[k..]);
         let run = &mut edits[k..k + n];
         k += n;
-        if n < 2 || (1..n).any(|i| run[..i].iter().any(|e| e.to == run[i].to)) {
-            continue;
-        }
+        if n < 2 || (1..n).any(|i| run[..i].iter().any(|e| e.to == run[i].to)) { continue; }
         run.sort_by_key(|e| match (e.from, e.to) {
             (Loc::Stack(s), _) | (_, Loc::Stack(s)) => s,
             _ => NONE,
@@ -370,17 +368,18 @@ pub(crate) fn sort_spill_runs(edits: &mut [Edit]) {
     }
 }
 
-
 impl RegAllocator {
     /// Do the live ranges of two vregs intersect? (Taken to when there are
     /// too many pieces to look at.)
     pub(crate) fn vregs_interfere(&self, x: u32, y: u32) -> bool {
         let kx = &self.child_order[self.child_start[x as usize] as usize..self.child_start[x as usize + 1] as usize];
         let ky = &self.child_order[self.child_start[y as usize] as usize..self.child_start[y as usize + 1] as usize];
-        if kx.len() * ky.len() > 256 {
-            return true;
-        }
-        kx.iter().any(|&a| ky.iter().any(|&b| next_intersection(&self.intervals[a as usize].ranges, &self.intervals[b as usize].ranges, 0).is_some()))
+        if kx.len() * ky.len() > 256 { return true; }
+        kx.iter().any(|&a| {
+            ky.iter().any(|&b| {
+                next_intersection(&self.intervals[a as usize].ranges, &self.intervals[b as usize].ranges, 0).is_some()
+            })
+        })
     }
 
     /// Gives a spilled block parameter and its spilled arguments one spill
@@ -392,13 +391,15 @@ impl RegAllocator {
         let mut members: Vec<Vec<u32>> = Vec::new();
         for p in 0..f.blocks.len() {
             let pb = &f.blocks[p];
-            if pb.arg_len == 0 {
-                continue;
-            }
+            if pb.arg_len == 0 { continue; }
             let s = f.succs[pb.succ_start as usize];
             for (&a, &par) in f.block_args(p).iter().zip(f.block_params(s as usize)) {
                 let (sa, sp) = (self.spill_slot[a.index()], self.spill_slot[par.index()]);
-                if sa == NONE || sp == NONE || sa == sp || f.vreg_class[a.index()].slot_units() != f.vreg_class[par.index()].slot_units() {
+                if sa == NONE
+                    || sp == NONE
+                    || sa == sp
+                    || f.vreg_class[a.index()].slot_units() != f.vreg_class[par.index()].slot_units()
+                {
                     continue;
                 }
                 if members.is_empty() {
@@ -422,7 +423,6 @@ impl RegAllocator {
         }
     }
 
-
     /// Renumbers the 8-byte spill slots so that two slots reloaded together
     /// (or stored together) are neighbours, which `order_spill_moves` then
     /// puts side by side: one `ldp` / `stp` where the ISA has them. Slots
@@ -432,9 +432,7 @@ impl RegAllocator {
     /// often get two neighbouring units. 16-byte slots stay where they are.
     pub(crate) fn pair_slots(&mut self) {
         let n = self.num_slots as usize;
-        if n < 3 {
-            return;
-        }
+        if n < 3 { return; }
         let mut want: Vec<(u32, u32)> = Vec::new();
         let mut wide: Vec<(u32, u32)> = Vec::new();
         let mut group: Vec<(u8, u32)> = Vec::new();
@@ -460,9 +458,7 @@ impl RegAllocator {
                     _ => {}
                 }
             }
-            if group.len() < 2 {
-                continue;
-            }
+            if group.len() < 2 { continue; }
             group.sort_unstable();
             group.dedup();
             let mut i = 0;
@@ -475,9 +471,7 @@ impl RegAllocator {
                 }
             }
         }
-        if want.iter().all(|&(a, b)| a + 1 == b) {
-            return;
-        }
+        if want.iter().all(|&(a, b)| a + 1 == b) { return; }
         // Most wanted first.
         want.sort_unstable();
         let mut counted: Vec<(u32, u32, u32)> = Vec::new();
@@ -508,9 +502,7 @@ impl RegAllocator {
         let cells: Vec<u32> = (0..n as u32).filter(|&u| new[u as usize] == NONE).collect();
         let mut next = 0;
         for a in 0..n {
-            if new[a] != NONE {
-                continue;
-            }
+            if new[a] != NONE { continue; }
             new[a] = cells[next];
             next += 1;
             let b = mate[a];
@@ -520,9 +512,7 @@ impl RegAllocator {
             }
         }
         for e in &mut self.raw_edits {
-            if e.4.slot_units() > 1 {
-                continue;
-            }
+            if e.4.slot_units() > 1 { continue; }
             for l in [&mut e.2, &mut e.3] {
                 if let Loc::Stack(s) = l {
                     *s = new[*s as usize];
@@ -530,5 +520,4 @@ impl RegAllocator {
             }
         }
     }
-
 }

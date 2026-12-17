@@ -32,10 +32,7 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{DataBinding, DataObject};
 
 use crate::alias::AliasDomain;
-use crate::ir::{
-    AtomicCallKind, ConstData, Function, InstRec, IrAsmOperand, Opcode, ValueFact, ValueId,
-    decode_cast,
-};
+use crate::ir::{AtomicCallKind, ConstData, Function, InstRec, IrAsmOperand, Opcode, ValueFact, ValueId, decode_cast};
 use crate::pipeline::{CratePipelineInput, for_each_referenced_symbol};
 use crate::summary::FunctionSummary;
 
@@ -133,34 +130,25 @@ fn collect_thin_rodata_dag(
     seen: &mut HashSet<String>,
     node_count: &mut usize,
 ) -> bool {
-    if seen.contains(sym) {
-        return true;
-    }
+    if seen.contains(sym) { return true; }
     let Some(obj) = unit.all_data.get(sym) else {
         // Not a local data object in `unit`; reject if it is an internal function symbol
         // (we never duplicate data relocations pointing to `Local` functions to preserve fn-ptr identity).
         return !unit.internal_symbols.contains(sym);
     };
-    if obj.binding != DataBinding::Local {
-        return true;
-    }
+    if obj.binding != DataBinding::Local { return true; }
     // Stage 5 (`program-graph.md` §4): ONLY `unnamed_address && !writable && !thread_local`
     // Local `.rodata` may be copied into a downstream crate; named address-sensitive Local
     // statics (`!obj.unnamed_address`, e.g. `&up_X`) must NEVER be duplicated!
-    if !obj.unnamed_address
-        || obj.writable
-        || obj.thread_local
-        || *node_count >= THIN_IMPORT_RODATA_NODES
-    {
+    if !obj.unnamed_address || obj.writable || obj.thread_local || *node_count >= THIN_IMPORT_RODATA_NODES {
         return false;
     }
     seen.insert(sym.to_owned());
     *node_count += 1;
     for r in &obj.relocations {
-        if unit.internal_symbols.contains(&r.target) {
-            return false;
-        }
-        if !collect_thin_rodata_dag(unit, &r.target, out_rodata, seen, node_count) {
+        if unit.internal_symbols.contains(&r.target)
+            || !collect_thin_rodata_dag(unit, &r.target, out_rodata, seen, node_count)
+        {
             return false;
         }
     }
@@ -179,10 +167,7 @@ struct PreparedThinImport {
 /// object file, collecting:
 /// - any immutable non-TLS `Local` `.rodata` DAGs (e.g. `core::panic::Location` + filename), and
 /// - up to `THIN_IMPORT_MAX_LOCAL_HELPERS` tiny non-address-taken `Local` helper functions.
-fn prepare_thin_import_body(
-    unit: &InMemCrateUnit,
-    func: &Function,
-) -> Option<PreparedThinImport> {
+fn prepare_thin_import_body(unit: &InMemCrateUnit, func: &Function) -> Option<PreparedThinImport> {
     let mut rodata_nodes = 0usize;
     let mut helper_seen: HashSet<String> = HashSet::default();
     let mut helpers: Vec<(String, Function)> = Vec::new();
@@ -199,13 +184,9 @@ fn prepare_thin_import_body(
         let mut sound = true;
 
         for_each_referenced_symbol(func, |target| {
-            if !sound {
-                return;
-            }
+            if !sound { return; }
             if unit.internal_symbols.contains(target) {
-                if helper_seen.contains(target) {
-                    return;
-                }
+                if helper_seen.contains(target) { return; }
                 if helpers.len() >= THIN_IMPORT_MAX_LOCAL_HELPERS
                     || unit.address_taken.contains(target)
                     || unit.asm_symbols.contains(target)
@@ -214,9 +195,7 @@ fn prepare_thin_import_body(
                     sound = false;
                     return;
                 }
-                let (Some(h_fn), Some(h_sum)) =
-                    (unit.s_irs.get(target), unit.summaries.get(target))
-                else {
+                let (Some(h_fn), Some(h_sum)) = (unit.s_irs.get(target), unit.summaries.get(target)) else {
                     sound = false;
                     return;
                 };
@@ -225,9 +204,7 @@ fn prepare_thin_import_body(
                     return;
                 }
                 helper_seen.insert(target.to_owned());
-                if let Some(prepared_h) =
-                    validate_and_collect(unit, h_fn, rodata_nodes, helper_seen, helpers)
-                {
+                if let Some(prepared_h) = validate_and_collect(unit, h_fn, rodata_nodes, helper_seen, helpers) {
                     helpers.push((target.to_owned(), prepared_h));
                 } else {
                     sound = false;
@@ -236,21 +213,13 @@ fn prepare_thin_import_body(
             }
             if let Some(obj) = unit.all_data.get(target)
                 && obj.binding == DataBinding::Local
-                && !collect_thin_rodata_dag(
-                    unit,
-                    target,
-                    &mut extra_rodata,
-                    &mut local_rodata_seen,
-                    rodata_nodes,
-                )
+                && !collect_thin_rodata_dag(unit, target, &mut extra_rodata, &mut local_rodata_seen, rodata_nodes)
             {
                 sound = false;
             }
         });
 
-        if !sound {
-            return None;
-        }
+        if !sound { return None; }
         let mut cloned = func.clone();
         for obj in extra_rodata {
             if !cloned.data_objects.iter().any(|o| o.symbol == obj.symbol) {
@@ -261,10 +230,7 @@ fn prepare_thin_import_body(
     }
 
     let body = validate_and_collect(unit, func, &mut rodata_nodes, &mut helper_seen, &mut helpers)?;
-    Some(PreparedThinImport {
-        body,
-        local_helpers: helpers,
-    })
+    Some(PreparedThinImport { body, local_helpers: helpers })
 }
 
 /// Apply Route C Thin-Import: zero-copy inject upstream `FunctionSummary` facts and eligible small
@@ -323,10 +289,7 @@ pub fn apply_inmem_thin_import(
             }
         }
         for (sym, tf) in &dep.target_feature_masks {
-            input
-                .target_feature_masks
-                .entry(sym.clone())
-                .or_insert_with(|| tf.clone());
+            input.target_feature_masks.entry(sym.clone()).or_insert_with(|| tf.clone());
         }
     }
 
@@ -338,36 +301,22 @@ pub fn apply_inmem_thin_import(
     //    like `Strategy::search_half -> StartTable::start` inline cleanly across crate chains).
     let mut frontier = needed_syms;
     for _hop in 0..2 {
-        if frontier.is_empty() {
-            break;
-        }
+        if frontier.is_empty() { break; }
         let mut next_frontier: HashSet<String> = HashSet::default();
         for dep in deps {
             for sym in &frontier {
-                if input.s_irs.contains_key(sym) || dep.internal_symbols.contains(sym) {
-                    continue;
-                }
-                if dep.no_inline_symbols.contains(sym) {
-                    continue;
-                }
-                let Some(func) = dep.s_irs.get(sym) else {
-                    continue;
-                };
-                let Some(sum) = dep.summaries.get(sym) else {
-                    continue;
-                };
-                if sum.is_cold_heavy_slowpath {
-                    continue;
-                }
+                if input.s_irs.contains_key(sym) || dep.internal_symbols.contains(sym) { continue; }
+                if dep.no_inline_symbols.contains(sym) { continue; }
+                let Some(func) = dep.s_irs.get(sym) else { continue; };
+                let Some(sum) = dep.summaries.get(sym) else { continue; };
+                if sum.is_cold_heavy_slowpath { continue; }
                 let is_always = dep.always_inline_symbols.contains(sym);
                 let is_hint = dep.hint_inline_symbols.contains(sym);
                 let eligible = is_always
                     || sum.live_insts <= THIN_IMPORT_MAX_INSTS
                     || (is_hint && sum.live_insts <= THIN_IMPORT_HINT_MAX_INSTS)
                     || (sum.switches_on_param && sum.live_insts <= THIN_IMPORT_SWITCH_MAX_INSTS);
-                if !eligible {
-                    continue;
-                }
+                if !eligible { continue; }
                 if let Some(prepared) = prepare_thin_import_body(dep, func) {
                     for c in &prepared.body.callees {
                         if !input.s_irs.contains_key(&c.symbol) {
@@ -391,10 +340,7 @@ pub fn apply_inmem_thin_import(
                                 input.hint_inline_symbols.insert(hsym.clone());
                             }
                             if let Some(tf) = dep.target_feature_masks.get(&hsym) {
-                                input
-                                    .target_feature_masks
-                                    .entry(hsym.clone())
-                                    .or_insert_with(|| tf.clone());
+                                input.target_feature_masks.entry(hsym.clone()).or_insert_with(|| tf.clone());
                             }
                             input.internal_symbols.insert(hsym.clone());
                             input.work_symbols.push(hsym.clone());
@@ -457,38 +403,21 @@ pub fn merge_whole_program_lto(
         mut asm_symbols,
     } = local;
 
-    let mut stats = CrossCrateStats {
-        deps_used: deps.len(),
-        ..CrossCrateStats::default()
-    };
+    let mut stats = CrossCrateStats { deps_used: deps.len(), ..CrossCrateStats::default() };
 
     if deps.is_empty() {
-        return WholeProgramMergeOutput {
-            pipeline_input,
-            all_fns,
-            all_data,
-            data_order,
-            discardable_symbols,
-            stats,
-        };
+        return WholeProgramMergeOutput { pipeline_input, all_fns, all_data, data_order, discardable_symbols, stats };
     }
 
     // Sort deps deterministically by `(crate_id, crate_name)` for reproducible canonical winners.
     let mut sorted_deps: Vec<&Arc<InMemCrateUnit>> = deps.iter().collect();
-    sorted_deps.sort_by(|a, b| {
-        a.crate_id
-            .cmp(&b.crate_id)
-            .then_with(|| a.crate_name.cmp(&b.crate_name))
-    });
+    sorted_deps.sort_by(|a, b| a.crate_id.cmp(&b.crate_id).then_with(|| a.crate_name.cmp(&b.crate_name)));
 
     // 1. Build canonical owner tables for dependency functions and data objects following
     //    strict ELF strong-beats-weak semantics across BOTH local crate and linked dependencies
     //    (`program-graph.md` §4): `Global` strictly beats `Weak`/`Discardable` for BOTH `Func`
     //    and `Data`; `Weak` vs `Weak` breaks ties deterministically by `(crate_id, crate_name)`.
-    let local_fn_binding: HashMap<String, CrossCrateBinding> = all_fns
-        .iter()
-        .map(|(s, b)| (s.clone(), *b))
-        .collect();
+    let local_fn_binding: HashMap<String, CrossCrateBinding> = all_fns.iter().map(|(s, b)| (s.clone(), *b)).collect();
     let mut local_weak_fn_overridden: HashSet<String> = HashSet::default();
     let mut local_weak_data_overridden: HashSet<String> = HashSet::default();
     let mut dep_fn_owner: HashMap<&str, (usize, CrossCrateBinding)> = HashMap::default();
@@ -500,26 +429,18 @@ pub fn merge_whole_program_lto(
             asm_symbols.insert(sym.clone());
             pipeline_input.address_taken.insert(sym.clone());
         }
-        let binding_map: HashMap<&str, CrossCrateBinding> = dep
-            .fn_bindings
-            .iter()
-            .map(|(s, b)| (s.as_str(), *b))
-            .collect();
+        let binding_map: HashMap<&str, CrossCrateBinding> =
+            dep.fn_bindings.iter().map(|(s, b)| (s.as_str(), *b)).collect();
         for sym in dep.s_irs.keys() {
             total_dep_fns += 1;
-            let bind = binding_map
-                .get(sym.as_str())
-                .copied()
-                .unwrap_or(CrossCrateBinding::Global { hidden: false });
+            let bind = binding_map.get(sym.as_str()).copied().unwrap_or(CrossCrateBinding::Global { hidden: false });
             let new_is_global = matches!(bind, CrossCrateBinding::Global { .. });
             if pipeline_input.s_irs.contains_key(sym) {
-                let local_is_global = local_fn_binding
-                    .get(sym)
-                    .is_some_and(|b| matches!(b, CrossCrateBinding::Global { .. }));
-                let local_is_weak = local_fn_binding
-                    .get(sym)
-                    .is_some_and(|b| matches!(b, CrossCrateBinding::Weak { .. }))
-                    || discardable_symbols.contains(sym);
+                let local_is_global =
+                    local_fn_binding.get(sym).is_some_and(|b| matches!(b, CrossCrateBinding::Global { .. }));
+                let local_is_weak =
+                    local_fn_binding.get(sym).is_some_and(|b| matches!(b, CrossCrateBinding::Weak { .. }))
+                        || discardable_symbols.contains(sym);
                 if new_is_global && local_is_weak && !local_is_global {
                     // Strong dependency definition strictly beats local weak definition!
                     local_weak_fn_overridden.insert(sym.clone());
@@ -566,9 +487,7 @@ pub fn merge_whole_program_lto(
             pipeline_input.summaries.remove(sym);
             discardable_symbols.remove(sym);
         }
-        pipeline_input
-            .work_symbols
-            .retain(|s| !local_weak_fn_overridden.contains(s));
+        pipeline_input.work_symbols.retain(|s| !local_weak_fn_overridden.contains(s));
         all_fns.retain(|(s, _)| !local_weak_fn_overridden.contains(s));
     }
     if !local_weak_data_overridden.is_empty() {
@@ -621,9 +540,7 @@ pub fn merge_whole_program_lto(
         for (sym, obj) in &dep.all_data {
             if obj.binding != DataBinding::Local
                 && !dep.rust_private_symbols.contains(sym)
-                && dep_data_owner
-                    .get(sym.as_str())
-                    .is_some_and(|&(owner, _)| owner == di)
+                && dep_data_owner.get(sym.as_str()).is_some_and(|&(owner, _)| owner == di)
             {
                 pipeline_input.root_symbols.insert(sym.clone());
                 seed(sym);
@@ -675,16 +592,11 @@ pub fn merge_whole_program_lto(
     for (di, dep) in sorted_deps.iter().enumerate() {
         // Merge live data objects in deterministic crate order.
         for dsym in &dep.data_order {
-            if !live_syms.contains(dsym)
-                || !dep_data_owner
-                    .get(dsym.as_str())
-                    .is_some_and(|&(owner, _)| owner == di)
-            {
+            if !live_syms.contains(dsym) || !dep_data_owner.get(dsym.as_str()).is_some_and(|&(owner, _)| owner == di) {
                 continue;
             }
             if let Some(obj) = dep.all_data.get(dsym) {
-                let is_priv_data =
-                    dep.rust_private_symbols.contains(dsym) || obj.binding == DataBinding::Local;
+                let is_priv_data = dep.rust_private_symbols.contains(dsym) || obj.binding == DataBinding::Local;
                 if is_priv_data {
                     rust_private_data.insert(dsym.clone());
                 }
@@ -694,9 +606,7 @@ pub fn merge_whole_program_lto(
                         pipeline_input.address_taken.insert(r.target.clone());
                         targets.push(r.target.clone());
                     }
-                    pipeline_input
-                        .data_reloc_targets
-                        .insert(dsym.clone(), targets);
+                    pipeline_input.data_reloc_targets.insert(dsym.clone(), targets);
                 }
                 let mut merged_obj = obj.clone();
                 if is_priv_data
@@ -713,20 +623,13 @@ pub fn merge_whole_program_lto(
 
         // Merge live functions in deterministic crate order.
         for (sym, orig_bind) in &dep.fn_bindings {
-            if !live_syms.contains(sym)
-                || !dep_fn_owner
-                    .get(sym.as_str())
-                    .is_some_and(|&(owner, _)| owner == di)
-            {
+            if !live_syms.contains(sym) || !dep_fn_owner.get(sym.as_str()).is_some_and(|&(owner, _)| owner == di) {
                 continue;
             }
-            let Some(func) = dep.s_irs.get(sym) else {
-                continue;
-            };
+            let Some(func) = dep.s_irs.get(sym) else { continue; };
             stats.live_dep_fns += 1;
 
-            let can_internalize = (dep.internal_symbols.contains(sym)
-                || dep.rust_private_symbols.contains(sym))
+            let can_internalize = (dep.internal_symbols.contains(sym) || dep.rust_private_symbols.contains(sym))
                 && !pipeline_input.root_symbols.contains(sym)
                 && !opaque_pins.contains(sym)
                 && !asm_symbols.contains(sym);
@@ -765,9 +668,7 @@ pub fn merge_whole_program_lto(
                 pipeline_input.hint_inline_symbols.insert(sym.clone());
             }
             if let Some(tf) = dep.target_feature_masks.get(sym) {
-                pipeline_input
-                    .target_feature_masks
-                    .insert(sym.clone(), tf.clone());
+                pipeline_input.target_feature_masks.insert(sym.clone(), tf.clone());
             }
         }
     }
@@ -799,29 +700,16 @@ pub fn merge_whole_program_lto(
     // Recompute module-wide `fnattrs` across the unified whole-program call graph.
     crate::summary::compute_module_fnattrs(&pipeline_input.s_irs, &mut pipeline_input.summaries);
 
-    WholeProgramMergeOutput {
-        pipeline_input,
-        all_fns,
-        all_data,
-        data_order,
-        discardable_symbols,
-        stats,
-    }
+    WholeProgramMergeOutput { pipeline_input, all_fns, all_data, data_order, discardable_symbols, stats }
 }
 
 /// Only after owner resolution and internalization can we trust the storage
 /// behind a named static in another crate. Keep its single definition in the
 /// merged module; do not import bytes or propagate the domain through loads.
-fn mark_local_rodata(
-    f: &mut Function,
-    data: &HashMap<String, DataObject>,
-    pinned: &HashSet<String>,
-) {
+fn mark_local_rodata(f: &mut Function, data: &HashMap<String, DataObject>, pinned: &HashSet<String>) {
     for i in 0..f.num_insts() {
         let r = &f.insts()[i];
-        if r.is_dead() || r.alias == AliasDomain::READONLY_CONST {
-            continue;
-        }
+        if r.is_dead() || r.alias == AliasDomain::READONLY_CONST { continue; }
         let symbol = match r.op {
             Opcode::SymbolAddr => r.aux as usize,
             Opcode::Const => match f.consts.get(r.aux as usize) {
@@ -897,9 +785,7 @@ pub fn freeze_unwritten_statics(
             let mut changed = false;
             for block in &func.blocks {
                 for (v, rec) in func.live_insts(&block.insts) {
-                    if val_sym[v.index()].is_some() {
-                        continue;
-                    }
+                    if val_sym[v.index()].is_some() { continue; }
                     let derived = match rec.op {
                         Opcode::SymbolAddr => func
                             .symbols
@@ -907,9 +793,7 @@ pub fn freeze_unwritten_statics(
                             .filter(|s| candidates.contains(s.as_str()))
                             .map(String::as_str),
                         Opcode::Const => {
-                            if let Some(ConstData::SymbolAddress { symbol, .. }) =
-                                func.consts.get(rec.aux as usize)
-                            {
+                            if let Some(ConstData::SymbolAddress { symbol, .. }) = func.consts.get(rec.aux as usize) {
                                 func.symbols
                                     .get(symbol.index())
                                     .filter(|s| candidates.contains(s.as_str()))
@@ -938,14 +822,10 @@ pub fn freeze_unwritten_statics(
                     }
                 }
             }
-            if !changed {
-                break;
-            }
+            if !changed { break; }
         }
 
-        if !any_cand_in_fn {
-            continue;
-        }
+        if !any_cand_in_fn { continue; }
 
         // Verify every use of any tracked static-address value is strictly read-only.
         for block in &func.blocks {
@@ -1063,23 +943,14 @@ pub fn freeze_unwritten_statics(
             let mut changed = false;
             for block in &func.blocks {
                 for (v, rec) in func.live_insts(&block.insts) {
-                    if val_frozen[v.index()].is_some() {
-                        continue;
-                    }
+                    if val_frozen[v.index()].is_some() { continue; }
                     let derived = match rec.op {
-                        Opcode::SymbolAddr => func
-                            .symbols
-                            .get(rec.aux as usize)
-                            .filter(|s| candidates.contains(s.as_str()))
-                            .cloned(),
+                        Opcode::SymbolAddr => {
+                            func.symbols.get(rec.aux as usize).filter(|s| candidates.contains(s.as_str())).cloned()
+                        }
                         Opcode::Const => {
-                            if let Some(ConstData::SymbolAddress { symbol, .. }) =
-                                func.consts.get(rec.aux as usize)
-                            {
-                                func.symbols
-                                    .get(symbol.index())
-                                    .filter(|s| candidates.contains(s.as_str()))
-                                    .cloned()
+                            if let Some(ConstData::SymbolAddress { symbol, .. }) = func.consts.get(rec.aux as usize) {
+                                func.symbols.get(symbol.index()).filter(|s| candidates.contains(s.as_str())).cloned()
                             } else {
                                 None
                             }
@@ -1104,13 +975,9 @@ pub fn freeze_unwritten_statics(
                     }
                 }
             }
-            if !changed {
-                break;
-            }
+            if !changed { break; }
         }
-        if touched_syms.is_empty() {
-            continue;
-        }
+        if touched_syms.is_empty() { continue; }
 
         for sym in &touched_syms {
             if let Some(obj) = all_data.get(sym)
@@ -1124,12 +991,8 @@ pub fn freeze_unwritten_statics(
             let inst_ids: Vec<ValueId> = func.blocks[bi].insts.clone();
             for v in inst_ids {
                 let rec = func.inst(v);
-                if rec.is_dead() {
-                    continue;
-                }
-                if rec.op == Opcode::Load
-                    && val_frozen.get(rec.a as usize).is_some_and(Option::is_some)
-                {
+                if rec.is_dead() { continue; }
+                if rec.op == Opcode::Load && val_frozen.get(rec.a as usize).is_some_and(Option::is_some) {
                     func.insts_mut()[v.index()].alias = AliasDomain::READONLY_CONST;
                 } else if rec.op == Opcode::Call
                     && matches!(
@@ -1138,18 +1001,9 @@ pub fn freeze_unwritten_statics(
                     )
                 {
                     let args = func.extra_slice(rec.a, rec.b);
-                    if args.len() == 1
-                        && val_frozen
-                            .get(args[0] as usize)
-                            .is_some_and(Option::is_some)
-                    {
-                        func.insts_mut()[v.index()] = InstRec::new(
-                            Opcode::Load,
-                            AliasDomain::READONLY_CONST,
-                            0,
-                            args[0],
-                            0,
-                        );
+                    if args.len() == 1 && val_frozen.get(args[0] as usize).is_some_and(Option::is_some) {
+                        func.insts_mut()[v.index()] =
+                            InstRec::new(Opcode::Load, AliasDomain::READONLY_CONST, 0, args[0], 0);
                         func.facts_mut()[v.index()] = ValueFact::Unknown;
                         downgraded += 1;
                     }

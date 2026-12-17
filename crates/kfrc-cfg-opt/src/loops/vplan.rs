@@ -21,8 +21,8 @@ use kfrc_body::fx_hash::HashSet;
 use kfrc_body::{BinaryOp, CastKind, Mutability, Simd128Op, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, Terminator,
-    ValueFact, ValueId, decode_binop, encode_cast,
+    BlockId, CompileTier, ConstData, DomTree, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
+    decode_binop, encode_cast,
 };
 use kfrc_cfg_ir::target_features::TargetFeatureSet;
 
@@ -81,10 +81,7 @@ fn evaluate_vplan_cost(
     let vf128 = 16 / elem_bytes.max(1);
     let vf256 = 32 / elem_bytes.max(1);
     if vf128 < 2 {
-        return VPlanCost {
-            speedup_128_x100: 100,
-            speedup_256_vs_128_x100: 100,
-        };
+        return VPlanCost { speedup_128_x100: 100, speedup_256_vs_128_x100: 100 };
     }
     let scalar_uops = (num_loads + num_stores + num_alu + 2).max(1);
     let vec128_uops = num_loads + num_stores + num_alu + 2 + u32::from(is_reduction);
@@ -93,10 +90,7 @@ fn evaluate_vplan_cost(
 
     let speedup_128_x100 = (scalar_uops * vf128 * 100) / vec128_uops.max(1);
     let speedup_256_vs_128_x100 = (vec128_uops * vf256 * 10000) / (vf128 * vec256_uops_x100).max(1);
-    VPlanCost {
-        speedup_128_x100,
-        speedup_256_vs_128_x100,
-    }
+    VPlanCost { speedup_128_x100, speedup_256_vs_128_x100 }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,18 +102,9 @@ enum MapRhs {
 #[derive(Clone, Copy, Debug)]
 enum VPlanKernel {
     /// `dst[i] = src0[i] <op> rhs` (where `rhs` is a second unit-stride slice or loop-invariant).
-    ElementwiseMap {
-        simd_op: Simd128Op,
-        src0: ScevMemAccess,
-        rhs: MapRhs,
-        dst: ScevMemAccess,
-    },
+    ElementwiseMap { simd_op: Simd128Op, src0: ScevMemAccess, rhs: MapRhs, dst: ScevMemAccess },
     /// `acc = acc <op> src[i]` (`u32`/`u64` associative horizontal integer reduction).
-    IntReduction {
-        src: ScevMemAccess,
-        fold: Reduction,
-        acc_next: ValueId,
-    },
+    IntReduction { src: ScevMemAccess, fold: Reduction, acc_next: ValueId },
 }
 
 impl VPlanKernel {
@@ -140,9 +125,7 @@ pub fn run_vplan_vectorize(
     allow_cpuid_mv: bool,
     stats: &mut LoopOptStats,
 ) -> u32 {
-    if func.blocks.len() > 128 {
-        return 0;
-    }
+    if func.blocks.len() > 128 { return 0; }
 
     let mut total_vec = 0u32;
     for _round in 0..4 {
@@ -157,23 +140,13 @@ pub fn run_vplan_vectorize(
             {
                 continue;
             }
-            if try_vectorize_loop(
-                func,
-                &dom,
-                &preds,
-                bb,
-                allow_cpuid_mv,
-                vectorized_headers,
-                stats,
-            ) {
+            if try_vectorize_loop(func, &dom, &preds, bb, allow_cpuid_mv, vectorized_headers, stats) {
                 total_vec += 1;
                 did_one = true;
                 break;
             }
         }
-        if !did_one {
-            break;
-        }
+        if !did_one { break; }
     }
     total_vec
 }
@@ -187,77 +160,44 @@ fn try_vectorize_loop(
     vectorized_headers: &mut HashSet<BlockId>,
     stats: &mut LoopOptStats,
 ) -> bool {
-    let Some(scev) = LoopScev::analyze(func, dom, preds, bb) else {
-        return false;
-    };
+    let Some(scev) = LoopScev::analyze(func, dom, preds, bb) else { return false; };
     // Require a rotated single-block `do-while` loop (`header == latch`) with zero calls/traps
     // and 1B `AliasDomain` zero-runtime-alias proof!
-    if scev.loop_blocks.len() != 1
-        || scev.latch != bb
-        || scev.has_call_or_trap
-        || !scev.proves_zero_runtime_alias()
-    {
+    if scev.loop_blocks.len() != 1 || scev.latch != bb || scev.has_call_or_trap || !scev.proves_zero_runtime_alias() {
         return false;
     }
-    let Some((iv_bp, iv_init, iv_step, bound_v)) = scev.primary_iv else {
-        return false;
-    };
-    if iv_step != 1 || const_i64(func, iv_init) != Some(0) {
-        return false;
-    }
+    let Some((iv_bp, iv_init, iv_step, bound_v)) = scev.primary_iv else { return false; };
+    if iv_step != 1 || const_i64(func, iv_init) != Some(0) { return false; }
     let preheader = scev.preheader;
 
-    let Some(latch) = Latch::read(func, bb) else {
-        return false;
-    };
+    let Some(latch) = Latch::read(func, bb) else { return false; };
     let exit_bb = latch.exit.block;
     let params = &func.blocks[bb.index()].params;
     let back_args = func.edge_arg_slice(latch.back.args);
-    let Some(entry) = func.blocks[preheader.index()].term.unique_target(bb) else {
-        return false;
-    };
+    let Some(entry) = func.blocks[preheader.index()].term.unique_target(bb) else { return false; };
     let pre_init_args = func.edge_arg_slice(entry.args).to_vec();
-    if params.len() != back_args.len() || params.len() != pre_init_args.len() || params.len() > 2 {
-        return false;
-    }
-    let Some(iv_param_idx) = params.iter().position(|&p| p == iv_bp) else {
-        return false;
-    };
+    if params.len() != back_args.len() || params.len() != pre_init_args.len() || params.len() > 2 { return false; }
+    let Some(iv_param_idx) = params.iter().position(|&p| p == iv_bp) else { return false; };
 
     // Require every memory access in the loop to be unit-stride with zero initial offset and
     // identical element width.
-    if scev.mem_accesses.is_empty()
-        || !scev
-            .mem_accesses
-            .iter()
-            .all(|m| m.is_unit_stride && m.init_offset == 0)
-    {
+    if scev.mem_accesses.is_empty() || !scev.mem_accesses.iter().all(|m| m.is_unit_stride && m.init_offset == 0) {
         return false;
     }
 
     // Collect loop-local definitions & LCSSA live-outs.
-    let live_insts: Vec<ValueId> = func.blocks[bb.index()]
-        .insts
+    let live_insts: Vec<ValueId> =
+        func.blocks[bb.index()].insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
+    if live_insts.is_empty() || live_insts.len() > 24 { return false; }
+    if live_insts
         .iter()
-        .copied()
-        .filter(|&v| !func.inst(v).is_dead())
-        .collect();
-    if live_insts.is_empty() || live_insts.len() > 24 {
-        return false;
-    }
-    if live_insts.iter().any(|&v| {
-        matches!(
-            func.inst(v).op,
-            Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 | Opcode::CopyBytes
-        )
-    }) {
+        .any(|&v| matches!(func.inst(v).op, Opcode::VecUnary | Opcode::VecBinOp | Opcode::VecOp3 | Opcode::CopyBytes))
+    {
         return false;
     }
 
     let bb_defs = params.iter().chain(&live_insts).copied().collect();
-    let Some(direct_live_outs) = latch.live_outs(func, dom, preds, &bb_defs) else {
-        return false;
-    };
+    let Some(direct_live_outs) = latch.live_outs(func, dom, preds, &bb_defs) else { return false; };
     let exit_edge_args = func.edge_arg_slice(latch.exit.args);
     let mut live_outs = direct_live_outs;
     for &a in exit_edge_args {
@@ -267,56 +207,37 @@ fn try_vectorize_loop(
     }
 
     // Identify either ElementwiseMap or IntReduction kernel.
-    let stores: Vec<ScevMemAccess> = scev
-        .mem_accesses
-        .iter()
-        .copied()
-        .filter(|m| m.is_store)
-        .collect();
-    let loads: Vec<ScevMemAccess> = scev
-        .mem_accesses
-        .iter()
-        .copied()
-        .filter(|m| !m.is_store)
-        .collect();
+    let stores: Vec<ScevMemAccess> = scev.mem_accesses.iter().copied().filter(|m| m.is_store).collect();
+    let loads: Vec<ScevMemAccess> = scev.mem_accesses.iter().copied().filter(|m| !m.is_store).collect();
 
-    let kernel = if stores.len() == 1
-        && (loads.len() == 1 || loads.len() == 2)
-        && params.len() == 1
-        && live_outs.is_empty()
-    {
-        match_elementwise_map(func, &bb_defs, stores[0], &loads)
-    } else if stores.is_empty() && loads.len() == 1 && params.len() == 2 {
-        let acc_param_idx = 1 - iv_param_idx;
-        let acc_bp = params[acc_param_idx];
-        let acc_init = pre_init_args[acc_param_idx];
-        let acc_next = back_args[acc_param_idx];
-        // A direct use has already proved single-predecessor dominance. An
-        // explicit exit argument alone also works for a shared exit block.
-        if live_outs.as_slice() == [acc_next] {
-            match_int_reduction(func, loads[0], acc_param_idx, acc_bp, acc_init, acc_next)
+    let kernel =
+        if stores.len() == 1 && (loads.len() == 1 || loads.len() == 2) && params.len() == 1 && live_outs.is_empty() {
+            match_elementwise_map(func, &bb_defs, stores[0], &loads)
+        } else if stores.is_empty() && loads.len() == 1 && params.len() == 2 {
+            let acc_param_idx = 1 - iv_param_idx;
+            let acc_bp = params[acc_param_idx];
+            let acc_init = pre_init_args[acc_param_idx];
+            let acc_next = back_args[acc_param_idx];
+            // A direct use has already proved single-predecessor dominance. An
+            // explicit exit argument alone also works for a shared exit block.
+            if live_outs.as_slice() == [acc_next] {
+                match_int_reduction(func, loads[0], acc_param_idx, acc_bp, acc_init, acc_next)
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    let Some(kernel) = kernel else {
-        return false;
-    };
+    let Some(kernel) = kernel else { return false; };
 
     let elem_bytes = kernel.element().1;
     let (loads, stores, reduction) = match kernel {
-        VPlanKernel::ElementwiseMap { rhs, .. } => {
-            (if matches!(rhs, MapRhs::Load(_)) { 2 } else { 1 }, 1, false)
-        }
+        VPlanKernel::ElementwiseMap { rhs, .. } => (if matches!(rhs, MapRhs::Load(_)) { 2 } else { 1 }, 1, false),
         VPlanKernel::IntReduction { .. } => (1, 0, true),
     };
     let cost = evaluate_vplan_cost(elem_bytes, loads, stores, 1, reduction);
-    if cost.speedup_128_x100 < MIN_VEC128_SPEEDUP_X100 {
-        return false;
-    }
+    if cost.speedup_128_x100 < MIN_VEC128_SPEEDUP_X100 { return false; }
 
     // Decide vectorization strategy:
     // - Static 256-bit AVX2 when `func.target_features.has_avx2()`.
@@ -324,8 +245,7 @@ fn try_vectorize_loop(
     //   + cost >= 1.50x + trip count not known < 64.
     // - Baseline 128-bit SSE2 otherwise.
     let static_avx2 = func.target_features.has_avx2();
-    let trip_too_small_for_mv =
-        matches!(scev.trip_count, TripCount::KnownConst(n) if n < MIN_CPUID_AVX2_BTC);
+    let trip_too_small_for_mv = matches!(scev.trip_count, TripCount::KnownConst(n) if n < MIN_CPUID_AVX2_BTC);
     let can_cpuid_mv = !static_avx2
         && allow_cpuid_mv
         && func.compile_tier == CompileTier::Tier2Hot
@@ -337,15 +257,10 @@ fn try_vectorize_loop(
     // epilogues can jump to `exit_bb` with clean SSA dominance!
     let mut exit = latch.exit;
     let exit_acc_slot = if let VPlanKernel::IntReduction { acc_next, .. } = kernel {
-        Some(
-            exit_edge_args
-                .iter()
-                .position(|&a| a == acc_next)
-                .unwrap_or_else(|| {
-                    exit = latch.lift(func, &[acc_next]);
-                    exit.args.len as usize - 1
-                }),
-        )
+        Some(exit_edge_args.iter().position(|&a| a == acc_next).unwrap_or_else(|| {
+            exit = latch.lift(func, &[acc_next]);
+            exit.args.len as usize - 1
+        }))
     } else {
         None
     };
@@ -358,9 +273,7 @@ fn try_vectorize_loop(
     // Create dispatch block `bb_dispatch` and retarget `preheader -> bb` to `bb_dispatch`.
     let bb_dispatch = func.new_block();
     func.blocks[bb_dispatch.index()].loop_depth = orig_depth.saturating_sub(1);
-    func.blocks[preheader.index()]
-        .term
-        .retarget(bb, JumpTarget::empty(bb_dispatch));
+    func.blocks[preheader.index()].term.retarget(bb, JumpTarget::empty(bb_dispatch));
 
     let plan = VectorLoop {
         kernel,
@@ -431,20 +344,8 @@ impl VectorLoop<'_> {
         f.emit_binop(block, BinaryOp::Ge, self.bound_v, step, self.bool_ty)
     }
 
-    fn emit(
-        &self,
-        func: &mut Function,
-        width_bytes: u32,
-        required_features: u64,
-    ) -> (BlockId, BlockId) {
-        let Self {
-            kernel,
-            orig_depth,
-            usize_ty,
-            bool_ty,
-            bound_v,
-            ..
-        } = *self;
+    fn emit(&self, func: &mut Function, width_bytes: u32, required_features: u64) -> (BlockId, BlockId) {
+        let Self { kernel, orig_depth, usize_ty, bool_ty, bound_v, .. } = *self;
         let (elem_ty, elem_bytes) = kernel.element();
         let lanes = width_bytes / elem_bytes;
         let vec_ty = func.intern_simd_ty(elem_ty, lanes as u16);
@@ -468,21 +369,15 @@ impl VectorLoop<'_> {
         let zero_iv = func.emit_scalar(bb_pre, 0, usize_ty);
         let step_v = func.emit_scalar(bb_pre, u128::from(lanes), usize_ty);
 
-        let splat = |f: &mut Function, scalar| {
-            emit_splat_vec(f, bb_pre, scalar, elem_ty, elem_bytes, width_bytes, vec_ty)
-        };
+        let splat =
+            |f: &mut Function, scalar| emit_splat_vec(f, bb_pre, scalar, elem_ty, elem_bytes, width_bytes, vec_ty);
         let load = |f: &mut Function, access: ScevMemAccess, iv| {
             let addr = emit_vec_elem_ptr(f, bb_hdr, access, iv, vec_ptr_const);
             f.emit_load(bb_hdr, access.alias, addr, 0, vec_ty)
         };
 
         let (iv, reduction) = match kernel {
-            VPlanKernel::ElementwiseMap {
-                simd_op,
-                src0,
-                rhs,
-                dst,
-            } => {
+            VPlanKernel::ElementwiseMap { simd_op, src0, rhs, dst } => {
                 // Emit any invariant splat before allocating the loop parameter.
                 let invariant = match rhs {
                     MapRhs::Invariant(value) => Some(splat(func, value)),
@@ -508,22 +403,13 @@ impl VectorLoop<'_> {
                     splat(func, ones)
                 } else {
                     let zero = func.add_const(ConstData::VecZero);
-                    func.emit(
-                        bb_pre,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0),
-                        vec_ty,
-                    )
+                    func.emit(bb_pre, InstRec::new(Opcode::Const, AliasDomain::NONE, zero.0, 0, 0), vec_ty)
                 };
                 let iv = func.add_block_param(bb_hdr, usize_ty);
                 let acc = func.add_block_param(bb_hdr, vec_ty);
-                func.blocks[bb_pre.index()].term =
-                    Terminator::Goto(func.edge(bb_hdr, &[zero_iv, init]));
+                func.blocks[bb_pre.index()].term = Terminator::Goto(func.edge(bb_hdr, &[zero_iv, init]));
                 let value = load(func, src, iv);
-                let next = func.emit(
-                    bb_hdr,
-                    InstRec::vec_binary(fold.simd_op, acc, value),
-                    vec_ty,
-                );
+                let next = func.emit(bb_hdr, InstRec::vec_binary(fold.simd_op, acc, value), vec_ty);
                 (iv, Some((next, fold)))
             }
         };
@@ -534,14 +420,10 @@ impl VectorLoop<'_> {
             Some((acc, ..)) => func.edge(bb_hdr, &[next_iv, acc]),
             None => func.edge(bb_hdr, &[next_iv]),
         };
-        func.blocks[bb_hdr.index()].term =
-            Terminator::branch(cont, back, JumpTarget::empty(bb_epi));
+        func.blocks[bb_hdr.index()].term = Terminator::branch(cont, back, JumpTarget::empty(bb_epi));
 
         let result = if let Some((acc, fold)) = reduction {
-            Some((
-                fold.acc_param_idx,
-                fold.finish(func, bb_epi, acc, width_bytes, elem_ty, elem_bytes),
-            ))
+            Some((fold.acc_param_idx, fold.finish(func, bb_epi, acc, width_bytes, elem_ty, elem_bytes)))
         } else {
             None
         };
@@ -582,17 +464,11 @@ impl Reduction {
         elem_ty: TyId,
         elem_bytes: u32,
     ) -> ValueId {
-        let Self {
-            op,
-            simd_op,
-            acc_init,
-            ..
-        } = self;
+        let Self { op, simd_op, acc_init, .. } = self;
         // Reduce wide lanes to 128 bits, then fold to one 32- or 64-bit lane.
         let narrow = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
         let unary = |f: &mut Function, op, v| f.emit(bb_epi, InstRec::vec_unary(op, v), narrow);
-        let combine =
-            |f: &mut Function, a, b| f.emit(bb_epi, InstRec::vec_binary(simd_op, a, b), narrow);
+        let combine = |f: &mut Function, a, b| f.emit(bb_epi, InstRec::vec_binary(simd_op, a, b), narrow);
         let mut folded = acc;
         if width_bytes == 32 {
             let lo = unary(func, Simd128Op::Extract128(0), acc);
@@ -605,11 +481,7 @@ impl Reduction {
                 folded = combine(func, folded, hi);
             }
         }
-        let lane = func.emit(
-            bb_epi,
-            InstRec::vec_unary(Simd128Op::ExtractLane0, folded),
-            elem_ty,
-        );
+        let lane = func.emit(bb_epi, InstRec::vec_unary(Simd128Op::ExtractLane0, folded), elem_ty);
         func.emit_binop(bb_epi, op, acc_init, lane, elem_ty)
     }
 }
@@ -621,12 +493,7 @@ fn emit_vec_elem_ptr(
     idx: ValueId,
     vec_ptr_ty: TyId,
 ) -> ValueId {
-    let ScevMemAccess {
-        base_ptr,
-        elem_bytes,
-        alias,
-        ..
-    } = access;
+    let ScevMemAccess { base_ptr, elem_bytes, alias, .. } = access;
     let elem_ptr = func.append_inst(
         bb,
         InstRec::index_addr(alias, base_ptr, idx, elem_bytes),
@@ -635,13 +502,7 @@ fn emit_vec_elem_ptr(
     );
     func.append_inst(
         bb,
-        InstRec::new(
-            Opcode::Cast,
-            alias,
-            encode_cast(CastKind::PtrToPtr),
-            elem_ptr.0,
-            0,
-        ),
+        InstRec::new(Opcode::Cast, alias, encode_cast(CastKind::PtrToPtr), elem_ptr.0, 0),
         vec_ptr_ty,
         ValueFact::NonNull,
     )
@@ -664,16 +525,8 @@ fn emit_splat_vec(
     // Wider word/dword/qword splats duplicate a 128-bit lane.
     let vec128_ty = func.intern_simd_ty(elem_ty, (16 / elem_bytes) as u16);
     let lo = func.emit(bb, splat, vec128_ty);
-    let wide = func.emit(
-        bb,
-        InstRec::vec_unary(Simd128Op::ZeroExt128To256, lo),
-        vec_ty,
-    );
-    func.emit(
-        bb,
-        InstRec::vec_binary(Simd128Op::Insert128(1), wide, lo),
-        vec_ty,
-    )
+    let wide = func.emit(bb, InstRec::vec_unary(Simd128Op::ZeroExt128To256, lo), vec_ty);
+    func.emit(bb, InstRec::vec_binary(Simd128Op::Insert128(1), wide, lo), vec_ty)
 }
 
 fn match_elementwise_map(
@@ -682,36 +535,27 @@ fn match_elementwise_map(
     dst: ScevMemAccess,
     loads: &[ScevMemAccess],
 ) -> Option<VPlanKernel> {
-    if !matches!(dst.elem_bytes, 1 | 2 | 4 | 8)
-        || !matches!(func.types.shape(dst.elem_ty), TypeShape::Int { .. })
-    {
+    if !matches!(dst.elem_bytes, 1 | 2 | 4 | 8) || !matches!(func.types.shape(dst.elem_ty), TypeShape::Int { .. }) {
         return None;
     }
     let st_rec = func.inst(dst.inst);
     let val_v = ValueId(st_rec.b);
     let val_rec = func.inst(val_v);
-    if val_rec.is_dead() || val_rec.op != Opcode::BinOp || func.ty(val_v) != dst.elem_ty {
-        return None;
-    }
+    if val_rec.is_dead() || val_rec.op != Opcode::BinOp || func.ty(val_v) != dst.elem_ty { return None; }
     let op = decode_binop(val_rec.aux);
     let simd_op = crate::util::map_binop_to_simd(op, dst.elem_bytes)?;
     let a = ValueId(val_rec.a);
     let b = ValueId(val_rec.b);
 
     let find_load = |v: ValueId| -> Option<ScevMemAccess> {
-        loads
-            .iter()
-            .copied()
-            .find(|m| m.inst == v && m.elem_ty == dst.elem_ty && m.elem_bytes == dst.elem_bytes)
+        loads.iter().copied().find(|m| m.inst == v && m.elem_ty == dst.elem_ty && m.elem_bytes == dst.elem_bytes)
     };
 
     let invariant = |v| !bb_defs.contains(&v) && func.ty(v) == dst.elem_ty;
     let (src0, rhs) = if loads.len() == 2 {
         let lhs = find_load(a)?;
         let rhs = find_load(b)?;
-        if lhs.inst == rhs.inst {
-            return None;
-        }
+        if lhs.inst == rhs.inst { return None; }
         (lhs, MapRhs::Load(rhs))
     } else if let Some(load) = find_load(a)
         && invariant(b)
@@ -725,12 +569,7 @@ fn match_elementwise_map(
     } else {
         return None;
     };
-    Some(VPlanKernel::ElementwiseMap {
-        simd_op,
-        src0,
-        rhs,
-        dst,
-    })
+    Some(VPlanKernel::ElementwiseMap { simd_op, src0, rhs, dst })
 }
 
 fn match_int_reduction(
@@ -748,27 +587,14 @@ fn match_int_reduction(
         return None;
     }
     let rec = func.inst(acc_next);
-    if rec.is_dead() || rec.op != Opcode::BinOp || func.ty(acc_next) != src.elem_ty {
-        return None;
-    }
+    if rec.is_dead() || rec.op != Opcode::BinOp || func.ty(acc_next) != src.elem_ty { return None; }
     let op = decode_binop(rec.aux);
-    if !is_commutative_int_op(op) {
-        return None;
-    }
+    if !is_commutative_int_op(op) { return None; }
     let simd_op = crate::util::map_binop_to_simd(op, src.elem_bytes)?;
     let a = ValueId(rec.a);
     let b = ValueId(rec.b);
     if (a == acc_bp && b == src.inst) || (b == acc_bp && a == src.inst) {
-        Some(VPlanKernel::IntReduction {
-            src,
-            fold: Reduction {
-                acc_param_idx,
-                acc_init,
-                op,
-                simd_op,
-            },
-            acc_next,
-        })
+        Some(VPlanKernel::IntReduction { src, fold: Reduction { acc_param_idx, acc_init, op, simd_op }, acc_next })
     } else {
         None
     }

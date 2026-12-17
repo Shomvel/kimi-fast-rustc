@@ -65,11 +65,7 @@ impl Window {
         if self.parts.len() >= 2 {
             self.parts.sort_unstable_by_key(|p| (p.off, p.pos));
             // An overlap invalidates the whole run, including its prefix.
-            if self
-                .parts
-                .windows(2)
-                .all(|p| p[1].off.abs_diff(p[0].off) >= u64::from(p[0].bytes))
-            {
+            if self.parts.windows(2).all(|p| p[1].off.abs_diff(p[0].off) >= u64::from(p[0].bytes)) {
                 let mut rest = &self.parts[..];
                 while rest.len() >= 2 {
                     if let Some((plan, take)) = plan(f, mode, key, rest) {
@@ -93,24 +89,18 @@ fn plan(f: &Function, mode: Mode, key: Key, parts: &[Part]) -> Option<(Plan, usi
     let mut best = None;
     let mut span = 0u8;
     for (i, part) in parts.iter().enumerate() {
-        if part.off.abs_diff(first.off) != u64::from(span) {
-            break;
-        }
+        if part.off.abs_diff(first.off) != u64::from(span) { break; }
         span += part.bytes;
         if mode == Mode::Vector {
             if span == 16 {
                 best = Some((i + 1, span));
             }
-            if span >= 16 {
-                break;
-            }
+            if span >= 16 { break; }
         } else {
             if i > 0 && matches!(span, 2 | 4 | 8) {
                 best = Some((i + 1, span));
             }
-            if span >= 8 {
-                break;
-            }
+            if span >= 8 { break; }
         }
     }
     let (take, bytes) = best?;
@@ -120,11 +110,7 @@ fn plan(f: &Function, mode: Mode, key: Key, parts: &[Part]) -> Option<(Plan, usi
         // Use the actual addresses of the low pair, not just the
         // normalized bases used for grouping indexed pointers.
         let load = f.inst(ValueId(first_store.b));
-        (
-            ValueId(first_store.a),
-            first_store.aux,
-            Source::Load(InstRec::load(alias, ValueId(load.a), load.aux)),
-        )
+        (ValueId(first_store.a), first_store.aux, Source::Load(InstRec::load(alias, ValueId(load.a), load.aux)))
     } else {
         let offset = u32::try_from(first.off).ok()?;
         let source = if first.bits.is_none() && group[1..].iter().all(|p| p.bits == Some(0)) {
@@ -148,18 +134,7 @@ fn plan(f: &Function, mode: Mode, key: Key, parts: &[Part]) -> Option<(Plan, usi
         dead.push(p.store);
         last = last.max(p.pos);
     }
-    Some((
-        Plan {
-            dead,
-            last,
-            base,
-            offset,
-            alias: key.alias,
-            bytes,
-            source,
-        },
-        take,
-    ))
+    Some((Plan { dead, last, base, offset, alias: key.alias, bytes, source }, take))
 }
 
 fn constant(f: &Function, v: ValueId) -> Option<u64> {
@@ -183,9 +158,7 @@ fn constant(f: &Function, v: ValueId) -> Option<u64> {
 fn raw_bits(f: &Function, mut v: ValueId) -> Option<u64> {
     for _ in 0..3 {
         let r = f.insts().get(v.index())?;
-        if r.is_dead() {
-            return None;
-        }
+        if r.is_dead() { return None; }
         match r.op {
             Opcode::Copy => v = ValueId(r.a),
             Opcode::Const => return f.scalar_literal(v).map(|x| x as u64),
@@ -219,13 +192,9 @@ fn store(
     let alias = f.memory_access_alias(r);
     let (base, off, source, bits) = if mode == Mode::Copy {
         let read = pending.remove(&val)?;
-        if write_may_clobber_read(alias, read.alias, escape) {
-            return None;
-        }
+        if write_may_clobber_read(alias, read.alias, escape) { return None; }
         let (base, offset) = trace_indexed_offset(f, ValueId(r.a))?;
-        if base.root_val() == read.base.root_val() {
-            return None;
-        }
+        if base.root_val() == read.base.root_val() { return None; }
         let off = offset.checked_add(i64::from(r.aux))?;
         let source = (read.base, read.alias, off.wrapping_sub(read.off));
         (base, off, Some(source), None)
@@ -239,34 +208,14 @@ fn store(
             }
             raw_bits(f, val)
         } else {
-            if !integer || !matches!(bytes, 1 | 2 | 4) {
-                return None;
-            }
+            if !integer || !matches!(bytes, 1 | 2 | 4) { return None; }
             Some(constant(f, val)?)
         };
         // trace_base_offset visits at most eight u32 field offsets.
         let (base, off) = trace_base_offset(f, ValueId(r.a));
-        (
-            PtrBase::Direct(base),
-            off as i64 + i64::from(r.aux),
-            None,
-            bits,
-        )
+        (PtrBase::Direct(base), off as i64 + i64::from(r.aux), None, bits)
     };
-    Some((
-        Key {
-            base,
-            alias,
-            source,
-        },
-        Part {
-            store: id,
-            pos,
-            off,
-            bytes: bytes as u8,
-            bits,
-        },
-    ))
+    Some((Key { base, alias, source }, Part { store: id, pos, off, bytes: bytes as u8, bits }))
 }
 
 fn collect(f: &Function, bi: usize, mode: Mode) -> Vec<Plan> {
@@ -287,10 +236,7 @@ fn collect(f: &Function, bi: usize, mode: Mode) -> Vec<Plan> {
                 };
                 // An intervening read of the destination must see its
                 // original store, even if we can use the read in a later pair.
-                if window
-                    .key
-                    .is_some_and(|k| write_may_clobber_read(k.alias, alias, escape))
-                {
+                if window.key.is_some_and(|k| write_may_clobber_read(k.alias, alias, escape)) {
                     window.finish(f, mode);
                 }
                 if r.uses == 1
@@ -306,9 +252,7 @@ fn collect(f: &Function, bi: usize, mode: Mode) -> Vec<Plan> {
                 if let Some((key, part)) = store(f, r, mode, &mut pending, escape, pos, v) {
                     window.add(f, mode, key, part);
                     if mode == Mode::Copy {
-                        pending.retain(|_, read| {
-                            !write_may_clobber_read(key.alias, read.alias, escape)
-                        });
+                        pending.retain(|_, read| !write_may_clobber_read(key.alias, read.alias, escape));
                     }
                     continue;
                 }
@@ -351,16 +295,13 @@ pub(super) struct Types {
 
 impl Types {
     fn int(&mut self, f: &mut Function, bytes: u8) -> TyId {
-        *self.ints[bytes.trailing_zeros() as usize]
-            .get_or_insert_with(|| f.types.intern_word(bytes.into(), false))
+        *self.ints[bytes.trailing_zeros() as usize].get_or_insert_with(|| f.types.intern_word(bytes.into(), false))
     }
 }
 
 pub(super) fn merge(f: &mut Function, bi: usize, mode: Mode, types: &mut Types) -> u32 {
     let plans = collect(f, bi, mode);
-    if plans.is_empty() {
-        return 0;
-    }
+    if plans.is_empty() { return 0; }
     let byte = (mode == Mode::Vector).then(|| types.int(f, 1));
     let unit = *types.unit.get_or_insert_with(|| f.types.intern_unit());
     let vector = byte.map(|u8_ty| f.intern_simd_ty(u8_ty, 16));
@@ -373,10 +314,7 @@ pub(super) fn merge(f: &mut Function, bi: usize, mode: Mode, types: &mut Types) 
             Source::Load(r) => f.alloc_value(r, ty),
             Source::Constant(bits) if vector.is_none() => f.alloc_scalar(bits, ty),
             Source::Constant(bits) => vector_constant(f, ty, bits),
-            Source::LaneZero(v) => f.alloc_value(
-                InstRec::vec_unary(kfrc_body::Simd128Op::ScalarToVecZero, v),
-                ty,
-            ),
+            Source::LaneZero(v) => f.alloc_value(InstRec::vec_unary(kfrc_body::Simd128Op::ScalarToVecZero, v), ty),
         };
         f.alloc_value(InstRec::store(p.alias, p.base, p.offset, value), unit);
         p.last

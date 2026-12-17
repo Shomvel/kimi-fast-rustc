@@ -4,14 +4,9 @@ use super::*;
 /// x * ceil(2^s / d) / 2^s overestimates x/d by at most x*(d-1)/(d*2^s).
 /// Choose 2^s > max*(d-1), so the error is strictly below 1/d.
 fn bounded_reciprocal(fact: ValueFact, d: u64) -> Option<(i32, i32)> {
-    let ValueFact::UnsignedRange { max, .. } = fact else {
-        return None;
-    };
-    if max < d || d < 3 {
-        return None;
-    }
-    let scale = max.checked_mul(d - 1)?.checked_add(1)?
-        .checked_next_power_of_two()?;
+    let ValueFact::UnsignedRange { max, .. } = fact else { return None; };
+    if max < d || d < 3 { return None; }
+    let scale = max.checked_mul(d - 1)?.checked_add(1)?.checked_next_power_of_two()?;
     let m = scale.div_ceil(d);
     max.checked_mul(m)?;
     Some((i32::try_from(m).ok()?, scale.ilog2() as i32))
@@ -63,18 +58,17 @@ impl<'a> IselCtx<'a> {
             (lhs, self.vreg_of(b), dst, None)
         };
 
-        let fits_u32 = |id| matches!(self.func.fact(id),
-            ValueFact::Const(max) | ValueFact::UnsignedRange { max, .. } if max <= u32::MAX as u64);
+        let fits_u32 = |id| {
+            matches!(self.func.fact(id),
+            ValueFact::Const(max) | ValueFact::UnsignedRange { max, .. } if max <= u32::MAX as u64)
+        };
         let is_32 = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_div32")
             && (bits <= 32 || (info == Some((64, false)) && !signed && fits_u32(a) && fits_u32(b)));
         let width = if is_32 { 32 } else { 64 };
-        let [lhs, rhs] = [lhs, rhs].map(|r| {
-            Reg::Virt(if bits < width { self.extend_int(r, bits, signed, out) } else { r })
-        });
+        let [lhs, rhs] =
+            [lhs, rhs].map(|r| Reg::Virt(if bits < width { self.extend_int(r, bits, signed, out) } else { r }));
         out.push(match second {
-            Some(rem) => MInst::DivRem {
-                dst_q: Reg::Virt(dst), dst_r: Reg::Virt(rem), lhs, rhs, signed, is_32,
-            },
+            Some(rem) => MInst::DivRem { dst_q: Reg::Virt(dst), dst_r: Reg::Virt(rem), lhs, rhs, signed, is_32 },
             None => MInst::Div { dst: Reg::Virt(dst), lhs, rhs, signed, is_rem, is_32 },
         });
         let ty = self.func.ty(v);
@@ -102,9 +96,7 @@ impl<'a> IselCtx<'a> {
         if !signed {
             return self.try_lower_unsigned_const_div_rem(dst, lhs, raw, bits, is_rem, fact, out);
         }
-        if !matches!(bits, 8 | 16 | 32 | 64)
-            || kfrc_cfg_ir::PassEnv::get().is_disabled("x64_sdiv_const")
-        {
+        if !matches!(bits, 8 | 16 | 32 | 64) || kfrc_cfg_ir::PassEnv::get().is_disabled("x64_sdiv_const") {
             return false;
         }
         let d = kfrc_cfg_ir::eval::mask_or_sext(raw, bits, true) as i64;
@@ -120,9 +112,7 @@ impl<'a> IselCtx<'a> {
         self.try_lower_signed_const_div_rem(dst, lhs, d, bits, is_rem, out)
     }
 
-    fn emit_rem_from_q(
-        &mut self, dst: VReg, q: VReg, x: VReg, d: i64, is_32: bool, out: &mut Vec<MInst>,
-    ) {
+    fn emit_rem_from_q(&mut self, dst: VReg, q: VReg, x: VReg, d: i64, is_32: bool, out: &mut Vec<MInst>) {
         let prod = self.alloc_vreg();
         if let Ok(imm) = i32::try_from(d) {
             out.push(MInst::alu_ri(AluOp::Imul, prod, q, imm, is_32));
@@ -152,9 +142,7 @@ impl<'a> IselCtx<'a> {
             return Some((x, 0));
         }
         let shift = d.trailing_zeros();
-        if shift == 0 || kfrc_cfg_ir::PassEnv::get().is_disabled("div_preshift") {
-            return None;
-        }
+        if shift == 0 || kfrc_cfg_ir::PassEnv::get().is_disabled("div_preshift") { return None; }
         let y = self.alloc_vreg();
         out.push(MInst::alu_ri(AluOp::Shr, y, x, shift as i32, is_32));
         Some((y, shift))
@@ -174,14 +162,8 @@ impl<'a> IselCtx<'a> {
         dividend: ValueFact,
         out: &mut Vec<MInst>,
     ) -> bool {
-        if d == 0 || bits > 64 {
-            return false;
-        }
-        let x = if bits < 64 {
-            self.emit_mask_bits(lhs, bits, out)
-        } else {
-            lhs
-        };
+        if d == 0 || bits > 64 { return false; }
+        let x = if bits < 64 { self.emit_mask_bits(lhs, bits, out) } else { lhs };
         if d == 1 {
             if is_rem {
                 out.push(MInst::mov_imm(dst, 0));
@@ -225,11 +207,7 @@ impl<'a> IselCtx<'a> {
         }
 
         if bits <= 32 {
-            let max_x = if bits == 32 {
-                u64::from(u32::MAX)
-            } else {
-                (1u64 << bits) - 1
-            };
+            let max_x = if bits == 32 { u64::from(u32::MAX) } else { (1u64 << bits) - 1 };
             if d > max_x {
                 if is_rem {
                     out.push(MInst::mov(dst, x));
@@ -245,9 +223,7 @@ impl<'a> IselCtx<'a> {
             let m1 = ((1u128 << shift1) + u128::from(d32 - 1)) / u128::from(d32);
             let e1 = m1 * u128::from(d32) - (1u128 << shift1);
             let q_reg = if is_rem { self.alloc_vreg() } else { dst };
-            if let Some((input, pre)) =
-                self.reciprocal_input(x, d, true, (q_max + 1) * e1 < m1, out)
-            {
+            if let Some((input, pre)) = self.reciprocal_input(x, d, true, (q_max + 1) * e1 < m1, out) {
                 let mv = self.alloc_vreg();
                 out.push(MInst::mov_imm(mv, m1 as u64 as i64));
                 let prod = self.alloc_vreg();
@@ -309,19 +285,12 @@ impl<'a> IselCtx<'a> {
         let m1 = ((1u128 << shift1) + u128::from(d - 1)) / u128::from(d);
         let e1 = m1 * u128::from(d) - (1u128 << shift1);
         let q_reg = if is_rem { self.alloc_vreg() } else { dst };
-        if let Some((input, pre)) =
-            self.reciprocal_input(x, d, false, (q_max + 1) * e1 < m1, out)
-        {
+        if let Some((input, pre)) = self.reciprocal_input(x, d, false, (q_max + 1) * e1 < m1, out) {
             let mv = self.alloc_vreg();
             out.push(MInst::mov_imm(mv, m1 as u64 as i64));
             // Powers of two were handled above, so l > pre.
             let hi = self.alloc_vreg();
-            out.push(MInst::MulHi {
-                dst: Reg::Virt(hi),
-                lhs: Reg::Virt(input),
-                rhs: Reg::Virt(mv),
-                signed: false,
-            });
+            out.push(MInst::MulHi { dst: Reg::Virt(hi), lhs: Reg::Virt(input), rhs: Reg::Virt(mv), signed: false });
             out.push(MInst::alu_imm64(AluOp::Shr, q_reg, hi, (l - pre) as i32));
         } else {
             let shift2 = 65 + l;
@@ -330,12 +299,7 @@ impl<'a> IselCtx<'a> {
             let mv = self.alloc_vreg();
             out.push(MInst::mov_imm(mv, m_lo as i64));
             let t = self.alloc_vreg();
-            out.push(MInst::MulHi {
-                dst: Reg::Virt(t),
-                lhs: Reg::Virt(x),
-                rhs: Reg::Virt(mv),
-                signed: false,
-            });
+            out.push(MInst::MulHi { dst: Reg::Virt(t), lhs: Reg::Virt(x), rhs: Reg::Virt(mv), signed: false });
             let diff = self.alloc_vreg();
             out.push(MInst::alu64(AluOp::Sub, diff, x, t));
             let half = self.alloc_vreg();
@@ -367,23 +331,11 @@ impl<'a> IselCtx<'a> {
         is_rem: bool,
         out: &mut Vec<MInst>,
     ) -> bool {
-        if d == 0 || d == -1 {
-            return false;
-        }
-        let min_i = if bits == 64 {
-            i64::MIN
-        } else {
-            -(1i64 << (bits - 1))
-        };
-        if d == min_i {
-            return false;
-        }
+        if d == 0 || d == -1 { return false; }
+        let min_i = if bits == 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+        if d == min_i { return false; }
 
-        let sx = if bits < 64 {
-            self.emit_sext_from_bits(lhs, bits, out)
-        } else {
-            lhs
-        };
+        let sx = if bits < 64 { self.emit_sext_from_bits(lhs, bits, out) } else { lhs };
         if d == 1 {
             if is_rem {
                 out.push(MInst::mov_imm(dst, 0));
@@ -405,11 +357,7 @@ impl<'a> IselCtx<'a> {
         let ad = d.unsigned_abs();
         if ad.is_power_of_two() {
             let k = ad.trailing_zeros() as i32;
-            let q_pos = if !is_rem && d > 0 {
-                dst
-            } else {
-                self.alloc_vreg()
-            };
+            let q_pos = if !is_rem && d > 0 { dst } else { self.alloc_vreg() };
             if k == 1 {
                 let t = self.alloc_vreg();
                 out.push(MInst::alu_imm64(AluOp::Shr, t, sx, 63));
@@ -433,11 +381,7 @@ impl<'a> IselCtx<'a> {
                     self.const_div_cache.insert((lhs, d as u64, bits, true), q_pos);
                 }
             } else if d < 0 {
-                out.push(MInst::UnaryNeg {
-                    dst: Reg::Virt(dst),
-                    src: Reg::Virt(q_pos),
-                    is_32: false,
-                });
+                out.push(MInst::UnaryNeg { dst: Reg::Virt(dst), src: Reg::Virt(q_pos), is_32: false });
                 self.const_div_cache.insert((lhs, d as u64, bits, true), dst);
             } else {
                 self.const_div_cache.insert((lhs, d as u64, bits, true), q_pos);
@@ -481,12 +425,7 @@ impl<'a> IselCtx<'a> {
             let mv = self.alloc_vreg();
             out.push(MInst::mov_imm(mv, m));
             let hi = self.alloc_vreg();
-            out.push(MInst::MulHi {
-                dst: Reg::Virt(hi),
-                lhs: Reg::Virt(sx),
-                rhs: Reg::Virt(mv),
-                signed: true,
-            });
+            out.push(MInst::MulHi { dst: Reg::Virt(hi), lhs: Reg::Virt(sx), rhs: Reg::Virt(mv), signed: true });
             let adj = if d > 0 && m < 0 {
                 let a = self.alloc_vreg();
                 out.push(MInst::alu64(AluOp::Add, a, hi, sx));
@@ -544,21 +483,11 @@ fn signed_magic_u64(d: i64, w: u8) -> (i64, u32) {
             r2 = r2.wrapping_sub(ad);
         }
         let delta = ad - r2;
-        if !(q1 < delta || (q1 == delta && r1 == 0)) {
-            break;
-        }
+        if !(q1 < delta || (q1 == delta && r1 == 0)) { break; }
     }
     let mag = q2.wrapping_add(1);
-    let magic = if d < 0 {
-        0u64.wrapping_sub(mag) as i64
-    } else {
-        mag as i64
-    };
-    let magic = if w == 32 {
-        (magic as i32) as i64
-    } else {
-        magic
-    };
+    let magic = if d < 0 { 0u64.wrapping_sub(mag) as i64 } else { mag as i64 };
+    let magic = if w == 32 { (magic as i32) as i64 } else { magic };
     let shift = p - u32::from(w);
     (magic, shift)
 }

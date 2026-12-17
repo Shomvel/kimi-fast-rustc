@@ -337,20 +337,8 @@ const _: () = assert!(std::mem::size_of::<InstRec>() == 16);
 impl InstRec {
     #[inline]
     pub const fn new(op: Opcode, alias: AliasDomain, aux: u32, a: u32, b: u32) -> Self {
-        let flags = if op.has_side_effects() {
-            inst_flags::PINNED
-        } else {
-            inst_flags::NONE
-        };
-        Self {
-            op,
-            flags,
-            uses: 0,
-            alias,
-            aux,
-            a,
-            b,
-        }
+        let flags = if op.has_side_effects() { inst_flags::PINNED } else { inst_flags::NONE };
+        Self { op, flags, uses: 0, alias, aux, a, b }
     }
 
     /// Construct an `Opcode::BinOp` instruction that automatically enforces the
@@ -365,15 +353,7 @@ impl InstRec {
         if signed {
             flags |= inst_flags::SIGNED;
         }
-        Self {
-            op: Opcode::BinOp,
-            flags,
-            uses: 0,
-            alias: AliasDomain::NONE,
-            aux: encode_binop(bop),
-            a,
-            b,
-        }
+        Self { op: Opcode::BinOp, flags, uses: 0, alias: AliasDomain::NONE, aux: encode_binop(bop), a, b }
     }
 
     /// Decode only the operation whose payload the instruction owns.
@@ -495,8 +475,7 @@ pub fn encode_simd_op(op: SimdOp) -> u32 {
 }
 
 pub fn decode_simd_op(raw: u32) -> SimdOp {
-    SimdOp::from_payload(raw)
-        .unwrap_or_else(|| unreachable!("invalid encoded SimdOp payload {raw}"))
+    SimdOp::from_payload(raw).unwrap_or_else(|| unreachable!("invalid encoded SimdOp payload {raw}"))
 }
 
 #[inline]
@@ -508,4 +487,3 @@ pub fn encode_simd128(op: SimdOp) -> u32 {
 pub fn decode_simd128(raw: u32) -> SimdOp {
     decode_simd_op(raw)
 }
-

@@ -20,19 +20,14 @@ pub(crate) fn fold(
     use BinaryOp::*;
     use Field::*;
 
-    if rec.op != Opcode::CheckedBinOp || index > 1 {
-        return None;
-    }
+    if rec.op != Opcode::CheckedBinOp || index > 1 { return None; }
     let (a, b) = (ValueId(rec.a), ValueId(rec.b));
-    let (bits @ (8 | 16 | 32 | 64), sign) = f.scalar_int_info(f.ty(a))? else {
-        return None;
-    };
+    let (bits @ (8 | 16 | 32 | 64), sign) = f.scalar_int_info(f.ty(a))? else { return None; };
     let signed = rec.is_signed() || sign;
     let op = decode_binop(rec.aux);
     let flag = index == 1;
     if let (Some(x), Some(y)) = (l, r) {
-        let (value, overflow) =
-            kfrc_cfg_ir::eval::eval_checked_binop_typed(op, x, y, bits, signed)?;
+        let (value, overflow) = kfrc_cfg_ir::eval::eval_checked_binop_typed(op, x, y, bits, signed)?;
         return Some(Constant(if flag { u64::from(overflow) } else { value }));
     }
     let identity = |v| Some(if flag { Constant(0) } else { Identity(v) });
@@ -45,24 +40,16 @@ pub(crate) fn fold(
         Mul if r == Some(0) || l == Some(0) => return Some(Constant(0)),
         _ => {}
     }
-    if signed {
-        return None;
-    }
+    if signed { return None; }
 
     // A non-wrapping interval proves both fields. An interval entirely
     // beyond the limit proves only the flag. Mixed intervals prove neither.
     let max = u64::MAX >> (64 - bits);
     let [(lo, hi), (rl, rh)] = bounds(max)?;
-    if lo > hi || rl > rh {
-        return None;
-    }
+    if lo > hi || rl > rh { return None; }
     let fits = |x, y| Some(if flag { Constant(0) } else { Range(x, y) });
     if op == SubWithOverflow {
-        return if lo >= rh {
-            fits(lo - rh, hi - rl)
-        } else {
-            (flag && hi < rl).then_some(Constant(1))
-        };
+        return if lo >= rh { fits(lo - rh, hi - rl) } else { (flag && hi < rl).then_some(Constant(1)) };
     }
     let eval = |x: u64, y: u64| {
         let (x, y) = (u128::from(x), u128::from(y));

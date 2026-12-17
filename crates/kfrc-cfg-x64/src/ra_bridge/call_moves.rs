@@ -13,9 +13,7 @@ fn bit(r: Reg) -> u16 {
 fn destination(mi: &mut MInst) -> Option<&mut Reg> {
     match mi {
         MInst::Lea { dst, .. }
-        | MInst::LeaSymbol {
-            dst, is_tls: false, ..
-        }
+        | MInst::LeaSymbol { dst, is_tls: false, .. }
         | MInst::Load { dst, .. }
         | MInst::LoadSx { dst, .. }
         | MInst::MovImm { dst, .. }
@@ -32,19 +30,10 @@ pub(super) fn fold(insts: &mut [MInst], ipra: Option<&HashMap<String, IpraClobbe
         let (before, tail) = insts.split_at_mut(i);
         let mi = &mut tail[0];
         let varargs = match mi {
-            MInst::CallDirect {
-                symbol,
-                preserve_most,
-                varargs_al,
-                ..
-            } => {
+            MInst::CallDirect { symbol, preserve_most, varargs_al, .. } => {
                 dead = ipra.and_then(|m| m.get(symbol)).map_or_else(
                     || {
-                        if *preserve_most {
-                            bit(Reg::Phys(PReg::Rax))
-                        } else {
-                            crate::SYSV_CALLER_SAVED_GPR_MASK
-                        }
+                        if *preserve_most { bit(Reg::Phys(PReg::Rax)) } else { crate::SYSV_CALLER_SAVED_GPR_MASK }
                     },
                     |m| m.gpr_mask & crate::SYSV_CALLER_SAVED_GPR_MASK,
                 );

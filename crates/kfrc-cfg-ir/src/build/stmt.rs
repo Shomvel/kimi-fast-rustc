@@ -21,18 +21,12 @@ impl<'a> BlockLowerCtx<'a> {
                 // SysV/Rust `PassMode::Indirect` / `IndirectOnStack` passes a pointer to a
                 // caller-owned temporary copy (for `IndirectOnStack`, x64 ISel copies the bytes
                 // into the outgoing stack arg area).
-                let sa = self
-                    .func
-                    .types
-                    .size_align(ty)
-                    .unwrap_or(kfrc_body::SizeAlign { size: 8, align: 8 });
+                let sa = self.func.types.size_align(ty).unwrap_or(kfrc_body::SizeAlign { size: 8, align: 8 });
                 let (tmp_addr, alias) = self.temporary(ty, sa.size as u32, sa.align.max(1) as u32);
                 self.store_operand_to_addr(op, tmp_addr, ty, alias)?;
                 Ok(tmp_addr)
             }
-            PassMode::ScalarPair(_) | PassMode::Pair
-                if !can_be_pure_ssa(&self.func.types, ty) =>
-            {
+            PassMode::ScalarPair(_) | PassMode::Pair if !can_be_pure_ssa(&self.func.types, ty) => {
                 if let Operand::Copy(p) | Operand::Move(p) = op
                     && self.can_place_address(*p)
                     && let Some([f0, f1]) = self.func.types.abi_pair(ty)
@@ -56,9 +50,7 @@ impl<'a> BlockLowerCtx<'a> {
         destination: Place,
         orig_ret_mode: PassMode,
     ) -> Result<(), BuildError> {
-        if orig_ret_mode == PassMode::Indirect || orig_ret_mode == PassMode::Ignore {
-            return Ok(());
-        }
+        if orig_ret_mode == PassMode::Indirect || orig_ret_mode == PassMode::Ignore { return Ok(()); }
         let dst_ty = self.place_ty(destination);
         if matches!(orig_ret_mode, PassMode::ScalarPair(_) | PassMode::Pair)
             && !can_be_pure_ssa(&self.func.types, dst_ty)
@@ -85,8 +77,7 @@ impl<'a> BlockLowerCtx<'a> {
                     match rv {
                         Rvalue::BinaryOp(op, lhs, rhs) => {
                             if let Some(value_op) = op.checked_value_op()
-                                && let Some((128, signed)) =
-                                    self.func.scalar_int_info(self.operand_ty(lhs))
+                                && let Some((128, signed)) = self.func.scalar_int_info(self.operand_ty(lhs))
                             {
                                 let a = self.lower_operand(lhs)?;
                                 let b = self.lower_operand(rhs)?;
@@ -94,7 +85,8 @@ impl<'a> BlockLowerCtx<'a> {
                             }
                         }
                         Rvalue::Use(op)
-                        | Rvalue::Expect(op, _) | Rvalue::Opaque(op)
+                        | Rvalue::Expect(op, _)
+                        | Rvalue::Opaque(op)
                         | Rvalue::Cast(kfrc_body::CastKind::Transmute, op, _) => {
                             let (dst_addr, dst_alias) = self.place_address(*place)?;
                             self.store_operand_to_addr(op, dst_addr, dst_ty, dst_alias)?;
@@ -113,41 +105,24 @@ impl<'a> BlockLowerCtx<'a> {
                                 }
                                 AggregateKind::Array(elem_ty) => {
                                     let stride = self.func.types.size_of(*elem_ty).unwrap_or(8);
-                                    if !self.try_emit_uniform_splat_stores(
-                                        ops, *elem_ty, stride, dst_addr, dst_alias,
-                                    )? {
+                                    if !self
+                                        .try_emit_uniform_splat_stores(ops, *elem_ty, stride, dst_addr, dst_alias)?
+                                    {
                                         for (i, op) in ops.iter().enumerate() {
-                                            let faddr = self.field_addr(
-                                                dst_addr,
-                                                dst_alias,
-                                                (i as u64) * stride,
-                                                *elem_ty,
-                                            );
-                                            self.store_operand_to_addr(
-                                                op, faddr, *elem_ty, dst_alias,
-                                            )?;
+                                            let faddr =
+                                                self.field_addr(dst_addr, dst_alias, (i as u64) * stride, *elem_ty);
+                                            self.store_operand_to_addr(op, faddr, *elem_ty, dst_alias)?;
                                         }
                                     }
                                 }
-                                AggregateKind::Adt { ty, variant }
-                                    if self.func.types.semantic().is_enum(*ty) =>
-                                {
+                                AggregateKind::Adt { ty, variant } if self.func.types.semantic().is_enum(*ty) => {
                                     for (i, op) in ops.iter().enumerate() {
-                                        let off = self.field_byte_offset(
-                                            *ty,
-                                            Some(variant.0),
-                                            i as u32,
-                                        );
+                                        let off = self.field_byte_offset(*ty, Some(variant.0), i as u32);
                                         let fty = self.operand_ty(op);
                                         let faddr = self.field_addr(dst_addr, dst_alias, off, fty);
                                         self.store_operand_to_addr(op, faddr, fty, dst_alias)?;
                                     }
-                                    self.write_discriminant_to_addr(
-                                        dst_addr,
-                                        *ty,
-                                        variant.0,
-                                        dst_alias,
-                                    );
+                                    self.write_discriminant_to_addr(dst_addr, *ty, variant.0, dst_alias);
                                 }
                                 _ => {
                                     // Detect uniform SIMD / vector struct splats (`_mm_set1_epi8`,
@@ -174,11 +149,8 @@ impl<'a> BlockLowerCtx<'a> {
                                         for (i, op) in ops.iter().enumerate() {
                                             let off = self.field_byte_offset(dst_ty, None, i as u32);
                                             let fty = self.operand_ty(op);
-                                            let faddr =
-                                                self.field_addr(dst_addr, dst_alias, off, fty);
-                                            self.store_operand_to_addr(
-                                                op, faddr, fty, dst_alias,
-                                            )?;
+                                            let faddr = self.field_addr(dst_addr, dst_alias, off, fty);
+                                            self.store_operand_to_addr(op, faddr, fty, dst_alias)?;
                                         }
                                     }
                                 }
@@ -192,42 +164,30 @@ impl<'a> BlockLowerCtx<'a> {
                                 _ => self.operand_ty(op),
                             };
                             let elem_sz = self.func.types.size_of(elem_ty).unwrap_or(8);
-                            if *count == 0 || elem_sz == 0 {
-                                return Ok(());
-                            }
+                            if *count == 0 || elem_sz == 0 { return Ok(()); }
                             let total_bytes = count.saturating_mul(elem_sz);
                             if matches!(elem_sz, 1 | 2 | 4)
                                 && total_bytes >= 8
                                 && total_bytes <= 64
                                 && total_bytes.is_multiple_of(8)
-                                && matches!(
-                                    self.func.types.shape(elem_ty),
-                                    TypeShape::Int { .. } | TypeShape::Bool
-                                )
+                                && matches!(self.func.types.shape(elem_ty), TypeShape::Int { .. } | TypeShape::Bool)
                             {
                                 let elem_val = self.lower_operand(op)?;
-                                self.emit_word_splat_stores(
-                                    elem_val, elem_sz, total_bytes, dst_addr, dst_alias,
-                                );
+                                self.emit_word_splat_stores(elem_val, elem_sz, total_bytes, dst_addr, dst_alias);
                                 return Ok(());
                             }
                             if elem_sz == 1 && *count > 32 {
                                 let byte_val = self.lower_operand(op)?;
-                                let cid = self
-                                    .func
-                                    .add_const(ConstData::Scalar(u128::from(*count)));
+                                let cid = self.func.add_const(ConstData::Scalar(u128::from(*count)));
                                 let cnt = self.func.append_inst(
                                     self.bb,
                                     InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
                                     self.usize_ty,
                                     ValueFact::Const(*count),
                                 );
-                                let callee_id = self.func.add_callee(CalleeDecl::sysv(
-                                    "memset".to_owned(),
-                                    FunctionAbi::direct(3),
-                                ));
-                                let (start, len) =
-                                    self.func.push_extra(&[dst_addr.0, byte_val.0, cnt.0]);
+                                let callee_id =
+                                    self.func.add_callee(CalleeDecl::sysv("memset".to_owned(), FunctionAbi::direct(3)));
+                                let (start, len) = self.func.push_extra(&[dst_addr.0, byte_val.0, cnt.0]);
                                 self.func.emit(
                                     self.bb,
                                     InstRec::new(Opcode::Call, dst_alias, callee_id.0, start, len),
@@ -235,12 +195,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 );
                             } else if *count <= 64 {
                                 for i in 0..*count {
-                                    let faddr = self.field_addr(
-                                        dst_addr,
-                                        dst_alias,
-                                        i * elem_sz,
-                                        elem_ty,
-                                    );
+                                    let faddr = self.field_addr(dst_addr, dst_alias, i * elem_sz, elem_ty);
                                     self.store_operand_to_addr(op, faddr, elem_ty, dst_alias)?;
                                 }
                             } else {
@@ -250,18 +205,8 @@ impl<'a> BlockLowerCtx<'a> {
                                 while filled < *count {
                                     let chunk_elems = filled.min(*count - filled);
                                     let chunk_bytes = chunk_elems * elem_sz;
-                                    let next_addr = self.field_addr(
-                                        dst_addr,
-                                        dst_alias,
-                                        filled * elem_sz,
-                                        elem_ty,
-                                    );
-                                    self.emit_copy_bytes(
-                                        next_addr,
-                                        dst_addr,
-                                        chunk_bytes,
-                                        dst_alias,
-                                    );
+                                    let next_addr = self.field_addr(dst_addr, dst_alias, filled * elem_sz, elem_ty);
+                                    self.emit_copy_bytes(next_addr, dst_addr, chunk_bytes, dst_alias);
                                     filled += chunk_elems;
                                 }
                             }
@@ -275,18 +220,9 @@ impl<'a> BlockLowerCtx<'a> {
             }
             StatementKind::Assume(op) => {
                 let cond = self.lower_operand(op)?;
-                self.func.emit(
-                    self.bb,
-                    InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, cond.0, 0),
-                    self.unit_ty,
-                );
+                self.func.emit(self.bb, InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, cond.0, 0), self.unit_ty);
             }
-            StatementKind::CopyNonOverlapping {
-                src,
-                dst,
-                count,
-                element_size,
-            } => {
+            StatementKind::CopyNonOverlapping { src, dst, count, element_size } => {
                 let s = self.lower_operand(src)?;
                 let d = self.lower_operand(dst)?;
                 let n = self.lower_operand(count)?;
@@ -360,8 +296,7 @@ impl<'a> BlockLowerCtx<'a> {
             let addr = if self.can_place_address(dst) {
                 self.place_address(dst)?.0
             } else {
-                let sa = self.func.types.size_align(dst_ty)
-                    .unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
+                let sa = self.func.types.size_align(dst_ty).unwrap_or(kfrc_body::SizeAlign { size: 32, align: 32 });
                 let place = self.temporary(dst_ty, sa.size as u32, sa.align.max(1) as u32);
                 temporary = Some(place);
                 place.0
@@ -400,12 +335,7 @@ impl<'a> BlockLowerCtx<'a> {
 
     pub(super) fn lower_terminator_prefix(&mut self, term: &BodyTerm) -> Result<(), BuildError> {
         match term {
-            BodyTerm::Call {
-                callee,
-                args,
-                destination,
-                ..
-            } => {
+            BodyTerm::Call { callee, args, destination, .. } => {
                 let dst_ty = self.place_ty(*destination);
 
                 // Resolve static callee if constant.
@@ -417,15 +347,14 @@ impl<'a> BlockLowerCtx<'a> {
                             for a in args {
                                 arg_vals.push(self.lower_operand(a)?);
                             }
-                            if let Some(res) =
-                                self.try_lower_intrinsic(name, &arg_vals, dst_ty)?
-                            {
+                            if let Some(res) = self.try_lower_intrinsic(name, &arg_vals, dst_ty)? {
                                 self.write_place(*destination, res)?;
                                 return Ok(());
                             }
-                            let callee_id = self.func.add_callee(
-                                CalleeDecl::sysv(name.clone(), kfrc_body::FunctionAbi::direct(arg_vals.len())),
-                            );
+                            let callee_id = self.func.add_callee(CalleeDecl::sysv(
+                                name.clone(),
+                                kfrc_body::FunctionAbi::direct(arg_vals.len()),
+                            ));
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
                             let res = self.func.emit(
@@ -445,9 +374,7 @@ impl<'a> BlockLowerCtx<'a> {
                             let frontend_decl = self.body.call_heap_alloc(self.src_bb);
                             // Only the frontend can identify lang items and mangled shims.
                             let is_std_alloc_zeroed = symbol == "__rust_alloc_zeroed";
-                            if (frontend_decl.is_some()
-                                || symbol == "__rust_alloc"
-                                || is_std_alloc_zeroed)
+                            if (frontend_decl.is_some() || symbol == "__rust_alloc" || is_std_alloc_zeroed)
                                 && args.len() == 2
                                 && !abi.c_variadic
                                 && abi.args == [PassMode::Direct; 2]
@@ -457,9 +384,7 @@ impl<'a> BlockLowerCtx<'a> {
                                 let al = self.lower_operand(&args[1])?;
                                 let dom = AliasDomain::unique(*self.unique_counter);
                                 *self.unique_counter = self.unique_counter.saturating_add(1);
-                                let sym_id = if symbol != "__rust_alloc"
-                                    && symbol != "__rust_alloc_zeroed"
-                                {
+                                let sym_id = if symbol != "__rust_alloc" && symbol != "__rust_alloc_zeroed" {
                                     Some(self.func.intern_symbol(symbol).0)
                                 } else {
                                     None
@@ -487,26 +412,16 @@ impl<'a> BlockLowerCtx<'a> {
                                 return Ok(());
                             }
                             let is_std_dealloc = symbol == "__rust_dealloc"
-                                || self
-                                    .body
-                                    .callee_hints
-                                    .get(symbol)
-                                    .is_some_and(|h| h.deallocator);
-                            if is_std_dealloc
-                                && args.len() == 3
-                                && !abi.c_variadic
-                                && abi.args == [PassMode::Direct; 3]
+                                || self.body.callee_hints.get(symbol).is_some_and(|h| h.deallocator);
+                            if is_std_dealloc && args.len() == 3 && !abi.c_variadic && abi.args == [PassMode::Direct; 3]
                             {
                                 let ptr = self.lower_operand(&args[0])?;
                                 let sz = self.lower_operand(&args[1])?;
                                 let al = self.lower_operand(&args[2])?;
                                 let dom = self.func.ptr_access_alias(ptr);
                                 let (s, l) = self.func.push_extra(&[ptr.0, sz.0, al.0]);
-                                let dealloc_aux = if symbol == "__rust_dealloc" {
-                                    0
-                                } else {
-                                    self.func.intern_symbol(symbol).0 + 1
-                                };
+                                let dealloc_aux =
+                                    if symbol == "__rust_dealloc" { 0 } else { self.func.intern_symbol(symbol).0 + 1 };
                                 self.func.emit(
                                     self.bb,
                                     InstRec::new(Opcode::HeapFree, dom, dealloc_aux, s, l),
@@ -514,18 +429,14 @@ impl<'a> BlockLowerCtx<'a> {
                                 );
                                 return Ok(());
                             }
-                            return self.lower_abi_call(
-                                CallTarget::Direct(symbol), abi, args, *destination, dst_ty,
-                            );
+                            return self.lower_abi_call(CallTarget::Direct(symbol), abi, args, *destination, dst_ty);
                         }
                         ConstantKind::Function(Callee::RuntimeComparison(cmp)) => {
                             let mut arg_vals = Vec::with_capacity(args.len());
                             for a in args {
                                 arg_vals.push(self.lower_operand(a)?);
                             }
-                            let callee_id = self.func.add_callee(
-                                CalleeDecl::sysv(cmp.symbol().to_owned(), cmp.abi()),
-                            );
+                            let callee_id = self.func.add_callee(CalleeDecl::sysv(cmp.symbol().to_owned(), cmp.abi()));
                             let raw: Vec<u32> = arg_vals.iter().map(|v| v.0).collect();
                             let (start, len) = self.func.push_extra(&raw);
                             let res = self.func.emit(
@@ -590,11 +501,7 @@ impl<'a> BlockLowerCtx<'a> {
                     let (src_addr, _) = this.place_address(*p)?;
                     let sz_v = this.func.emit_scalar(this.bb, u128::from(bytes), this.usize_ty);
                     let (es, el) = this.func.push_extra(&[slot_addr.0, src_addr.0, sz_v.0]);
-                    this.func.emit(
-                        this.bb,
-                        InstRec::new(Opcode::CopyBytes, alias, 1, es, el),
-                        this.unit_ty,
-                    );
+                    this.func.emit(this.bb, InstRec::new(Opcode::CopyBytes, alias, 1, es, el), this.unit_ty);
                 } else {
                     let v = this.lower_operand(val)?;
                     this.func.emit_store(this.bb, alias, slot_addr, 0, v, this.unit_ty);
@@ -625,24 +532,11 @@ impl<'a> BlockLowerCtx<'a> {
         for op in &asm.operands {
             match op {
                 kfrc_body::AsmOperand::In { reg, val, ty } => {
-                    let (extra_idx, bytes, is_float, is_slot) =
-                        lower_asm_in(self, &mut extra_vals, val, *ty)?;
-                    ir_operands.push(crate::ir::IrAsmOperand::In {
-                        reg: *reg,
-                        extra_idx,
-                        bytes,
-                        is_float,
-                        is_slot,
-                    });
+                    let (extra_idx, bytes, is_float, is_slot) = lower_asm_in(self, &mut extra_vals, val, *ty)?;
+                    ir_operands.push(crate::ir::IrAsmOperand::In { reg: *reg, extra_idx, bytes, is_float, is_slot });
                 }
-                kfrc_body::AsmOperand::Out {
-                    reg,
-                    late,
-                    place,
-                    ty,
-                } => {
-                    let (extra_idx, bytes, is_float) =
-                        alloc_asm_out(self, &mut extra_vals, *place, *ty);
+                kfrc_body::AsmOperand::Out { reg, late, place, ty } => {
+                    let (extra_idx, bytes, is_float) = alloc_asm_out(self, &mut extra_vals, *place, *ty);
                     ir_operands.push(crate::ir::IrAsmOperand::Out {
                         reg: *reg,
                         late: *late,
@@ -651,14 +545,7 @@ impl<'a> BlockLowerCtx<'a> {
                         is_float,
                     });
                 }
-                kfrc_body::AsmOperand::InOut {
-                    reg,
-                    late,
-                    in_val,
-                    out_place,
-                    in_ty,
-                    out_ty,
-                } => {
+                kfrc_body::AsmOperand::InOut { reg, late, in_val, out_place, in_ty, out_ty } => {
                     let (in_extra_idx, in_bytes, in_is_float, in_is_slot) =
                         lower_asm_in(self, &mut extra_vals, in_val, *in_ty)?;
                     let (out_extra_idx, out_bytes, out_is_float) =
@@ -694,11 +581,7 @@ impl<'a> BlockLowerCtx<'a> {
             options: asm.options,
         });
         let (start, len) = self.func.push_extra(&extra_vals);
-        let alias = if asm.options.nomem {
-            AliasDomain::NONE
-        } else {
-            AliasDomain::SHARED_UNKNOWN
-        };
+        let alias = if asm.options.nomem { AliasDomain::NONE } else { AliasDomain::SHARED_UNKNOWN };
         self.func.emit(self.bb, InstRec::new(Opcode::InlineAsm, alias, asm_idx, start, len), self.unit_ty);
 
         for (out_place, out_ty, slot_addr, slot_alias, bytes, is_128_int) in pending_outs {
@@ -709,11 +592,7 @@ impl<'a> BlockLowerCtx<'a> {
                 let (dst_addr, dst_alias) = self.place_address(out_place)?;
                 let sz_v = self.func.emit_scalar(self.bb, u128::from(bytes), self.usize_ty);
                 let (es, el) = self.func.push_extra(&[dst_addr.0, slot_addr.0, sz_v.0]);
-                self.func.emit(
-                    self.bb,
-                    InstRec::new(Opcode::CopyBytes, dst_alias, 1, es, el),
-                    self.unit_ty,
-                );
+                self.func.emit(self.bb, InstRec::new(Opcode::CopyBytes, dst_alias, 1, es, el), self.unit_ty);
             }
         }
         Ok(())
@@ -728,36 +607,20 @@ impl<'a> BlockLowerCtx<'a> {
         let short = name.rsplit("::").next().unwrap_or(name);
         match short {
             "wrapping_add" | "unchecked_add" if args.len() == 2 => {
-                let op = if short == "wrapping_add" {
-                    BinaryOp::Add
-                } else {
-                    BinaryOp::AddUnchecked
-                };
+                let op = if short == "wrapping_add" { BinaryOp::Add } else { BinaryOp::AddUnchecked };
                 Ok(Some(self.emit_binop(op, args[0], args[1], dst_ty)))
             }
             "wrapping_sub" | "unchecked_sub" if args.len() == 2 => {
-                let op = if short == "wrapping_sub" {
-                    BinaryOp::Sub
-                } else {
-                    BinaryOp::SubUnchecked
-                };
+                let op = if short == "wrapping_sub" { BinaryOp::Sub } else { BinaryOp::SubUnchecked };
                 Ok(Some(self.emit_binop(op, args[0], args[1], dst_ty)))
             }
             "wrapping_mul" | "unchecked_mul" if args.len() == 2 => {
-                let op = if short == "wrapping_mul" {
-                    BinaryOp::Mul
-                } else {
-                    BinaryOp::MulUnchecked
-                };
+                let op = if short == "wrapping_mul" { BinaryOp::Mul } else { BinaryOp::MulUnchecked };
                 Ok(Some(self.emit_binop(op, args[0], args[1], dst_ty)))
             }
             "likely" | "unlikely" if args.len() == 1 => Ok(Some(self.expect_bool(args[0], short == "likely"))),
             "assume" if args.len() == 1 => {
-                self.func.emit(
-                    self.bb,
-                    InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, args[0].0, 0),
-                    self.unit_ty,
-                );
+                self.func.emit(self.bb, InstRec::new(Opcode::Assume, AliasDomain::NONE, 0, args[0].0, 0), self.unit_ty);
                 Ok(Some(emit_undef_or_zero(self.func, self.bb, self.unit_ty)))
             }
             "black_box" if args.len() == 1 => Ok(Some(self.func.emit(
@@ -765,9 +628,7 @@ impl<'a> BlockLowerCtx<'a> {
                 InstRec::new(Opcode::Opaque, AliasDomain::NONE, 0, args[0].0, 0),
                 dst_ty,
             ))),
-            "__rust_alloc" | "kfrc_heap_alloc" | "__rust_alloc_zeroed" | "exchange_malloc"
-                if args.len() == 2 =>
-            {
+            "__rust_alloc" | "kfrc_heap_alloc" | "__rust_alloc_zeroed" | "exchange_malloc" if args.len() == 2 => {
                 // Semantic heap allocation: gets its own Unique alias domain and a structured
                 // `HeapAllocDecl` in `Function::heap_allocs` (Backend v3 M4).
                 // L46: `GlobalAlloc` is fallible and may return null; NEVER stamp `ValueFact::NonNull`!
@@ -795,11 +656,7 @@ impl<'a> BlockLowerCtx<'a> {
             }
             "__rust_dealloc" | "kfrc_heap_free" if args.len() >= 2 => {
                 let dom = self.func.ptr_access_alias(args[0]);
-                let align_v = if args.len() >= 3 {
-                    args[2]
-                } else {
-                    self.func.emit_scalar(self.bb, 1, self.usize_ty)
-                };
+                let align_v = if args.len() >= 3 { args[2] } else { self.func.emit_scalar(self.bb, 1, self.usize_ty) };
                 let (s, l) = self.func.push_extra(&[args[0].0, args[1].0, align_v.0]);
                 self.func.emit(self.bb, InstRec::new(Opcode::HeapFree, dom, 0, s, l), self.unit_ty);
                 Ok(Some(emit_undef_or_zero(self.func, self.bb, self.unit_ty)))
@@ -807,5 +664,4 @@ impl<'a> BlockLowerCtx<'a> {
             _ => Ok(None),
         }
     }
-
 }

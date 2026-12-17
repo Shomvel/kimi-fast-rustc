@@ -1,10 +1,7 @@
 //! Translate MIR expressions without running optimization passes.
 
 use super::Converter;
-use kfrc_body::{
-    AggregateKind, BinaryOp, BorrowKind, Mutability, Operand, Place,
-    Rvalue, UnaryOp, VariantIndex,
-};
+use kfrc_body::{AggregateKind, BinaryOp, BorrowKind, Mutability, Operand, Place, Rvalue, UnaryOp, VariantIndex};
 use rustc_middle::mir;
 use rustc_middle::ty::Ty;
 
@@ -34,33 +31,21 @@ impl<'tcx> Converter<'tcx> {
                 Rvalue::Ref(kind, self.place(*place)?)
             }
             mir::Rvalue::RawPtr(kind, place) => {
-                let mutability = if kind.to_mutbl_lossy() == mir::Mutability::Mut {
-                    Mutability::Mut
-                } else {
-                    Mutability::Not
-                };
+                let mutability =
+                    if kind.to_mutbl_lossy() == mir::Mutability::Mut { Mutability::Mut } else { Mutability::Not };
                 Rvalue::RawPointer(mutability, self.place(*place)?)
             }
             mir::Rvalue::Aggregate(kind, operands) => {
                 let kind = match &**kind {
                     mir::AggregateKind::Tuple => AggregateKind::Tuple,
-                    mir::AggregateKind::Array(ty) => {
-                        AggregateKind::Array(self.ty(self.monomorphize(*ty)))
-                    }
+                    mir::AggregateKind::Array(ty) => AggregateKind::Array(self.ty(self.monomorphize(*ty))),
                     mir::AggregateKind::Adt(def_id, variant, args, _, active_field) => {
-                        let ty = self
-                            .monomorphize(self.tcx.type_of(*def_id).instantiate(self.tcx, args));
+                        let ty = self.monomorphize(self.tcx.type_of(*def_id).instantiate(self.tcx, args));
                         let ty_id = self.ty(ty);
                         if let Some(field) = active_field {
-                            AggregateKind::Union {
-                                ty: ty_id,
-                                field: kfrc_body::FieldIndex(field.as_u32()),
-                            }
+                            AggregateKind::Union { ty: ty_id, field: kfrc_body::FieldIndex(field.as_u32()) }
                         } else {
-                            AggregateKind::Adt {
-                                ty: ty_id,
-                                variant: VariantIndex(variant.as_u32()),
-                            }
+                            AggregateKind::Adt { ty: ty_id, variant: VariantIndex(variant.as_u32()) }
                         }
                     }
                     mir::AggregateKind::RawPtr(pointee, mutability) => {
@@ -69,29 +54,24 @@ impl<'tcx> Converter<'tcx> {
                         for operand in operands {
                             converted.push(self.operand(operand)?);
                         }
-                        return if pointee
-                            .is_sized(self.tcx, rustc_middle::ty::TypingEnv::fully_monomorphized())
-                        {
-                            let pointer = converted.first().copied().ok_or_else(|| {
-                                "raw pointer aggregate has no data pointer".to_owned()
-                            })?;
+                        return if pointee.is_sized(self.tcx, rustc_middle::ty::TypingEnv::fully_monomorphized()) {
+                            let pointer = converted
+                                .first()
+                                .copied()
+                                .ok_or_else(|| "raw pointer aggregate has no data pointer".to_owned())?;
                             let ty = if *mutability == mir::Mutability::Mut {
                                 Ty::new_mut_ptr(self.tcx, pointee)
                             } else {
                                 Ty::new_imm_ptr(self.tcx, pointee)
                             };
-                            Ok(Rvalue::Cast(
-                                kfrc_body::CastKind::PtrToPtr,
-                                pointer,
-                                self.ty(ty),
-                            ))
+                            Ok(Rvalue::Cast(kfrc_body::CastKind::PtrToPtr, pointer, self.ty(ty)))
                         } else {
                             Ok(Rvalue::Aggregate(AggregateKind::Tuple, converted))
                         };
                     }
-                    mir::AggregateKind::Closure(def_id, args) => AggregateKind::Closure(
-                        self.ty(self.monomorphize(Ty::new_closure(self.tcx, *def_id, args))),
-                    ),
+                    mir::AggregateKind::Closure(def_id, args) => {
+                        AggregateKind::Closure(self.ty(self.monomorphize(Ty::new_closure(self.tcx, *def_id, args))))
+                    }
                     _ => AggregateKind::Other,
                 };
                 let mut converted = Vec::with_capacity(operands.len());
@@ -129,11 +109,7 @@ impl<'tcx> Converter<'tcx> {
                     return Err("thread-local shim requires an unsupported target".to_owned());
                 }
                 Rvalue::ThreadLocalRef {
-                    symbol: self
-                        .tcx
-                        .symbol_name(rustc_middle::ty::Instance::mono(self.tcx, *def_id))
-                        .name
-                        .to_owned(),
+                    symbol: self.tcx.symbol_name(rustc_middle::ty::Instance::mono(self.tcx, *def_id)).name.to_owned(),
                 }
             }
             mir::Rvalue::ShallowInitBox(..) => Rvalue::Unsupported("ShallowInitBox".to_owned()),

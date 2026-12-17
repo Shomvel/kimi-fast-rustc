@@ -45,28 +45,17 @@ pub fn start_total(symbol: &str) -> Option<TotalMeasurement> {
     let output = match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(output) => output,
         Err(error) => {
-            eprintln!(
-                "kfrc total profile: cannot open {}: {error}",
-                path.display()
-            );
+            eprintln!("kfrc total profile: cannot open {}: {error}", path.display());
             return None;
         }
     };
-    Some(TotalMeasurement {
-        output,
-        path,
-        symbol: symbol.into(),
-        counter: Some(inherited_counter::Window::start()),
-    })
+    Some(TotalMeasurement { output, path, symbol: symbol.into(), counter: Some(inherited_counter::Window::start()) })
 }
 
 impl TotalMeasurement {
     pub fn finish(mut self) {
-        let measurement = self
-            .counter
-            .take()
-            .expect("total counter finished once")
-            .and_then(inherited_counter::Window::finish);
+        let measurement =
+            self.counter.take().expect("total counter finished once").and_then(inherited_counter::Window::finish);
         let base = format!(
             "\"backend\":\"kfrc\",\"stage\":\"codegen_crate_through_join\",\"symbol\":{},\"pid\":{},\"scope\":\"initial_process_threads_and_descendants_user_instructions\",\"includes_collector_and_mir_conversion\":true,\"nested_stage_windows\":false",
             json_string(&self.symbol),
@@ -74,25 +63,28 @@ impl TotalMeasurement {
         );
         let line = match measurement {
             Ok(value) => {
-                let roots = value.roots.iter().map(|root| format!(
-                    "{{\"tid\":{},\"instructions\":{},\"time_enabled_ns\":{},\"time_running_ns\":{}}}",
-                    root.tid, root.instructions, root.enabled_ns, root.running_ns,
-                )).collect::<Vec<_>>().join(",");
+                let roots = value
+                    .roots
+                    .iter()
+                    .map(|root| {
+                        format!(
+                            "{{\"tid\":{},\"instructions\":{},\"time_enabled_ns\":{},\"time_running_ns\":{}}}",
+                            root.tid, root.instructions, root.enabled_ns, root.running_ns,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
                 format!(
                     "{{{base},\"status\":\"ok\",\"instructions\":{},\"elapsed_ns\":{},\"roots\":[{roots}]}}\n",
                     value.instructions, value.elapsed_ns
                 )
             }
-            Err(error) => format!(
-                "{{{base},\"status\":\"unavailable\",\"error\":{}}}\n",
-                json_string(&error.to_string())
-            ),
+            Err(error) => {
+                format!("{{{base},\"status\":\"unavailable\",\"error\":{}}}\n", json_string(&error.to_string()))
+            }
         };
         if let Err(error) = self.output.write_all(line.as_bytes()) {
-            eprintln!(
-                "kfrc total profile: cannot write {}: {error}",
-                self.path.display()
-            );
+            eprintln!("kfrc total profile: cannot write {}: {error}", self.path.display());
         }
     }
 }
@@ -105,10 +97,7 @@ impl Drop for TotalMeasurement {
                 json_string(&self.symbol),
             );
             if let Err(error) = self.output.write_all(line.as_bytes()) {
-                eprintln!(
-                    "kfrc total profile: cannot write {}: {error}",
-                    self.path.display()
-                );
+                eprintln!("kfrc total profile: cannot write {}: {error}", self.path.display());
             }
         }
     }

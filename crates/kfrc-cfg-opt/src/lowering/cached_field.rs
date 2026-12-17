@@ -3,9 +3,7 @@
 //! store. Reads that might see another write are left alone.
 use kfrc_body::{BinaryOp, CastKind, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{
-    BlockId, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-};
+use kfrc_cfg_ir::ir::{BlockId, Function, InstRec, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop};
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
 struct Test {
@@ -17,24 +15,16 @@ struct Test {
 fn test(f: &Function, bb: BlockId) -> Option<Test> {
     let block = &f.blocks[bb.index()];
     let (cond, then_target, else_target) = block.term.as_branch()?;
-    if block.is_feature_guard || then_target.block == else_target.block {
-        return None;
-    }
+    if block.is_feature_guard || then_target.block == else_target.block { return None; }
     let c = f.inst(cond);
-    if c.op != Opcode::BinOp || c.is_dead() || c.is_pinned() {
-        return None;
-    }
+    if c.op != Opcode::BinOp || c.is_dead() || c.is_pinned() { return None; }
     let hit = match decode_binop(c.aux) {
         BinaryOp::Eq => else_target,
         BinaryOp::Ne => then_target,
         _ => return None,
     };
     let (a, b) = (ValueId(c.a), ValueId(c.b));
-    let (load, k) = if f.inst(a).op == Opcode::Load {
-        (a, b)
-    } else {
-        (b, a)
-    };
+    let (load, k) = if f.inst(a).op == Opcode::Load { (a, b) } else { (b, a) };
     let r = f.inst(load);
     if r.op != Opcode::Load
         || r.alias.is_none()
@@ -65,34 +55,21 @@ fn replacement(f: &Function, probe: &Test, from: BlockId, init: BlockId) -> Opti
     let read = f.inst(probe.load);
     let at = &f.blocks[from.index()].insts;
     let pos = at.iter().position(|&v| v == probe.load)?;
-    if !pure(f, &at[pos + 1..]) {
-        return None;
-    }
-    let store = f.blocks[init.index()]
-        .insts
-        .iter()
-        .rev()
-        .map(|&v| f.inst(v))
-        .find(|r| !r.is_dead())?;
+    if !pure(f, &at[pos + 1..]) { return None; }
+    let store = f.blocks[init.index()].insts.iter().rev().map(|&v| f.inst(v)).find(|r| !r.is_dead())?;
     // Stores are pinned by construction. Keep the write exactly where
     // it was and forward only its operand to the following unpinned read.
-    if store.op != Opcode::Store || !same_location(read, store) {
-        return None;
-    }
+    if store.op != Opcode::Store || !same_location(read, store) { return None; }
     let val = ValueId(store.b);
     let ty = f.ty(val);
     let bytes = f.types.size_of(f.ty(probe.load))?;
-    if !matches!(bytes, 1 | 2 | 4 | 8) || f.types.size_of(ty)? != bytes {
-        return None;
-    }
+    if !matches!(bytes, 1 | 2 | 4 | 8) || f.types.size_of(ty)? != bytes { return None; }
     // A narrow enum is useful here, but a product with padding or a
     // pointer niche must never be reinterpreted as an integer word.
     match f.types.shape(ty) {
         TypeShape::Int { .. } | TypeShape::Char => {}
         TypeShape::Adt { .. }
-            if bytes == 1
-                && f.types.semantic().is_enum(ty)
-                && f.types.scalar_valid_range(ty)?.bits() == 8 => {}
+            if bytes == 1 && f.types.semantic().is_enum(ty) && f.types.scalar_valid_range(ty)?.bits() == 8 => {}
         _ => return None,
     }
     let max_value = u64::MAX >> (64 - 8 * bytes);
@@ -101,11 +78,7 @@ fn replacement(f: &Function, probe: &Test, from: BlockId, init: BlockId) -> Opti
         ValueFact::Const(k) => (k, k),
         _ => return None,
     };
-    (lo <= hi
-        && hi <= max_value
-        && probe.invalid <= max_value
-        && !(lo..=hi).contains(&probe.invalid))
-    .then_some(val)
+    (lo <= hi && hi <= max_value && probe.invalid <= max_value && !(lo..=hi).contains(&probe.invalid)).then_some(val)
 }
 
 // Only split a memory compare when the result is consumed on *every*
@@ -144,9 +117,7 @@ pub(super) fn fold(f: &mut Function) -> bool {
             continue;
         }
         let preds = preds.get_or_insert_with(|| f.predecessors());
-        let [a, b] = preds[join.index()][..] else {
-            continue;
-        };
+        let [a, b] = preds[join.index()][..] else { continue; };
         let init = if a == from {
             b
         } else if b == from {
@@ -164,12 +135,8 @@ pub(super) fn fold(f: &mut Function) -> bool {
         {
             continue;
         }
-        let Some(val) = replacement(f, &probe, from, init) else {
-            continue;
-        };
-        let Some(guard) = recheck(f, &probe) else {
-            continue;
-        };
+        let Some(val) = replacement(f, &probe, from, init) else { continue; };
+        let Some(guard) = recheck(f, &probe) else { continue; };
         let ty = f.ty(probe.load);
         let new = if f.ty(val) == ty {
             val

@@ -7,16 +7,13 @@ use crate::{
     reducers::{intern_ptr_u8, intern_u8, plain_target},
 };
 use kfrc_body::{
-    BinaryOp, CastKind, DataBinding, DataObject, IntegerIntrinsic, Mutability, Simd128Op as S,
-    TyId, TypeOracle, TypeShape,
+    BinaryOp, CastKind, DataBinding, DataObject, IntegerIntrinsic, Mutability, Simd128Op as S, TyId, TypeOracle,
+    TypeShape,
 };
 use kfrc_cfg_ir::{
     PassEnv, TargetFeatureSet,
     alias::AliasDomain,
-    ir::{
-        BlockId, CompileTier, Function, InstRec, Opcode, Terminator, ValueFact, ValueId,
-        decode_binop,
-    },
+    ir::{BlockId, CompileTier, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop},
     pointer::trace_field_offset,
 };
 
@@ -36,13 +33,7 @@ fn address(f: &Function, r: InstRec) -> Option<(ValueId, u64)> {
 }
 
 fn reference(f: &Function, v: ValueId, access: Mutability) -> Option<TyId> {
-    let TypeShape::Reference {
-        mutability,
-        pointee,
-    } = *f.types.shape(f.ty(v))
-    else {
-        return None;
-    };
+    let TypeShape::Reference { mutability, pointee } = *f.types.shape(f.ty(v)) else { return None; };
     (f.inst(v).op == Opcode::Param && mutability == access).then_some(pointee)
 }
 
@@ -50,19 +41,11 @@ fn reference(f: &Function, v: ValueId, access: Mutability) -> Option<TyId> {
 // A raw pointer, even one with a different SSA name, proves nothing here.
 fn byte_slice(f: &Function, base: ValueId, access: Mutability) -> bool {
     let r = f.inst(base);
-    if r.op != Opcode::IndexAddr || r.aux != 1 {
-        return false;
-    }
-    let Some((ptr, 0)) = trace_field_offset(f, ValueId(r.a)) else {
-        return false;
-    };
+    if r.op != Opcode::IndexAddr || r.aux != 1 { return false; }
+    let Some((ptr, 0)) = trace_field_offset(f, ValueId(r.a)) else { return false; };
     let p = f.inst(ptr);
-    if p.op != Opcode::ExtractWord || p.aux != 0 {
-        return false;
-    }
-    let Some(ty) = reference(f, ValueId(p.a), access) else {
-        return false;
-    };
+    if p.op != Opcode::ExtractWord || p.aux != 0 { return false; }
+    let Some(ty) = reference(f, ValueId(p.a), access) else { return false; };
     matches!(*f.types.shape(ty), TypeShape::Slice { element } if f.scalar_int_info(element) == Some((8, false)))
 }
 
@@ -80,92 +63,56 @@ fn lane(f: &Function, store: InstRec, body: &[ValueId]) -> Option<Lane> {
     let (output, byte) = address(f, store)?;
     let val = ValueId(store.b);
     let lookup = f.inst(val);
-    if lookup.op != Opcode::Load || lookup.aux != 0 || !unsigned(f, val, 8) || !body.contains(&val)
-    {
-        return None;
-    }
+    if lookup.op != Opcode::Load || lookup.aux != 0 || !unsigned(f, val, 8) || !body.contains(&val) { return None; }
     let addr = f.inst(ValueId(lookup.a));
-    if addr.op != Opcode::IndexAddr || addr.aux != 1 {
-        return None;
-    }
+    if addr.op != Opcode::IndexAddr || addr.aux != 1 { return None; }
     let table = ValueId(addr.a);
     let mut index = ValueId(addr.b);
     let cast = f.inst(index);
     if cast.cast_kind() == Some(CastKind::IntToInt) {
-        if !unsigned(f, index, 64) {
-            return None;
-        }
+        if !unsigned(f, index, 64) { return None; }
         index = ValueId(cast.a);
     }
-    let (width, false) = f.scalar_int_info(f.ty(index))? else {
-        return None;
-    };
-    if !matches!(width, 16 | 32 | 64) {
-        return None;
-    }
+    let (width, false) = f.scalar_int_info(f.ty(index))? else { return None; };
+    if !matches!(width, 16 | 32 | 64) { return None; }
     let mask = f.inst(index);
     let masked = mask.binary_op() == Some(BinaryOp::BitAnd);
     if masked {
-        if f.scalar_literal(ValueId(mask.b)) != Some((1 << KEY_BITS) - 1) {
-            return None;
-        }
+        if f.scalar_literal(ValueId(mask.b)) != Some((1 << KEY_BITS) - 1) { return None; }
         index = ValueId(mask.a);
     }
     let shr = f.inst(index);
-    let (word, shift) =
-        if shr.binary_op() == Some(BinaryOp::Shr) && !shr.is_signed() {
-            (
-                ValueId(shr.a),
-                u64::try_from(f.scalar_literal(ValueId(shr.b))?).ok()?,
-            )
-        } else {
-            (index, 0)
-        };
+    let (word, shift) = if shr.binary_op() == Some(BinaryOp::Shr) && !shr.is_signed() {
+        (ValueId(shr.a), u64::try_from(f.scalar_literal(ValueId(shr.b))?).ok()?)
+    } else {
+        (index, 0)
+    };
     let start = u64::from(width).checked_sub(shift.checked_add(KEY_BITS)?)?;
-    if !masked && start != 0 || !unsigned(f, index, width) || !unsigned(f, word, width) {
-        return None;
-    }
+    if !masked && start != 0 || !unsigned(f, index, width) || !unsigned(f, word, width) { return None; }
     let swap = f.inst(word);
     if swap.op != Opcode::IntIntrinsic
         || swap.b != 1
-        || !matches!(
-            f.intrinsics.get(swap.aux as usize),
-            Some(IntegerIntrinsic::ByteSwap)
-        )
+        || !matches!(f.intrinsics.get(swap.aux as usize), Some(IntegerIntrinsic::ByteSwap))
     {
         return None;
     }
     let v = ValueId(f.extra_slice(swap.a, 1)[0]);
     let load = f.inst(v);
-    if load.op != Opcode::Load || !unsigned(f, v, width) || !body.contains(&v) {
-        return None;
-    }
+    if load.op != Opcode::Load || !unsigned(f, v, width) || !body.contains(&v) { return None; }
     let (input, offset) = address(f, load)?;
-    Some(Lane {
-        input,
-        output,
-        table,
-        bit: offset.checked_mul(8)?.checked_add(start)?,
-        byte,
-    })
+    Some(Lane { input, output, table, bit: offset.checked_mul(8)?.checked_add(start)?, byte })
 }
 
 fn table_bytes(f: &Function, table: ValueId) -> Option<u64> {
     let (base, off) = trace_field_offset(f, table)?;
     let ty = reference(f, base, Mutability::Not)?;
-    if !f.is_freeze_shared_ref_val(base) {
-        return None;
-    }
+    if !f.is_freeze_shared_ref_val(base) { return None; }
     let array = if let TypeShape::Array { .. } = f.types.shape(ty) {
-        if off != 0 {
-            return None;
-        }
+        if off != 0 { return None; }
         ty
     } else {
         let sem = f.types.semantic();
-        if sem.is_enum(ty) || sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() {
-            return None;
-        }
+        if sem.is_enum(ty) || sem.is_union(ty) || sem.maybe_uninit_inner(ty).is_some() { return None; }
         f.types
             .aggregate(ty)?
             .fields
@@ -173,11 +120,8 @@ fn table_bytes(f: &Function, table: ValueId) -> Option<u64> {
             .find(|a| a.offset == off && matches!(f.types.shape(a.ty), TypeShape::Array { .. }))?
             .ty
     };
-    let TypeShape::Array { element, length } = *f.types.shape(array) else {
-        return None;
-    };
-    (f.scalar_int_info(element) == Some((8, false))
-        && off.checked_add(length)? <= f.types.size_of(ty)?)
+    let TypeShape::Array { element, length } = *f.types.shape(array) else { return None; };
+    (f.scalar_int_info(element) == Some((8, false)) && off.checked_add(length)? <= f.types.size_of(ty)?)
         .then_some(length)
 }
 
@@ -196,9 +140,7 @@ fn recognize(f: &Function, b: BlockId) -> Option<Pack> {
     let body = insts.get(start..end)?;
     // DCE may leave tombstones in the block. They are neither memory
     // effects nor consumers in the live SSA use counts below.
-    if body.iter().any(|&v| f.inst(v).is_dead()) {
-        return None;
-    }
+    if body.iter().any(|&v| f.inst(v).is_dead()) { return None; }
     let mut stores = body.iter().filter(|&&v| f.inst(v).op == Opcode::Store);
     let first = lane(f, f.inst(*stores.next()?), body)?;
     if first.bit != 0
@@ -220,11 +162,7 @@ fn recognize(f: &Function, b: BlockId) -> Option<Pack> {
             return None;
         }
     }
-    if stores.next().is_some()
-        || [first.input, first.output, first.table]
-            .iter()
-            .any(|v| body.contains(v))
-    {
+    if stores.next().is_some() || [first.input, first.output, first.table].iter().any(|v| body.contains(v)) {
         return None;
     }
     // The whole region is replaced; no intermediate may escape to the
@@ -236,11 +174,7 @@ fn recognize(f: &Function, b: BlockId) -> Option<Pack> {
             Opcode::Store => {}
             _ if r.is_pinned() => return None,
             Opcode::Cast | Opcode::FieldAddr | Opcode::IndexAddr | Opcode::Copy | Opcode::Load => {}
-            Opcode::IntIntrinsic
-                if matches!(
-                    f.intrinsics.get(r.aux as usize),
-                    Some(IntegerIntrinsic::ByteSwap)
-                ) => {}
+            Opcode::IntIntrinsic if matches!(f.intrinsics.get(r.aux as usize), Some(IntegerIntrinsic::ByteSwap)) => {}
             Opcode::BinOp if matches!(decode_binop(r.aux), BinaryOp::Shr | BinaryOp::BitAnd) => {}
             _ => return None,
         }
@@ -251,16 +185,8 @@ fn recognize(f: &Function, b: BlockId) -> Option<Pack> {
             }
         });
     }
-    if body.iter().any(|v| uses[v.index()] != 0) {
-        return None;
-    }
-    Some(Pack {
-        input: first.input,
-        output: first.output,
-        table: first.table,
-        start,
-        end,
-    })
+    if body.iter().any(|v| uses[v.index()] != 0) { return None; }
+    Some(Pack { input: first.input, output: first.output, table: first.table, start, end })
 }
 
 // One 12-byte input in each 128-bit half. Two overlapping loads cover
@@ -304,15 +230,10 @@ fn emit(f: &mut Function, b: BlockId, pack: &Pack) {
         relocations: vec![],
     });
     let ro = AliasDomain::READONLY_CONST;
-    let constants =
-        f.append_inst(b, InstRec::new(Opcode::SymbolAddr, ro, id.0, 0, 0), ptr, ValueFact::NonNull);
+    let constants = f.append_inst(b, InstRec::new(Opcode::SymbolAddr, ro, id.0, 0, 0), ptr, ValueFact::NonNull);
 
     let read = |f: &mut Function, base: ValueId, off, ty| {
-        let alias = if base == constants {
-            ro
-        } else {
-            AliasDomain::SHARED_UNKNOWN
-        };
+        let alias = if base == constants { ro } else { AliasDomain::SHARED_UNKNOWN };
         f.emit_load(b, alias, base, off, ty)
     };
     let mask = |f: &mut Function, i: u32| read(f, constants, i * 32, ymm);
@@ -364,8 +285,7 @@ pub(crate) fn run(f: &mut Function) -> bool {
     let dispatch = !f.target_features.has_avx2();
     if !f.has_loops
         || f.num_insts() < LANES * 3
-        || dispatch
-            && (f.compile_tier != CompileTier::Tier2Hot || PassEnv::get().is_disabled("cpuid_mv"))
+        || dispatch && (f.compile_tier != CompileTier::Tier2Hot || PassEnv::get().is_disabled("cpuid_mv"))
     {
         return false;
     }
@@ -381,17 +301,14 @@ pub(crate) fn run(f: &mut Function) -> bool {
             continue;
         }
         let b = BlockId(i as u32);
-        let Some(pack) = recognize(f, b) else {
-            continue;
-        };
+        let Some(pack) = recognize(f, b) else { continue; };
         let suffix = f.blocks[i].insts.split_off(pack.end);
         let original = f.blocks[i].insts.split_off(pack.start);
         if dispatch {
             let slow = f.new_block();
             let fast = f.new_block();
             let join = f.new_block();
-            f.blocks[join.index()].term =
-                std::mem::replace(&mut f.blocks[i].term, Terminator::Unreachable);
+            f.blocks[join.index()].term = std::mem::replace(&mut f.blocks[i].term, Terminator::Unreachable);
             f.blocks[join.index()].insts = suffix;
             f.blocks[slow.index()].insts = original;
             f.blocks[fast.index()].required_features = TargetFeatureSet::AVX2;

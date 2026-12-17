@@ -77,8 +77,7 @@ impl ScalarAbi {
         if self.is_float {
             matches!(self.bits, 32 | 64) && self.extension == CastExtension::None
         } else {
-            matches!(self.bits, 1 | 8 | 16 | 32 | 64 | 128)
-                && (self.bits != 1 || self.extension == CastExtension::Zero)
+            matches!(self.bits, 1 | 8 | 16 | 32 | 64 | 128) && (self.bits != 1 || self.extension == CastExtension::Zero)
         }
     }
 
@@ -159,9 +158,7 @@ impl SemanticTypes<'_> {
 
     /// Sizedness is a source fact, not absence of a physical layout in R.
     pub fn is_unsized(&self, ty: TyId) -> bool {
-        if matches!(self.shape(ty), TypeShape::Slice { .. } | TypeShape::Str) {
-            return true;
-        }
+        if matches!(self.shape(ty), TypeShape::Slice { .. } | TypeShape::Str) { return true; }
         if let Some(base) = self.types.base_for(ty)
             && base.unsized_types.contains(&ty)
         {
@@ -197,8 +194,7 @@ impl SemanticTypes<'_> {
 
     /// Index of Err for the producer-identified core::result::Result type.
     pub fn result_err(&self, ty: TyId) -> Option<u32> {
-        self.types.base_for(ty).and_then(|b| b.result_err.get(&ty))
-            .or_else(|| self.types.result_err.get(&ty)).copied()
+        self.types.base_for(ty).and_then(|b| b.result_err.get(&ty)).or_else(|| self.types.result_err.get(&ty)).copied()
     }
 
     pub fn is_ordering(&self, ty: TyId) -> bool {
@@ -228,27 +224,15 @@ impl SemanticTypes<'_> {
     /// Number of logical fields without materializing an array-sized vector.
     pub fn field_count(&self, ty: TyId, variant: Option<u32>) -> Option<u64> {
         if let Some(variant) = variant {
-            if !self.is_enum(ty) {
-                return None;
-            }
-            return self
-                .types
-                .semantic_aggregate(ty)?
-                .variants
-                .get(variant as usize)
-                .map(|fields| fields.len() as u64);
+            if !self.is_enum(ty) { return None; }
+            return self.types.semantic_aggregate(ty)?.variants.get(variant as usize).map(|fields| fields.len() as u64);
         }
-        if self.is_enum(ty) {
-            return None;
-        }
+        if self.is_enum(ty) { return None; }
         match self.shape(ty) {
             TypeShape::Unit => Some(0),
             TypeShape::Tuple(fields) => Some(fields.len() as u64),
             TypeShape::Array { length, .. } => Some(*length),
-            _ => self
-                .types
-                .semantic_aggregate(ty)
-                .map(|aggregate| aggregate.fields.len() as u64),
+            _ => self.types.semantic_aggregate(ty).map(|aggregate| aggregate.fields.len() as u64),
         }
     }
 
@@ -260,19 +244,10 @@ impl SemanticTypes<'_> {
 
     pub fn field_types(&self, ty: TyId, variant: Option<u32>) -> Option<Vec<TyId>> {
         if let Some(variant) = variant {
-            if !self.is_enum(ty) {
-                return None;
-            }
-            return self
-                .types
-                .semantic_aggregate(ty)?
-                .variants
-                .get(variant as usize)
-                .cloned();
+            if !self.is_enum(ty) { return None; }
+            return self.types.semantic_aggregate(ty)?.variants.get(variant as usize).cloned();
         }
-        if self.is_enum(ty) {
-            return None;
-        }
+        if self.is_enum(ty) { return None; }
         match self.shape(ty) {
             TypeShape::Unit => Some(Vec::new()),
             TypeShape::Tuple(fields) => Some(fields.clone()),
@@ -280,40 +255,20 @@ impl SemanticTypes<'_> {
                 let length = usize::try_from(*length).ok()?;
                 Some(vec![*element; length])
             }
-            _ => self
-                .types
-                .semantic_aggregate(ty)
-                .map(|aggregate| aggregate.fields.clone()),
+            _ => self.types.semantic_aggregate(ty).map(|aggregate| aggregate.fields.clone()),
         }
     }
 
     pub fn field_type(&self, ty: TyId, variant: Option<u32>, index: u32) -> Option<TyId> {
         if let Some(variant) = variant {
-            if !self.is_enum(ty) {
-                return None;
-            }
-            return self
-                .types
-                .semantic_aggregate(ty)?
-                .variants
-                .get(variant as usize)?
-                .get(index as usize)
-                .copied();
+            if !self.is_enum(ty) { return None; }
+            return self.types.semantic_aggregate(ty)?.variants.get(variant as usize)?.get(index as usize).copied();
         }
-        if self.is_enum(ty) {
-            return None;
-        }
+        if self.is_enum(ty) { return None; }
         match self.shape(ty) {
             TypeShape::Tuple(fields) => fields.get(index as usize).copied(),
-            TypeShape::Array { element, length } => {
-                (u64::from(index) < *length).then_some(*element)
-            }
-            _ => self
-                .types
-                .semantic_aggregate(ty)?
-                .fields
-                .get(index as usize)
-                .copied(),
+            TypeShape::Array { element, length } => (u64::from(index) < *length).then_some(*element),
+            _ => self.types.semantic_aggregate(ty)?.fields.get(index as usize).copied(),
         }
     }
 
@@ -322,12 +277,8 @@ impl SemanticTypes<'_> {
     }
 
     pub fn variant_count(&self, ty: TyId) -> Option<usize> {
-        if !self.is_enum(ty) {
-            return None;
-        }
-        self.types
-            .semantic_aggregate(ty)
-            .map(|aggregate| aggregate.variants.len())
+        if !self.is_enum(ty) { return None; }
+        self.types.semantic_aggregate(ty).map(|aggregate| aggregate.variants.len())
     }
 
     /// Variants the producer proved can be inhabited. `None` means unknown,
@@ -339,19 +290,13 @@ impl SemanticTypes<'_> {
         {
             return Some(v);
         }
-        self.types
-            .semantic_inhabited_variants
-            .get(&ty)
-            .map(Vec::as_slice)
+        self.types.semantic_inhabited_variants.get(&ty).map(Vec::as_slice)
     }
 
     /// Source-level discriminant bits, never the physical tag or niche value.
     /// Producers must register these even for niche and single-variant enums.
     pub fn discriminant(&self, ty: TyId, variant: u32) -> Option<u128> {
-        self.types
-            .semantic_discriminants(ty)?
-            .get(variant as usize)
-            .copied()
+        self.types.semantic_discriminants(ty)?.get(variant as usize).copied()
     }
 
     pub fn is_union(&self, ty: TyId) -> bool {
@@ -383,18 +328,9 @@ pub struct VectorLayout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TagEncoding {
     Empty,
-    Single {
-        variant: u32,
-        discriminant: u128,
-    },
-    Direct {
-        discriminants: Vec<u128>,
-    },
-    Niche {
-        untagged_variant: u32,
-        niche_variants: std::ops::RangeInclusive<u32>,
-        niche_start: u128,
-    },
+    Single { variant: u32, discriminant: u128 },
+    Direct { discriminants: Vec<u128> },
+    Niche { untagged_variant: u32, niche_variants: std::ops::RangeInclusive<u32>, niche_start: u128 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -514,11 +450,7 @@ impl RecordedTypes {
     pub fn with_base(base: std::sync::Arc<RecordedTypes>) -> Self {
         debug_assert!(base.base.is_none(), "nested RecordedTypes base is unsupported");
         let base_len = base.table.len() as u32;
-        Self {
-            base: Some(base),
-            base_len,
-            ..Self::default()
-        }
+        Self { base: Some(base), base_len, ..Self::default() }
     }
 
     #[inline]
@@ -561,11 +493,7 @@ impl RecordedTypes {
 
     #[inline]
     fn base_for(&self, ty: TyId) -> Option<&RecordedTypes> {
-        if ty.0 < self.base_len {
-            self.base.as_deref()
-        } else {
-            None
-        }
+        if ty.0 < self.base_len { self.base.as_deref() } else { None }
     }
 
     #[inline]
@@ -627,10 +555,7 @@ impl RecordedTypes {
             return Some(v);
         }
         if let TypeShape::Simd { element, lanes, .. } = self.shape(ty) {
-            return Some(VectorLayout {
-                element: *element,
-                lanes: u32::from(*lanes),
-            });
+            return Some(VectorLayout { element: *element, lanes: u32::from(*lanes) });
         }
         None
     }
@@ -654,9 +579,7 @@ impl RecordedTypes {
     }
 
     pub fn scalar_validity(&self, ty: TyId) -> Option<ScalarValidity> {
-        if self.is_union(ty) {
-            return None;
-        }
+        if self.is_union(ty) { return None; }
         if let Some(base) = self.base_for(ty)
             && let Some(v) = base.scalar_validity.get(&ty).copied()
         {
@@ -741,9 +664,7 @@ impl RecordedTypes {
 
     #[inline]
     pub fn field_freeze_mask(&self, ty: TyId) -> u64 {
-        if self.is_union(ty) || self.is_unsafe_cell(ty) {
-            return 0;
-        }
+        if self.is_union(ty) || self.is_unsafe_cell(ty) { return 0; }
         if let Some(base) = self.base_for(ty)
             && let Some(&m) = base.field_freeze_masks.get(&ty)
         {
@@ -754,12 +675,8 @@ impl RecordedTypes {
 
     #[inline]
     pub fn is_field_freeze(&self, ty: TyId, field_idx: usize) -> bool {
-        if self.is_union(ty) || self.is_unsafe_cell(ty) {
-            return false;
-        }
-        if self.is_freeze(ty) {
-            return true;
-        }
+        if self.is_union(ty) || self.is_unsafe_cell(ty) { return false; }
+        if self.is_freeze(ty) { return true; }
         field_idx < 64 && ((self.field_freeze_mask(ty) & (1u64 << field_idx)) != 0)
     }
 
@@ -789,16 +706,11 @@ impl RecordedTypes {
         {
             return perms.get(field_idx).copied().unwrap_or(FieldPerm::None);
         }
-        self.field_permissions
-            .get(&ty)
-            .and_then(|perms| perms.get(field_idx).copied())
-            .unwrap_or(FieldPerm::None)
+        self.field_permissions.get(&ty).and_then(|perms| perms.get(field_idx).copied()).unwrap_or(FieldPerm::None)
     }
 
     pub fn field_permissions(&self, ty: TyId) -> Option<&[FieldPerm]> {
-        if self.is_union(ty) {
-            return None;
-        }
+        if self.is_union(ty) { return None; }
         if let Some(base) = self.base_for(ty)
             && let Some(perms) = base.field_permissions.get(&ty)
         {
@@ -822,11 +734,7 @@ impl RecordedTypes {
             ty,
             SemanticAggregate {
                 fields: layout.fields.iter().map(|field| field.ty).collect(),
-                variants: layout
-                    .variants
-                    .iter()
-                    .map(|fields| fields.iter().map(|field| field.ty).collect())
-                    .collect(),
+                variants: layout.variants.iter().map(|fields| fields.iter().map(|field| field.ty).collect()).collect(),
             },
         );
         self.aggregates.insert(ty, layout);
@@ -867,13 +775,7 @@ impl RecordedTypes {
     }
 
     pub fn record_union(&mut self, ty: TyId, fields: Vec<FieldLayout>) {
-        self.record_aggregate(
-            ty,
-            AggregateLayout {
-                fields,
-                variants: Vec::new(),
-            },
-        );
+        self.record_aggregate(ty, AggregateLayout { fields, variants: Vec::new() });
         self.unions.insert(ty);
     }
 
@@ -939,10 +841,8 @@ impl RecordedTypes {
         {
             return id;
         }
-        let layout = layout.or_else(|| {
-            matches!(shape, TypeShape::PlaceAddress { .. })
-                .then_some(SizeAlign { size: 8, align: 8 })
-        });
+        let layout = layout
+            .or_else(|| matches!(shape, TypeShape::PlaceAddress { .. }).then_some(SizeAlign { size: 8, align: 8 }));
         let local = self.table.intern(shape);
         let index = local.0 as usize;
         if self.layouts.len() <= index {
@@ -979,20 +879,14 @@ impl RecordedTypes {
             TypeShape::Str => 1,
             _ => self.size_align(*pointee).map_or(1, |sa| sa.align),
         };
-        if align >= 2 && align.is_power_of_two() {
-            align
-        } else {
-            1
-        }
+        if align >= 2 && align.is_power_of_two() { align } else { 1 }
     }
 
     /// True if `ty` is a thin (`<= 8` byte) Rust type statically guaranteed non-null
     /// (`&T`, `&mut T`, `NonNull<T>`, `Box<T>`, `NonZero*`).
     #[inline]
     pub fn is_thin_non_null(&self, ty: TyId) -> bool {
-        if !self.size_of(ty).is_some_and(|size| size <= 8) {
-            return false;
-        }
+        if !self.size_of(ty).is_some_and(|size| size <= 8) { return false; }
         match self.shape(ty) {
             TypeShape::Reference { .. } => true,
             TypeShape::Adt { name } => {
@@ -1008,12 +902,8 @@ impl RecordedTypes {
     /// True if `ty` is statically proven `Freeze` (no interior mutability) or a pure primitive
     /// scalar/pointer/reference/array/slice thereof, strictly excluding `UnsafeCell` and `union`.
     pub fn is_freeze_or_primitive(&self, ty: TyId) -> bool {
-        if self.is_unsafe_cell(ty) || self.is_union(ty) {
-            return false;
-        }
-        if self.is_freeze(ty) {
-            return true;
-        }
+        if self.is_unsafe_cell(ty) || self.is_union(ty) { return false; }
+        if self.is_freeze(ty) { return true; }
         match self.shape(ty) {
             TypeShape::Unit
             | TypeShape::Never
@@ -1024,9 +914,7 @@ impl RecordedTypes {
             | TypeShape::RawPointer { .. }
             | TypeShape::Reference { .. }
             | TypeShape::Str => true,
-            TypeShape::Array { element, .. } | TypeShape::Slice { element } => {
-                self.is_freeze_or_primitive(*element)
-            }
+            TypeShape::Array { element, .. } | TypeShape::Slice { element } => self.is_freeze_or_primitive(*element),
             _ => false,
         }
     }
@@ -1039,12 +927,7 @@ impl RecordedTypes {
     ///   `maybe_uninit`, `unsized_types`, `thin_unsized`, `static_slice_tails`, `ordering`,
     ///   `semantic_aggregates`, `semantic_discriminants`, `semantic_inhabited_variants`,
     ///   `scalar_validity`).
-    pub fn import_ty(
-        &mut self,
-        src: &RecordedTypes,
-        ty: TyId,
-        cache: &mut HashMap<TyId, TyId>,
-    ) -> TyId {
+    pub fn import_ty(&mut self, src: &RecordedTypes, ty: TyId, cache: &mut HashMap<TyId, TyId>) -> TyId {
         if let Some(&mapped) = cache.get(&ty) {
             return mapped;
         }
@@ -1054,45 +937,25 @@ impl RecordedTypes {
         } else {
             let new_shape = match src.shape(ty).clone() {
                 TypeShape::Tuple(elems) => {
-                    let mapped = elems
-                        .into_iter()
-                        .map(|e| self.import_ty(src, e, cache))
-                        .collect();
+                    let mapped = elems.into_iter().map(|e| self.import_ty(src, e, cache)).collect();
                     TypeShape::Tuple(mapped)
                 }
-                TypeShape::Array { element, length } => TypeShape::Array {
-                    element: self.import_ty(src, element, cache),
-                    length,
-                },
-                TypeShape::Slice { element } => TypeShape::Slice {
-                    element: self.import_ty(src, element, cache),
-                },
-                TypeShape::Reference {
-                    mutability,
-                    pointee,
-                } => TypeShape::Reference {
-                    mutability,
-                    pointee: self.import_ty(src, pointee, cache),
-                },
-                TypeShape::RawPointer {
-                    mutability,
-                    pointee,
-                } => TypeShape::RawPointer {
-                    mutability,
-                    pointee: self.import_ty(src, pointee, cache),
-                },
-                TypeShape::PlaceAddress { pointee } => TypeShape::PlaceAddress {
-                    pointee: self.import_ty(src, pointee, cache),
-                },
-                TypeShape::Simd {
-                    element,
-                    lanes,
-                    nominal,
-                } => TypeShape::Simd {
-                    element: self.import_ty(src, element, cache),
-                    lanes,
-                    nominal,
-                },
+                TypeShape::Array { element, length } => {
+                    TypeShape::Array { element: self.import_ty(src, element, cache), length }
+                }
+                TypeShape::Slice { element } => TypeShape::Slice { element: self.import_ty(src, element, cache) },
+                TypeShape::Reference { mutability, pointee } => {
+                    TypeShape::Reference { mutability, pointee: self.import_ty(src, pointee, cache) }
+                }
+                TypeShape::RawPointer { mutability, pointee } => {
+                    TypeShape::RawPointer { mutability, pointee: self.import_ty(src, pointee, cache) }
+                }
+                TypeShape::PlaceAddress { pointee } => {
+                    TypeShape::PlaceAddress { pointee: self.import_ty(src, pointee, cache) }
+                }
+                TypeShape::Simd { element, lanes, nominal } => {
+                    TypeShape::Simd { element: self.import_ty(src, element, cache), lanes, nominal }
+                }
                 other => other,
             };
             let sa = src.size_align(ty);
@@ -1176,13 +1039,7 @@ impl RecordedTypes {
             && self.vector_layout(dst_ty).is_none()
         {
             let m_elem = self.import_ty(src, vec_l.element, cache);
-            self.record_vector(
-                dst_ty,
-                VectorLayout {
-                    element: m_elem,
-                    lanes: vec_l.lanes,
-                },
-            );
+            self.record_vector(dst_ty, VectorLayout { element: m_elem, lanes: vec_l.lanes });
         }
         if let Some(agg) = src.aggregate(ty).cloned()
             && self.aggregate(dst_ty).is_none()
@@ -1190,20 +1047,14 @@ impl RecordedTypes {
             let fields = agg
                 .fields
                 .into_iter()
-                .map(|fl| FieldLayout {
-                    ty: self.import_ty(src, fl.ty, cache),
-                    offset: fl.offset,
-                })
+                .map(|fl| FieldLayout { ty: self.import_ty(src, fl.ty, cache), offset: fl.offset })
                 .collect();
             let variants = agg
                 .variants
                 .into_iter()
                 .map(|v| {
                     v.into_iter()
-                        .map(|fl| FieldLayout {
-                            ty: self.import_ty(src, fl.ty, cache),
-                            offset: fl.offset,
-                        })
+                        .map(|fl| FieldLayout { ty: self.import_ty(src, fl.ty, cache), offset: fl.offset })
                         .collect()
                 })
                 .collect();
@@ -1211,49 +1062,26 @@ impl RecordedTypes {
         } else if let Some(sagg) = src.semantic_aggregate(ty).cloned()
             && self.semantic_aggregate(dst_ty).is_none()
         {
-            let fields = sagg
-                .fields
-                .into_iter()
-                .map(|ft| self.import_ty(src, ft, cache))
-                .collect();
+            let fields = sagg.fields.into_iter().map(|ft| self.import_ty(src, ft, cache)).collect();
             let variants = sagg
                 .variants
                 .into_iter()
-                .map(|v| {
-                    v.into_iter()
-                        .map(|ft| self.import_ty(src, ft, cache))
-                        .collect()
-                })
+                .map(|v| v.into_iter().map(|ft| self.import_ty(src, ft, cache)).collect())
                 .collect();
             self.record_semantic_aggregate(dst_ty, SemanticAggregate { fields, variants });
         }
         if let Some(pair) = src.abi_pair(ty)
             && self.abi_pair(dst_ty).is_none()
         {
-            let p0 = FieldLayout {
-                ty: self.import_ty(src, pair[0].ty, cache),
-                offset: pair[0].offset,
-            };
-            let p1 = FieldLayout {
-                ty: self.import_ty(src, pair[1].ty, cache),
-                offset: pair[1].offset,
-            };
+            let p0 = FieldLayout { ty: self.import_ty(src, pair[0].ty, cache), offset: pair[0].offset };
+            let p1 = FieldLayout { ty: self.import_ty(src, pair[1].ty, cache), offset: pair[1].offset };
             self.record_abi_pair(dst_ty, [p0, p1]);
         }
         if let Some(el) = src.enum_layout(ty).cloned()
             && self.enum_layout(dst_ty).is_none()
         {
-            let tag = el.tag.map(|t| FieldLayout {
-                ty: self.import_ty(src, t.ty, cache),
-                offset: t.offset,
-            });
-            self.enums.insert(
-                dst_ty,
-                EnumLayout {
-                    tag,
-                    encoding: el.encoding,
-                },
-            );
+            let tag = el.tag.map(|t| FieldLayout { ty: self.import_ty(src, t.ty, cache), offset: t.offset });
+            self.enums.insert(dst_ty, EnumLayout { tag, encoding: el.encoding });
         }
         if let Some(discs) = src.semantic_discriminants(ty).map(|d| d.to_vec())
             && self.semantic_discriminants(dst_ty).is_none()
@@ -1301,17 +1129,11 @@ impl TypeOracle for RecordedTypes {
             TypeShape::Char => Some(SizeAlign { size: 4, align: 4 }),
             TypeShape::Int { width, .. } => {
                 let bytes = u64::from(width.bits(64) / 8);
-                Some(SizeAlign {
-                    size: bytes,
-                    align: bytes,
-                })
+                Some(SizeAlign { size: bytes, align: bytes })
             }
             TypeShape::Float { bits } => {
                 let bytes = u64::from(*bits / 8);
-                Some(SizeAlign {
-                    size: bytes,
-                    align: bytes,
-                })
+                Some(SizeAlign { size: bytes, align: bytes })
             }
             TypeShape::Simd { element, lanes, .. } => {
                 let elem_sa = self.size_align(*element)?;
@@ -1329,11 +1151,7 @@ impl TypeOracle for RecordedTypes {
             return base.describe(ty);
         }
         match self.shape(ty) {
-            TypeShape::Simd {
-                element,
-                lanes,
-                nominal,
-            } => {
+            TypeShape::Simd { element, lanes, nominal } => {
                 if let Some(name) = nominal {
                     name.clone()
                 } else {
@@ -1341,37 +1159,19 @@ impl TypeOracle for RecordedTypes {
                 }
             }
             TypeShape::PlaceAddress { pointee } => format!("addr({})", self.describe(*pointee)),
-            TypeShape::Reference {
-                mutability,
-                pointee,
-            } => {
-                let m = if *mutability == crate::Mutability::Mut {
-                    "mut "
-                } else {
-                    ""
-                };
+            TypeShape::Reference { mutability, pointee } => {
+                let m = if *mutability == crate::Mutability::Mut { "mut " } else { "" };
                 format!("&{m}{}", self.describe(*pointee))
             }
-            TypeShape::RawPointer {
-                mutability,
-                pointee,
-            } => {
-                let m = if *mutability == crate::Mutability::Mut {
-                    "mut"
-                } else {
-                    "const"
-                };
+            TypeShape::RawPointer { mutability, pointee } => {
+                let m = if *mutability == crate::Mutability::Mut { "mut" } else { "const" };
                 format!("*{m} {}", self.describe(*pointee))
             }
             TypeShape::Slice { element } => format!("[{}]", self.describe(*element)),
             TypeShape::Array { element, length } => format!("[{}; {length}]", self.describe(*element)),
             TypeShape::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|&e| self.describe(e)).collect();
-                if parts.len() == 1 {
-                    format!("({},)", parts[0])
-                } else {
-                    format!("({})", parts.join(", "))
-                }
+                if parts.len() == 1 { format!("({},)", parts[0]) } else { format!("({})", parts.join(", ")) }
             }
             _ => self.table.display(TyId(ty.0 - self.base_len)).to_string(),
         }

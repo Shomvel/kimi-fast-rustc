@@ -12,18 +12,10 @@ fn int64(f: &Function, ty: TyId) -> bool {
 
 fn mul(f: &Function, v: ValueId) -> Option<(ValueId, ValueId)> {
     let r = f.inst(v);
-    if r.is_dead()
-        || r.is_pinned()
-        || r.binary_op() != Some(BinaryOp::Mul)
-        || !int64(f, f.ty(v))
-    {
-        return None;
-    }
+    if r.is_dead() || r.is_pinned() || r.binary_op() != Some(BinaryOp::Mul) || !int64(f, f.ty(v)) { return None; }
     let a = ValueId(r.a);
     let k = ValueId(r.b);
-    if !int64(f, f.ty(a)) || !int64(f, f.ty(k)) {
-        return None;
-    }
+    if !int64(f, f.ty(a)) || !int64(f, f.ty(k)) { return None; }
     let n = scalar_const_u64(f, k)?;
     // Cheap scaled-index addressing needs no extra loop-carried register.
     (n > 1 && n <= i32::MAX as u64 && !n.is_power_of_two()).then_some((a, k))
@@ -34,35 +26,20 @@ fn incoming(f: &Function, p: BlockId, h: BlockId, param: usize) -> Option<ValueI
 }
 
 pub(crate) fn reduce(f: &mut Function) -> bool {
-    if !f.has_loops {
-        return false;
-    }
+    if !f.has_loops { return false; }
     // First find paired multiplies locally; only then build dominance.
     let mut pairs = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        if b.loop_depth == 0 {
-            continue;
-        }
+        if b.loop_depth == 0 { continue; }
         for (i, &bumped) in b.insts.iter().enumerate() {
             // Another common form already has the increment but starts at
             // a runtime base: start = base + i*k; end = start + k.
             if let Some((iv, next, current, k, base)) = offset_pair(f, &b.insts[..i], bumped) {
                 let p = f.inst(iv);
-                pairs.push((
-                    BlockId(bi as u32),
-                    BlockId(p.a),
-                    p.aux as usize,
-                    next,
-                    current,
-                    bumped,
-                    k,
-                    Some(base),
-                ));
+                pairs.push((BlockId(bi as u32), BlockId(p.a), p.aux as usize, next, current, bumped, k, Some(base)));
                 continue;
             }
-            let Some((next, k)) = mul(f, bumped) else {
-                continue;
-            };
+            let Some((next, k)) = mul(f, bumped) else { continue; };
             let add = f.inst(next);
             if !matches!(add.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked))
                 || !int64(f, f.ty(ValueId(add.b)))
@@ -72,64 +49,32 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
             }
             let iv = ValueId(add.a);
             let p = f.inst(iv);
-            if p.op != Opcode::BlockParam || !int64(f, f.ty(iv)) {
-                continue;
-            }
-            if let Some(&current) = b.insts[..i]
-                .iter()
-                .rev()
-                .take(12)
-                .find(|&&v| mul(f, v) == Some((iv, k)) && f.ty(v) == f.ty(bumped))
+            if p.op != Opcode::BlockParam || !int64(f, f.ty(iv)) { continue; }
+            if let Some(&current) =
+                b.insts[..i].iter().rev().take(12).find(|&&v| mul(f, v) == Some((iv, k)) && f.ty(v) == f.ty(bumped))
             {
-                pairs.push((
-                    BlockId(bi as u32),
-                    BlockId(p.a),
-                    p.aux as usize,
-                    next,
-                    current,
-                    bumped,
-                    k,
-                    None,
-                ));
+                pairs.push((BlockId(bi as u32), BlockId(p.a), p.aux as usize, next, current, bumped, k, None));
             }
         }
     }
-    if pairs.is_empty() {
-        return false;
-    }
+    if pairs.is_empty() { return false; }
     let (dom, preds) = DomTree::build_with_predecessors(f);
     let mut used = Vec::new();
     for (body, h, idx, next, current, bumped, k, base) in pairs {
-        if used.contains(&h) || !dom.dominates(h, body) {
-            continue;
-        }
+        if used.contains(&h) || !dom.dominates(h, body) { continue; }
         let incoming_blocks = &preds[h.index()];
-        if incoming_blocks
-            .iter()
-            .any(|p| dom.rpo_pos[p.index()] == u32::MAX)
-        {
-            continue;
-        }
-        let (latches, entries): (Vec<_>, Vec<_>) = incoming_blocks
-            .iter()
-            .copied()
-            .partition(|&p| dom.dominates(h, p));
+        if incoming_blocks.iter().any(|p| dom.rpo_pos[p.index()] == u32::MAX) { continue; }
+        let (latches, entries): (Vec<_>, Vec<_>) = incoming_blocks.iter().copied().partition(|&p| dom.dominates(h, p));
         let &[pre] = entries.as_slice() else { continue };
         // Every path to a backedge must compute the same bumped value. Reject
         // duplicate targets within one terminator (incoming requires a unique edge).
         if latches.is_empty()
-            || latches
-                .iter()
-                .any(|&p| !dom.dominates(body, p) || incoming(f, p, h, idx) != Some(next))
+            || latches.iter().any(|&p| !dom.dominates(body, p) || incoming(f, p, h, idx) != Some(next))
         {
             continue;
         }
-        let Some(init) = incoming(f, pre, h, idx) else {
-            continue;
-        };
-        if !int64(f, f.ty(init)) || scalar_const_u64(f, init) != Some(0) {
-            continue;
-        }
+        let Some(init) = incoming(f, pre, h, idx) else { continue; };
+        if !int64(f, f.ty(init)) || scalar_const_u64(f, init) != Some(0) { continue; }
         let ty = f.ty(current);
         let scaled = f.add_block_param(h, ty);
         let seed = base.unwrap_or_else(|| {
@@ -148,17 +93,10 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
     !used.is_empty()
 }
 
-fn offset_pair(
-    f: &Function,
-    prior: &[ValueId],
-    end: ValueId,
-) -> Option<(ValueId, ValueId, ValueId, ValueId, ValueId)> {
+fn offset_pair(f: &Function, prior: &[ValueId], end: ValueId) -> Option<(ValueId, ValueId, ValueId, ValueId, ValueId)> {
     let add = |v| {
         let r = f.inst(v);
-        (!r.is_dead()
-            && !r.is_pinned()
-            && r.binary_op() == Some(BinaryOp::Add))
-            .then_some((ValueId(r.a), ValueId(r.b)))
+        (!r.is_dead() && !r.is_pinned() && r.binary_op() == Some(BinaryOp::Add)).then_some((ValueId(r.a), ValueId(r.b)))
     };
     let (start, k) = add(end)?;
     let (base, product) = add(start)?;
@@ -173,10 +111,10 @@ fn offset_pair(
     {
         return None;
     }
-    let next = *prior.iter().rev().take(12).find(|&&v| {
-        add(v)
-            .is_some_and(|(x, c)| x == iv && int64(f, f.ty(v)) && scalar_const_u64(f, c) == Some(1))
-    })?;
+    let next =
+        *prior.iter().rev().take(12).find(|&&v| {
+            add(v).is_some_and(|(x, c)| x == iv && int64(f, f.ty(v)) && scalar_const_u64(f, c) == Some(1))
+        })?;
     Some((iv, next, start, k, base))
 }
 

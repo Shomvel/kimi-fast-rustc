@@ -15,22 +15,12 @@ struct Test {
 fn test(f: &Function, bb: BlockId) -> Option<Test> {
     let branch = crate::util::EqualityBranch::read(f, bb)?;
     let (cond, equal, other) = (branch.cond, branch.equal, branch.other);
-    if f.inst(cond).is_pinned() || equal.block == other.block {
-        return None;
-    }
+    if f.inst(cond).is_pinned() || equal.block == other.block { return None; }
     // Physical tags and literals may be u64 and usize respectively.
     let (tag, literal) = branch.with_literal(f)?;
     let (bits, false) = crate::util::integer(f, tag)? else { return None };
-    if crate::util::integer(f, literal) != Some((bits, false)) {
-        return None;
-    }
-    Some(Test {
-        tag,
-        key: const_scalar_of(f, literal)?,
-        cond,
-        equal,
-        other,
-    })
+    if crate::util::integer(f, literal) != Some((bits, false)) { return None; }
+    Some(Test { tag, key: const_scalar_of(f, literal)?, cond, equal, other })
 }
 
 // All uses must stay dominated after splitting. Count both private targets
@@ -67,20 +57,14 @@ fn confined(f: &Function, params: &[ValueId], again: &Test) -> bool {
 fn bypass(f: &mut Function, head: BlockId, first: Test, preds: &[Vec<BlockId>]) -> Option<()> {
     let eq = first.equal.block;
     let ne = first.other.block;
-    let Terminator::Goto(a) = f.blocks[eq.index()].term else {
-        return None;
-    };
+    let Terminator::Goto(a) = f.blocks[eq.index()].term else { return None; };
     let join = a.block;
     let again = test(f, join)?;
     let (prev, b) = if ne == join {
         (head, first.other)
     } else {
-        let Terminator::Goto(b) = f.blocks[ne.index()].term else {
-            return None;
-        };
-        if b.block != join || preds[ne.index()] != [head] {
-            return None;
-        }
+        let Terminator::Goto(b) = f.blocks[ne.index()].term else { return None; };
+        if b.block != join || preds[ne.index()] != [head] { return None; }
         (ne, b)
     };
     let yes = again.equal.block;
@@ -112,27 +96,17 @@ fn bypass(f: &mut Function, head: BlockId, first: Test, preds: &[Vec<BlockId>]) 
         || const_scalar_of(f, literal)? != first.key
         || f.ty(literal) != f.ty(first.tag)
         || *args.get(i)? != first.tag
-        || block
-            .params
-            .iter()
-            .zip(args)
-            .any(|(&p, &v)| f.ty(p) != f.ty(v))
+        || block.params.iter().zip(args).any(|(&p, &v)| f.ty(p) != f.ty(v))
     {
         return None;
     }
     let mut dead = None;
     for &v in &block.insts {
         let r = f.inst(v);
-        if v == again.cond || r.is_dead() {
-            continue;
-        }
-        if r.op != Opcode::StorageDead || r.uses != 0 || dead.replace(v).is_some() {
-            return None;
-        }
+        if v == again.cond || r.is_dead() { continue; }
+        if r.op != Opcode::StorageDead || r.uses != 0 || dead.replace(v).is_some() { return None; }
     }
-    if !confined(f, &block.params, &again) {
-        return None;
-    }
+    if !confined(f, &block.params, &again) { return None; }
 
     let params = block.params.clone();
     let args = args.to_vec();
@@ -159,9 +133,7 @@ fn bypass(f: &mut Function, head: BlockId, first: Test, preds: &[Vec<BlockId>]) 
 pub(super) fn thread(f: &mut Function) {
     let mut preds = None;
     for head in f.compute_rpo() {
-        if f.blocks[head.index()].is_feature_guard {
-            continue;
-        }
+        if f.blocks[head.index()].is_feature_guard { continue; }
         let Some(first) = test(f, head) else { continue };
         if f.inst(first.tag).op != Opcode::Load
             || !snapshot(f, head).is_some_and(|(_, loads)| loads.contains(&first.tag))

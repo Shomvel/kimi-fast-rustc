@@ -24,61 +24,47 @@ pub(super) fn run_splat_store_coalesce(func: &mut Function, stats: &mut MemcpyOp
                 plans.push((last, base, val, alias, offsets, dead));
             }
         });
-        if plans.is_empty() {
-            continue;
-        }
+        if plans.is_empty() { continue; }
 
-        let u64_ty =
-            *u64_ty_cache.get_or_insert_with(|| func.types.intern_int(IntegerWidth::W64, false));
+        let u64_ty = *u64_ty_cache.get_or_insert_with(|| func.types.intern_int(IntegerWidth::W64, false));
         let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
         let unit_ty = func.types.intern_unit();
         let has_avx2 = func.target_features.has_avx2();
-        rewrite(
-            func,
-            bi,
-            plans,
-            |func, (last_pos, base_ptr, val, alias, chunks, dead_stores)| {
-                for dv in dead_stores {
-                    func.insts_mut()[dv.index()].mark_dead();
-                    stats.dead_slot_writes_removed += 1;
-                }
-                // Avoid a sequence of narrow stores before a vector reload.
-                let is_contig_32 = has_avx2
-                    && chunks.len() == 4
-                    && chunks[1] == chunks[0].saturating_add(8)
-                    && chunks[2] == chunks[0].saturating_add(16)
-                    && chunks[3] == chunks[0].saturating_add(24);
-                let is_contig_16 = chunks.len() == 2 && chunks[1] == chunks[0].saturating_add(8);
-                if is_contig_32 || is_contig_16 {
-                    let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
-                    let src = if kfrc_cfg_ir::pointer::scalar_const_u64(func, val) == Some(0) {
-                        ByteSplatSrc::Zero
-                    } else {
-                        ByteSplatSrc::DynamicByte(val)
-                    };
-                    let vec_val = splat(func, u8_ty, vec_ty, src);
-                    func.alloc_value(InstRec::store(alias, base_ptr, chunks[0], vec_val), unit_ty);
-                    stats.narrow_or_inplace_copies += 1;
-                    return last_pos;
-                }
-                let widened = func.alloc_value(InstRec::cast(CastKind::IntToInt, val), u64_ty);
-                let mask_c = func.alloc_scalar(0xff, u64_ty);
-                let masked = func.alloc_value(
-                    InstRec::binop(BinaryOp::BitAnd, false, widened.0, mask_c.0),
-                    u64_ty,
-                );
-                let mult_c = func.alloc_scalar(0x0101_0101_0101_0101, u64_ty);
-                let word = func.alloc_value(
-                    InstRec::binop(BinaryOp::Mul, false, masked.0, mult_c.0),
-                    u64_ty,
-                );
-                for off in chunks {
-                    func.alloc_value(InstRec::store(alias, base_ptr, off, word), unit_ty);
-                    stats.narrow_or_inplace_copies += 1;
-                }
-                last_pos
-            },
-        );
+        rewrite(func, bi, plans, |func, (last_pos, base_ptr, val, alias, chunks, dead_stores)| {
+            for dv in dead_stores {
+                func.insts_mut()[dv.index()].mark_dead();
+                stats.dead_slot_writes_removed += 1;
+            }
+            // Avoid a sequence of narrow stores before a vector reload.
+            let is_contig_32 = has_avx2
+                && chunks.len() == 4
+                && chunks[1] == chunks[0].saturating_add(8)
+                && chunks[2] == chunks[0].saturating_add(16)
+                && chunks[3] == chunks[0].saturating_add(24);
+            let is_contig_16 = chunks.len() == 2 && chunks[1] == chunks[0].saturating_add(8);
+            if is_contig_32 || is_contig_16 {
+                let vec_ty = func.intern_simd_ty(u8_ty, if is_contig_32 { 32 } else { 16 });
+                let src = if kfrc_cfg_ir::pointer::scalar_const_u64(func, val) == Some(0) {
+                    ByteSplatSrc::Zero
+                } else {
+                    ByteSplatSrc::DynamicByte(val)
+                };
+                let vec_val = splat(func, u8_ty, vec_ty, src);
+                func.alloc_value(InstRec::store(alias, base_ptr, chunks[0], vec_val), unit_ty);
+                stats.narrow_or_inplace_copies += 1;
+                return last_pos;
+            }
+            let widened = func.alloc_value(InstRec::cast(CastKind::IntToInt, val), u64_ty);
+            let mask_c = func.alloc_scalar(0xff, u64_ty);
+            let masked = func.alloc_value(InstRec::binop(BinaryOp::BitAnd, false, widened.0, mask_c.0), u64_ty);
+            let mult_c = func.alloc_scalar(0x0101_0101_0101_0101, u64_ty);
+            let word = func.alloc_value(InstRec::binop(BinaryOp::Mul, false, masked.0, mult_c.0), u64_ty);
+            for off in chunks {
+                func.alloc_value(InstRec::store(alias, base_ptr, off, word), unit_ty);
+                stats.narrow_or_inplace_copies += 1;
+            }
+            last_pos
+        });
     }
 }
 
@@ -89,12 +75,7 @@ use kfrc_body::TyId;
 /// Allocate replacement instructions in plan order, then splice each
 /// contiguous range at its last store. Sorting positions after allocation
 /// keeps ValueIds stable when address order differs from execution order.
-fn rewrite<P>(
-    f: &mut Function,
-    bi: usize,
-    plans: Vec<P>,
-    mut emit: impl FnMut(&mut Function, P) -> usize,
-) -> u32 {
+fn rewrite<P>(f: &mut Function, bi: usize, plans: Vec<P>, mut emit: impl FnMut(&mut Function, P) -> usize) -> u32 {
     let count = plans.len() as u32;
     let mut edits = Vec::with_capacity(plans.len());
     for plan in plans {
@@ -119,16 +100,9 @@ fn rewrite<P>(
 }
 
 fn vector_constant(f: &mut Function, ty: TyId, bits: u128) -> ValueId {
-    let data = if bits == 0 {
-        ConstData::VecZero
-    } else {
-        ConstData::Scalar(bits)
-    };
+    let data = if bits == 0 { ConstData::VecZero } else { ConstData::Scalar(bits) };
     let id = f.add_const(data);
-    f.alloc_value(
-        InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
-        ty,
-    )
+    f.alloc_value(InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0), ty)
 }
 
 fn splat(f: &mut Function, byte: TyId, ty: TyId, src: ByteSplatSrc) -> ValueId {
@@ -154,9 +128,7 @@ pub fn run_store_merge(f: &mut Function) -> u32 {
                 Opcode::Load => loads += 1,
                 _ => {}
             }
-            if stores >= 2 && loads >= 2 {
-                break;
-            }
+            if stores >= 2 && loads >= 2 { break; }
         }
         if stores >= 2 {
             total += merge(f, bi, Mode::Constant, &mut types);
@@ -182,9 +154,7 @@ pub fn run_store_merge(f: &mut Function) -> u32 {
             }
         }
     }
-    if f.target_features.has_avx2()
-        && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_const_broadcast")
-    {
+    if f.target_features.has_avx2() && !kfrc_cfg_ir::PassEnv::get().is_disabled("simd_const_broadcast") {
         total += broadcast_repeated_halves(f);
     }
     if total > 0 {
@@ -199,13 +169,7 @@ pub fn run_store_merge(f: &mut Function) -> u32 {
 fn broadcast_repeated_halves(f: &mut Function) -> u32 {
     use kfrc_body::Simd128Op;
 
-    if !f
-        .slots
-        .iter()
-        .any(|s| s.size == 32 && s.align >= 32 && !s.is_indirect_ret)
-    {
-        return 0;
-    }
+    if !f.slots.iter().any(|s| s.size == 32 && s.align >= 32 && !s.is_indirect_ret) { return 0; }
     let half_bits = |v: ValueId| {
         let r = f.inst(v);
         if r.op == Opcode::Const && f.vec_width_bits(f.ty(v)) == Some(128) {
@@ -221,17 +185,13 @@ fn broadcast_repeated_halves(f: &mut Function) -> u32 {
     for bb in f.compute_rpo() {
         let mut stores = [ValueId::NONE; 2];
         for (v, r) in f.live_insts(&f.blocks[bb.index()].insts) {
-            if r.op == Opcode::Const {
-                continue;
-            }
+            if r.op == Opcode::Const { continue; }
             if r.op == Opcode::Store {
                 stores = [stores[1], v];
                 continue;
             }
             let [lo, hi] = std::mem::replace(&mut stores, [ValueId::NONE; 2]);
-            if r.op != Opcode::Load || r.is_pinned() || !lo.is_valid() || r.aux != 0 {
-                continue;
-            }
+            if r.op != Opcode::Load || r.is_pinned() || !lo.is_valid() || r.aux != 0 { continue; }
             let (a, b) = (f.inst(lo), f.inst(hi));
             let addr = ValueId(r.a);
             let base = f.inst(addr);
@@ -264,32 +224,21 @@ fn broadcast_repeated_halves(f: &mut Function) -> u32 {
             }
         }
     }
-    if candidates.is_empty() {
-        return 0;
-    }
+    if candidates.is_empty() { return 0; }
 
     // Count slot definitions by identity, not alias tags (local(*) can be
     // shared). Reject a second address or any lifetime marker. Fresh uses
     // include terminators, edge arguments and all derived pointers.
     let mut refs = vec![0u32; f.slots.len()];
     for r in f.insts() {
-        if !r.is_dead()
-            && matches!(
-                r.op,
-                Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead
-            )
-        {
+        if !r.is_dead() && matches!(r.op, Opcode::SlotAddr | Opcode::StorageLive | Opcode::StorageDead) {
             refs[r.aux as usize] += 1;
         }
     }
     f.recompute_uses();
     let mut changed = 0;
     for (sid, addr, lo, hi, load, half) in candidates {
-        if refs[sid.index()] != 1
-            || f.inst(addr).uses != 3
-            || f.inst(lo).uses != 0
-            || f.inst(hi).uses != 0
-        {
+        if refs[sid.index()] != 1 || f.inst(addr).uses != 3 || f.inst(lo).uses != 0 || f.inst(hi).uses != 0 {
             continue;
         }
         *f.inst_mut(load) = InstRec::vec_unary(Simd128Op::Broadcast128, half);
@@ -318,12 +267,9 @@ fn run_u64_splat_to_vec_promote(func: &mut Function) -> u32 {
             let max = if has_avx2 { 4 } else { 2 };
             plans.extend(run.chunks(min, max).map(|chunk| (base, src, alias, chunk)));
         });
-        if plans.is_empty() {
-            continue;
-        }
+        if plans.is_empty() { continue; }
 
-        let u8_ty =
-            *u8_ty_cache.get_or_insert_with(|| func.types.intern_int(IntegerWidth::W8, false));
+        let u8_ty = *u8_ty_cache.get_or_insert_with(|| func.types.intern_int(IntegerWidth::W8, false));
         let unit_ty = *unit_ty_cache.get_or_insert_with(|| func.types.intern_unit());
 
         promoted += rewrite(func, bi, plans, |func, (base, src, alias, chunk)| {

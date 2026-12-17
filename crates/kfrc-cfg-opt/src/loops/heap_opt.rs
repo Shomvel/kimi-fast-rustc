@@ -5,18 +5,15 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, SizeAlign, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CompileTier, ConstData, DomTree, Function, HeapAllocKind, InstRec, JumpTarget, Opcode,
-    StackSlotDecl, Terminator, ValueFact, ValueId, decode_cast,
-    encode_cast,
+    BlockId, CompileTier, ConstData, DomTree, Function, HeapAllocKind, InstRec, JumpTarget, Opcode, StackSlotDecl,
+    Terminator, ValueFact, ValueId, decode_cast, encode_cast,
 };
 
 use crate::forward::CalleeProvider;
 
 /// Check if `ptr` transitively derives from an entry parameter marked in `mask`.
 fn ptr_from_param_mask(func: &Function, mut ptr: ValueId, mask: u64) -> bool {
-    if mask == 0 {
-        return false;
-    }
+    if mask == 0 { return false; }
     for _ in 0..8 {
         let Some(rec) = func.get_inst(ptr) else { return false; };
         match rec.op {
@@ -27,12 +24,7 @@ fn ptr_from_param_mask(func: &Function, mut ptr: ValueId, mask: u64) -> bool {
             Opcode::Copy | Opcode::SlicePtr | Opcode::FieldAddr | Opcode::IndexAddr => {
                 ptr = ValueId(rec.a);
             }
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
+            Opcode::Cast if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
                 ptr = ValueId(rec.a);
             }
             Opcode::Field
@@ -94,9 +86,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
         let mut src_modified_after_copy = false;
         for (ii, &v) in blk_insts.iter().enumerate().skip(alloc_pos + 1) {
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             let mut uses_derived = false;
             func.for_each_operand(v, |op| {
                 if derived.contains(&op) {
@@ -135,10 +125,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                         }
                     }
                     Opcode::Load => {
-                        if copy_idx.is_some()
-                            && !src_modified_after_copy
-                            && derived.contains(&ValueId(rec.a))
-                        {
+                        if copy_idx.is_some() && !src_modified_after_copy && derived.contains(&ValueId(rec.a)) {
                             read_users.push((ii, v));
                         } else {
                             safe = false;
@@ -147,10 +134,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                     }
                     Opcode::Call => {
                         let sym = &func.callees[rec.aux as usize].symbol;
-                        if (sym == "memcmp" || sym == "bcmp")
-                            && copy_idx.is_some()
-                            && !src_modified_after_copy
-                        {
+                        if (sym == "memcmp" || sym == "bcmp") && copy_idx.is_some() && !src_modified_after_copy {
                             read_users.push((ii, v));
                         } else {
                             safe = false;
@@ -159,10 +143,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                     }
                     Opcode::HeapFree => {
                         let args = func.extra_slice(rec.a, rec.b);
-                        if !args.is_empty()
-                            && derived.contains(&ValueId(args[0]))
-                            && free_idx.is_none()
-                        {
+                        if !args.is_empty() && derived.contains(&ValueId(args[0])) && free_idx.is_none() {
                             free_idx = Some((ii, v));
                         } else {
                             safe = false;
@@ -196,9 +177,7 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
             }
         }
 
-        if !safe || copy_idx.is_none() || free_idx.is_none() {
-            continue;
-        }
+        if !safe || copy_idx.is_none() || free_idx.is_none() { continue; }
         // Soundness fix: verify NO value in the complete `derived` set (not just `alloc_v`)
         // is used in any other block or in `alloc_bb`'s terminator!
         let mut escapes_cross_block = false;
@@ -214,13 +193,9 @@ pub fn run_heapfwd(func: &mut Function) -> u32 {
                 }
             }
             func.for_each_term_operand(&blk.term, note);
-            if escapes_cross_block {
-                break;
-            }
+            if escapes_cross_block { break; }
         }
-        if escapes_cross_block {
-            continue;
-        }
+        if escapes_cross_block { continue; }
 
         let (_, copy_v, src_v) = copy_idx.unwrap();
         let (_, free_v) = free_idx.unwrap();
@@ -292,14 +267,9 @@ fn lp_const_u64(func: &Function, v: ValueId) -> Option<u64> {
 /// the back-edge (with no early exit between alloc and free), hoists a reusable `(buf_ptr, buf_cap)`
 /// pair seeded with a 128-byte local `StackSlot` in `P` and frees any heap-grown buffer on every
 /// exit edge `E` (`if buf_ptr != scratch_slot`).
-pub fn run_loop_carried_perceus(
-    func: &mut Function,
-    callees: &dyn CalleeProvider,
-) -> u32 {
+pub fn run_loop_carried_perceus(func: &mut Function, callees: &dyn CalleeProvider) -> u32 {
     // S3 Gate: Tier 2 Hot + Pillar 6 `nounwind` required.
-    if func.compile_tier != CompileTier::Tier2Hot || !func.is_nounwind || !func.has_loops {
-        return 0;
-    }
+    if func.compile_tier != CompileTier::Tier2Hot || !func.is_nounwind || !func.has_loops { return 0; }
 
     let mut hoisted = 0u32;
     // Bounded pass over candidate natural loops (recomputing DomTree after each transform).
@@ -320,14 +290,10 @@ pub fn run_loop_carried_perceus(
                     out_preds.push(p);
                 }
             }
-            if back_preds.len() != 1 || out_preds.len() != 1 {
-                continue;
-            }
+            if back_preds.len() != 1 || out_preds.len() != 1 { continue; }
             let latch = back_preds[0];
             let preheader = out_preds[0];
-            if preheader == header {
-                continue;
-            }
+            if preheader == header { continue; }
             // Preheader must cleanly branch/goto `header` with a single target edge to `header`.
             let mut ph_edges_to_h = 0usize;
             func.blocks[preheader.index()].term.for_each_target(|t| {
@@ -335,9 +301,7 @@ pub fn run_loop_carried_perceus(
                     ph_edges_to_h += 1;
                 }
             });
-            if ph_edges_to_h != 1 {
-                continue;
-            }
+            if ph_edges_to_h != 1 { continue; }
 
             // Collect natural loop body `loop_blocks`.
             let mut loop_blocks: HashSet<BlockId> = HashSet::default();
@@ -345,9 +309,7 @@ pub fn run_loop_carried_perceus(
             let mut work = vec![latch];
             loop_blocks.insert(latch);
             while let Some(cur) = work.pop() {
-                if cur == header {
-                    continue;
-                }
+                if cur == header { continue; }
                 for &p in &preds[cur.index()] {
                     if dom.dominates(header, p) && loop_blocks.insert(p) {
                         work.push(p);
@@ -358,25 +320,18 @@ pub fn run_loop_carried_perceus(
             // Find a qualifying `(alloc_bb, alloc_pos, alloc_v, free_bb, free_v, align)` in `loop_blocks`.
             'blk_search: for &abb in &loop_blocks {
                 // Allocation block must dominate latch so every iteration executes it once cleanly.
-                if !dom.dominates(abb, latch) {
-                    continue;
-                }
+                if !dom.dominates(abb, latch) { continue; }
                 let insts_len = func.blocks[abb.index()].insts.len();
                 for pos in 0..insts_len {
                     let alloc_v = func.blocks[abb.index()].insts[pos];
                     let rec = func.inst(alloc_v);
-                    if rec.is_dead() || rec.op != Opcode::HeapAlloc {
-                        continue;
-                    }
+                    if rec.is_dead() || rec.op != Opcode::HeapAlloc { continue; }
                     let decl = func.heap_alloc_decl(rec.aux);
                     // S3 Preconditions:
                     if !decl.elidable_std_alloc
                         || decl.elem_needs_drop
                         || decl.zeroed
-                        || !matches!(
-                            decl.kind,
-                            HeapAllocKind::GrowableBuf | HeapAllocKind::RawBytes
-                        )
+                        || !matches!(decl.kind, HeapAllocKind::GrowableBuf | HeapAllocKind::RawBytes)
                     {
                         continue;
                     }
@@ -387,12 +342,8 @@ pub fn run_loop_carried_perceus(
                     }
                     let sz_v = ValueId(rec.a);
                     let al_v = ValueId(rec.b);
-                    let Some(al) = lp_const_u64(func, al_v) else {
-                        continue;
-                    };
-                    if al == 0 || al > 64 || !al.is_power_of_two() {
-                        continue;
-                    }
+                    let Some(al) = lp_const_u64(func, al_v) else { continue; };
+                    if al == 0 || al > 64 || !al.is_power_of_two() { continue; }
 
                     // Collect all derived pointers of `alloc_v`.
                     let mut derived: HashSet<ValueId> = HashSet::default();
@@ -402,17 +353,11 @@ pub fn run_loop_carried_perceus(
                         grew = false;
                         for (bi, blk) in func.blocks.iter().enumerate() {
                             for &v in &blk.insts {
-                                if derived.contains(&v) {
-                                    continue;
-                                }
+                                if derived.contains(&v) { continue; }
                                 let r = func.inst(v);
-                                if r.is_dead() {
-                                    continue;
-                                }
-                                let is_deriv = matches!(
-                                    r.op,
-                                    Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
-                                ) || r.cast_kind() == Some(CastKind::PtrToPtr);
+                                if r.is_dead() { continue; }
+                                let is_deriv = matches!(r.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr)
+                                    || r.cast_kind() == Some(CastKind::PtrToPtr);
                                 if is_deriv && derived.contains(&ValueId(r.a)) {
                                     if !loop_blocks.contains(&BlockId(bi as u32)) {
                                         // Escapes outside loop!
@@ -424,14 +369,10 @@ pub fn run_loop_carried_perceus(
                                     grew = true;
                                 }
                             }
-                            if derived.is_empty() {
-                                break;
-                            }
+                            if derived.is_empty() { break; }
                         }
                     }
-                    if derived.is_empty() {
-                        continue;
-                    }
+                    if derived.is_empty() { continue; }
 
                     // Verify non-escape & single matching `HeapFree([ptr, sz_v, al_v])` in `abb` or `latch`.
                     let mut valid = true;
@@ -459,31 +400,21 @@ pub fn run_loop_carried_perceus(
                             break;
                         }
                         blk.term.for_each_target(|t| {
-                            if func
-                                .edge_arg_slice(t.args)
-                                .iter()
-                                .any(|a| derived.contains(a))
-                            {
+                            if func.edge_arg_slice(t.args).iter().any(|a| derived.contains(a)) {
                                 valid = false;
                             }
                         });
-                        if !valid {
-                            break;
-                        }
+                        if !valid { break; }
 
                         for (v, r) in func.live_insts(&blk.insts) {
-                            if derived.contains(&v) {
-                                continue;
-                            }
+                            if derived.contains(&v) { continue; }
                             let mut uses_d = false;
                             func.for_each_operand(v, |op| {
                                 if derived.contains(&op) {
                                     uses_d = true;
                                 }
                             });
-                            if !uses_d {
-                                continue;
-                            }
+                            if !uses_d { continue; }
                             if !in_loop {
                                 valid = false;
                                 break;
@@ -491,47 +422,34 @@ pub fn run_loop_carried_perceus(
                             match r.op {
                                 Opcode::Load if derived.contains(&ValueId(r.a)) => {}
                                 Opcode::Store
-                                    if derived.contains(&ValueId(r.a))
-                                        && !derived.contains(&ValueId(r.b)) => {}
+                                    if derived.contains(&ValueId(r.a)) && !derived.contains(&ValueId(r.b)) => {}
                                 Opcode::CopyBytes => {
                                     let ops = func.extra_slice(r.a, r.b);
-                                    if ops.get(2).is_some_and(|&raw| derived.contains(&ValueId(raw)))
-                                    {
+                                    if ops.get(2).is_some_and(|&raw| derived.contains(&ValueId(raw))) {
                                         valid = false;
                                         break;
                                     }
                                 }
                                 Opcode::Call => {
                                     let sym = &func.callees[r.aux as usize].symbol;
-                                    let nc = callees
-                                        .get_summary(sym)
-                                        .map_or(0, |s| s.nocapture_mask);
-                                    for (ai, &raw) in
-                                        func.extra_slice(r.a, r.b).iter().enumerate()
-                                    {
-                                        if derived.contains(&ValueId(raw))
-                                            && (ai >= 64 || (nc & (1u64 << ai)) == 0)
-                                        {
+                                    let nc = callees.get_summary(sym).map_or(0, |s| s.nocapture_mask);
+                                    for (ai, &raw) in func.extra_slice(r.a, r.b).iter().enumerate() {
+                                        if derived.contains(&ValueId(raw)) && (ai >= 64 || (nc & (1u64 << ai)) == 0) {
                                             valid = false;
                                             break;
                                         }
                                     }
-                                    if !valid {
-                                        break;
-                                    }
+                                    if !valid { break; }
                                 }
                                 Opcode::HeapFree => {
                                     let ops = func.extra_slice(r.a, r.b);
                                     let matches_size = ops.get(1).is_some_and(|&fsz| {
                                         ValueId(fsz) == sz_v
                                             || (lp_const_u64(func, ValueId(fsz)).is_some()
-                                                && lp_const_u64(func, ValueId(fsz))
-                                                    == lp_const_u64(func, sz_v))
+                                                && lp_const_u64(func, ValueId(fsz)) == lp_const_u64(func, sz_v))
                                     });
-                                    let matches_align = ops
-                                        .get(2)
-                                        .and_then(|&fal| lp_const_u64(func, ValueId(fal)))
-                                        == Some(al);
+                                    let matches_align =
+                                        ops.get(2).and_then(|&fal| lp_const_u64(func, ValueId(fal))) == Some(al);
                                     if ops.len() >= 3
                                         && ValueId(ops[0]) == alloc_v
                                         && matches_size
@@ -551,17 +469,11 @@ pub fn run_loop_carried_perceus(
                                 }
                             }
                         }
-                        if !valid {
-                            break;
-                        }
+                        if !valid { break; }
                     }
 
-                    let Some((free_bb, free_v)) = matched_free else {
-                        continue;
-                    };
-                    if !valid {
-                        continue;
-                    }
+                    let Some((free_bb, free_v)) = matched_free else { continue; };
+                    if !valid { continue; }
                     // Ensure no early exit edge can leave the loop strictly between `abb` and `free_bb`
                     // if `abb != free_bb` (if `abb == free_bb`, `free_v` runs in the same block).
                     if abb != free_bb {
@@ -575,57 +487,24 @@ pub fn run_loop_carried_perceus(
                                 });
                             }
                         }
-                        if early_exit_after_alloc {
-                            continue;
-                        }
+                        if early_exit_after_alloc { continue; }
                     }
                     // Also ensure `free_v` comes AFTER `alloc_v` when in the same block, and `alloc_v`
                     // is not referenced after `free_v` in `abb`.
                     if abb == free_bb {
-                        let free_pos = func.blocks[abb.index()]
-                            .insts
-                            .iter()
-                            .position(|&x| x == free_v)
-                            .unwrap_or(0);
-                        if free_pos <= pos {
-                            continue;
-                        }
+                        let free_pos = func.blocks[abb.index()].insts.iter().position(|&x| x == free_v).unwrap_or(0);
+                        if free_pos <= pos { continue; }
                     }
 
-                    found = Some((
-                        header,
-                        preheader,
-                        latch,
-                        loop_blocks,
-                        abb,
-                        pos,
-                        alloc_v,
-                        free_v,
-                        sz_v,
-                        al_v,
-                        al as u32,
-                    ));
+                    found =
+                        Some((header, preheader, latch, loop_blocks, abb, pos, alloc_v, free_v, sz_v, al_v, al as u32));
                     break 'blk_search;
                 }
             }
-            if found.is_some() {
-                break;
-            }
+            if found.is_some() { break; }
         }
 
-        let Some((
-            header,
-            preheader,
-            latch,
-            loop_blocks,
-            alloc_bb,
-            alloc_pos,
-            alloc_v,
-            free_v,
-            sz_v,
-            al_v,
-            al,
-        )) = found
+        let Some((header, preheader, latch, loop_blocks, alloc_bb, alloc_pos, alloc_v, free_v, sz_v, al_v, al)) = found
         else {
             break;
         };
@@ -649,13 +528,9 @@ pub fn run_loop_carried_perceus(
         if func.owned_move_params != 0 {
             let ph_insts = &func.blocks[preheader.index()].insts;
             for (pos, pv, pr) in func.live_positions(&ph_insts) {
-                if pr.op != Opcode::HeapFree || pr.aux != dealloc_aux {
-                    continue;
-                }
+                if pr.op != Opcode::HeapFree || pr.aux != dealloc_aux { continue; }
                 let args = func.extra_slice(pr.a, pr.b);
-                if args.len() < 3 {
-                    continue;
-                }
+                if args.len() < 3 { continue; }
                 let f_ptr = ValueId(args[0]);
                 let f_sz = ValueId(args[1]);
                 let f_al = ValueId(args[2]);
@@ -669,9 +544,7 @@ pub fn run_loop_carried_perceus(
                 // nor in any other block).
                 let mut used_elsewhere = false;
                 for &later in &ph_insts[pos + 1..] {
-                    if func.inst(later).is_dead() {
-                        continue;
-                    }
+                    if func.inst(later).is_dead() { continue; }
                     func.for_each_operand(later, |op| {
                         if op == f_ptr {
                             used_elsewhere = true;
@@ -682,9 +555,7 @@ pub fn run_loop_carried_perceus(
                     for (bi, blk) in func.blocks.iter().enumerate() {
                         if bi != preheader.index() {
                             for &iv in &blk.insts {
-                                if func.inst(iv).is_dead() {
-                                    continue;
-                                }
+                                if func.inst(iv).is_dead() { continue; }
                                 func.for_each_operand(iv, |op| {
                                     if op == f_ptr {
                                         used_elsewhere = true;
@@ -702,9 +573,7 @@ pub fn run_loop_carried_perceus(
                                 used_elsewhere = true;
                             }
                         });
-                        if used_elsewhere {
-                            break;
-                        }
+                        if used_elsewhere { break; }
                     }
                 }
                 if !used_elsewhere {
@@ -716,16 +585,20 @@ pub fn run_loop_carried_perceus(
 
         // 1. Preheader initialization: either recycled owned heap seed (`sentinel = null`)
         //    or 128B local `StackSlot` (`sentinel = raw_slot_ptr`).
-        let (init_ptr, init_cap, raw_slot_ptr) = if let Some((free_pre_v, owned_ptr, owned_sz)) =
-            owned_seed
-        {
+        let (init_ptr, init_cap, raw_slot_ptr) = if let Some((free_pre_v, owned_ptr, owned_sz)) = owned_seed {
             func.mark_dead(free_pre_v);
             let seeded_ptr = if func.ty(owned_ptr) == alloc_ty {
                 owned_ptr
             } else {
                 func.append_inst(
                     preheader,
-                    InstRec::new(Opcode::Cast, AliasDomain::SHARED_UNKNOWN, encode_cast(CastKind::PtrToPtr), owned_ptr.0, 0),
+                    InstRec::new(
+                        Opcode::Cast,
+                        AliasDomain::SHARED_UNKNOWN,
+                        encode_cast(CastKind::PtrToPtr),
+                        owned_ptr.0,
+                        0,
+                    ),
                     alloc_ty,
                     ValueFact::NonNull,
                 )
@@ -735,20 +608,13 @@ pub fn run_loop_carried_perceus(
         } else {
             let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
             let scratch_arr_ty = func.types.intern(
-                TypeShape::Array {
-                    element: u8_ty,
-                    length: u64::from(LOOP_PERCEUS_SCRATCH_BYTES),
-                },
-                Some(SizeAlign {
-                    size: u64::from(LOOP_PERCEUS_SCRATCH_BYTES),
-                    align: u64::from(al.max(16)),
-                }),
+                TypeShape::Array { element: u8_ty, length: u64::from(LOOP_PERCEUS_SCRATCH_BYTES) },
+                Some(SizeAlign { size: u64::from(LOOP_PERCEUS_SCRATCH_BYTES), align: u64::from(al.max(16)) }),
             );
             let slot_idx = func.slots.len() as u32;
             let slot_alias = AliasDomain::local(slot_idx);
-            let scratch_slot = func.add_slot(
-                StackSlotDecl::new(scratch_arr_ty, LOOP_PERCEUS_SCRATCH_BYTES, al.max(16), slot_alias),
-            );
+            let scratch_slot =
+                func.add_slot(StackSlotDecl::new(scratch_arr_ty, LOOP_PERCEUS_SCRATCH_BYTES, al.max(16), slot_alias));
             let slot_ptr = func.emit_slot_addr(preheader, scratch_slot, slot_alias, alloc_ty);
             let cap_val = func.emit_scalar(preheader, u128::from(LOOP_PERCEUS_SCRATCH_BYTES), usize_ty);
             (slot_ptr, cap_val, slot_ptr)
@@ -768,12 +634,8 @@ pub fn run_loop_carried_perceus(
         //    - `bb_do_alloc` (cold): `new_ptr = HeapAlloc(sz_v, al_v)` -> `Goto(bb_cont, [new_ptr, sz_v])`.
         //    - `bb_cont(cur_ptr, cur_cap)`: holds `Copy(cur_ptr)` in place of `alloc_v` + remaining insts & term!
         let orig_depth = func.blocks[alloc_bb.index()].loop_depth;
-        let orig_term =
-            std::mem::replace(&mut func.blocks[alloc_bb.index()].term, Terminator::Unreachable);
-        let tail_insts: Vec<ValueId> = func.blocks[alloc_bb.index()]
-            .insts
-            .drain((alloc_pos + 1)..)
-            .collect();
+        let orig_term = std::mem::replace(&mut func.blocks[alloc_bb.index()].term, Terminator::Unreachable);
+        let tail_insts: Vec<ValueId> = func.blocks[alloc_bb.index()].insts.drain((alloc_pos + 1)..).collect();
         // Remove `alloc_v` from `alloc_bb` (we will place it as `Copy(cur_ptr)` at top of `bb_cont`).
         let popped = func.blocks[alloc_bb.index()].insts.pop();
         debug_assert_eq!(popped, Some(alloc_v));
@@ -804,11 +666,8 @@ pub fn run_loop_carried_perceus(
         func.blocks[bb_reuse.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, reuse_args));
 
         let is_heap = func.emit_binop(bb_grow, BinaryOp::Ne, bp_ptr, raw_slot_ptr, bool_ty);
-        func.blocks[bb_grow.index()].term = Terminator::branch(
-            is_heap,
-            JumpTarget::empty(bb_free_old),
-            JumpTarget::empty(bb_do_alloc),
-        );
+        func.blocks[bb_grow.index()].term =
+            Terminator::branch(is_heap, JumpTarget::empty(bb_free_old), JumpTarget::empty(bb_do_alloc));
 
         let (fo_s, fo_l) = func.push_extra(&[bp_ptr.0, bp_cap.0, al_const.0]);
         let unit_ty_pre = func.types.intern_unit();
@@ -828,13 +687,7 @@ pub fn run_loop_carried_perceus(
         func.blocks[bb_do_alloc.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, grow_args));
 
         // Rewrite `alloc_v` in-place to `Copy(cur_ptr)` at the start of `bb_cont`, followed by `tail_insts`.
-        *func.inst_mut(alloc_v) = InstRec::new(
-            Opcode::Copy,
-            AliasDomain::SHARED_UNKNOWN,
-            0,
-            cur_ptr.0,
-            0,
-        );
+        *func.inst_mut(alloc_v) = InstRec::new(Opcode::Copy, AliasDomain::SHARED_UNKNOWN, 0, cur_ptr.0, 0);
         func.set_fact(alloc_v, ValueFact::Unknown);
         func.blocks[bb_cont.index()].insts.push(alloc_v);
         func.blocks[bb_cont.index()].insts.extend(tail_insts);
@@ -865,9 +718,7 @@ pub fn run_loop_carried_perceus(
 
         for src_bb in exit_sources {
             // Determine whether `src_bb` is after `bb_cont` (`cur_ptr/cur_cap`) or before (`bp_ptr/bp_cap`).
-            let (exit_ptr, exit_cap) = if src_bb == bb_cont
-                || (src_bb != alloc_bb && dom.dominates(alloc_bb, src_bb))
-            {
+            let (exit_ptr, exit_cap) = if src_bb == bb_cont || (src_bb != alloc_bb && dom.dominates(alloc_bb, src_bb)) {
                 (cur_ptr, cur_cap)
             } else {
                 (bp_ptr, bp_cap)
@@ -879,14 +730,10 @@ pub fn run_loop_carried_perceus(
                     exits_here.push(t);
                 }
             });
-            if exits_here.is_empty() {
-                continue;
-            }
+            if exits_here.is_empty() { continue; }
             let mut target_remap: HashMap<BlockId, BlockId> = HashMap::default();
             for jt in exits_here {
-                if target_remap.contains_key(&jt.block) {
-                    continue;
-                }
+                if target_remap.contains_key(&jt.block) { continue; }
                 let orig_args: Vec<ValueId> = func.edge_arg_slice(jt.args).to_vec();
                 let bb_clean = func.new_block();
                 let bb_clean_free = func.new_block();
@@ -907,8 +754,7 @@ pub fn run_loop_carried_perceus(
                     unit_ty,
                 );
                 let free_goto_args = func.push_edge_args(&orig_args);
-                func.blocks[bb_clean_free.index()].term =
-                    Terminator::Goto(JumpTarget::new(jt.block, free_goto_args));
+                func.blocks[bb_clean_free.index()].term = Terminator::Goto(JumpTarget::new(jt.block, free_goto_args));
 
                 target_remap.insert(jt.block, bb_clean);
             }
@@ -929,17 +775,11 @@ pub fn run_loop_carried_perceus(
             grew = false;
             for blk in &func.blocks {
                 for &v in &blk.insts {
-                    if derived_after.contains(&v) {
-                        continue;
-                    }
+                    if derived_after.contains(&v) { continue; }
                     let r = func.inst(v);
-                    if r.is_dead() {
-                        continue;
-                    }
-                    let is_d = matches!(
-                        r.op,
-                        Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
-                    ) || r.cast_kind() == Some(CastKind::PtrToPtr);
+                    if r.is_dead() { continue; }
+                    let is_d = matches!(r.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr)
+                        || r.cast_kind() == Some(CastKind::PtrToPtr);
                     if is_d && derived_after.contains(&ValueId(r.a)) {
                         derived_after.insert(v);
                         grew = true;
@@ -958,9 +798,7 @@ pub fn run_loop_carried_perceus(
             for ii in 0..insts_len {
                 let v = func.blocks[bi].insts[ii];
                 let r = func.inst(v);
-                if !r.is_dead()
-                    && matches!(r.op, Opcode::Load | Opcode::Store)
-                    && derived_after.contains(&ValueId(r.a))
+                if !r.is_dead() && matches!(r.op, Opcode::Load | Opcode::Store) && derived_after.contains(&ValueId(r.a))
                 {
                     func.inst_mut(v).alias = AliasDomain::SHARED_UNKNOWN;
                 }

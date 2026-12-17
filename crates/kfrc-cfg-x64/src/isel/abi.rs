@@ -55,9 +55,7 @@ impl ArgCursor {
             PassMode::ScalarPair(pair) => {
                 return pair.map(|s| Some(self.lane(s.is_float, s.bits == 32)));
             }
-            PassMode::Cast(cast) => cast.lanes.map(|lane| {
-                lane.map(|l| trial.lane(l.is_float, l.bytes <= 4))
-            }),
+            PassMode::Cast(cast) => cast.lanes.map(|lane| lane.map(|l| trial.lane(l.is_float, l.bytes <= 4))),
             _ if wide_align.is_some() => [(); 2].map(|_| Some(trial.lane(false, false))),
             _ => return [Some(self.lane(false, false)), None],
         };
@@ -117,9 +115,7 @@ pub(super) struct ExpandedCallArgs {
 }
 
 impl<'a> IselCtx<'a> {
-    pub(super) fn assign_param(
-        &self, args: &mut ArgCursor, mode: PassMode, param: ValueId,
-    ) -> [Option<ArgLoc>; 2] {
+    pub(super) fn assign_param(&self, args: &mut ArgCursor, mode: PassMode, param: ValueId) -> [Option<ArgLoc>; 2] {
         let wide = mode == PassMode::Direct && self.is_128_int(self.func.ty(param)).is_some();
         args.assign(mode, wide.then_some(16))
     }
@@ -182,10 +178,7 @@ impl<'a> IselCtx<'a> {
         if let Some(pty) = pointee
             && let Some(sa) = self.func.types.size_align(pty)
         {
-            return (
-                sa.size.min(u64::from(u32::MAX)) as u32,
-                (sa.align as u32).max(8),
-            );
+            return (sa.size.min(u64::from(u32::MAX)) as u32, (sa.align as u32).max(8));
         }
         (8, 8)
     }
@@ -220,11 +213,7 @@ impl<'a> IselCtx<'a> {
         }
         let is_f32 = self.float_bits_of_ty(self.func.ty(v)).unwrap_or(false);
         let g = self.alloc_vreg();
-        out.push(MInst::MovFromXmm {
-            dst: Reg::Virt(g),
-            xmm: XmmOperand::Virt(vr),
-            is_f32,
-        });
+        out.push(MInst::MovFromXmm { dst: Reg::Virt(g), xmm: XmmOperand::Virt(vr), is_f32 });
         g
     }
 
@@ -239,11 +228,7 @@ impl<'a> IselCtx<'a> {
         {
             let g = self.alloc_vreg();
             let tmp = self.alloc_xmm_vreg(RegClass::Vec128);
-            out.push(MInst::MovHiFromXmm {
-                dst: Reg::Virt(g),
-                xmm: XmmOperand::Virt(vr),
-                tmp: XmmOperand::Virt(tmp),
-            });
+            out.push(MInst::MovHiFromXmm { dst: Reg::Virt(g), xmm: XmmOperand::Virt(vr), tmp: XmmOperand::Virt(tmp) });
             return g;
         }
         let z = self.alloc_vreg();
@@ -254,12 +239,7 @@ impl<'a> IselCtx<'a> {
 
     /// Ensure `v` is available in a Bank-1 `RegClass::Float` VReg (handling both native
     /// `TypeShape::Float` values and transparent `Adt(f32/f64)` GPR wrappers!).
-    pub(super) fn ensure_float_vreg(
-        &mut self,
-        v: ValueId,
-        is_f32: bool,
-        out: &mut Vec<MInst>,
-    ) -> VReg {
+    pub(super) fn ensure_float_vreg(&mut self, v: ValueId, is_f32: bool, out: &mut Vec<MInst>) -> VReg {
         if self.is_float_val(v) {
             return self.vreg_of(v);
         }
@@ -269,11 +249,7 @@ impl<'a> IselCtx<'a> {
 
     pub(super) fn move_to_float(&mut self, g: VReg, is_f32: bool, out: &mut Vec<MInst>) -> VReg {
         let f_vr = self.alloc_xmm_vreg(RegClass::Float);
-        out.push(MInst::MovToXmm {
-            xmm: XmmOperand::Virt(f_vr),
-            src: Reg::Virt(g),
-            is_f32,
-        });
+        out.push(MInst::MovToXmm { xmm: XmmOperand::Virt(f_vr), src: Reg::Virt(g), is_f32 });
         f_vr
     }
 
@@ -285,19 +261,11 @@ impl<'a> IselCtx<'a> {
         out: &mut Vec<MInst>,
     ) {
         for (dst, tmp_x, is_f32) in scalars {
-            out.push(MInst::MovFromXmm {
-                dst: Reg::Virt(dst),
-                xmm: XmmOperand::Virt(tmp_x),
-                is_f32,
-            });
+            out.push(MInst::MovFromXmm { dst: Reg::Virt(dst), xmm: XmmOperand::Virt(tmp_x), is_f32 });
         }
         for (lo, hi, tmp_x) in vectors {
             let scratch = self.alloc_xmm_vreg(RegClass::Vec128);
-            out.push(MInst::MovFromXmm {
-                dst: Reg::Virt(lo),
-                xmm: XmmOperand::Virt(tmp_x),
-                is_f32: false,
-            });
+            out.push(MInst::MovFromXmm { dst: Reg::Virt(lo), xmm: XmmOperand::Virt(tmp_x), is_f32: false });
             out.push(MInst::MovHiFromXmm {
                 dst: Reg::Virt(hi),
                 xmm: XmmOperand::Virt(tmp_x),
@@ -308,12 +276,7 @@ impl<'a> IselCtx<'a> {
 
     /// Ensure `v` is available in a Bank-1 vector VReg of width `bits` (`128 | 256 | 512`),
     /// packing from Bank-0 GPR `(lo, hi)` for 128-bit `u128`/pair inputs or emitting zero.
-    pub(super) fn ensure_vec_vreg(
-        &mut self,
-        v: ValueId,
-        bits: u16,
-        out: &mut Vec<MInst>,
-    ) -> VReg {
+    pub(super) fn ensure_vec_vreg(&mut self, v: ValueId, bits: u16, out: &mut Vec<MInst>) -> VReg {
         if self.vec_class_of_ty(self.func.ty(v)).is_some() {
             return self.vreg_of(v);
         }
@@ -336,29 +299,16 @@ impl<'a> IselCtx<'a> {
         {
             let z = self.alloc_xmm_vreg(cls);
             match cls {
-                RegClass::Vec256 => out.push(MInst::ZeroVecWide {
-                    dst: XmmOperand::Virt(z),
-                    is_512: false,
-                }),
-                RegClass::Vec512 => out.push(MInst::ZeroVecWide {
-                    dst: XmmOperand::Virt(z),
-                    is_512: true,
-                }),
-                _ => out.push(MInst::ZeroXmm {
-                    dst: XmmOperand::Virt(z),
-                }),
+                RegClass::Vec256 => out.push(MInst::ZeroVecWide { dst: XmmOperand::Virt(z), is_512: false }),
+                RegClass::Vec512 => out.push(MInst::ZeroVecWide { dst: XmmOperand::Virt(z), is_512: true }),
+                _ => out.push(MInst::ZeroXmm { dst: XmmOperand::Virt(z) }),
             }
             return z;
         }
         let lo_g = self.ensure_gpr_vreg(v, out);
         let lo_x = self.alloc_xmm_vreg(cls);
-        out.push(MInst::MovToXmm {
-            xmm: XmmOperand::Virt(lo_x),
-            src: Reg::Virt(lo_g),
-            is_f32: false,
-        });
-        let has_hi = self.val_to_vreg_hi[v.index()].is_some()
-            || self.func.types.is_wider_than_word(self.func.ty(v));
+        out.push(MInst::MovToXmm { xmm: XmmOperand::Virt(lo_x), src: Reg::Virt(lo_g), is_f32: false });
+        let has_hi = self.val_to_vreg_hi[v.index()].is_some() || self.func.types.is_wider_than_word(self.func.ty(v));
         if bits == 128 && has_hi {
             let hi_g = self.ensure_gpr_hi_vreg(v, out);
             let dst = self.alloc_xmm_vreg(RegClass::Vec128);
@@ -376,20 +326,13 @@ impl<'a> IselCtx<'a> {
     }
 
     pub(super) fn ptr_is_narrow_written_slot(&self, mut ptr: ValueId) -> bool {
-        if self.narrow_written_slots.is_empty() {
-            return false;
-        }
+        if self.narrow_written_slots.is_empty() { return false; }
         for _ in 0..6 {
             let rec = self.func.inst(ptr);
             match rec.op {
                 Opcode::SlotAddr => return self.narrow_written_slots.contains(&(rec.aux as usize)),
                 Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => ptr = ValueId(rec.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(rec.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
+                Opcode::Cast if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
                     ptr = ValueId(rec.a);
                 }
                 _ => return false,
@@ -411,9 +354,7 @@ impl<'a> IselCtx<'a> {
         let try_pair = |shr_v: ValueId, shl_v: ValueId| -> Option<(ValueId, ValueId, u8)> {
             let sr = self.func.inst(shr_v);
             let sl = self.func.inst(shl_v);
-            if sr.op != Opcode::BinOp || sl.op != Opcode::BinOp {
-                return None;
-            }
+            if sr.op != Opcode::BinOp || sl.op != Opcode::BinOp { return None; }
             let sr_op = decode_binop(sr.aux);
             let sl_op = decode_binop(sl.aux);
             if !matches!(sr_op, BinaryOp::Shr | BinaryOp::ShrUnchecked)
@@ -450,11 +391,7 @@ impl<'a> IselCtx<'a> {
     }
 
     pub(super) fn extend_int(&mut self, src: VReg, bits: u8, signed: bool, out: &mut Vec<MInst>) -> VReg {
-        if signed {
-            self.emit_sext_from_bits(src, bits, out)
-        } else {
-            self.emit_mask_bits(src, bits, out)
-        }
+        if signed { self.emit_sext_from_bits(src, bits, out) } else { self.emit_mask_bits(src, bits, out) }
     }
 
     pub(super) fn emit_sext_from_bits(&mut self, src: VReg, src_bits: u8, out: &mut Vec<MInst>) -> VReg {
@@ -463,11 +400,7 @@ impl<'a> IselCtx<'a> {
         }
         if matches!(src_bits, 8 | 16 | 32) {
             let dst = self.alloc_vreg();
-            out.push(MInst::Movsx {
-                dst: Reg::Virt(dst),
-                src: Reg::Virt(src),
-                src_bits,
-            });
+            out.push(MInst::Movsx { dst: Reg::Virt(dst), src: Reg::Virt(src), src_bits });
             return dst;
         }
         let shift = (64 - src_bits) as i32;
@@ -484,10 +417,7 @@ impl<'a> IselCtx<'a> {
         }
         if bits == 32 {
             let dst = self.alloc_vreg();
-            out.push(MInst::Mov32 {
-                dst: Reg::Virt(dst),
-                src: Reg::Virt(src),
-            });
+            out.push(MInst::Mov32 { dst: Reg::Virt(dst), src: Reg::Virt(src) });
             return dst;
         }
         let dst = self.alloc_vreg();
@@ -495,47 +425,25 @@ impl<'a> IselCtx<'a> {
         dst
     }
 
-    pub(super) fn emit_canonicalize_bits_in_place(
-        &mut self,
-        reg: VReg,
-        bits: u8,
-        signed: bool,
-        out: &mut Vec<MInst>,
-    ) {
-        if bits == 0 || bits >= 64 {
-            return;
-        }
+    pub(super) fn emit_canonicalize_bits_in_place(&mut self, reg: VReg, bits: u8, signed: bool, out: &mut Vec<MInst>) {
+        if bits == 0 || bits >= 64 { return; }
         if signed {
             if matches!(bits, 8 | 16 | 32) {
-                out.push(MInst::Movsx {
-                    dst: Reg::Virt(reg),
-                    src: Reg::Virt(reg),
-                    src_bits: bits,
-                });
+                out.push(MInst::Movsx { dst: Reg::Virt(reg), src: Reg::Virt(reg), src_bits: bits });
                 return;
             }
             let shift = (64 - bits) as i32;
             out.push(MInst::alu_imm64(AluOp::Shl, reg, reg, shift));
             out.push(MInst::alu_imm64(AluOp::Sar, reg, reg, shift));
         } else if bits == 32 {
-            out.push(MInst::Mov32 {
-                dst: Reg::Virt(reg),
-                src: Reg::Virt(reg),
-            });
+            out.push(MInst::Mov32 { dst: Reg::Virt(reg), src: Reg::Virt(reg) });
         } else {
             out.push(MInst::alu_imm32(AluOp::And, reg, reg, ((1u64 << bits) - 1) as i32));
         }
     }
 
-    pub(super) fn emit_canonicalize_narrow_in_place(
-        &mut self,
-        reg: VReg,
-        ty: kfrc_body::TyId,
-        out: &mut Vec<MInst>,
-    ) {
-        let Some((bits, signed)) = self.func.scalar_int_info(ty) else {
-            return;
-        };
+    pub(super) fn emit_canonicalize_narrow_in_place(&mut self, reg: VReg, ty: kfrc_body::TyId, out: &mut Vec<MInst>) {
+        let Some((bits, signed)) = self.func.scalar_int_info(ty) else { return; };
         self.emit_canonicalize_bits_in_place(reg, bits, signed, out);
     }
 
@@ -546,16 +454,11 @@ impl<'a> IselCtx<'a> {
         fallback_ty: Option<kfrc_body::TyId>,
         out: &mut Vec<MInst>,
     ) {
-        if scalar.is_float || scalar.bits == 0 || scalar.bits >= 64 {
-            return;
-        }
+        if scalar.is_float || scalar.bits == 0 || scalar.bits >= 64 { return; }
         let (bits, signed) = fallback_ty
             .and_then(|ty| self.func.scalar_int_info(ty))
             .filter(|&(tb, _)| tb == scalar.bits)
-            .unwrap_or((
-                scalar.bits,
-                scalar.extension == kfrc_body::CastExtension::Sign,
-            ));
+            .unwrap_or((scalar.bits, scalar.extension == kfrc_body::CastExtension::Sign));
         self.emit_canonicalize_bits_in_place(reg, bits, signed, out);
     }
 
@@ -567,21 +470,11 @@ impl<'a> IselCtx<'a> {
         }
     }
 
-    fn maybe_extend_outgoing_scalar(
-        &mut self,
-        raw: VReg,
-        s: ScalarAbi,
-        out: &mut Vec<MInst>,
-    ) -> Reg {
+    fn maybe_extend_outgoing_scalar(&mut self, raw: VReg, s: ScalarAbi, out: &mut Vec<MInst>) -> Reg {
         if !s.is_float && s.bits < 64 && s.extension != kfrc_body::CastExtension::None {
             let ext = self.alloc_vreg();
             out.push(MInst::mov(ext, raw));
-            self.emit_canonicalize_bits_in_place(
-                ext,
-                s.bits,
-                s.extension == kfrc_body::CastExtension::Sign,
-                out,
-            );
+            self.emit_canonicalize_bits_in_place(ext, s.bits, s.extension == kfrc_body::CastExtension::Sign, out);
             Reg::Virt(ext)
         } else {
             Reg::Virt(raw)
@@ -608,9 +501,7 @@ impl<'a> IselCtx<'a> {
             let av = ValueId(raw);
             let mode = modes.get(i).copied();
             let ty = self.func.ty(av);
-            if mode == Some(PassMode::Ignore)
-                || (mode.is_none() && self.func.types.size_of(ty) == Some(0))
-            {
+            if mode == Some(PassMode::Ignore) || (mode.is_none() && self.func.types.size_of(ty) == Some(0)) {
                 continue;
             }
             // Unguided calls and indirect arguments use the physical value
@@ -655,17 +546,14 @@ impl<'a> IselCtx<'a> {
             for (word, loc) in locations.into_iter().enumerate() {
                 let Some(loc) = loc else { continue };
                 if let ArgLoc::Xmm(index, f32) = loc
-                    && word == 0 && !matches!(mode, PassMode::ScalarPair(_))
+                    && word == 0
+                    && !matches!(mode, PassMode::ScalarPair(_))
                 {
                     let reg = self.ensure_float_vreg(av, f32, out);
                     xmm_args.push((index, XmmOperand::Virt(reg)));
                     continue;
                 }
-                let raw = if word == 0 {
-                    self.ensure_gpr_vreg(av, out)
-                } else {
-                    self.ensure_gpr_hi_vreg(av, out)
-                };
+                let raw = if word == 0 { self.ensure_gpr_vreg(av, out) } else { self.ensure_gpr_hi_vreg(av, out) };
                 if let ArgLoc::Xmm(index, is_f32) = loc {
                     let xmm = XmmOperand::Virt(self.move_to_float(raw, is_f32, out));
                     xmm_args.push((index, xmm));

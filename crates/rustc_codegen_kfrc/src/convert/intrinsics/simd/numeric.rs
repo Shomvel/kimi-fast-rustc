@@ -20,15 +20,9 @@ fn native_binary(name: &str, bits: u64, signed: bool) -> Option<(V, bool, usize)
         "simd_xor" => BitXor,
         "simd_add" => [Add8, Add16, Add32, Add64][lane],
         "simd_sub" => [Sub8, Sub16, Sub32, Sub64][lane],
-        "simd_mul" if bits == 16 && !kfrc_cfg::PassEnv::get().is_disabled("simd_mullo16") => {
-            MulLo16
-        }
+        "simd_mul" if bits == 16 && !kfrc_cfg::PassEnv::get().is_disabled("simd_mullo16") => MulLo16,
         "simd_saturating_sub" if !kfrc_cfg::PassEnv::get().is_disabled("simd_sat_sub") => {
-            let ops = if signed {
-                [SatSubS8, SatSubS16]
-            } else {
-                [SatSubU8, SatSubU16]
-            };
+            let ops = if signed { [SatSubS8, SatSubS16] } else { [SatSubU8, SatSubU16] };
             *ops.get(lane)?
         }
         "simd_eq" | "simd_ne" => [CmpEq8, CmpEq16, CmpEq32, CmpEq64][lane],
@@ -62,11 +56,7 @@ fn native_binary(name: &str, bits: u64, signed: bool) -> Option<(V, bool, usize)
         CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 => 1,
         _ => 2,
     };
-    Some((
-        op,
-        matches!(name, "simd_ne" | "simd_le" | "simd_ge"),
-        max_chunks,
-    ))
+    Some((op, matches!(name, "simd_ne" | "simd_le" | "simd_ge"), max_chunks))
 }
 
 impl<'tcx> Converter<'tcx> {
@@ -81,20 +71,14 @@ impl<'tcx> Converter<'tcx> {
         if input.lanes != result.lanes {
             return Err("SIMD binary operation has different input/output lengths".to_owned());
         }
-        let comparison = matches!(
-            name,
-            "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge"
-        );
+        let comparison = matches!(name, "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge");
         let chunks = Self::simd_chunks_128_count(input);
         let native = chunks.and_then(|n| {
-            let (op, invert, max) =
-                native_binary(name, input.bits, matches!(input.element.kind(), ty::Int(_)))?;
+            let (op, invert, max) = native_binary(name, input.bits, matches!(input.element.kind(), ty::Int(_)))?;
             Some((n, op, invert, max))
         });
         if (!comparison && input.element != result.element)
-            || (comparison
-                && (input.bits != result.bits
-                    || !matches!(result.element.kind(), ty::Int(_) | ty::Uint(_))))
+            || (comparison && (input.bits != result.bits || !matches!(result.element.kind(), ty::Int(_) | ty::Uint(_))))
         {
             let kind = match (native, name) {
                 (None, "simd_imax" | "simd_imin") => "min/max",
@@ -106,11 +90,7 @@ impl<'tcx> Converter<'tcx> {
         if let Some((chunks, op, invert, max)) = native {
             let bits = (chunks * 128) as u16;
             if chunks > 1 && chunks <= max && self.cfg_supports_simd_wide(bits) {
-                let wide = |op, a, b| Rvalue::SimdWide {
-                    bits,
-                    op,
-                    args: vec![a, b],
-                };
+                let wide = |op, a, b| Rvalue::SimdWide { bits, op, args: vec![a, b] };
                 let mut value = wide(op, args[0], args[1]);
                 if invert {
                     // Comparing a vector with itself produces all ones.
@@ -178,17 +158,14 @@ impl<'tcx> Converter<'tcx> {
                     let cond = self.intrinsic_temp(boolean, Rvalue::BinaryOp(op, l, r));
                     self.simd_choose(cond, result.element, l, r)
                 }
-                Scalar::Saturate(ref op) => self.intrinsic_temp(
-                    result.element,
-                    Rvalue::IntegerIntrinsic(op.clone(), vec![l, r]),
-                ),
+                Scalar::Saturate(ref op) => {
+                    self.intrinsic_temp(result.element, Rvalue::IntegerIntrinsic(op.clone(), vec![l, r]))
+                }
                 Scalar::Binary(op) if comparison => {
                     let cond = self.intrinsic_temp(boolean, Rvalue::BinaryOp(op, l, r));
                     self.simd_bool_mask(cond, result.element)
                 }
-                Scalar::Binary(op) => {
-                    self.intrinsic_temp(input.element, Rvalue::BinaryOp(op, l, r))
-                }
+                Scalar::Binary(op) => self.intrinsic_temp(input.element, Rvalue::BinaryOp(op, l, r)),
             };
             values.push(value);
         }
@@ -223,44 +200,31 @@ impl<'tcx> Converter<'tcx> {
             let vec_id = self.simd_vec128_ty_id();
             let dst = self.ty(result.ty);
             let pair_ty = |this: &mut Self, words| {
-                if words {
-                    this.ty(Ty::new_array(this.tcx, word, 2))
-                } else {
-                    this.simd_vec128_array_ty_id(2)
-                }
+                if words { this.ty(Ty::new_array(this.tcx, word, 2)) } else { this.simd_vec128_array_ty_id(2) }
             };
-            let (src_ty, dst_ty, op) = if widening {
-                (word_id, vec_id, V::VcvtPh2Ps)
+            let (src_ty, dst_ty, op) =
+                if widening { (word_id, vec_id, V::VcvtPh2Ps) } else { (vec_id, word_id, V::VcvtPs2Ph(0)) };
+            let mut parts = if input.lanes == 4 {
+                vec![self.intrinsic_temp_id(src_ty, Rvalue::Cast(CastKind::Transmute, value, src_ty))]
             } else {
-                (vec_id, word_id, V::VcvtPs2Ph(0))
-            };
-            let mut parts =
-                if input.lanes == 4 {
-                    vec![self.intrinsic_temp_id(
-                        src_ty,
-                        Rvalue::Cast(CastKind::Transmute, value, src_ty),
-                    )]
-                } else {
-                    let ty = pair_ty(self, widening);
-                    let Operand::Copy(pair) =
-                        self.intrinsic_temp_id(ty, Rvalue::Cast(CastKind::Transmute, value, ty))
-                    else {
-                        unreachable!()
-                    };
-                    (0..2)
-                        .map(|i| {
-                            let p = self.simd_lane_place(pair, 2, i);
-                            self.intrinsic_temp_id(src_ty, Rvalue::Use(Operand::Copy(p)))
-                        })
-                        .collect()
+                let ty = pair_ty(self, widening);
+                let Operand::Copy(pair) = self.intrinsic_temp_id(ty, Rvalue::Cast(CastKind::Transmute, value, ty))
+                else {
+                    unreachable!()
                 };
+                (0..2)
+                    .map(|i| {
+                        let p = self.simd_lane_place(pair, 2, i);
+                        self.intrinsic_temp_id(src_ty, Rvalue::Use(Operand::Copy(p)))
+                    })
+                    .collect()
+            };
             if widening {
                 for v in &mut parts {
                     *v = self.intrinsic_cast(*v, wide);
                 }
                 for v in &mut parts {
-                    *v = self
-                        .intrinsic_temp_id(vec_id, Rvalue::Cast(CastKind::Transmute, *v, vec_id));
+                    *v = self.intrinsic_temp_id(vec_id, Rvalue::Cast(CastKind::Transmute, *v, vec_id));
                 }
             }
             for v in &mut parts {
@@ -268,8 +232,7 @@ impl<'tcx> Converter<'tcx> {
             }
             if narrowing {
                 for v in &mut parts {
-                    *v = self
-                        .intrinsic_temp_id(wide_id, Rvalue::Cast(CastKind::Transmute, *v, wide_id));
+                    *v = self.intrinsic_temp_id(wide_id, Rvalue::Cast(CastKind::Transmute, *v, wide_id));
                 }
                 for v in &mut parts {
                     *v = self.intrinsic_cast(*v, word);
@@ -279,13 +242,9 @@ impl<'tcx> Converter<'tcx> {
                 parts[0]
             } else {
                 let ty = pair_ty(self, narrowing);
-                self.intrinsic_temp_id(
-                    ty,
-                    Rvalue::Aggregate(kfrc_body::AggregateKind::Array(dst_ty), parts),
-                )
+                self.intrinsic_temp_id(ty, Rvalue::Aggregate(kfrc_body::AggregateKind::Array(dst_ty), parts))
             };
-            self.builder
-                .assign(destination, Rvalue::Cast(CastKind::Transmute, result, dst));
+            self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, result, dst));
             return Ok(());
         }
         // Same-width integer sign-reinterpret (`i8x32 <-> u8x32`, `i8x16 <-> u8x16`,
@@ -295,10 +254,7 @@ impl<'tcx> Converter<'tcx> {
             && matches!(result.element.kind(), ty::Int(_) | ty::Uint(_))
         {
             let dst_ty = self.ty(result.ty);
-            self.builder.assign(
-                destination,
-                Rvalue::Cast(CastKind::Transmute, value, dst_ty),
-            );
+            self.builder.assign(destination, Rvalue::Cast(CastKind::Transmute, value, dst_ty));
             return Ok(());
         }
         // L20: Dispatch the proper scalar CastKind when casting float/int SIMD lanes!
@@ -312,12 +268,7 @@ impl<'tcx> Converter<'tcx> {
         let lanes = self.simd_read_lanes(value, input);
         let lanes = lanes
             .into_iter()
-            .map(|lane| {
-                self.intrinsic_temp(
-                    result.element,
-                    Rvalue::Cast(cast_kind, lane, target_elem_id),
-                )
-            })
+            .map(|lane| self.intrinsic_temp(result.element, Rvalue::Cast(cast_kind, lane, target_elem_id)))
             .collect::<Vec<_>>();
         self.simd_write_lanes(destination, result, &lanes)
     }

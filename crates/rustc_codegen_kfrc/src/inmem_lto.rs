@@ -90,9 +90,7 @@ pub(crate) struct InMemCrossCrateStore {
 
 impl InMemCrossCrateStore {
     fn new() -> Self {
-        Self {
-            inner: RwLock::new(StoreInner::default()),
-        }
+        Self { inner: RwLock::new(StoreInner::default()) }
     }
 
     /// Publish an immutable `Arc<InMemCrateUnit>` for an upstream `rlib` crate.
@@ -107,12 +105,7 @@ impl InMemCrossCrateStore {
         guard.order.push_back((id, path));
         while guard.order.len() > MAX_STORED_CRATES {
             if let Some((old_id, old_path)) = guard.order.pop_front() {
-                if guard
-                    .by_crate_id
-                    .get(&old_id)
-                    .is_some_and(|u| u.crate_id == old_id)
-                    && old_id != id
-                {
+                if guard.by_crate_id.get(&old_id).is_some_and(|u| u.crate_id == old_id) && old_id != id {
                     guard.by_crate_id.remove(&old_id);
                 }
                 if let Some(p) = old_path
@@ -140,11 +133,7 @@ impl InMemCrossCrateStore {
 
     #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_crate_id
-            .len()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).by_crate_id.len()
     }
 }
 
@@ -159,9 +148,7 @@ pub(crate) fn store() -> &'static InMemCrossCrateStore {
 pub(crate) fn is_rust_private_attrs(fn_attrs: &CodegenFnAttrs) -> bool {
     !fn_attrs.contains_extern_indicator()
         && !fn_attrs.flags.contains(
-            CodegenFnAttrFlags::USED_COMPILER
-                | CodegenFnAttrFlags::USED_LINKER
-                | CodegenFnAttrFlags::FOREIGN_ITEM,
+            CodegenFnAttrFlags::USED_COMPILER | CodegenFnAttrFlags::USED_LINKER | CodegenFnAttrFlags::FOREIGN_ITEM,
         )
         && fn_attrs.link_section.is_none()
 }
@@ -196,9 +183,8 @@ pub(crate) fn server_session_nonce() -> u64 {
     static NONCE: OnceLock<u64> = OnceLock::new();
     *NONCE.get_or_init(|| {
         let pid = u64::from(std::process::id());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0u64, |d| d.as_nanos() as u64);
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0u64, |d| d.as_nanos() as u64);
         (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ nanos.rotate_left(17) ^ 0x4B46_5243_5632_0005
     })
 }
@@ -241,12 +227,9 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
     // L36: Any crate type that links `.rlib` dependencies (`exe`, `cdylib`, `dylib`,
     // `proc-macro`, `staticlib`) MUST materialize deferred stubs even at `-Copt-level=0`!
     let needs_link_deps = is_exe
-        || crate_types.iter().any(|ct| {
-            matches!(
-                ct,
-                CrateType::Cdylib | CrateType::Dylib | CrateType::ProcMacro | CrateType::Staticlib
-            )
-        });
+        || crate_types
+            .iter()
+            .any(|ct| matches!(ct, CrateType::Cdylib | CrateType::Dylib | CrateType::ProcMacro | CrateType::Staticlib));
     if !mode.is_enabled() || !optimize {
         // Even at `-O0` or `mode == Off`, check if any linked `.rlib` is a `fat_lazy` deferred stub,
         // and still allow standalone `rlib` crates to embed `.kfrc.ir` when `-Cembed-bitcode=yes`.
@@ -258,14 +241,10 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
             for &cnum in tcx.crates(()) {
                 let dep_id = tcx.stable_crate_id(cnum).as_u64();
                 let src = tcx.used_crate_source(cnum);
-                let Some(rlib_path) = src.rlib.as_deref() else {
-                    continue;
-                };
+                let Some(rlib_path) = src.rlib.as_deref() else { continue; };
                 if let Some((stub_cid, stub_nonce)) = scan_rlib_deferred_marker(rlib_path) {
                     let nonce_ok = stub_nonce.is_none_or(|n| n == cur_nonce);
-                    if nonce_ok
-                        && let Some(unit) = store().lookup(dep_id, Some(rlib_path))
-                    {
+                    if nonce_ok && let Some(unit) = store().lookup(dep_id, Some(rlib_path)) {
                         if seen_ids.insert(unit.crate_id) {
                             plan.inmem_deps.push(unit);
                         }
@@ -281,11 +260,7 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
             if !plan.inmem_deps.is_empty() {
                 plan.fallback_obj_dir = tcx
                     .output_filenames(())
-                    .temp_path_for_cgu(
-                        OutputType::Object,
-                        "kfrc_deferred_probe",
-                        tcx.sess.invocation_temp.as_deref(),
-                    )
+                    .temp_path_for_cgu(OutputType::Object, "kfrc_deferred_probe", tcx.sess.invocation_temp.as_deref())
                     .parent()
                     .map(Path::to_path_buf);
             }
@@ -316,24 +291,20 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
         && matches!(mode, InMemLtoMode::Fat | InMemLtoMode::Auto)
         && lazy_libs_enabled()
         && !tcx.sess.opts.cg.save_temps
-        && tcx.sess.opts.output_types.keys().all(|t| {
-            matches!(
-                t,
-                OutputType::Exe | OutputType::Metadata | OutputType::DepInfo
-            )
-        });
+        && tcx
+            .sess
+            .opts
+            .output_types
+            .keys()
+            .all(|t| matches!(t, OutputType::Exe | OutputType::Metadata | OutputType::DepInfo));
 
-    let want_fat = is_exe
-        && crate_types == [CrateType::Executable]
-        && matches!(mode, InMemLtoMode::Fat | InMemLtoMode::Auto);
+    let want_fat =
+        is_exe && crate_types == [CrateType::Executable] && matches!(mode, InMemLtoMode::Fat | InMemLtoMode::Auto);
 
     let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
     let dep_formats = tcx.dependency_formats(());
-    let exe_format = if is_exe && tcx.sess.opts.output_types.should_link() {
-        dep_formats.get(&CrateType::Executable)
-    } else {
-        None
-    };
+    let exe_format =
+        if is_exe && tcx.sess.opts.output_types.should_link() { dep_formats.get(&CrateType::Executable) } else { None };
 
     let mut inmem_deps: Vec<Arc<InMemCrateUnit>> = Vec::new();
     let mut seen_ids: HashSet<u64> = HashSet::default();
@@ -432,11 +403,7 @@ pub(crate) fn plan_for_crate(tcx: TyCtxt<'_>, optimize: bool) -> InMemCratePlan 
     // `proc-macro`, `staticlib`) whenever Fat LTO is not absorbing them!
     let fallback_obj_dir = if needs_link_deps && !run_fat_lto {
         tcx.output_filenames(())
-            .temp_path_for_cgu(
-                OutputType::Object,
-                "kfrc_deferred_probe",
-                tcx.sess.invocation_temp.as_deref(),
-            )
+            .temp_path_for_cgu(OutputType::Object, "kfrc_deferred_probe", tcx.sess.invocation_temp.as_deref())
             .parent()
             .map(Path::to_path_buf)
     } else {
@@ -493,8 +460,7 @@ pub(crate) fn emit_deferred_stub_object(
     };
     let bytes = kfrc_object::write_object_with_data(&[stub_fn], &[])
         .map_err(|e| format!("kfrc-inmem-lto: stub object write failed: {e}"))?;
-    fs::write(&shard_path, bytes)
-        .map_err(|e| format!("kfrc-inmem-lto: writing stub {}: {e}", shard_path.display()))?;
+    fs::write(&shard_path, bytes).map_err(|e| format!("kfrc-inmem-lto: writing stub {}: {e}", shard_path.display()))?;
     Ok(CompiledModule {
         name: shard_name,
         kind: ModuleKind::Regular,
@@ -513,12 +479,8 @@ pub(crate) fn materialize_deferred_unit(
     out_dir: &Path,
     exec: &impl kfrc_cfg::pipeline::ParExecutor,
 ) -> Result<CompiledModule, String> {
-    let work_symbols: Vec<String> = unit
-        .fn_bindings
-        .iter()
-        .filter(|(s, _)| unit.s_irs.contains_key(s))
-        .map(|(s, _)| s.clone())
-        .collect();
+    let work_symbols: Vec<String> =
+        unit.fn_bindings.iter().filter(|(s, _)| unit.s_irs.contains_key(s)).map(|(s, _)| s.clone()).collect();
     let mut root_symbols = BTreeSet::new();
     for (sym, bind) in &unit.fn_bindings {
         if *bind != CrossCrateBinding::Local && !unit.discardable_symbols.contains(sym) {
@@ -536,10 +498,7 @@ pub(crate) fn materialize_deferred_unit(
     let mut data_reloc_targets: HashMap<String, Vec<String>> = HashMap::default();
     for (sym, obj) in &unit.all_data {
         if !obj.relocations.is_empty() {
-            data_reloc_targets.insert(
-                sym.clone(),
-                obj.relocations.iter().map(|r| r.target.clone()).collect(),
-            );
+            data_reloc_targets.insert(sym.clone(), obj.relocations.iter().map(|r| r.target.clone()).collect());
         }
     }
 
@@ -572,11 +531,8 @@ pub(crate) fn materialize_deferred_unit(
     )?;
 
     let mut encoded_map = pipeline_out.encoded_map;
-    let mut all_fns: Vec<(String, SymbolBinding)> = unit
-        .fn_bindings
-        .iter()
-        .map(|(s, b)| (s.clone(), from_cross_binding(*b)))
-        .collect();
+    let mut all_fns: Vec<(String, SymbolBinding)> =
+        unit.fn_bindings.iter().map(|(s, b)| (s.clone(), from_cross_binding(*b))).collect();
     for helper_sym in pipeline_out.merged_helpers {
         all_fns.push((helper_sym, SymbolBinding::Global { hidden: true }));
     }
@@ -610,18 +566,14 @@ pub(crate) fn materialize_deferred_unit(
             all_data.insert(obj.symbol.clone(), obj);
         }
     }
-    let surviving_data: Vec<_> = data_order
-        .into_iter()
-        .filter_map(|s| all_data.remove(&s))
-        .collect();
+    let surviving_data: Vec<_> = data_order.into_iter().filter_map(|s| all_data.remove(&s)).collect();
 
     let name = format!("kfrc_deferred_{}_{:016x}", unit.crate_name, unit.crate_id);
     let path = out_dir.join(format!("{name}.rcgu.o"));
     let weak = crate::emission::weak_imports(&unit.s_irs);
     let bytes = crate::emission::write_cgu_object(surviving_fns, surviving_data, &weak, None)
-    .map_err(|e| format!("kfrc-inmem-lto: materializing {}: {e}", unit.crate_name))?;
-    fs::write(&path, bytes)
-        .map_err(|e| format!("kfrc-inmem-lto: writing {}: {e}", path.display()))?;
+        .map_err(|e| format!("kfrc-inmem-lto: materializing {}: {e}", unit.crate_name))?;
+    fs::write(&path, bytes).map_err(|e| format!("kfrc-inmem-lto: writing {}: {e}", path.display()))?;
     Ok(CompiledModule {
         name,
         kind: ModuleKind::Regular,
@@ -634,15 +586,10 @@ pub(crate) fn materialize_deferred_unit(
     })
 }
 
-pub(crate) fn lower_runtime_routine(
-    sym: &str,
-    spec: RuntimeRoutineSpec,
-) -> Result<kfrc_body::EncodedFunction, String> {
+pub(crate) fn lower_runtime_routine(sym: &str, spec: RuntimeRoutineSpec) -> Result<kfrc_body::EncodedFunction, String> {
     match spec {
-        RuntimeRoutineSpec::Atomic(op, bits, signed) => {
-            kfrc_cfg::runtime::lower_atomic_runtime(sym, op, bits, signed)
-                .map_err(|e| format!("kfrc-cfg: atomic runtime {sym}: {e}"))
-        }
+        RuntimeRoutineSpec::Atomic(op, bits, signed) => kfrc_cfg::runtime::lower_atomic_runtime(sym, op, bits, signed)
+            .map_err(|e| format!("kfrc-cfg: atomic runtime {sym}: {e}")),
         RuntimeRoutineSpec::Volatile(op, bits, signed) => {
             kfrc_cfg::runtime::lower_volatile_runtime(sym, op, bits, signed)
                 .map_err(|e| format!("kfrc-cfg: volatile runtime {sym}: {e}"))
@@ -654,17 +601,11 @@ pub(crate) fn lower_runtime_routine(
 
 /// Scan an `.rlib` `ar` archive for any ELF64 object member carrying an embedded `.kfrc.ir`
 /// section, decode its [`InMemCrateUnit`], verify `crate_id`, and cache it in the process store.
-pub(crate) fn load_rlib_embedded_unit(
-    rlib: &Path,
-    expected_crate_id: u64,
-) -> Option<Arc<InMemCrateUnit>> {
+pub(crate) fn load_rlib_embedded_unit(rlib: &Path, expected_crate_id: u64) -> Option<Arc<InMemCrateUnit>> {
     let bytes = fs::read(rlib).ok()?;
     let payload = extract_kfrc_ir_from_archive(&bytes)?;
-    let unit = kfrc_cfg::cross_crate_codec::decode_crate_unit(&payload, Some(rlib.to_path_buf()))
-        .ok()?;
-    if unit.crate_id != expected_crate_id {
-        return None;
-    }
+    let unit = kfrc_cfg::cross_crate_codec::decode_crate_unit(&payload, Some(rlib.to_path_buf())).ok()?;
+    if unit.crate_id != expected_crate_id { return None; }
     let arc = Arc::new(unit);
     store().publish(Arc::clone(&arc));
     Some(arc)
@@ -672,22 +613,16 @@ pub(crate) fn load_rlib_embedded_unit(
 
 fn extract_kfrc_ir_from_archive(bytes: &[u8]) -> Option<Vec<u8>> {
     const AR_MAGIC: &[u8] = b"!<arch>\n";
-    if bytes.len() < AR_MAGIC.len() || &bytes[..AR_MAGIC.len()] != AR_MAGIC {
-        return None;
-    }
+    if bytes.len() < AR_MAGIC.len() || &bytes[..AR_MAGIC.len()] != AR_MAGIC { return None; }
     let mut pos = AR_MAGIC.len();
     while pos + 60 <= bytes.len() {
         let hdr = &bytes[pos..pos + 60];
-        if &hdr[58..60] != b"`\n" {
-            return None;
-        }
+        if &hdr[58..60] != b"`\n" { return None; }
         let size_str = std::str::from_utf8(&hdr[48..58]).ok()?.trim();
         let size: usize = size_str.parse().ok()?;
         let data_start = pos + 60;
         let data_end = data_start.checked_add(size)?;
-        if data_end > bytes.len() {
-            return None;
-        }
+        if data_end > bytes.len() { return None; }
         let member = &bytes[data_start..data_end];
         pos = data_end + (size & 1);
         if member.starts_with(b"\x7fELF")
@@ -734,9 +669,7 @@ fn scan_opaque_archive_bytes(bytes: &[u8]) -> Result<Vec<String>, ()> {
         let member = &bytes[data_start..data_end];
         pos = data_end + (size & 1);
 
-        if raw_name == "/" || raw_name == "/SYM64/" {
-            continue;
-        }
+        if raw_name == "/" || raw_name == "/SYM64/" { continue; }
         if raw_name == "//" {
             ext_names = member;
             continue;
@@ -745,10 +678,7 @@ fn scan_opaque_archive_bytes(bytes: &[u8]) -> Result<Vec<String>, ()> {
             let off: usize = off_str.trim().parse().unwrap_or(usize::MAX);
             if off < ext_names.len() {
                 let tail = &ext_names[off..];
-                let end = tail
-                    .iter()
-                    .position(|&b| b == b'/' || b == b'\n')
-                    .unwrap_or(tail.len());
+                let end = tail.iter().position(|&b| b == b'/' || b == b'\n').unwrap_or(tail.len());
                 std::str::from_utf8(&tail[..end]).unwrap_or("")
             } else {
                 ""
@@ -757,9 +687,7 @@ fn scan_opaque_archive_bytes(bytes: &[u8]) -> Result<Vec<String>, ()> {
             raw_name.trim_end_matches('/')
         };
 
-        if name == "lib.rmeta" || name.ends_with(".rmeta") {
-            continue;
-        }
+        if name == "lib.rmeta" || name.ends_with(".rmeta") { continue; }
         // Reject LLVM bitcode-only archives (`BC\xc0\xde`).
         if member.starts_with(b"BC\xc0\xde") {
             return Err(());
@@ -802,12 +730,8 @@ fn scan_elf64_undef_syms(elf: &[u8], out: &mut Vec<String>) -> Result<(), ()> {
     let e_shoff = usize::try_from(read_u64_le(elf, 40)?).map_err(|_| ())?;
     let e_shentsize = usize::from(read_u16_le(elf, 58)?);
     let e_shnum = usize::from(read_u16_le(elf, 60)?);
-    if e_shoff == 0 || e_shnum == 0 || e_shentsize < 64 {
-        return Ok(());
-    }
-    let sh_table_end = e_shoff
-        .checked_add(e_shnum.checked_mul(e_shentsize).ok_or(())?)
-        .ok_or(())?;
+    if e_shoff == 0 || e_shnum == 0 || e_shentsize < 64 { return Ok(()); }
+    let sh_table_end = e_shoff.checked_add(e_shnum.checked_mul(e_shentsize).ok_or(())?).ok_or(())?;
     if sh_table_end > elf.len() {
         return Err(());
     }
@@ -820,9 +744,7 @@ fn scan_elf64_undef_syms(elf: &[u8], out: &mut Vec<String>) -> Result<(), ()> {
     for si in 0..e_shnum {
         let sh = e_shoff + si * e_shentsize;
         let sh_type = read_u32_le(elf, sh + 4)?;
-        if sh_type != SHT_SYMTAB {
-            continue;
-        }
+        if sh_type != SHT_SYMTAB { continue; }
         let sym_off = usize::try_from(read_u64_le(elf, sh + 24)?).map_err(|_| ())?;
         let sym_size = usize::try_from(read_u64_le(elf, sh + 32)?).map_err(|_| ())?;
         let str_sh_idx = usize::try_from(read_u32_le(elf, sh + 40)?).map_err(|_| ())?;
@@ -843,8 +765,7 @@ fn scan_elf64_undef_syms(elf: &[u8], out: &mut Vec<String>) -> Result<(), ()> {
             let st_info = *symtab.get(entry + 4).ok_or(())?;
             let st_shndx = read_u16_le(symtab, entry + 6)?;
             let bind = st_info >> 4;
-            if st_shndx == SHN_UNDEF && matches!(bind, STB_GLOBAL | STB_WEAK) && st_name < strtab.len()
-            {
+            if st_shndx == SHN_UNDEF && matches!(bind, STB_GLOBAL | STB_WEAK) && st_name < strtab.len() {
                 let tail = &strtab[st_name..];
                 let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
                 if let Ok(name) = std::str::from_utf8(&tail[..nul])

@@ -9,8 +9,8 @@ use kfrc_body::fx_hash::{HashMap, HashSet};
 
 use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
 use object::{
-    Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
-    SymbolFlags, SymbolKind, SymbolScope,
+    Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind, SymbolFlags,
+    SymbolKind, SymbolScope,
 };
 
 pub use kfrc_body::CodeSectionTier;
@@ -42,21 +42,11 @@ pub enum ObjectError {
 impl std::fmt::Display for ObjectError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DuplicateSymbol(symbol) => write!(
-                formatter,
-                "duplicate definition of `{symbol}` in one object"
-            ),
-            Self::SymbolKindMismatch {
-                symbol,
-                thread_local,
-            } => write!(
+            Self::DuplicateSymbol(symbol) => write!(formatter, "duplicate definition of `{symbol}` in one object"),
+            Self::SymbolKindMismatch { symbol, thread_local } => write!(
                 formatter,
                 "symbol `{symbol}` is used as {} but has a conflicting storage kind",
-                if *thread_local {
-                    "TLS"
-                } else {
-                    "ordinary storage"
-                }
+                if *thread_local { "TLS" } else { "ordinary storage" }
             ),
             Self::Write(error) => write!(formatter, "writing the object failed: {error}"),
         }
@@ -71,10 +61,7 @@ pub fn write_object(functions: &[ObjectFunction]) -> Result<Vec<u8>, ObjectError
     write_object_with_data(functions, &[])
 }
 
-pub fn write_object_with_data(
-    functions: &[ObjectFunction],
-    data: &[DataObject],
-) -> Result<Vec<u8>, ObjectError> {
+pub fn write_object_with_data(functions: &[ObjectFunction], data: &[DataObject]) -> Result<Vec<u8>, ObjectError> {
     write_object_with_data_and_weak_refs(functions, data, &HashSet::default())
 }
 
@@ -119,19 +106,8 @@ pub fn write_object_with_options(
 ) -> Result<Vec<u8>, ObjectError> {
     let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     object.add_file_symbol(b"kfrc".to_vec());
-    object.add_section(
-        Vec::new(),
-        b".note.GNU-stack".to_vec(),
-        object::SectionKind::Linker,
-    );
-    let mut pending_relocations: Vec<(
-        object::write::SectionId,
-        u64,
-        &str,
-        i64,
-        RelocationFlags,
-        bool,
-    )> = Vec::new();
+    object.add_section(Vec::new(), b".note.GNU-stack".to_vec(), object::SectionKind::Linker);
+    let mut pending_relocations: Vec<(object::write::SectionId, u64, &str, i64, RelocationFlags, bool)> = Vec::new();
     let mut sym_ids: HashMap<&str, object::write::SymbolId> =
         HashMap::with_capacity_and_hasher(functions.len() + data.len() + 64, Default::default());
     let mut storage_kinds = HashMap::default();
@@ -144,9 +120,7 @@ pub fn write_object_with_options(
     }
     for function in functions {
         if !definitions.insert(function.function.symbol.as_str()) {
-            return Err(ObjectError::DuplicateSymbol(
-                function.function.symbol.clone(),
-            ));
+            return Err(ObjectError::DuplicateSymbol(function.function.symbol.clone()));
         }
         require_storage_kind(&mut storage_kinds, &function.function.symbol, false)?;
     }
@@ -190,8 +164,7 @@ pub fn write_object_with_options(
         }
     }
     let layout = data_layout(data);
-    let mut emitted_data_sections: Vec<Option<(object::write::SectionId, u64)>> =
-        vec![None; data.len()];
+    let mut emitted_data_sections: Vec<Option<(object::write::SectionId, u64)>> = vec![None; data.len()];
     for (idx, datum) in data.iter().enumerate() {
         let (scope, weak) = match datum.binding {
             DataBinding::Local => (SymbolScope::Compilation, false),
@@ -205,7 +178,8 @@ pub fn write_object_with_options(
         // references and pointers in initializers keep their original addends.
         let owner = layout[idx].owner;
         let merge_string = layout[owner].merge_string;
-        let private = !merge_string && datum.binding == DataBinding::Local
+        let private = !merge_string
+            && datum.binding == DataBinding::Local
             && datum.unnamed_address
             && !datum.writable
             && !datum.thread_local
@@ -213,8 +187,7 @@ pub fn write_object_with_options(
         let (section, offset) = if owner != idx {
             emitted_data_sections[owner].expect("canonical data precedes alias")
         } else {
-            let all_zero =
-                datum.relocations.is_empty() && datum.bytes.iter().all(|byte| *byte == 0);
+            let all_zero = datum.relocations.is_empty() && datum.bytes.iter().all(|byte| *byte == 0);
             let zero_tls = datum.thread_local && all_zero;
             let zero_bss = !datum.thread_local && datum.writable && all_zero;
             let (prefix, kind) = if zero_tls {
@@ -257,11 +230,7 @@ pub fn write_object_with_options(
                 name: datum.symbol.as_bytes().to_vec(),
                 value: offset,
                 size: datum.bytes.len() as u64,
-                kind: if datum.thread_local {
-                    SymbolKind::Tls
-                } else {
-                    SymbolKind::Data
-                },
+                kind: if datum.thread_local { SymbolKind::Tls } else { SymbolKind::Data },
                 scope,
                 weak,
                 section: SymbolSection::Section(section),
@@ -293,9 +262,8 @@ pub fn write_object_with_options(
             b".init_array".to_vec(),
             object::SectionKind::Elf(object::elf::SHT_INIT_ARRAY),
         );
-        object.section_mut(init_sec).flags = object::SectionFlags::Elf {
-            sh_flags: u64::from(object::elf::SHF_ALLOC | object::elf::SHF_WRITE),
-        };
+        object.section_mut(init_sec).flags =
+            object::SectionFlags::Elf { sh_flags: u64::from(object::elf::SHF_ALLOC | object::elf::SHF_WRITE) };
         for &init_sym in init_array_symbols {
             let off = object.append_section_data(init_sec, &[0u8; 8], 8);
             pending_relocations.push((
@@ -315,14 +283,9 @@ pub fn write_object_with_options(
     if let Some(payload) = kfrc_ir_payload
         && !payload.is_empty()
     {
-        let ir_sec = object.add_section(
-            Vec::new(),
-            KFRC_IR_SECTION_NAME.as_bytes().to_vec(),
-            object::SectionKind::Metadata,
-        );
-        object.section_mut(ir_sec).flags = object::SectionFlags::Elf {
-            sh_flags: u64::from(object::elf::SHF_EXCLUDE),
-        };
+        let ir_sec =
+            object.add_section(Vec::new(), KFRC_IR_SECTION_NAME.as_bytes().to_vec(), object::SectionKind::Metadata);
+        object.section_mut(ir_sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(object::elf::SHF_EXCLUDE) };
         object.append_section_data(ir_sec, payload, 1);
     }
     for (section, offset, target, addend, flags, thread_local) in pending_relocations {
@@ -334,11 +297,7 @@ pub fn write_object_with_options(
                     name: target.as_bytes().to_vec(),
                     value: 0,
                     size: 0,
-                    kind: if thread_local {
-                        SymbolKind::Tls
-                    } else {
-                        SymbolKind::Unknown
-                    },
+                    kind: if thread_local { SymbolKind::Tls } else { SymbolKind::Unknown },
                     scope: SymbolScope::Dynamic,
                     weak: weak_undefined_refs.contains(target),
                     section: SymbolSection::Undefined,
@@ -348,17 +307,7 @@ pub fn write_object_with_options(
                 sid
             }
         };
-        object
-            .add_relocation(
-                section,
-                Relocation {
-                    offset,
-                    symbol,
-                    addend,
-                    flags,
-                },
-            )
-            .map_err(ObjectError::Write)?;
+        object.add_relocation(section, Relocation { offset, symbol, addend, flags }).map_err(ObjectError::Write)?;
     }
     object.write().map_err(ObjectError::Write)
 }
@@ -376,16 +325,19 @@ fn data_layout(data: &[DataObject]) -> Vec<DataLayout> {
     let mut layout: Vec<DataLayout> = Vec::with_capacity(data.len());
     for (idx, d) in data.iter().enumerate() {
         let local = d.binding == DataBinding::Local;
-        let fold = d.unnamed_address && !d.writable && !d.thread_local
-            && !d.bytes.is_empty() && (local || d.relocations.is_empty());
-        let owner = if fold {
-            *owners.entry((d.bytes.as_slice(), d.relocations.as_slice())).or_insert(idx)
-        } else {
-            idx
-        };
+        let fold = d.unnamed_address
+            && !d.writable
+            && !d.thread_local
+            && !d.bytes.is_empty()
+            && (local || d.relocations.is_empty());
+        let owner =
+            if fold { *owners.entry((d.bytes.as_slice(), d.relocations.as_slice())).or_insert(idx) } else { idx };
         // ELF may split at *every* NUL or fold a suffix. Never split a
         // byte slice, relax stronger alignment, or merge a named definition.
-        let merge_string = fold && local && d.relocations.is_empty() && d.align <= 1
+        let merge_string = fold
+            && local
+            && d.relocations.is_empty()
+            && d.align <= 1
             && d.bytes.split_last().is_some_and(|(&end, rest)| end == 0 && !rest.contains(&0));
         layout.push(DataLayout { owner, align: d.align.max(1), merge_string });
         if owner != idx {
@@ -416,12 +368,7 @@ fn code_relocation_flags(kind: CodeRelocationKind) -> (RelocationFlags, bool) {
             },
             false,
         ),
-        CodeRelocationKind::GotPcRelative => (
-            RelocationFlags::Elf {
-                r_type: object::elf::R_X86_64_GOTPCREL,
-            },
-            false,
-        ),
+        CodeRelocationKind::GotPcRelative => (RelocationFlags::Elf { r_type: object::elf::R_X86_64_GOTPCREL }, false),
         CodeRelocationKind::Absolute64 => (
             RelocationFlags::Generic {
                 kind: RelocationKind::Absolute,
@@ -430,18 +377,8 @@ fn code_relocation_flags(kind: CodeRelocationKind) -> (RelocationFlags, bool) {
             },
             false,
         ),
-        CodeRelocationKind::TlsLocalExec => (
-            RelocationFlags::Elf {
-                r_type: object::elf::R_X86_64_TPOFF32,
-            },
-            true,
-        ),
-        CodeRelocationKind::TlsGeneralDynamic => (
-            RelocationFlags::Elf {
-                r_type: object::elf::R_X86_64_TLSGD,
-            },
-            true,
-        ),
+        CodeRelocationKind::TlsLocalExec => (RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 }, true),
+        CodeRelocationKind::TlsGeneralDynamic => (RelocationFlags::Elf { r_type: object::elf::R_X86_64_TLSGD }, true),
     }
 }
 
@@ -451,10 +388,9 @@ fn require_storage_kind(
     thread_local: bool,
 ) -> Result<(), ObjectError> {
     match kinds.get(symbol) {
-        Some(existing) if *existing != thread_local => Err(ObjectError::SymbolKindMismatch {
-            symbol: symbol.to_owned(),
-            thread_local,
-        }),
+        Some(existing) if *existing != thread_local => {
+            Err(ObjectError::SymbolKindMismatch { symbol: symbol.to_owned(), thread_local })
+        }
         Some(_) => Ok(()),
         None => {
             kinds.insert(symbol.to_owned(), thread_local);
@@ -486,8 +422,7 @@ pub fn extract_kfrc_ir_from_elf(elf: &[u8]) -> Option<Vec<u8>> {
 /// emitted by a system assembler for an inline `asm!` template.
 pub fn extract_x86_64_asm_elf(obj: &[u8]) -> Result<ExtractedX86Asm, &'static str> {
     use object::{
-        Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget,
-        SectionKind, SymbolKind,
+        Object as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags, RelocationTarget, SectionKind, SymbolKind,
     };
     let file = object::File::parse(obj).map_err(|_| "unreadable assembler output")?;
     let mut text = None;
@@ -504,65 +439,39 @@ pub fn extract_x86_64_asm_elf(obj: &[u8]) -> Result<ExtractedX86Asm, &'static st
             _ => return Err("inline asm template emits data or a second section"),
         }
     }
-    if file.symbols().any(|s| {
-        s.section_index().is_some() && !matches!(s.kind(), SymbolKind::Section | SymbolKind::File)
-    }) {
+    if file
+        .symbols()
+        .any(|s| s.section_index().is_some() && !matches!(s.kind(), SymbolKind::Section | SymbolKind::File))
+    {
         return Err("inline asm template defines a symbol");
     }
     let Some(text) = text else {
-        return Ok(ExtractedX86Asm {
-            code: Vec::new(),
-            align: 1,
-            relocs: Vec::new(),
-        });
+        return Ok(ExtractedX86Asm { code: Vec::new(), align: 1, relocs: Vec::new() });
     };
     let align = text.align().max(1);
-    let code = text
-        .data()
-        .map_err(|_| "unreadable assembler output")?
-        .to_vec();
+    let code = text.data().map_err(|_| "unreadable assembler output")?.to_vec();
     let mut relocs = Vec::new();
     for (offset, r) in text.relocations() {
         let RelocationTarget::Symbol(idx) = r.target() else {
             return Err("inline asm relocation is not against a symbol");
         };
-        let sym = file
-            .symbol_by_index(idx)
-            .map_err(|_| "unreadable assembler output")?;
+        let sym = file.symbol_by_index(idx).map_err(|_| "unreadable assembler output")?;
         let kind = match r.flags() {
             _ if r.size() != 32 || !sym.is_undefined() => {
                 return Err("inline asm relocation is not a 32-bit reference to an external symbol");
             }
-            RelocationFlags::Elf {
-                r_type: object::elf::R_X86_64_PC32,
-            } => 'p',
-            RelocationFlags::Elf {
-                r_type: object::elf::R_X86_64_PLT32,
-            } => 'c',
+            RelocationFlags::Elf { r_type: object::elf::R_X86_64_PC32 } => 'p',
+            RelocationFlags::Elf { r_type: object::elf::R_X86_64_PLT32 } => 'c',
             RelocationFlags::Elf {
                 r_type:
-                    object::elf::R_X86_64_GOTPCREL
-                    | object::elf::R_X86_64_GOTPCRELX
-                    | object::elf::R_X86_64_REX_GOTPCRELX,
+                    object::elf::R_X86_64_GOTPCREL | object::elf::R_X86_64_GOTPCRELX | object::elf::R_X86_64_REX_GOTPCRELX,
             } => 'g',
             _ => return Err("inline asm relocation kind is not supported"),
         };
-        let name = sym
-            .name()
-            .map_err(|_| "unreadable assembler output")?
-            .to_string();
-        relocs.push((
-            u32::try_from(offset).map_err(|_| "inline asm template too large")?,
-            kind,
-            name,
-            r.addend(),
-        ));
+        let name = sym.name().map_err(|_| "unreadable assembler output")?.to_string();
+        relocs.push((u32::try_from(offset).map_err(|_| "inline asm template too large")?, kind, name, r.addend()));
     }
-    Ok(ExtractedX86Asm {
-        code,
-        align,
-        relocs,
-    })
+    Ok(ExtractedX86Asm { code, align, relocs })
 }
 
 #[cfg(test)]

@@ -12,9 +12,7 @@ pub(super) fn three_way_is_neg1(c: u64, rep: ThreeWayCmpRep, cmp_bits: u8) -> bo
     match rep {
         ThreeWayCmpRep::Unsigned8 => c == 0xff,
         ThreeWayCmpRep::Signed8 => {
-            c == 0xff
-                || (cmp_bits == 8 && c == u64::MAX)
-                || (cmp_bits < 64 && c == ((1u64 << cmp_bits) - 1))
+            c == 0xff || (cmp_bits == 8 && c == u64::MAX) || (cmp_bits < 64 && c == ((1u64 << cmp_bits) - 1))
         }
         ThreeWayCmpRep::SignedWide(w) => c == low_mask(w.min(cmp_bits)),
     }
@@ -28,16 +26,8 @@ enum ThreeWayStep {
 
 #[derive(Clone, Copy)]
 pub(super) enum ThreeWayArm {
-    Cmp {
-        a: ValueId,
-        b: ValueId,
-        signed: bool,
-        rep: ThreeWayCmpRep,
-    },
-    Const {
-        ord: i8,
-        rep: ThreeWayCmpRep,
-    },
+    Cmp { a: ValueId, b: ValueId, signed: bool, rep: ThreeWayCmpRep },
+    Const { ord: i8, rep: ThreeWayCmpRep },
 }
 
 fn byte_signedness(out: &Function, ty: TyId) -> Option<bool> {
@@ -53,10 +43,7 @@ fn byte_signedness(out: &Function, ty: TyId) -> Option<bool> {
     None
 }
 
-fn unwrap_three_way_wrappers(
-    out: &Function,
-    mut v: ValueId,
-) -> Option<(ValueId, [Option<ThreeWayStep>; 6], usize)> {
+fn unwrap_three_way_wrappers(out: &Function, mut v: ValueId) -> Option<(ValueId, [Option<ThreeWayStep>; 6], usize)> {
     let mut steps: [Option<ThreeWayStep>; 6] = [None; 6];
     let mut n_steps = 0usize;
     for _ in 0..6 {
@@ -65,9 +52,7 @@ fn unwrap_three_way_wrappers(
             Opcode::Copy => v = ValueId(r.a),
             Opcode::Cast if decode_cast(r.aux) == CastKind::IntToInt => {
                 let (dst_bits, dst_signed) = out.scalar_int_info(out.ty(v))?;
-                if dst_bits < 8 || n_steps >= steps.len() {
-                    return None;
-                }
+                if dst_bits < 8 || n_steps >= steps.len() { return None; }
                 steps[n_steps] = Some(ThreeWayStep::Cast(dst_bits, dst_signed));
                 n_steps += 1;
                 v = ValueId(r.a);
@@ -95,24 +80,15 @@ fn unwrap_three_way_wrappers(
                     return None;
                 }
                 let el = out.types.enum_layout(src_ty)?;
-                let kfrc_body::TagEncoding::Niche {
-                    untagged_variant, ..
-                } = el.encoding
-                else {
-                    return None;
-                };
-                if r.aux != untagged_variant {
-                    return None;
-                }
+                let kfrc_body::TagEncoding::Niche { untagged_variant, .. } = el.encoding else { return None; };
+                if r.aux != untagged_variant { return None; }
                 let dst_signed = byte_signedness(out, out.ty(v))?;
                 steps[n_steps] = Some(ThreeWayStep::Cast(8, dst_signed));
                 n_steps += 1;
                 v = src;
             }
             Opcode::BinOp if decode_binop(r.aux) == BinaryOp::BitAnd => {
-                if n_steps >= steps.len() {
-                    return None;
-                }
+                if n_steps >= steps.len() { return None; }
                 if const_scalar_of(out, ValueId(r.b)) == Some(0xff) {
                     steps[n_steps] = Some(ThreeWayStep::MaskU8);
                     n_steps += 1;
@@ -131,20 +107,13 @@ fn unwrap_three_way_wrappers(
     Some((v, steps, n_steps))
 }
 
-fn apply_three_way_steps(
-    mut rep: ThreeWayCmpRep,
-    steps: &[Option<ThreeWayStep>],
-) -> Option<ThreeWayCmpRep> {
+fn apply_three_way_steps(mut rep: ThreeWayCmpRep, steps: &[Option<ThreeWayStep>]) -> Option<ThreeWayCmpRep> {
     for step in steps.iter().rev() {
         match step.as_ref().unwrap() {
             ThreeWayStep::MaskU8 => rep = ThreeWayCmpRep::Unsigned8,
             ThreeWayStep::Cast(dst_bits, dst_signed) => {
                 if *dst_bits == 8 {
-                    rep = if *dst_signed {
-                        ThreeWayCmpRep::Signed8
-                    } else {
-                        ThreeWayCmpRep::Unsigned8
-                    };
+                    rep = if *dst_signed { ThreeWayCmpRep::Signed8 } else { ThreeWayCmpRep::Unsigned8 };
                 } else {
                     rep = match rep {
                         ThreeWayCmpRep::Signed8 => ThreeWayCmpRep::SignedWide(*dst_bits),
@@ -167,33 +136,21 @@ fn apply_three_way_steps(
 /// Unwrap transparent `Copy`, `Cast(IntToInt)`, 1-byte `Cast(Transmute)`, `BitAnd(_, 0xff)`,
 /// and 1-byte niche `VariantPayload` wrappers around `BinaryOp::Cmp(a, b)` (which yields `Ordering`
 /// bytes `{0xff (-1), 0x00 (0), 0x01 (+1)}`).
-pub(super) fn unwrap_three_way_cmp(
-    out: &Function,
-    v: ValueId,
-) -> Option<(ValueId, ValueId, bool, ThreeWayCmpRep)> {
+pub(super) fn unwrap_three_way_cmp(out: &Function, v: ValueId) -> Option<(ValueId, ValueId, bool, ThreeWayCmpRep)> {
     let (root_v, steps, n_steps) = unwrap_three_way_wrappers(out, v)?;
     let r = out.inst(root_v);
-    if r.binary_op() != Some(BinaryOp::Cmp) {
-        return None;
-    }
+    if r.binary_op() != Some(BinaryOp::Cmp) { return None; }
     let rep = apply_three_way_steps(ThreeWayCmpRep::Signed8, &steps[..n_steps])?;
     Some((ValueId(r.a), ValueId(r.b), r.is_signed(), rep))
 }
 
 /// Unwrap transparent wrappers around `Select(cond, arm_t, arm_e)` where each arm is a three-way
 /// `BinaryOp::Cmp` or an `Ordering` constant (`{-1, 0, 1}`), with at least one arm being a `Cmp`.
-pub(super) fn unwrap_select_three_way_cmp(
-    out: &Function,
-    v: ValueId,
-) -> Option<(ValueId, ThreeWayArm, ThreeWayArm)> {
-    if kfrc_cfg_ir::PassEnv::get().is_disabled("phi_three_way_cmp") {
-        return None;
-    }
+pub(super) fn unwrap_select_three_way_cmp(out: &Function, v: ValueId) -> Option<(ValueId, ThreeWayArm, ThreeWayArm)> {
+    if kfrc_cfg_ir::PassEnv::get().is_disabled("phi_three_way_cmp") { return None; }
     let (root_v, steps, n_steps) = unwrap_three_way_wrappers(out, v)?;
     let r = out.inst(root_v);
-    if r.op != Opcode::Select {
-        return None;
-    }
+    if r.op != Opcode::Select { return None; }
     let sel_ty = out.ty(root_v);
     let parse_arm = |arm: ValueId| -> Option<ThreeWayArm> {
         if let Some((a, b, signed, arm_rep)) = unwrap_three_way_cmp(out, arm) {
@@ -212,11 +169,7 @@ pub(super) fn unwrap_select_three_way_cmp(
             } else {
                 return None;
             };
-            let base_rep = if sel_signed {
-                ThreeWayCmpRep::Signed8
-            } else {
-                ThreeWayCmpRep::Unsigned8
-            };
+            let base_rep = if sel_signed { ThreeWayCmpRep::Signed8 } else { ThreeWayCmpRep::Unsigned8 };
             let rep = apply_three_way_steps(base_rep, &steps[..n_steps])?;
             return Some(ThreeWayArm::Const { ord, rep });
         }
@@ -240,9 +193,7 @@ pub(super) fn unwrap_select_three_way_cmp(
     };
     let arm_t = parse_arm(ValueId(r.a))?;
     let arm_e = parse_arm(ValueId(r.b))?;
-    if !matches!(arm_t, ThreeWayArm::Cmp { .. }) && !matches!(arm_e, ThreeWayArm::Cmp { .. }) {
-        return None;
-    }
+    if !matches!(arm_t, ThreeWayArm::Cmp { .. }) && !matches!(arm_e, ThreeWayArm::Cmp { .. }) { return None; }
     Some((ValueId(r.aux), arm_t, arm_e))
 }
 
@@ -284,9 +235,7 @@ fn eval_three_way_arm_cmp(
             _ => BinaryOp::Ge,
         }
     } else {
-        if !signed_cmp || rep == ThreeWayCmpRep::Unsigned8 {
-            return None;
-        }
+        if !signed_cmp || rep == ThreeWayCmpRep::Unsigned8 { return None; }
         let sc = kfrc_cfg_ir::eval::mask_or_sext(c, bits, true) as i64;
         if let ThreeWayArm::Const { ord, .. } = arm {
             return Some(Predicate::Constant(op.compare(i64::from(ord), sc)?));
@@ -353,33 +302,19 @@ impl Rewrite<'_> {
         }
     }
 
-    fn select_predicate(
-        &mut self,
-        out: &mut Function,
-        cond: ValueId,
-        t: Predicate,
-        e: Predicate,
-    ) -> ValueId {
+    fn select_predicate(&mut self, out: &mut Function, cond: ValueId, t: Predicate, e: Predicate) -> ValueId {
         if let (Predicate::Constant(a), Predicate::Constant(b)) = (t, e) {
             if a == b {
                 return self.fold_const(out, u64::from(a));
             }
             if out.ty(cond) == self.ty {
-                return if a {
-                    self.folded(cond)
-                } else {
-                    self.fold_inst(out, InstRec::unary(UnaryOp::Not, cond))
-                };
+                return if a { self.folded(cond) } else { self.fold_inst(out, InstRec::unary(UnaryOp::Not, cond)) };
             }
         }
         let boolean = ValueFact::UnsignedRange { min: 0, max: 1 };
         let a = self.predicate(out, t, boolean);
         let b = self.predicate(out, e, boolean);
-        if a == b {
-            self.folded(a)
-        } else {
-            self.fold_inst(out, InstRec::select(cond, a, b))
-        }
+        if a == b { self.folded(a) } else { self.fold_inst(out, InstRec::select(cond, a, b)) }
     }
 
     fn aggregate(&mut self, out: &mut Function, chosen: ValueId) -> Option<ValueId> {
@@ -457,9 +392,7 @@ pub(super) fn reduce_single_inst(
                 ConstData::VecZero => {
                     // Vector zeros share a key independent of the constant pool index.
                     let key = GvnKey { flags: 0xff, ..GvnKey::new(constant(u32::MAX), ty) };
-                    rewrite.intern(out, key, |out| {
-                        (constant(out.add_const(data).0), ValueFact::Unknown)
-                    })
+                    rewrite.intern(out, key, |out| (constant(out.add_const(data).0), ValueFact::Unknown))
                 }
                 _ => {
                     let scalar = matches!(data, ConstData::Scalar(_));
@@ -484,9 +417,7 @@ pub(super) fn reduce_single_inst(
                 return folded;
             }
             let field = match brec.op {
-                Opcode::MakeSlice | Opcode::PackWords
-                    if out.types.size_of(ty) == Some(8) =>
-                {
+                Opcode::MakeSlice | Opcode::PackWords if out.types.size_of(ty) == Some(8) => {
                     match crate::semantic::field_offset(out, base, rec.aux, ty) {
                         Some(0) => Some(brec.a),
                         Some(8) => Some(brec.b),
@@ -533,12 +464,11 @@ pub(super) fn reduce_single_inst(
             // Keep the conversion explicit; substituting the enum itself loses
             // the integer type and compares zero-extended 255 against -1.
             let allow_3way = !kfrc_cfg_ir::PassEnv::get().is_disabled("three_way_cmp_switch");
-            let base_is_direct_cmp = out.inst(base).op == Opcode::BinOp
-                && decode_binop(out.inst(base).aux) == BinaryOp::Cmp;
+            let base_is_direct_cmp =
+                out.inst(base).op == Opcode::BinOp && decode_binop(out.inst(base).aux) == BinaryOp::Cmp;
             let base_unwraps_cmp = base_is_direct_cmp
                 || (allow_3way
-                    && (unwrap_three_way_cmp(out, base).is_some()
-                        || unwrap_select_three_way_cmp(out, base).is_some()));
+                    && (unwrap_three_way_cmp(out, base).is_some() || unwrap_select_three_way_cmp(out, base).is_some()));
             if base_unwraps_cmp && let Some(el) = out.types.enum_layout(out.ty(base)) {
                 if allow_3way
                     && matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. })
@@ -559,11 +489,8 @@ pub(super) fn reduce_single_inst(
                     && matches!(el.encoding, kfrc_body::TagEncoding::Direct { .. })
                     && out.scalar_int_info(tag.ty) == Some((8, true))
                 {
-                    let cast = |src: ValueId| {
-                        InstRec::cast(CastKind::IntToInt, src)
-                    };
-                    let signed =
-                        rewrite.emit_as(out, cast(base), tag.ty, ValueFact::Unknown);
+                    let cast = |src: ValueId| InstRec::cast(CastKind::IntToInt, src);
+                    let signed = rewrite.emit_as(out, cast(base), tag.ty, ValueFact::Unknown);
                     rewrite.stats.variants_folded += 1;
                     return if tag.ty == ty {
                         signed
@@ -586,11 +513,7 @@ pub(super) fn reduce_single_inst(
                 _ => None,
             };
             if let Some(var) = known_var {
-                let disc = out
-                    .types
-                    .semantic()
-                    .discriminant(out.ty(base), var)
-                    .unwrap_or(u128::from(var));
+                let disc = out.types.semantic().discriminant(out.ty(base), var).unwrap_or(u128::from(var));
                 let dval = kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, disc);
                 rewrite.stats.variants_folded += 1;
                 return emit_const_scalar(out, bb, dval, ty, rewrite.gvn);
@@ -609,9 +532,7 @@ pub(super) fn reduce_single_inst(
                         kfrc_body::TagEncoding::Empty => None,
                         kfrc_body::TagEncoding::Niche { .. } => {
                             kfrc_cfg_ir::abi::decode_niche_variant(&out.types, base_ty, u128::from(c))
-                                .map(|(_, d)| {
-                                    kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, u128::from(d))
-                                })
+                                .map(|(_, d)| kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, u128::from(d)))
                         }
                     }
                 } else {
@@ -640,11 +561,8 @@ pub(super) fn reduce_single_inst(
                 if out.types.size_of(base_ty) == Some(8)
                     && let Some(el) = out.types.enum_layout(base_ty)
                     && el.tag.is_some_and(|t| t.offset == 0)
-                    && let kfrc_body::TagEncoding::Niche {
-                        untagged_variant,
-                        niche_variants,
-                        niche_start,
-                    } = &el.encoding
+                    && let kfrc_body::TagEncoding::Niche { untagged_variant, niche_variants, niche_start } =
+                        &el.encoding
                     && *niche_start == 0
                     && niche_variants.start() == niche_variants.end()
                 {
@@ -675,20 +593,14 @@ pub(super) fn reduce_single_inst(
             // `Option<&'static u8>::Some(&b'=')` -> `&'static u8`), unlocking downstream
             // `.rodata` constant load folding!
             if brec.op == Opcode::Const
-                && let Some(&ConstData::SymbolAddress { symbol, addend }) =
-                    out.consts.get(brec.aux as usize)
+                && let Some(&ConstData::SymbolAddress { symbol, addend }) = out.consts.get(brec.aux as usize)
             {
                 let base_ty = out.ty(base);
                 let is_niche = out
                     .types
-                    
                     .enum_layout(base_ty)
                     .is_some_and(|el| matches!(el.encoding, kfrc_body::TagEncoding::Niche { .. }));
-                if is_niche
-                    && rec.b == 0
-                    && out.types.size_of(base_ty) == Some(8)
-                    && out.types.size_of(ty) == Some(8)
-                {
+                if is_niche && rec.b == 0 && out.types.size_of(base_ty) == Some(8) && out.types.size_of(ty) == Some(8) {
                     let cid = out.add_const(ConstData::SymbolAddress { symbol, addend });
                     let pfact = if addend == 0 && out.is_weak_extern_symbol(symbol) {
                         ValueFact::Unknown
@@ -696,12 +608,7 @@ pub(super) fn reduce_single_inst(
                         ValueFact::NonNull
                     };
                     rewrite.stats.variants_folded += 1;
-                    return out.append_inst(
-                        bb,
-                        InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
-                        ty,
-                        pfact,
-                    );
+                    return out.append_inst(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0), ty, pfact);
                 }
             }
             rewrite.emit(out, InstRec::new(Opcode::VariantPayload, AliasDomain::NONE, rec.aux, base.0, rec.b))
@@ -716,9 +623,7 @@ pub(super) fn reduce_single_inst(
             {
                 return value;
             }
-            if is_len
-                && let Some(len) = crate::semantic::slice_len_facts(out, base).and_then(|f| f.as_const())
-            {
+            if is_len && let Some(len) = crate::semantic::slice_len_facts(out, base).and_then(|f| f.as_const()) {
                 rewrite.stats.aggregates_folded += 1;
                 return emit_const_scalar(out, bb, len, ty, rewrite.gvn);
             }
@@ -732,9 +637,7 @@ pub(super) fn reduce_single_inst(
             let r = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.b)), rewrite.gvn);
             let op = decode_binop(rec.aux);
 
-            let int_info = out
-                .scalar_int_info(out.ty(l))
-                .filter(|&(bits, _)| bits > 0 && bits <= 64);
+            let int_info = out.scalar_int_info(out.ty(l)).filter(|&(bits, _)| bits > 0 && bits <= 64);
             let is_int_64 = int_info.is_some();
             if int_info.is_none()
                 && let Some(answer) = crate::wide_int::compare(out, op, rec.is_signed(), l, r)
@@ -744,13 +647,8 @@ pub(super) fn reduce_single_inst(
 
             if let Some((int_bits, int_ty_signed)) = int_info
                 && let (Some(lc), Some(rc)) = (const_scalar_of(out, l), const_scalar_of(out, r))
-                && let Ok(res) = kfrc_cfg_ir::eval::eval_binop_typed(
-                    op,
-                    lc,
-                    rc,
-                    int_bits,
-                    rec.is_signed() || int_ty_signed,
-                )
+                && let Ok(res) =
+                    kfrc_cfg_ir::eval::eval_binop_typed(op, lc, rc, int_bits, rec.is_signed() || int_ty_signed)
             {
                 return rewrite.fold_const(out, res);
             }
@@ -799,19 +697,14 @@ pub(super) fn reduce_single_inst(
             }
 
             // Fold `Eq/Ne(SymbolAddr | Const(SymbolAddress), 0)` -> `false` / `true`.
-            if !PassEnv::get().is_disabled("reduce_select_niche")
-                && matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-            {
+            if !PassEnv::get().is_disabled("reduce_select_niche") && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
                 let is_nonnull_sym = |mut v: ValueId| -> bool {
                     for _ in 0..4 {
                         let r = out.inst(v);
-                        if r.is_dead() {
-                            return false;
-                        }
+                        if r.is_dead() { return false; }
                         match r.op {
                             Opcode::SymbolAddr => {
-                                return !out
-                                    .is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(r.aux));
+                                return !out.is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(r.aux));
                             }
                             Opcode::Const => {
                                 return matches!(
@@ -826,8 +719,7 @@ pub(super) fn reduce_single_inst(
                                     decode_cast(r.aux),
                                     CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt
                                 ) && out.types.size_of(out.ty(v)) == Some(8)
-                                    && out.types.size_of(out.ty(ValueId(r.a)))
-                                        == Some(8) =>
+                                    && out.types.size_of(out.ty(ValueId(r.a))) == Some(8) =>
                             {
                                 v = ValueId(r.a);
                             }
@@ -866,16 +758,10 @@ pub(super) fn reduce_single_inst(
                 let mask = u64::MAX >> (64 - bits);
                 for (value, k_val) in [(l, r), (r, l)] {
                     let sel = out.inst(value);
-                    let Some(k_raw) = const_scalar_of(out, k_val) else {
-                        continue;
-                    };
-                    if sel.op != Opcode::Select || (!sel_niche_enabled && k_raw != 0) {
-                        continue;
-                    }
+                    let Some(k_raw) = const_scalar_of(out, k_val) else { continue; };
+                    if sel.op != Opcode::Select || (!sel_niche_enabled && k_raw != 0) { continue; }
                     let cond = ValueId(sel.aux);
-                    if out.ty(cond) != ty {
-                        continue;
-                    }
+                    if out.ty(cond) != ty { continue; }
                     let km = k_raw & mask;
                     let arm_eq = |v: ValueId| -> Option<bool> {
                         if let Some(n) = const_scalar_of(out, v) {
@@ -900,8 +786,7 @@ pub(super) fn reduce_single_inst(
                         }
                         None
                     };
-                    if let (Some(t_eq), Some(e_eq)) = (arm_eq(ValueId(sel.a)), arm_eq(ValueId(sel.b)))
-                    {
+                    if let (Some(t_eq), Some(e_eq)) = (arm_eq(ValueId(sel.a)), arm_eq(ValueId(sel.b))) {
                         let want_eq = op == BinaryOp::Eq;
                         rewrite.stats.constants_folded += 1;
                         if t_eq == e_eq {
@@ -919,16 +804,13 @@ pub(super) fn reduce_single_inst(
             // Apply the same predicate to a direct Ordering and to both
             // arms of a select. Only materialize after both arms match.
             if op.is_predicate() {
-                let cmp = const_scalar_of(out, r).map(|c| (l, c, op)).or_else(|| {
-                    const_scalar_of(out, l).map(|c| (r, c, op.swapped_predicate()))
-                });
+                let cmp = const_scalar_of(out, r)
+                    .map(|c| (l, c, op))
+                    .or_else(|| const_scalar_of(out, l).map(|c| (r, c, op.swapped_predicate())));
                 if let Some((v, c, pred)) = cmp {
                     let (bits, signed) = int_info.unwrap_or((8, false));
-                    let eval = |arm| {
-                        eval_three_way_arm_cmp(
-                            arm, pred, c, rec.is_signed() || signed, bits, out, path_facts,
-                        )
-                    };
+                    let eval =
+                        |arm| eval_three_way_arm_cmp(arm, pred, c, rec.is_signed() || signed, bits, out, path_facts);
                     if let Some((a, b, signed, rep)) = unwrap_three_way_cmp(out, v) {
                         if let Some(p) = eval(ThreeWayArm::Cmp { a, b, signed, rep }) {
                             rewrite.stats.constants_folded += 1;
@@ -949,9 +831,17 @@ pub(super) fn reduce_single_inst(
             {
                 let int_bits_u64 = u64::from(int_bits);
                 match op {
-                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Sub | BinaryOp::SubUnchecked
-                    | BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor
-                    | BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked
+                    BinaryOp::Add
+                    | BinaryOp::AddUnchecked
+                    | BinaryOp::Sub
+                    | BinaryOp::SubUnchecked
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitOrDisjoint
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::ShlUnchecked
+                    | BinaryOp::Shr
+                    | BinaryOp::ShrUnchecked
                         if rc == 0 =>
                     {
                         return rewrite.folded(l);
@@ -969,14 +859,10 @@ pub(super) fn reduce_single_inst(
                         if relax_ty && dst_info.is_some() {
                             for _ in 0..4 {
                                 let ir = out.inst(inner_l);
-                                if ir.is_dead() {
-                                    break;
-                                }
+                                if ir.is_dead() { break; }
                                 let unwrap = ir.op == Opcode::Copy
                                     || matches!(ir.cast_kind(), Some(CastKind::IntToInt | CastKind::Transmute));
-                                if unwrap
-                                    && out.scalar_int_info(out.ty(ValueId(ir.a))) == dst_info
-                                {
+                                if unwrap && out.scalar_int_info(out.ty(ValueId(ir.a))) == dst_info {
                                     inner_l = ValueId(ir.a);
                                 } else {
                                     break;
@@ -988,10 +874,7 @@ pub(super) fn reduce_single_inst(
                             && lrec.op == Opcode::BinOp
                             && matches!(
                                 decode_binop(lrec.aux),
-                                BinaryOp::Add
-                                    | BinaryOp::AddUnchecked
-                                    | BinaryOp::Sub
-                                    | BinaryOp::SubUnchecked
+                                BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Sub | BinaryOp::SubUnchecked
                             )
                             && (if relax_ty {
                                 dst_info.is_some()
@@ -1003,31 +886,15 @@ pub(super) fn reduce_single_inst(
                             && let Some(c1) = const_scalar_of(out, ValueId(lrec.b))
                         {
                             let mask = low_mask(int_bits);
-                            let inner_sub = matches!(
-                                decode_binop(lrec.aux),
-                                BinaryOp::Sub | BinaryOp::SubUnchecked
-                            );
+                            let inner_sub = matches!(decode_binop(lrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked);
                             let outer_sub = matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked);
-                            let d1 = if inner_sub {
-                                0u64.wrapping_sub(c1)
-                            } else {
-                                c1
-                            };
-                            let d2 = if outer_sub {
-                                0u64.wrapping_sub(rc)
-                            } else {
-                                rc
-                            };
+                            let d1 = if inner_sub { 0u64.wrapping_sub(c1) } else { c1 };
+                            let d2 = if outer_sub { 0u64.wrapping_sub(rc) } else { rc };
                             let net = d1.wrapping_add(d2) & mask;
                             if net == 0 {
-                                if let Some(coerced) = coerce_extracted_value(
-                                    out,
-                                    bb,
-                                    ValueId(lrec.a),
-                                    ty,
-                                    rewrite.gvn,
-                                    rewrite.stats,
-                                ) {
+                                if let Some(coerced) =
+                                    coerce_extracted_value(out, bb, ValueId(lrec.a), ty, rewrite.gvn, rewrite.stats)
+                                {
                                     return rewrite.folded(coerced);
                                 }
                             } else {
@@ -1055,9 +922,7 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                     }
-                    BinaryOp::Mul | BinaryOp::MulUnchecked | BinaryOp::Div | BinaryOp::DivExact
-                        if rc == 1 =>
-                    {
+                    BinaryOp::Mul | BinaryOp::MulUnchecked | BinaryOp::Div | BinaryOp::DivExact if rc == 1 => {
                         return rewrite.folded(l);
                     }
                     BinaryOp::Mul | BinaryOp::MulUnchecked | BinaryOp::BitAnd if rc == 0 => {
@@ -1075,9 +940,7 @@ pub(super) fn reduce_single_inst(
                     }
                     // Unsigned `x / 2^k` -> `x >> k` (only when `k < int_bits`)
                     BinaryOp::Div | BinaryOp::DivExact
-                        if !rec.is_signed()
-                            && rc.is_power_of_two()
-                            && (rc.trailing_zeros() as u64) < int_bits_u64 =>
+                        if !rec.is_signed() && rc.is_power_of_two() && (rc.trailing_zeros() as u64) < int_bits_u64 =>
                     {
                         let shift = rc.trailing_zeros() as u64;
                         let sh_val = emit_const_scalar(out, bb, shift, ty, rewrite.gvn);
@@ -1092,24 +955,15 @@ pub(super) fn reduce_single_inst(
                         let orig_l_uses = input.inst(ValueId(rec.a)).uses;
                         if lrec.op == Opcode::BinOp
                             && !lrec.is_signed()
-                            && matches!(
-                                decode_binop(lrec.aux),
-                                BinaryOp::Div | BinaryOp::DivExact
-                            )
+                            && matches!(decode_binop(lrec.aux), BinaryOp::Div | BinaryOp::DivExact)
                             && let Some(c1) = const_scalar_of(out, ValueId(lrec.b))
-                            && let Some(rule) = crate::algebra::simplify_unsigned_div_div(
-                                c1,
-                                rc,
-                                int_bits_u64 as u32,
-                            )
+                            && let Some(rule) = crate::algebra::simplify_unsigned_div_div(c1, rc, int_bits_u64 as u32)
                         {
                             match rule {
                                 crate::algebra::AlgebraRewrite::Const(v) => {
                                     return rewrite.fold_const(out, v);
                                 }
-                                crate::algebra::AlgebraRewrite::BinOpConst { op, new_rhs }
-                                    if orig_l_uses <= 1 =>
-                                {
+                                crate::algebra::AlgebraRewrite::BinOpConst { op, new_rhs } if orig_l_uses <= 1 => {
                                     rewrite.stats.constants_folded += 1;
                                     let c_val = emit_const_scalar(out, bb, new_rhs, ty, rewrite.gvn);
                                     let mut nrec = InstRec::new(
@@ -1119,10 +973,7 @@ pub(super) fn reduce_single_inst(
                                         lrec.a,
                                         c_val.0,
                                     );
-                                    if matches!(
-                                        op,
-                                        BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem
-                                    ) {
+                                    if matches!(op, BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem) {
                                         nrec.flags |= kfrc_cfg_ir::ir::inst_flags::PINNED;
                                     }
                                     return rewrite.emit(out, nrec);
@@ -1134,9 +985,7 @@ pub(super) fn reduce_single_inst(
                     // Engine B: Unsigned `((x / C1) / C2 ...) <cmp> K -> x <cmp'> thresh`
                     // (walks nested constant divisions so branches resolve directly on `x`
                     // without duplicating any `(div, rem)` hardware multiplies!).
-                    BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le
-                        if !rec.is_signed() =>
-                    {
+                    BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le if !rec.is_signed() => {
                         if let Some((lhs_bits, false)) = out.scalar_int_info(out.ty(l)) {
                             let mut cur_val = l;
                             let mut cur_op = op;
@@ -1147,18 +996,14 @@ pub(super) fn reduce_single_inst(
                                 let crec = out.inst(cur_val);
                                 if crec.op == Opcode::BinOp
                                     && !crec.is_signed()
-                                    && matches!(
-                                        decode_binop(crec.aux),
-                                        BinaryOp::Div | BinaryOp::DivExact
-                                    )
+                                    && matches!(decode_binop(crec.aux), BinaryOp::Div | BinaryOp::DivExact)
                                     && let Some(c1) = const_scalar_of(out, ValueId(crec.b))
-                                    && let Some(rule) =
-                                        crate::algebra::simplify_unsigned_div_cmp(
-                                            c1,
-                                            cur_op,
-                                            cur_k,
-                                            u32::from(lhs_bits),
-                                        )
+                                    && let Some(rule) = crate::algebra::simplify_unsigned_div_cmp(
+                                        c1,
+                                        cur_op,
+                                        cur_k,
+                                        u32::from(lhs_bits),
+                                    )
                                 {
                                     rewrote = true;
                                     match rule {
@@ -1166,10 +1011,7 @@ pub(super) fn reduce_single_inst(
                                             folded_const = Some(v);
                                             break;
                                         }
-                                        crate::algebra::AlgebraRewrite::BinOpConst {
-                                            op: next_op,
-                                            new_rhs,
-                                        } => {
+                                        crate::algebra::AlgebraRewrite::BinOpConst { op: next_op, new_rhs } => {
                                             cur_val = ValueId(crec.a);
                                             cur_op = next_op;
                                             cur_k = new_rhs;
@@ -1235,25 +1077,16 @@ pub(super) fn reduce_single_inst(
                         let lrec = out.inst(l);
                         // Unsigned `(lo | (hi << rc)) >> rc -> hi` when `lo < (1 << rc)` and
                         // `hi` fits in `bits - rc` unsigned bits (zero-cost SROA bit-unpack).
-                        if matches!(lrec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint))
-                            && rc > 0
-                        {
+                        if matches!(lrec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint)) && rc > 0 {
                             let fits_below = |val: ValueId, shift: u64| -> bool {
                                 let r = out.inst(val);
                                 if r.cast_kind() == Some(CastKind::IntToInt) {
                                     let st = out.ty(ValueId(r.a));
-                                    if out
-                                        .scalar_int_info(st)
-                                        .is_some_and(|(sb, sgn)| !sgn && u64::from(sb) <= shift)
-                                    {
+                                    if out.scalar_int_info(st).is_some_and(|(sb, sgn)| !sgn && u64::from(sb) <= shift) {
                                         return true;
                                     }
                                 }
-                                let lim = if shift >= 64 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << shift) - 1
-                                };
+                                let lim = if shift >= 64 { u64::MAX } else { (1u64 << shift) - 1 };
                                 match out.fact(val) {
                                     ValueFact::Const(c) => c <= lim,
                                     ValueFact::UnsignedRange { max, .. } => max <= lim,
@@ -1302,9 +1135,8 @@ pub(super) fn reduce_single_inst(
                                 let base_fits = match out.inst(base).op {
                                     Opcode::Cast if decode_cast(out.inst(base).aux) == CastKind::IntToInt => {
                                         let src_ty = out.ty(ValueId(out.inst(base).a));
-                                        out.scalar_int_info(src_ty).is_some_and(|(sb, sgn)| {
-                                            !sgn && (sb as u64) + prev_c <= bits
-                                        })
+                                        out.scalar_int_info(src_ty)
+                                            .is_some_and(|(sb, sgn)| !sgn && (sb as u64) + prev_c <= bits)
                                     }
                                     _ => match out.fact(base) {
                                         ValueFact::UnsignedRange { max, .. } => {
@@ -1318,13 +1150,11 @@ pub(super) fn reduce_single_inst(
                                     if prev_c == rc {
                                         return base;
                                     } else if prev_c > rc {
-                                        let sh_val =
-                                            emit_const_scalar(out, bb, prev_c - rc, ty, rewrite.gvn);
+                                        let sh_val = emit_const_scalar(out, bb, prev_c - rc, ty, rewrite.gvn);
                                         let nrec = InstRec::binop(BinaryOp::Shl, false, base.0, sh_val.0);
                                         return rewrite.emit(out, nrec);
                                     } else {
-                                        let sh_val =
-                                            emit_const_scalar(out, bb, rc - prev_c, ty, rewrite.gvn);
+                                        let sh_val = emit_const_scalar(out, bb, rc - prev_c, ty, rewrite.gvn);
                                         let nrec = InstRec::binop(BinaryOp::Shr, false, base.0, sh_val.0);
                                         return rewrite.emit(out, nrec);
                                     }
@@ -1365,38 +1195,23 @@ pub(super) fn reduce_single_inst(
                         // or unsigned zero-extending `Cast(IntToInt)`).
                         let redundant_mask = if out.same_bank_and_scalar_width(ty, out.ty(l)) {
                             let by_fact = match out.fact(l) {
-                                ValueFact::UnsignedRange { max, .. } => {
-                                    (rc & rc.wrapping_add(1)) == 0 && max <= rc
-                                }
+                                ValueFact::UnsignedRange { max, .. } => (rc & rc.wrapping_add(1)) == 0 && max <= rc,
                                 _ => false,
                             };
                             let by_cast = {
                                 let lrec = out.inst(l);
                                 lrec.cast_kind() == Some(CastKind::IntToInt)
-                                    && out
-                                        .scalar_int_info(out.ty(ValueId(lrec.a)))
-                                        .is_some_and(|(sb, signed)| {
-                                            !signed
-                                                && sb > 0
-                                                && sb < 64
-                                                && (((1u64 << sb) - 1) & !rc) == 0
-                                        })
+                                    && out.scalar_int_info(out.ty(ValueId(lrec.a))).is_some_and(|(sb, signed)| {
+                                        !signed && sb > 0 && sb < 64 && (((1u64 << sb) - 1) & !rc) == 0
+                                    })
                             };
-                            let by_semantic =
-                                !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_lattice_v2")
-                                    && if !kfrc_cfg_ir::PassEnv::get()
-                                        .is_disabled("semantic_query_wiring")
-                                    {
-                                        crate::semantic::SemanticQuery::with_block_rel(
-                                            out,
-                                            &[],
-                                            Some(&path_facts.rel),
-                                        )
+                            let by_semantic = !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_lattice_v2")
+                                && if !kfrc_cfg_ir::PassEnv::get().is_disabled("semantic_query_wiring") {
+                                    crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&path_facts.rel))
                                         .is_mask_redundant(l, rc, None)
-                                    } else {
-                                        crate::semantic::seed_value_facts(out, l)
-                                            .is_some_and(|sf| sf.is_mask_redundant(rc))
-                                    };
+                                } else {
+                                    crate::semantic::seed_value_facts(out, l).is_some_and(|sf| sf.is_mask_redundant(rc))
+                                };
                             by_fact || by_cast || by_semantic
                         } else {
                             false
@@ -1409,9 +1224,7 @@ pub(super) fn reduce_single_inst(
                             && let Some(prev_c) = const_scalar_of(out, ValueId(lrec.b))
                         {
                             let combined = prev_c & rc;
-                            if combined == prev_c
-                                && out.same_bank_and_scalar_width(ty, out.ty(l))
-                            {
+                            if combined == prev_c && out.same_bank_and_scalar_width(ty, out.ty(l)) {
                                 return rewrite.folded(l);
                             }
                             let mask_val = emit_const_scalar(out, bb, combined, ty, rewrite.gvn);
@@ -1428,21 +1241,13 @@ pub(super) fn reduce_single_inst(
                         if !kfrc_cfg_ir::PassEnv::get().is_disabled("wave6_algebra")
                             && lrec.op == Opcode::BinOp
                             && !lrec.is_pinned()
-                            && matches!(
-                                decode_binop(lrec.aux),
-                                BinaryOp::Sub | BinaryOp::SubUnchecked
-                            )
+                            && matches!(decode_binop(lrec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
                             && !out.types.shape(out.ty(ValueId(lrec.a))).is_float()
                             && out.ty(ValueId(lrec.a)) == out.ty(ValueId(lrec.b))
                             && out.ty(ValueId(lrec.a)) == out.ty(l)
                         {
-                            let mut nrec = InstRec::new(
-                                Opcode::BinOp,
-                                AliasDomain::NONE,
-                                encode_binop(op),
-                                lrec.a,
-                                lrec.b,
-                            );
+                            let mut nrec =
+                                InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), lrec.a, lrec.b);
                             if rec.is_signed() {
                                 nrec.flags |= kfrc_cfg_ir::ir::inst_flags::SIGNED;
                             }
@@ -1454,20 +1259,14 @@ pub(super) fn reduce_single_inst(
                             let srec = out.inst(ValueId(lrec.a));
                             if srec.op == Opcode::BinOp
                                 && !srec.is_signed()
-                                && matches!(
-                                    decode_binop(srec.aux),
-                                    BinaryOp::Shr | BinaryOp::ShrUnchecked
-                                )
+                                && matches!(decode_binop(srec.aux), BinaryOp::Shr | BinaryOp::ShrUnchecked)
                                 && let Some(k) = const_scalar_of(out, ValueId(srec.b))
                                 && k > 0
                                 && k < 31
                             {
                                 let x_val = ValueId(srec.a);
                                 let x_ty = out.ty(x_val);
-                                if out
-                                    .scalar_int_info(x_ty)
-                                    .is_some_and(|(xb, _)| k < u64::from(xb))
-                                {
+                                if out.scalar_int_info(x_ty).is_some_and(|(xb, _)| k < u64::from(xb)) {
                                     let bit_mask = emit_const_scalar(out, bb, 1u64 << k, x_ty, rewrite.gvn);
                                     let test = InstRec::binop(BinaryOp::BitAnd, false, x_val.0, bit_mask.0);
                                     let masked = rewrite.emit_as(out, test, x_ty, ValueFact::Unknown);
@@ -1486,17 +1285,13 @@ pub(super) fn reduce_single_inst(
                     }
                     _ => {}
                 }
-                if matches!((op, rc), (BinaryOp::Ne, 0) | (BinaryOp::Eq, 1))
-                    && is_zero_or_one_val(out, l)
-                {
+                if matches!((op, rc), (BinaryOp::Ne, 0) | (BinaryOp::Eq, 1)) && is_zero_or_one_val(out, l) {
                     rewrite.stats.constants_folded += 1;
                     if out.ty(l) == ty {
                         return l;
                     }
                     let lrec = out.inst(l);
-                    if lrec.cast_kind() == Some(CastKind::IntToInt)
-                        && out.ty(ValueId(lrec.a)) == ty
-                    {
+                    if lrec.cast_kind() == Some(CastKind::IntToInt) && out.ty(ValueId(lrec.a)) == ty {
                         return ValueId(lrec.a);
                     }
                     let nrec = InstRec::cast(CastKind::IntToInt, l);
@@ -1517,21 +1312,15 @@ pub(super) fn reduce_single_inst(
             if op == BinaryOp::BitAnd && matches!(out.types.shape(ty), TypeShape::Bool) {
                 let parse_unsigned_cmp = |v: ValueId| -> Option<(ValueId, BinaryOp, u64, u32)> {
                     let r0 = out.inst(v);
-                    if r0.op != Opcode::BinOp || r0.is_signed() {
-                        return None;
-                    }
+                    if r0.op != Opcode::BinOp || r0.is_signed() { return None; }
                     let cop = decode_binop(r0.aux);
                     let a = ValueId(r0.a);
                     let b = ValueId(r0.b);
-                    let (bits, false) = out.scalar_int_info(out.ty(a))? else {
-                        return None;
-                    };
+                    let (bits, false) = out.scalar_int_info(out.ty(a))? else { return None; };
                     if let Some(c) = const_scalar_of(out, b) {
                         Some((a, cop, c, u32::from(bits)))
                     } else if let Some(c) = const_scalar_of(out, a) {
-                        if !matches!(cop, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
-                            return None;
-                        }
+                        if !matches!(cop, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) { return None; }
                         let flipped = cop.swapped_predicate();
                         Some((b, flipped, c, u32::from(bits)))
                     } else {
@@ -1555,19 +1344,14 @@ pub(super) fn reduce_single_inst(
                         None
                     };
                     if let Some((lo, uop, hi)) = lower_upper
-                        && let Some(rule) =
-                            crate::algebra::simplify_unsigned_range_and(lo, uop, hi, b1)
+                        && let Some(rule) = crate::algebra::simplify_unsigned_range_and(lo, uop, hi, b1)
                     {
                         rewrite.stats.constants_folded += 1;
                         match rule {
                             crate::algebra::AlgebraRewrite::Const(v) => {
                                 return emit_const_scalar(out, bb, v, ty, rewrite.gvn);
                             }
-                            crate::algebra::AlgebraRewrite::RangeSubCmp {
-                                sub_const,
-                                cmp_op,
-                                cmp_const,
-                            } => {
+                            crate::algebra::AlgebraRewrite::RangeSubCmp { sub_const, cmp_op, cmp_const } => {
                                 let x_ty = out.ty(x1);
                                 let lo_v = emit_const_scalar(out, bb, sub_const, x_ty, rewrite.gvn);
                                 let sub = InstRec::binop(BinaryOp::Sub, false, x1.0, lo_v.0);
@@ -1589,9 +1373,7 @@ pub(super) fn reduce_single_inst(
             }
             if is_int_64 && let Some(lc) = const_scalar_of(out, l) {
                 match op {
-                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::BitOr | BinaryOp::BitXor
-                        if lc == 0 =>
-                    {
+                    BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::BitOr | BinaryOp::BitXor if lc == 0 => {
                         return rewrite.folded(r);
                     }
                     // `0 - x` -> `UnaryOp::Neg(x)` (3B `neg` vs 12B `xor + mov + sub`!)
@@ -1611,8 +1393,12 @@ pub(super) fn reduce_single_inst(
             }
             if is_int_64 && l == r {
                 match op {
-                    BinaryOp::Sub | BinaryOp::SubUnchecked | BinaryOp::BitXor | BinaryOp::Lt
-                    | BinaryOp::Gt | BinaryOp::Ne => {
+                    BinaryOp::Sub
+                    | BinaryOp::SubUnchecked
+                    | BinaryOp::BitXor
+                    | BinaryOp::Lt
+                    | BinaryOp::Gt
+                    | BinaryOp::Ne => {
                         return rewrite.fold_const(out, 0);
                     }
                     BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge => {
@@ -1639,15 +1425,11 @@ pub(super) fn reduce_single_inst(
                         if relax_ptr {
                             for _ in 0..4 {
                                 let ir = out.inst(cur_l);
-                                if ir.is_dead() {
-                                    break;
-                                }
+                                if ir.is_dead() { break; }
                                 let is_thin_ptr_cast = ir.op == Opcode::Copy
                                     || (ir.cast_kind() == Some(CastKind::PtrToPtr)
-                                        && out.types.size_of(out.ty(cur_l))
-                                            == Some(8)
-                                        && out.types.size_of(out.ty(ValueId(ir.a)))
-                                            == Some(8));
+                                        && out.types.size_of(out.ty(cur_l)) == Some(8)
+                                        && out.types.size_of(out.ty(ValueId(ir.a))) == Some(8));
                                 if is_thin_ptr_cast {
                                     cur_l = ValueId(ir.a);
                                 } else {
@@ -1660,9 +1442,7 @@ pub(super) fn reduce_single_inst(
                             match out.types.shape(p_ty) {
                                 TypeShape::RawPointer { pointee, .. }
                                 | TypeShape::Reference { pointee, .. }
-                                | TypeShape::PlaceAddress { pointee } => {
-                                    out.types.size_of(*pointee)
-                                }
+                                | TypeShape::PlaceAddress { pointee } => out.types.size_of(*pointee),
                                 _ => None,
                             }
                         };
@@ -1670,13 +1450,11 @@ pub(super) fn reduce_single_inst(
                             && lrec.binary_op() == Some(BinaryOp::Offset)
                             && (if relax_ptr {
                                 out.types.size_of(out.ty(cur_l)) == Some(8)
-                                    && out.types.size_of(out.ty(ValueId(lrec.a)))
-                                        == Some(8)
+                                    && out.types.size_of(out.ty(ValueId(lrec.a))) == Some(8)
                                     && out.types.size_of(ty) == Some(8)
                                     && ptr_stride(out.ty(cur_l)).is_some()
                                     && ptr_stride(out.ty(cur_l)) == ptr_stride(ty)
-                                    && out.scalar_int_info(out.ty(ValueId(lrec.b)))
-                                        == out.scalar_int_info(out.ty(r))
+                                    && out.scalar_int_info(out.ty(ValueId(lrec.b))) == out.scalar_int_info(out.ty(r))
                             } else {
                                 out.ty(cur_l) == ty
                                     && out.ty(ValueId(lrec.a)) == ty
@@ -1743,21 +1521,13 @@ pub(super) fn reduce_single_inst(
                     let elem_size = match out.types.shape(base_ty) {
                         TypeShape::RawPointer { pointee, .. }
                         | TypeShape::Reference { pointee, .. }
-                        | TypeShape::PlaceAddress { pointee } => {
-                            out.types.size_of(*pointee)
-                        }
+                        | TypeShape::PlaceAddress { pointee } => out.types.size_of(*pointee),
                         _ => None,
                     };
                     // STRICT ZST GUARD: For ZST (`elem_size == 0`), `p.add(1) == p.add(2)` is true;
                     // NEVER fold to `1 == 2`!
                     if elem_size.is_some_and(|sz| sz > 0) {
-                        let cmp_rec = InstRec::new(
-                            Opcode::BinOp,
-                            AliasDomain::NONE,
-                            encode_binop(op),
-                            lrec.b,
-                            rrec.b,
-                        );
+                        let cmp_rec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(op), lrec.b, rrec.b);
                         return rewrite.fold_inst(out, cmp_rec);
                     }
                 }
@@ -1772,11 +1542,7 @@ pub(super) fn reduce_single_inst(
                 {
                     // Removing the count mask is only valid if the replacement
                     // shift itself wraps. An unchecked shift would require s < bits.
-                    let wrapping = if op == BinaryOp::ShlUnchecked {
-                        BinaryOp::Shl
-                    } else {
-                        BinaryOp::Shr
-                    };
+                    let wrapping = if op == BinaryOp::ShlUnchecked { BinaryOp::Shl } else { BinaryOp::Shr };
                     let mut nrec = InstRec::binop(wrapping, rec.is_signed(), l.0, rrec.a);
                     nrec.flags = rec.flags;
                     return rewrite.fold_inst(out, nrec);
@@ -1792,8 +1558,7 @@ pub(super) fn reduce_single_inst(
                     return rewrite.folded(index);
                 }
                 let lrec = out.inst(l);
-                if matches!(lrec.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked))
-                {
+                if matches!(lrec.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked)) {
                     if ValueId(lrec.a) == r {
                         return rewrite.folded(ValueId(lrec.b));
                     }
@@ -1805,16 +1570,22 @@ pub(super) fn reduce_single_inst(
                 // Adjacent scaled indices: (i + delta) * k - i * k.
                 // The distance is constant even if either product wrapped.
                 // Keep the original indices for all ordering / bounds tests.
-                if lrec.op == Opcode::BinOp && rrec.op == Opcode::BinOp
+                if lrec.op == Opcode::BinOp
+                    && rrec.op == Opcode::BinOp
                     && matches!(decode_binop(lrec.aux), BinaryOp::Mul | BinaryOp::MulUnchecked)
                     && matches!(decode_binop(rrec.aux), BinaryOp::Mul | BinaryOp::MulUnchecked)
                     && lrec.b == rrec.b
                     && let Some((bits, false)) = int_info
-                    && [ty, out.ty(l), out.ty(r), out.ty(ValueId(lrec.a)),
-                        out.ty(ValueId(rrec.a)), out.ty(ValueId(lrec.b))].iter().all(|&t| {
-                        matches!(out.types.shape(t), TypeShape::Int { .. })
-                            && out.scalar_int_info(t) == int_info
-                    })
+                    && [
+                        ty,
+                        out.ty(l),
+                        out.ty(r),
+                        out.ty(ValueId(lrec.a)),
+                        out.ty(ValueId(rrec.a)),
+                        out.ty(ValueId(lrec.b)),
+                    ]
+                    .iter()
+                    .all(|&t| matches!(out.types.shape(t), TypeShape::Int { .. }) && out.scalar_int_info(t) == int_info)
                     && let Some(scale) = const_scalar_of(out, ValueId(lrec.b))
                     && let InstRec { op: Opcode::BinOp, a, b, aux, .. } = out.inst(ValueId(lrec.a))
                     && a == rrec.a
@@ -1824,22 +1595,16 @@ pub(super) fn reduce_single_inst(
                     let distance = scale.wrapping_mul(delta) & (u64::MAX >> (64 - bits));
                     return rewrite.fold_const(out, distance);
                 }
-                if matches!(rrec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
-                    && ValueId(rrec.a) == l
-                {
+                if matches!(rrec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked)) && ValueId(rrec.a) == l {
                     return rewrite.folded(ValueId(rrec.b));
                 }
             } else if is_int_64 && matches!(op, BinaryOp::Add | BinaryOp::AddUnchecked) {
                 let lrec = out.inst(l);
-                if matches!(lrec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
-                    && ValueId(lrec.b) == r
-                {
+                if matches!(lrec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked)) && ValueId(lrec.b) == r {
                     return rewrite.folded(ValueId(lrec.a));
                 }
                 let rrec = out.inst(r);
-                if matches!(rrec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
-                    && ValueId(rrec.b) == l
-                {
+                if matches!(rrec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked)) && ValueId(rrec.b) == l {
                     return rewrite.folded(ValueId(rrec.a));
                 }
             }
@@ -1867,23 +1632,20 @@ pub(super) fn reduce_single_inst(
             {
                 return rewrite.fold_const(out, u64::from(b_res));
             }
-            let mut nrec = InstRec::new(
-                Opcode::BinOp,
-                AliasDomain::NONE,
-                encode_binop(final_op),
-                ca.0,
-                cb.0,
-            );
+            let mut nrec = InstRec::new(Opcode::BinOp, AliasDomain::NONE, encode_binop(final_op), ca.0, cb.0);
             nrec.flags = rec.flags;
             // A range on the result can be retained on the wrapping form
             // only when the inputs already rule out overflow.
-            if final_op == BinaryOp::AddUnchecked && !rec.is_signed() && !rec.is_pinned()
+            if final_op == BinaryOp::AddUnchecked
+                && !rec.is_signed()
+                && !rec.is_pinned()
                 && matches!(fact, ValueFact::UnsignedRange { .. })
                 && path_facts.unsigned_sum_fits(out, ty, ca, cb)
             {
                 nrec.aux = encode_binop(BinaryOp::Add);
             }
-            let result_fact = if final_op == BinaryOp::Sub && !rec.is_signed()
+            let result_fact = if final_op == BinaryOp::Sub
+                && !rec.is_signed()
                 && fact == ValueFact::Unknown
                 && out.types.shape(ty).is_unsigned_int()
                 && is_int_64
@@ -1899,8 +1661,7 @@ pub(super) fn reduce_single_inst(
             let x = resolve_val(val_map, ValueId(rec.a));
             let uop = decode_unop(rec.aux);
             if let Some(xc) = const_scalar_of(out, x)
-                && let Some(res) =
-                    kfrc_cfg_ir::eval::eval_unop_typed(uop, xc, out.types.shape(ty))
+                && let Some(res) = kfrc_cfg_ir::eval::eval_unop_typed(uop, xc, out.types.shape(ty))
             {
                 return rewrite.fold_const(out, res);
             }
@@ -1951,12 +1712,9 @@ pub(super) fn reduce_single_inst(
             let strip_ptr_copy = |mut v: ValueId| -> ValueId {
                 for _ in 0..4 {
                     let r = out.inst(v);
-                    if r.is_dead() {
-                        break;
-                    }
+                    if r.is_dead() { break; }
                     if r.op == Opcode::Copy
-                        || (r.is_pointer_cast()
-                            && out.same_bank_and_scalar_width(out.ty(v), out.ty(ValueId(r.a))))
+                        || (r.is_pointer_cast() && out.same_bank_and_scalar_width(out.ty(v), out.ty(ValueId(r.a))))
                     {
                         v = ValueId(r.a);
                     } else {
@@ -2015,8 +1773,8 @@ pub(super) fn reduce_single_inst(
             // Fold `Select(bool_c, 1, 0) -> bool_c` and `Select(bool_c, 0, 1) -> !bool_c`!
             // L3: Require scalar integer/bool result type (never Cast(IntToInt) to Float!)
             // and never invert IEEE-754 float comparisons (NaN breaks `!(a < b) == (a >= b)`).
-            let dst_is_int_or_bool = out.scalar_int_info(ty).is_some()
-                || matches!(out.types.shape(ty), TypeShape::Bool);
+            let dst_is_int_or_bool =
+                out.scalar_int_info(ty).is_some() || matches!(out.types.shape(ty), TypeShape::Bool);
             if dst_is_int_or_bool
                 && is_zero_or_one_val(out, c)
                 && let (Some(tc), Some(ec)) = (const_scalar_of(out, t), const_scalar_of(out, e))
@@ -2031,8 +1789,7 @@ pub(super) fn reduce_single_inst(
                 }
                 if tc == 0 && ec == 1 {
                     let crec = out.inst(c);
-                    let cmp_is_float = crec.op == Opcode::BinOp
-                        && out.types.shape(out.ty(ValueId(crec.a))).is_float();
+                    let cmp_is_float = crec.op == Opcode::BinOp && out.types.shape(out.ty(ValueId(crec.a))).is_float();
                     if crec.op == Opcode::BinOp
                         && !cmp_is_float
                         && let Some(inv_op) = decode_binop(crec.aux).inverted_predicate()
@@ -2060,11 +1817,7 @@ pub(super) fn reduce_single_inst(
                 return folded;
             }
             let (norm_base, norm_off) = normalize_mem_base_off(out, addr, rec.aux);
-            let key = MemLocKey {
-                base: norm_base,
-                offset: norm_off,
-                ty: ty.0,
-            };
+            let key = MemLocKey { base: norm_base, offset: norm_off, ty: ty.0 };
             if let Some(cached) = mem_cache.get(&key) {
                 rewrite.stats.loads_forwarded += 1;
                 return cached.val;
@@ -2088,9 +1841,7 @@ pub(super) fn reduce_single_inst(
             }
             // Stage 2c: Vector-to-scalar Lane-0 forwarding (`Store(Vec128/Vec256) -> Load(scalar at +0)`).
             // Eliminates XMM -> stack -> GPR/float STLF stalls (e.g. `half` F16C transmute extract).
-            let is_extractable_scalar = out
-                .scalar_int_info(ty)
-                .is_some_and(|(bits, _)| bits <= 64)
+            let is_extractable_scalar = out.scalar_int_info(ty).is_some_and(|(bits, _)| bits <= 64)
                 || matches!(out.types.shape(ty), TypeShape::Float { bits: 32 | 64 });
             if is_extractable_scalar {
                 let has_avx2 = out.target_features.has_avx2();
@@ -2107,8 +1858,7 @@ pub(super) fn reduce_single_inst(
                     rewrite.stats.loads_forwarded += 1;
                     let crec = out.inst(cval);
                     if crec.op == Opcode::VecUnary
-                        && kfrc_cfg_ir::ir::decode_simd_op(crec.aux)
-                            == kfrc_body::Simd128Op::ScalarToVecZero
+                        && kfrc_cfg_ir::ir::decode_simd_op(crec.aux) == kfrc_body::Simd128Op::ScalarToVecZero
                         && out.ty(ValueId(crec.a)) == ty
                     {
                         return ValueId(crec.a);
@@ -2145,16 +1895,17 @@ pub(super) fn reduce_single_inst(
                             && u64::from(norm_off - ckey.offset) == field.offset
                             && let Some(op) = decode_binop(checked.aux).checked_value_op()
                         {
-                            checked_result = Some(InstRec::binop(
-                                op, checked.is_signed(), checked.a, checked.b,
-                            ));
+                            checked_result = Some(InstRec::binop(op, checked.is_signed(), checked.a, checked.b));
                             break;
                         }
                         let c_bytes = kfrc_cfg_ir::summary::mem_access_bytes(out, TyId(ckey.ty));
                         // A niche may be written as u64 and inspected as usize
                         // by drop glue. Forward the exact bits across integer
                         // types, never through a pointer or a wider aggregate.
-                        if ckey.offset == norm_off && bits == 64 && c_bytes == 8 && !rec.is_pinned()
+                        if ckey.offset == norm_off
+                            && bits == 64
+                            && c_bytes == 8
+                            && !rec.is_pinned()
                             && matches!(out.types.shape(ty), TypeShape::Int { .. })
                             && matches!(out.types.shape(out.ty(cached.val)), TypeShape::Int { width, .. } if width.bits(64) == 64)
                             && let Some(cval) = const_scalar_of(out, cached.val)
@@ -2165,15 +1916,10 @@ pub(super) fn reduce_single_inst(
                         if ckey.offset == norm_off
                             && c_bytes == load_bytes
                             && c_bytes <= 4
-                            && (out
-                                .scalar_int_info(out.ty(cached.val))
-                                .is_some_and(|(cb, _)| cb == bits)
+                            && (out.scalar_int_info(out.ty(cached.val)).is_some_and(|(cb, _)| cb == bits)
                                 || (c_bytes == 1
                                     && out.types.enum_layout(out.ty(cached.val)).is_some()
-                                    && !matches!(
-                                        out.inst(cached.val).op,
-                                        Opcode::MakeAggregate | Opcode::MakeVariant
-                                    )))
+                                    && !matches!(out.inst(cached.val).op, Opcode::MakeAggregate | Opcode::MakeVariant)))
                         {
                             if let Some(cval) = const_scalar_of(out, cached.val) {
                                 found_const = Some(cval);
@@ -2181,18 +1927,14 @@ pub(super) fn reduce_single_inst(
                             } else if found_same_size.is_none() {
                                 found_same_size = Some(cached.val);
                             }
-                        } else if c_bytes > load_bytes
-                            && c_bytes <= 8
-                            && norm_off - ckey.offset <= c_bytes - load_bytes
+                        } else if c_bytes > load_bytes && c_bytes <= 8 && norm_off - ckey.offset <= c_bytes - load_bytes
                         {
                             let shift = (norm_off - ckey.offset) * 8;
                             if let Some(cval) = const_scalar_of(out, cached.val) {
                                 found_const = Some(cval >> shift);
                                 break;
                             } else if found_wider.is_none()
-                                && out
-                                    .scalar_int_info(out.ty(cached.val))
-                                    .is_some_and(|(cb, _)| cb <= 64)
+                                && out.scalar_int_info(out.ty(cached.val)).is_some_and(|(cb, _)| cb <= 64)
                             {
                                 found_wider = Some((cached.val, shift));
                             }
@@ -2216,8 +1958,7 @@ pub(super) fn reduce_single_inst(
                     // Zero-cost direct unpack of our own `BitOr(zext(lo32), Shl(zext(hi32), 32))`!
                     if load_bytes == 4 && (shift == 0 || shift == 32) {
                         let wrec = out.inst(wval);
-                        if matches!(wrec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint))
-                        {
+                        if matches!(wrec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint)) {
                             let a_id = ValueId(wrec.a);
                             let b_id = ValueId(wrec.b);
                             let unpack_u32 = |v: ValueId| -> Option<ValueId> {
@@ -2276,9 +2017,7 @@ pub(super) fn reduce_single_inst(
                     for (ckey, cached) in mem_cache.iter() {
                         if ckey.base == norm_base
                             && kfrc_cfg_ir::summary::mem_access_bytes(out, TyId(ckey.ty)) == 4
-                            && out
-                                .scalar_int_info(out.ty(cached.val))
-                                .is_some_and(|(cb, _)| cb == 32)
+                            && out.scalar_int_info(out.ty(cached.val)).is_some_and(|(cb, _)| cb == 32)
                         {
                             if ckey.offset == norm_off {
                                 lo4 = Some(cached.val);
@@ -2316,30 +2055,19 @@ pub(super) fn reduce_single_inst(
                 && rec.alias != AliasDomain::READONLY_CONST
                 && !kfrc_cfg_ir::PassEnv::get().is_disabled("field_level_freeze")
                 && ((out.protected_frozen_mask & (1u64 << (rec.alias.0 - 128))) != 0);
-            let reader_dom =
-                if rec.alias == AliasDomain::READONLY_CONST || reads_literal_storage(out, addr) {
-                    AliasDomain::READONLY_CONST
-                } else if is_protected_frozen {
-                    rec.alias
-                } else if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
-                    AliasDomain::SHARED_UNKNOWN
-                } else {
-                    out.access_alias_at(rec.alias, addr)
-                };
-            let load_fact = if fact != ValueFact::Unknown {
-                fact
+            let reader_dom = if rec.alias == AliasDomain::READONLY_CONST || reads_literal_storage(out, addr) {
+                AliasDomain::READONLY_CONST
+            } else if is_protected_frozen {
+                rec.alias
+            } else if addr_dom.is_shared_unknown() || out.inst(addr).op == Opcode::Load {
+                AliasDomain::SHARED_UNKNOWN
             } else {
-                type_value_fact(out, ty)
+                out.access_alias_at(rec.alias, addr)
             };
+            let load_fact = if fact != ValueFact::Unknown { fact } else { type_value_fact(out, ty) };
             let nrec = InstRec::load(reader_dom, addr, rec.aux);
             let loaded = out.append_inst(bb, nrec, ty, load_fact);
-            mem_cache.insert(
-                key,
-                CachedMemVal {
-                    val: loaded,
-                    domain: reader_dom,
-                },
-            );
+            mem_cache.insert(key, CachedMemVal { val: loaded, domain: reader_dom });
             loaded
         }
 
@@ -2374,18 +2102,8 @@ pub(super) fn reduce_single_inst(
                         || addr_dom == writer_dom
                         || !write_may_clobber_read(addr_dom, cached.domain, *cur_escape))
             });
-            let key = MemLocKey {
-                base: norm_base,
-                offset: norm_off,
-                ty: out.ty(val).0,
-            };
-            mem_cache.insert(
-                key,
-                CachedMemVal {
-                    val,
-                    domain: writer_dom,
-                },
-            );
+            let key = MemLocKey { base: norm_base, offset: norm_off, ty: out.ty(val).0 };
+            mem_cache.insert(key, CachedMemVal { val, domain: writer_dom });
             let nrec = InstRec::store(writer_dom, addr, rec.aux, val);
             out.append_inst(bb, nrec, ty, fact)
         }
@@ -2411,12 +2129,7 @@ pub(super) fn reduce_single_inst(
             {
                 return rewrite.fold_const(out, 0);
             }
-            out.append_inst(
-                bb,
-                InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, idx.0, len.0),
-                ty,
-                fact,
-            )
+            out.append_inst(bb, InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, idx.0, len.0), ty, fact)
         }
 
         Opcode::VecUnary => {
@@ -2425,8 +2138,7 @@ pub(super) fn reduce_single_inst(
             if sop == kfrc_body::Simd128Op::ExtractLane0 {
                 let srec = out.inst(src);
                 if srec.op == Opcode::VecUnary
-                    && kfrc_cfg_ir::ir::decode_simd_op(srec.aux)
-                        == kfrc_body::Simd128Op::ScalarToVecZero
+                    && kfrc_cfg_ir::ir::decode_simd_op(srec.aux) == kfrc_body::Simd128Op::ScalarToVecZero
                     && out.ty(ValueId(srec.a)) == ty
                 {
                     return rewrite.folded(ValueId(srec.a));
@@ -2447,9 +2159,7 @@ pub(super) fn reduce_single_inst(
                 }
             } else if sop == kfrc_body::Simd128Op::ScalarToVecZero {
                 let srec = out.inst(src);
-                if srec.op == Opcode::Const
-                    && matches!(out.consts.get(srec.aux as usize), Some(ConstData::Scalar(0)))
-                {
+                if srec.op == Opcode::Const && matches!(out.consts.get(srec.aux as usize), Some(ConstData::Scalar(0))) {
                     let zcid = out.add_const(ConstData::VecZero);
                     rewrite.stats.constants_folded += 1;
                     return out.emit(bb, InstRec::new(Opcode::Const, AliasDomain::NONE, zcid.0, 0, 0), ty);
@@ -2478,12 +2188,8 @@ pub(super) fn reduce_single_inst(
                                 addr = ValueId(r.a);
                             }
                             Opcode::SymbolAddr => {
-                                let Some(sym) = f.symbols.get(r.aux as usize) else {
-                                    return false;
-                                };
-                                if total_off < 0 {
-                                    return false;
-                                }
+                                let Some(sym) = f.symbols.get(r.aux as usize) else { return false; };
+                                if total_off < 0 { return false; }
                                 let off = total_off as usize;
                                 return f.data_objects.iter().any(|o| {
                                     o.symbol == *sym
@@ -2491,24 +2197,18 @@ pub(super) fn reduce_single_inst(
                                         && !o.thread_local
                                         && o.relocations.is_empty()
                                         && off.checked_add(req_bytes).is_some_and(|end| {
-                                            end <= o.bytes.len()
-                                                && o.bytes[off..end].iter().all(|&b| b == 0)
+                                            end <= o.bytes.len() && o.bytes[off..end].iter().all(|&b| b == 0)
                                         })
                                 });
                             }
                             Opcode::Const => {
-                                let Some(&ConstData::SymbolAddress { symbol, addend }) =
-                                    f.consts.get(r.aux as usize)
+                                let Some(&ConstData::SymbolAddress { symbol, addend }) = f.consts.get(r.aux as usize)
                                 else {
                                     return false;
                                 };
-                                let Some(sym) = f.symbols.get(symbol.index()) else {
-                                    return false;
-                                };
+                                let Some(sym) = f.symbols.get(symbol.index()) else { return false; };
                                 let off_i64 = total_off.saturating_add(addend);
-                                if off_i64 < 0 {
-                                    return false;
-                                }
+                                if off_i64 < 0 { return false; }
                                 let off = off_i64 as usize;
                                 return f.data_objects.iter().any(|o| {
                                     o.symbol == *sym
@@ -2516,8 +2216,7 @@ pub(super) fn reduce_single_inst(
                                         && !o.thread_local
                                         && o.relocations.is_empty()
                                         && off.checked_add(req_bytes).is_some_and(|end| {
-                                            end <= o.bytes.len()
-                                                && o.bytes[off..end].iter().all(|&b| b == 0)
+                                            end <= o.bytes.len() && o.bytes[off..end].iter().all(|&b| b == 0)
                                         })
                                 });
                             }
@@ -2554,11 +2253,7 @@ pub(super) fn reduce_single_inst(
                             }
                             Opcode::Load => {
                                 if let Some(bits) = out.vec_width_bits(out.ty(v)) {
-                                    return is_zero_rodata_ptr(
-                                        out,
-                                        ValueId(vr.a),
-                                        usize::from(bits / 8),
-                                    );
+                                    return is_zero_rodata_ptr(out, ValueId(vr.a), usize::from(bits / 8));
                                 }
                                 return false;
                             }
@@ -2570,14 +2265,10 @@ pub(super) fn reduce_single_inst(
                 let cr = out.inst(cur);
                 if cr.op == Opcode::VecBinOp {
                     let inner_op = kfrc_cfg_ir::ir::decode_simd_op(cr.aux);
-                    if inner_op == kfrc_body::Simd128Op::CmpLtS8
-                        && is_zero_vec(out, ValueId(cr.b))
-                    {
+                    if inner_op == kfrc_body::Simd128Op::CmpLtS8 && is_zero_vec(out, ValueId(cr.b)) {
                         src = ValueId(cr.a);
                         rewrite.stats.constants_folded += 1;
-                    } else if inner_op == kfrc_body::Simd128Op::CmpGtS8
-                        && is_zero_vec(out, ValueId(cr.a))
-                    {
+                    } else if inner_op == kfrc_body::Simd128Op::CmpGtS8 && is_zero_vec(out, ValueId(cr.a)) {
                         src = ValueId(cr.b);
                         rewrite.stats.constants_folded += 1;
                     }
@@ -2586,10 +2277,7 @@ pub(super) fn reduce_single_inst(
             // #4 + L13: Derive Bitmask* upper bound from source vector width (`128/256/512 / lane_bits`)!
             let src_bits = out.vec_width_bits(out.ty(src)).unwrap_or(128);
             let out_fact = match sop.bitmask_lane_bits() {
-                Some(bits) => ValueFact::UnsignedRange {
-                    min: 0,
-                    max: low_mask((src_bits / bits).min(64) as u8),
-                },
+                Some(bits) => ValueFact::UnsignedRange { min: 0, max: low_mask((src_bits / bits).min(64) as u8) },
                 None => fact,
             };
             let nrec = InstRec::new(Opcode::VecUnary, AliasDomain::NONE, rec.aux, src.0, 0);
@@ -2645,11 +2333,7 @@ pub(super) fn reduce_single_inst(
                         return inlined_v;
                     }
                     let mapped = out.extra_slice(nrec.a, nrec.b);
-                    let summary = if callee.atomic_kind.is_none() {
-                        callees.get_summary(&callee.symbol)
-                    } else {
-                        None
-                    };
+                    let summary = if callee.atomic_kind.is_none() { callees.get_summary(&callee.symbol) } else { None };
                     if let Some(s) = summary {
                         // Stage 3 ③ (Blueprint §4.1 ③ / ④): Interprocedural pure constant-return,
                         // identity passthrough, and parameter-relation `FastExitRule` call elision!
@@ -2680,10 +2364,8 @@ pub(super) fn reduce_single_inst(
                         || ipa_fnattr && crate::is_allocator_call(out, &callee, mapped, ty),
                         |s| s.no_write,
                     );
-                    let is_wide_ret = matches!(
-                        callee.calling_conv,
-                        kfrc_cfg_ir::ir::CallingConv::WideMultiRegReturn { .. }
-                    );
+                    let is_wide_ret =
+                        matches!(callee.calling_conv, kfrc_cfg_ir::ir::CallingConv::WideMultiRegReturn { .. });
                     apply_call_effects(
                         out,
                         mapped.iter().copied().map(ValueId),
@@ -2704,8 +2386,7 @@ pub(super) fn reduce_single_inst(
                     {
                         let call_args: Vec<u32> = mapped[1..].to_vec();
                         let abi = out.indirect_abis[rec.aux as usize].clone();
-                        let cid =
-                            out.add_callee(kfrc_cfg_ir::ir::CalleeDecl::sysv(sym_name.clone(), abi));
+                        let cid = out.add_callee(kfrc_cfg_ir::ir::CalleeDecl::sysv(sym_name.clone(), abi));
                         let (cstart, clen) = out.push_extra(&call_args);
                         let summary = callees.get_summary(&sym_name);
                         apply_call_effects(
@@ -2739,8 +2420,7 @@ pub(super) fn reduce_single_inst(
                 } else if rec.op == Opcode::CopyBytes {
                     let dst = mapped.first().copied().map(ValueId);
                     let dst_dom = dst.map_or(AliasDomain::SHARED_UNKNOWN, |v| out.ptr_access_alias(v));
-                    let unescaped_local_dst =
-                        dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
+                    let unescaped_local_dst = dst_dom.is_local() && !dst_dom.is_escaped(*cur_escape);
                     nrec.alias = if unescaped_local_dst {
                         dst_dom
                     } else {
@@ -2748,14 +2428,9 @@ pub(super) fn reduce_single_inst(
                     };
                     mem_cache.retain(|_, cached| {
                         !write_may_clobber_read(nrec.alias, cached.domain, *cur_escape)
-                            && (dst_dom.is_none()
-                                || !write_may_clobber_read(dst_dom, cached.domain, *cur_escape))
+                            && (dst_dom.is_none() || !write_may_clobber_read(dst_dom, cached.domain, *cur_escape))
                             && (unescaped_local_dst
-                                || !write_may_clobber_read(
-                                    AliasDomain::SHARED_UNKNOWN,
-                                    cached.domain,
-                                    *cur_escape,
-                                ))
+                                || !write_may_clobber_read(AliasDomain::SHARED_UNKNOWN, cached.domain, *cur_escape))
                     });
                 } else if rec.op == Opcode::IntIntrinsic {
                     use kfrc_body::IntegerIntrinsic::{SaturatingAdd, SaturatingSub};
@@ -2763,8 +2438,7 @@ pub(super) fn reduce_single_inst(
                         && let &[a, b] = mapped
                         && let Some((bits, signed)) = out.scalar_int_info(ty)
                         && bits <= 64
-                        && let Some(intr @ (SaturatingAdd | SaturatingSub)) =
-                            out.intrinsics.get(rec.aux as usize)
+                        && let Some(intr @ (SaturatingAdd | SaturatingSub)) = out.intrinsics.get(rec.aux as usize)
                     {
                         let add = matches!(intr, SaturatingAdd);
                         let (a, b) = (ValueId(a), ValueId(b));
@@ -2782,11 +2456,7 @@ pub(super) fn reduce_single_inst(
                             let mask = low_mask(bits);
                             if let (Some(x), Some(y)) = (ac, bc) {
                                 let (x, y) = (x & mask, y & mask);
-                                let res = if add {
-                                    x.saturating_add(y).min(mask)
-                                } else {
-                                    x.saturating_sub(y)
-                                };
+                                let res = if add { x.saturating_add(y).min(mask) } else { x.saturating_sub(y) };
                                 return rewrite.fold_const(out, res);
                             }
                             if !PassEnv::get().is_disabled("reduce_select_niche") {
@@ -2807,9 +2477,7 @@ pub(super) fn reduce_single_inst(
                     // `TrailingZeros` / `LeadingZeros` (`zero_poison = true` -> single `bsf`/`bsr`,
                     // eliminating the redundant `jne + mov $32/$64` guard!).
                     if let Some(&kfrc_body::IntegerIntrinsic::BitCount {
-                        kind:
-                            kind @ (kfrc_body::BitCountKind::TrailingZeros
-                            | kfrc_body::BitCountKind::LeadingZeros),
+                        kind: kind @ (kfrc_body::BitCountKind::TrailingZeros | kfrc_body::BitCountKind::LeadingZeros),
                         zero_poison: false,
                     }) = out.intrinsics.get(rec.aux as usize)
                         && let Some(&op0_raw) = mapped.first()
@@ -2833,16 +2501,11 @@ pub(super) fn reduce_single_inst(
                             match cr.op {
                                 Opcode::Copy => cur = ValueId(cr.a),
                                 Opcode::Cast
-                                    if matches!(
-                                        decode_cast(cr.aux),
-                                        CastKind::IntToInt | CastKind::Transmute
-                                    ) =>
+                                    if matches!(decode_cast(cr.aux), CastKind::IntToInt | CastKind::Transmute) =>
                                 {
-                                    let dst_bits =
-                                        out.scalar_int_info(out.ty(cur)).map_or(0, |(b, _)| b);
+                                    let dst_bits = out.scalar_int_info(out.ty(cur)).map_or(0, |(b, _)| b);
                                     let src_v = ValueId(cr.a);
-                                    let src_bits =
-                                        out.scalar_int_info(out.ty(src_v)).map_or(0, |(b, _)| b);
+                                    let src_bits = out.scalar_int_info(out.ty(src_v)).map_or(0, |(b, _)| b);
                                     // Widening/same-width cast preserves non-zero!
                                     if src_bits > 0 && dst_bits >= src_bits {
                                         cur = src_v;
@@ -2854,10 +2517,8 @@ pub(super) fn reduce_single_inst(
                             }
                         }
                         if proven_nz {
-                            nrec.aux = out.add_intrinsic(kfrc_body::IntegerIntrinsic::BitCount {
-                                kind,
-                                zero_poison: true,
-                            });
+                            nrec.aux =
+                                out.add_intrinsic(kfrc_body::IntegerIntrinsic::BitCount { kind, zero_poison: true });
                             rewrite.stats.constants_folded += 1;
                         }
                     }
@@ -2866,9 +2527,7 @@ pub(super) fn reduce_single_inst(
                     ValueFact::KnownVariant(rec.aux)
                 } else if rec.op == Opcode::Call && fact == ValueFact::Unknown {
                     let csym = &out.callees[nrec.aux as usize].symbol;
-                    callees
-                        .get_summary(csym)
-                        .map_or(fact, |s| s.return_fact)
+                    callees.get_summary(csym).map_or(fact, |s| s.return_fact)
                 } else {
                     fact
                 };
@@ -2885,16 +2544,12 @@ pub(super) fn reduce_single_inst(
                             let mut cur = base;
                             for _ in 0..4 {
                                 let crec = out.inst(cur);
-                                if crec.is_dead() {
-                                    break;
-                                }
+                                if crec.is_dead() { break; }
                                 let unwrap = crec.op == Opcode::Copy
                                     || (relax_ptr
                                         && crec.cast_kind() == Some(CastKind::PtrToPtr)
-                                        && out.types.size_of(out.ty(cur))
-                                            == Some(8)
-                                        && out.types.size_of(out.ty(ValueId(crec.a)))
-                                            == Some(8));
+                                        && out.types.size_of(out.ty(cur)) == Some(8)
+                                        && out.types.size_of(out.ty(ValueId(crec.a))) == Some(8));
                                 if unwrap {
                                     cur = ValueId(crec.a);
                                 } else {
@@ -2928,49 +2583,37 @@ pub(super) fn reduce_single_inst(
                                 && let Ok(off_u32) = u32::try_from(byte_off)
                             {
                                 rewrite.stats.constants_folded += 1;
-                                let (fa_base, fa_off) =
-                                    if !PassEnv::get().is_disabled("add_sub_const_reassoc") {
-                                        let relax_ptr =
-                                            !PassEnv::get().is_disabled("reassoc_ptr_cast");
-                                        let mut cur = base;
-                                        if relax_ptr {
-                                            for _ in 0..4 {
-                                                let cr = out.inst(cur);
-                                                if cr.is_dead() {
-                                                    break;
-                                                }
-                                                let unwrap = cr.op == Opcode::Copy
-                                                    || (cr.cast_kind() == Some(CastKind::PtrToPtr)
-                                                        && out.types.size_of(out.ty(cur))
-                                                            == Some(8)
-                                                        && out.types.size_of(out.ty(ValueId(cr.a)))
-                                                            == Some(8));
-                                                if unwrap {
-                                                    cur = ValueId(cr.a);
-                                                } else {
-                                                    break;
-                                                }
+                                let (fa_base, fa_off) = if !PassEnv::get().is_disabled("add_sub_const_reassoc") {
+                                    let relax_ptr = !PassEnv::get().is_disabled("reassoc_ptr_cast");
+                                    let mut cur = base;
+                                    if relax_ptr {
+                                        for _ in 0..4 {
+                                            let cr = out.inst(cur);
+                                            if cr.is_dead() { break; }
+                                            let unwrap = cr.op == Opcode::Copy
+                                                || (cr.cast_kind() == Some(CastKind::PtrToPtr)
+                                                    && out.types.size_of(out.ty(cur)) == Some(8)
+                                                    && out.types.size_of(out.ty(ValueId(cr.a))) == Some(8));
+                                            if unwrap {
+                                                cur = ValueId(cr.a);
+                                            } else {
+                                                break;
                                             }
                                         }
-                                        let brec = out.inst(cur);
-                                        if !brec.is_dead()
-                                            && brec.op == Opcode::FieldAddr
-                                            && let Some(total) = brec.aux.checked_add(off_u32)
-                                        {
-                                            (brec.a, total)
-                                        } else {
-                                            (base.0, off_u32)
-                                        }
+                                    }
+                                    let brec = out.inst(cur);
+                                    if !brec.is_dead()
+                                        && brec.op == Opcode::FieldAddr
+                                        && let Some(total) = brec.aux.checked_add(off_u32)
+                                    {
+                                        (brec.a, total)
                                     } else {
                                         (base.0, off_u32)
-                                    };
-                                let fa = InstRec::new(
-                                    Opcode::FieldAddr,
-                                    rec.alias,
-                                    fa_off,
-                                    fa_base,
-                                    0,
-                                );
+                                    }
+                                } else {
+                                    (base.0, off_u32)
+                                };
+                                let fa = InstRec::new(Opcode::FieldAddr, rec.alias, fa_off, fa_base, 0);
                                 return rewrite.emit(out, fa);
                             }
                         }
@@ -2983,15 +2626,15 @@ pub(super) fn reduce_single_inst(
                         for _ in 0..6 {
                             let r = out.inst(cur);
                             // Never extract a GPR word directly from a vector bank.
-                            if !r.is_copy_or_pointer_cast()
-                                || out.vec_width_bits(out.ty(ValueId(r.a))).is_some()
-                            {
+                            if !r.is_copy_or_pointer_cast() || out.vec_width_bits(out.ty(ValueId(r.a))).is_some() {
                                 break;
                             }
                             cur = ValueId(r.a);
                         }
                         let crec = out.inst(cur);
-                        if let Some(v) = try_fold_checked_binop_field(out, bb, cur, rec.aux, ty, rewrite.gvn, rewrite.stats) {
+                        if let Some(v) =
+                            try_fold_checked_binop_field(out, bb, cur, rec.aux, ty, rewrite.gvn, rewrite.stats)
+                        {
                             return v;
                         }
                         if rec.aux <= 1
@@ -3004,20 +2647,11 @@ pub(super) fn reduce_single_inst(
                             && let ConstData::Scalar(c) = out.consts[crec.aux as usize]
                             && rec.aux <= 1
                         {
-                            let w = if rec.aux == 0 {
-                                c as u64
-                            } else {
-                                (c >> 64) as u64
-                            };
+                            let w = if rec.aux == 0 { c as u64 } else { (c >> 64) as u64 };
                             return rewrite.fold_const(out, w);
                         }
                         nrec.a = cur.0;
-                        if rec.aux == 0
-                            && matches!(
-                                out.types.shape(out.ty(base)),
-                                TypeShape::Reference { .. }
-                            )
-                        {
+                        if rec.aux == 0 && matches!(out.types.shape(out.ty(base)), TypeShape::Reference { .. }) {
                             let nn = if fact == ValueFact::Unknown {
                                 ValueFact::UnsignedRange { min: 1, max: u64::MAX }
                             } else {
@@ -3061,8 +2695,7 @@ pub(super) fn reduce_single_inst(
                                         return rewrite.folded(inner);
                                     }
                                 }
-                                if matches!(srec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint))
-                                {
+                                if matches!(srec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint)) {
                                     let is_high_shift = |v: ValueId| -> bool {
                                         let r = out.inst(v);
                                         matches!(r.binary_op(), Some(BinaryOp::Shl | BinaryOp::ShlUnchecked))
@@ -3089,7 +2722,10 @@ pub(super) fn reduce_single_inst(
                                         // and constant low halves, while leaving arbitrary `BitAnd` chains
                                         // for the dedicated DemandedBits pass.
                                         if matches!(lorec.op, Opcode::Const)
-                                            || matches!(lorec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint))
+                                            || matches!(
+                                                lorec.binary_op(),
+                                                Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint)
+                                            )
                                         {
                                             rewrite.stats.constants_folded += 1;
                                             nrec.a = lo.0;
@@ -3106,25 +2742,19 @@ pub(super) fn reduce_single_inst(
                             {
                                 let can_fold = match ckind {
                                     CastKind::IntToInt => true,
-                                    CastKind::Transmute => {
-                                        out.types.size_of(src_ty)
-                                            == out.types.size_of(ty)
-                                    }
+                                    CastKind::Transmute => out.types.size_of(src_ty) == out.types.size_of(ty),
                                     _ => false,
                                 };
                                 if can_fold {
-                                    let norm_in =
-                                        if let Some((src_bits, src_signed)) = out.scalar_int_info(src_ty)
-                                            && src_bits > 0
-                                            && src_bits < 64
-                                        {
-                                            kfrc_cfg_ir::eval::mask_or_sext(c, src_bits, src_signed)
-                                        } else {
-                                            c
-                                        };
-                                    let folded = kfrc_cfg_ir::eval::mask_or_sext(
-                                        norm_in, dst_bits, dst_signed,
-                                    );
+                                    let norm_in = if let Some((src_bits, src_signed)) = out.scalar_int_info(src_ty)
+                                        && src_bits > 0
+                                        && src_bits < 64
+                                    {
+                                        kfrc_cfg_ir::eval::mask_or_sext(c, src_bits, src_signed)
+                                    } else {
+                                        c
+                                    };
+                                    let folded = kfrc_cfg_ir::eval::mask_or_sext(norm_in, dst_bits, dst_signed);
                                     return rewrite.fold_const(out, folded);
                                 }
                             }
@@ -3173,24 +2803,15 @@ fn byte_range_bounds(out: &Function, l: ValueId, r: ValueId) -> Option<(ValueId,
 }
 
 /// Integerized byte addresses still obey (base + index) - base == index.
-fn byte_address_difference(
-    out: &Function,
-    end: ValueId,
-    base: ValueId,
-) -> Option<ValueId> {
-    if !matches!(out.inst(end).op, Opcode::Copy | Opcode::Cast | Opcode::IndexAddr) {
-        return None;
-    }
+fn byte_address_difference(out: &Function, end: ValueId, base: ValueId) -> Option<ValueId> {
+    if !matches!(out.inst(end).op, Opcode::Copy | Opcode::Cast | Opcode::IndexAddr) { return None; }
     // Only strip representation-preserving casts. A narrowing conversion or
     // extraction from a wide pointer changes the subtraction and must survive.
     let address_bits = |mut v| -> Option<ValueId> {
         for _ in 0..6 {
-            if out.scalar_int_info(out.ty(v))?.0 != 64 {
-                return None;
-            }
+            if out.scalar_int_info(out.ty(v))?.0 != 64 { return None; }
             let r = out.inst(v);
-            let no_op = r.op == Opcode::Copy
-                || matches!(r.cast_kind(), Some(CastKind::PtrToPtr | CastKind::IntToInt));
+            let no_op = r.op == Opcode::Copy || matches!(r.cast_kind(), Some(CastKind::PtrToPtr | CastKind::IntToInt));
             if !no_op {
                 return Some(v);
             }
@@ -3199,9 +2820,7 @@ fn byte_address_difference(
         None
     };
     let addr = out.inst(address_bits(end)?);
-    if addr.op != Opcode::IndexAddr || addr.aux != 1 {
-        return None;
-    }
+    if addr.op != Opcode::IndexAddr || addr.aux != 1 { return None; }
     let index = ValueId(addr.b);
     let ty = out.ty(index);
     if matches!(out.types.shape(ty), TypeShape::Int { .. })
@@ -3232,14 +2851,10 @@ pub(super) fn coerce_extracted_value(
     }
     let dst_vec = out.vec_width_bits(dst_ty);
     let src_vec = out.vec_width_bits(src_ty);
-    if dst_vec != src_vec {
-        return None;
-    }
+    if dst_vec != src_vec { return None; }
     let dst_is_float = out.types.shape(dst_ty).is_float();
     let src_is_float = out.types.shape(src_ty).is_float();
-    if dst_is_float != src_is_float {
-        return None;
-    }
+    if dst_is_float != src_is_float { return None; }
     if dst_is_float {
         return (out.types.shape(dst_ty) == out.types.shape(src_ty)).then_some(chosen);
     }
@@ -3251,15 +2866,7 @@ pub(super) fn coerce_extracted_value(
         }
         if db <= 64 && sb <= 64 {
             let nrec = InstRec::cast(CastKind::IntToInt, chosen);
-            return Some(emit_gvn_inst(
-                out,
-                bb,
-                nrec,
-                dst_ty,
-                ValueFact::Unknown,
-                gvn,
-                stats,
-            ));
+            return Some(emit_gvn_inst(out, bb, nrec, dst_ty, ValueFact::Unknown, gvn, stats));
         }
         return None;
     }
@@ -3282,21 +2889,14 @@ fn try_fold_checked_binop_field(
     gvn: &mut HashMap<GvnKey, ValueId>,
     stats: &mut ForwardStats,
 ) -> Option<ValueId> {
-    if field_idx > 1 {
-        return None;
-    }
+    if field_idx > 1 { return None; }
     let cb_rec = out.inst(cb_val);
-    if cb_rec.op != Opcode::CheckedBinOp {
-        return None;
-    }
+    if cb_rec.op != Opcode::CheckedBinOp { return None; }
     use crate::checked_fold::{self, Field};
     let [lhs, rhs] = [ValueId(cb_rec.a), ValueId(cb_rec.b)];
     let [l, r] = [lhs, rhs].map(|v| const_scalar_of(out, v));
     let folded = checked_fold::fold(out, cb_rec, field_idx, [l, r], |max| {
-        (field_idx == 1).then(|| [
-            unsigned_range_of(out, lhs, l, max),
-            unsigned_range_of(out, rhs, r, max),
-        ])
+        (field_idx == 1).then(|| [unsigned_range_of(out, lhs, l, max), unsigned_range_of(out, rhs, r, max)])
     })?;
     let result = match folded {
         Field::Constant(c) => emit_const_scalar(out, bb, c, dst_ty, gvn),
@@ -3340,9 +2940,7 @@ fn unsigned_range_of(out: &Function, mut v: ValueId, c_opt: Option<u64>, max_val
             _ => {}
         }
         let rec = out.inst(v);
-        if rec.is_dead() {
-            break;
-        }
+        if rec.is_dead() { break; }
         if rec.op == Opcode::Copy {
             v = ValueId(rec.a);
         } else if matches!(rec.cast_kind(), Some(CastKind::IntToInt | CastKind::Transmute))
@@ -3357,9 +2955,6 @@ fn unsigned_range_of(out: &Function, mut v: ValueId, c_opt: Option<u64>, max_val
     }
     if lo <= hi { (lo, hi) } else { (0, max_val) }
 }
-
-
-
 
 #[test]
 fn forwarded_constants_use_the_load_extension() {

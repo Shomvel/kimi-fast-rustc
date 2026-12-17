@@ -33,25 +33,18 @@ impl AvailableReads {
         let mut visited = HashSet::default();
         let mut work = Vec::new();
         let invalidates = |r: InstRec| match r.op {
-            Opcode::HeapFree
-            | Opcode::CallIndirect
-            | Opcode::InlineAsm
-            | Opcode::StorageLive
-            | Opcode::StorageDead => true,
+            Opcode::HeapFree | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::StorageLive | Opcode::StorageDead => {
+                true
+            }
             Opcode::Call => {
                 let decl = &f.callees[r.aux as usize];
-                decl.atomic_kind.is_some()
-                    || !callees
-                        .get_summary(&decl.symbol)
-                        .is_some_and(|s| s.no_write)
+                decl.atomic_kind.is_some() || !callees.get_summary(&decl.symbol).is_some_and(|s| s.no_write)
             }
             _ => false,
         };
         loop {
             for (v, r) in f.live_insts(&f.blocks[bb.index()].insts).rev() {
-                if invalidates(r) {
-                    return;
-                }
+                if invalidates(r) { return; }
                 if r.op == Opcode::Load
                     && !r.is_pinned()
                     && let Some(k) = key(f, v)
@@ -60,14 +53,10 @@ impl AvailableReads {
                 }
             }
             let parent = dom.idom[bb.index()];
-            if !parent.is_valid() || parent == bb {
-                return;
-            }
+            if !parent.is_valid() || parent == bb { return; }
             work.extend_from_slice(&preds[bb.index()]);
             while let Some(side) = work.pop() {
-                if side == parent || side == bb || !visited.insert(side) {
-                    continue;
-                }
+                if side == parent || side == bb || !visited.insert(side) { continue; }
                 if f.blocks[side.index()].insts.iter().any(|&v| {
                     let r = f.inst(v);
                     !r.is_dead() && invalidates(r)

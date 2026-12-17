@@ -43,33 +43,20 @@ pub fn sret_return_size(func: &Function) -> Option<u64> {
     sret_size_with(func, |ty| func.types.size_align(ty))
 }
 
-fn sret_size_with(
-    func: &Function,
-    layout: impl Fn(TyId) -> Option<kfrc_body::SizeAlign>,
-) -> Option<u64> {
-    if func.param_values.is_empty() || func.abi.args.len() != func.param_values.len() {
-        return None;
-    }
+fn sret_size_with(func: &Function, layout: impl Fn(TyId) -> Option<kfrc_body::SizeAlign>) -> Option<u64> {
+    if func.param_values.is_empty() || func.abi.args.len() != func.param_values.len() { return None; }
     let sret_param = func.param_values[0];
     let rets_ok = func.blocks.iter().all(|b| match b.term {
         crate::ir::Terminator::Return(None) => true,
         crate::ir::Terminator::Return(Some(rv)) => rv == sret_param,
         _ => true,
     });
-    if !rets_ok {
-        return None;
-    }
+    if !rets_ok { return None; }
     if let kfrc_body::TypeShape::PlaceAddress { pointee } = func.types.shape(func.return_ty) {
-        if func.abi.ret == PassMode::Direct
-            && func.param_tys.first().copied() == Some(func.return_ty)
-        {
-            return layout(*pointee).map(|sa| sa.size).or_else(|| {
-                func.deref_args
-                    .first()
-                    .copied()
-                    .filter(|&b| b > 0)
-                    .map(u64::from)
-            });
+        if func.abi.ret == PassMode::Direct && func.param_tys.first().copied() == Some(func.return_ty) {
+            return layout(*pointee)
+                .map(|sa| sa.size)
+                .or_else(|| func.deref_args.first().copied().filter(|&b| b > 0).map(u64::from));
         }
         return None;
     }
@@ -86,9 +73,7 @@ fn sret_size_with(
 /// direct `SysV` `sret` so the callee-local `[rbp - sret_off]` reload + caller store never
 /// trigger double 15-cycle Zen 4 STLF stalls (e.g. `serde_json::Value` / `semver`).
 fn sret_is_word_clean(func: &Function) -> bool {
-    let Some(&sret_param) = func.param_values.first() else {
-        return false;
-    };
+    let Some(&sret_param) = func.param_values.first() else { return false; };
     let n = func.num_insts();
     let mut is_sret_ptr = vec![false; n];
     is_sret_ptr[sret_param.index()] = true;
@@ -100,9 +85,7 @@ fn sret_is_word_clean(func: &Function) -> bool {
                         is_sret_ptr[v.index()] = true;
                     }
                 }
-                Opcode::Cast
-                    if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr =>
-                {
+                Opcode::Cast if crate::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr => {
                     if is_sret_ptr[rec.a as usize] {
                         is_sret_ptr[v.index()] = true;
                     }
@@ -119,9 +102,7 @@ fn sret_is_word_clean(func: &Function) -> bool {
     let mut saw_store = false;
     for blk in &func.blocks {
         for (v, rec) in func.live_insts(&blk.insts) {
-            if is_sret_ptr[v.index()] {
-                continue;
-            }
+            if is_sret_ptr[v.index()] { continue; }
             if rec.op == Opcode::Store && is_sret_ptr[rec.a as usize] {
                 if !rec.aux.is_multiple_of(8)
                     || is_sret_ptr[rec.b as usize]
@@ -138,34 +119,22 @@ fn sret_is_word_clean(func: &Function) -> bool {
                     escapes = true;
                 }
             });
-            if escapes {
-                return false;
-            }
+            if escapes { return false; }
         }
         let mut term_bad = false;
         blk.term.for_each_target(|t| {
-            if func
-                .edge_arg_slice(t.args)
-                .iter()
-                .any(|a| a.is_valid() && a.index() < n && is_sret_ptr[a.index()])
-            {
+            if func.edge_arg_slice(t.args).iter().any(|a| a.is_valid() && a.index() < n && is_sret_ptr[a.index()]) {
                 term_bad = true;
             }
         });
-        if term_bad {
-            return false;
-        }
+        if term_bad { return false; }
     }
     saw_store
 }
 
 /// Select the optimal calling convention for `func` directly from `&RecordedTypes`
 /// with zero `TrackedQueryOracle` / `RefCell<QueryDeps>` overhead (Stage 3 main path).
-pub fn select_calling_conv_direct(
-    func: &Function,
-    is_internal: bool,
-    is_address_taken: bool,
-) -> CallingConv {
+pub fn select_calling_conv_direct(func: &Function, is_internal: bool, is_address_taken: bool) -> CallingConv {
     select_with_layout(func, is_internal, is_address_taken, |ty| func.types.size_align(ty))
 }
 
@@ -195,12 +164,8 @@ fn select_with_layout(
     let ret_uses_rdx = matches!(func.abi.ret, PassMode::Pair | PassMode::ScalarPair(_))
         || matches!(func.abi.ret, PassMode::Cast(c) if c.lanes[1].is_some())
         || (matches!(func.abi.ret, PassMode::Direct)
-            && !matches!(
-                func.types.shape(func.return_ty),
-                kfrc_body::TypeShape::PlaceAddress { .. }
-            )
-            && layout(func.return_ty)
-                .is_some_and(|sa| sa.size > 8));
+            && !matches!(func.types.shape(func.return_ty), kfrc_body::TypeShape::PlaceAddress { .. })
+            && layout(func.return_ty).is_some_and(|sa| sa.size > 8));
     let sret_sz = sret_size_with(func, &layout);
 
     // Backend v3 M1 (Pillar 2 / S10): preserve frontend-requested internal conventions
@@ -237,10 +202,7 @@ fn select_with_layout(
         && sz % 8 == 0
         && sret_is_word_clean(func)
     {
-        return CallingConv::WideMultiRegReturn {
-            gprs: (sz / 8) as u8,
-            xmms: 0,
-        };
+        return CallingConv::WideMultiRegReturn { gprs: (sz / 8) as u8, xmms: 0 };
     }
 
     let ret_ty = func.return_ty;
@@ -252,10 +214,7 @@ fn select_with_layout(
         && let Some(sa) = layout(ret_ty)
         && sa.size <= 16
     {
-        return CallingConv::DualChannelResult {
-            ok_variant: 0,
-            err_variant: 1,
-        };
+        return CallingConv::DualChannelResult { ok_variant: 0, err_variant: 1 };
     }
 
     CallingConv::SysV
@@ -271,10 +230,7 @@ pub fn field_byte_offset_in(
 ) -> Option<u64> {
     let agg = types.aggregate(ty)?;
     if let Some(v) = variant {
-        agg.variants
-            .get(v as usize)?
-            .get(field as usize)
-            .map(|fl| fl.offset)
+        agg.variants.get(v as usize)?.get(field as usize).map(|fl| fl.offset)
     } else {
         agg.fields.get(field as usize).map(|fl| fl.offset)
     }
@@ -288,25 +244,13 @@ pub fn niche_tag_mask(types: &kfrc_body::RecordedTypes, enum_ty: TyId) -> u64 {
         .and_then(|t| types.size_align(t.ty))
         .or_else(|| types.size_align(enum_ty))
         .map_or(8, |sa| sa.size);
-    if bytes == 0 || bytes >= 8 {
-        u64::MAX
-    } else {
-        (1u64 << (bytes * 8)) - 1
-    }
+    if bytes == 0 || bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 }
 }
 
 /// Encode the physical tag bits for a niche variant `variant` of `enum_ty`.
-pub fn encode_niche_tag(
-    types: &kfrc_body::RecordedTypes,
-    enum_ty: TyId,
-    variant: u32,
-) -> Option<u128> {
+pub fn encode_niche_tag(types: &kfrc_body::RecordedTypes, enum_ty: TyId, variant: u32) -> Option<u128> {
     let el = types.enum_layout(enum_ty)?;
-    if let TagEncoding::Niche {
-        niche_variants,
-        niche_start,
-        ..
-    } = &el.encoding
+    if let TagEncoding::Niche { niche_variants, niche_start, .. } = &el.encoding
         && niche_variants.contains(&variant)
     {
         let mask = u128::from(niche_tag_mask(types, enum_ty));
@@ -318,41 +262,19 @@ pub fn encode_niche_tag(
 
 /// Single-source-of-truth decoder mapping raw physical tag bits of a `TagEncoding::Niche`
 /// enum (supporting 2-variant AND multi-variant `niche_variants` ranges) to `(variant, discriminant)`.
-pub fn decode_niche_variant(
-    types: &kfrc_body::RecordedTypes,
-    enum_ty: TyId,
-    tag_bits: u128,
-) -> Option<(u32, u64)> {
+pub fn decode_niche_variant(types: &kfrc_body::RecordedTypes, enum_ty: TyId, tag_bits: u128) -> Option<(u32, u64)> {
     let el = types.enum_layout(enum_ty)?;
-    let TagEncoding::Niche {
-        untagged_variant,
-        niche_variants,
-        niche_start,
-    } = &el.encoding
-    else {
-        return None;
-    };
+    let TagEncoding::Niche { untagged_variant, niche_variants, niche_start } = &el.encoding else { return None; };
     let mask = u128::from(niche_tag_mask(types, enum_ty));
     let rel = (tag_bits & mask).wrapping_sub(*niche_start & mask) & mask;
     let span = u128::from(*niche_variants.end() - *niche_variants.start());
-    let variant = if rel <= span {
-        *niche_variants.start() + rel as u32
-    } else {
-        *untagged_variant
-    };
-    let disc = types
-        .semantic()
-        .discriminant(enum_ty, variant)
-        .map_or(u64::from(variant), |d| d as u64);
+    let variant = if rel <= span { *niche_variants.start() + rel as u32 } else { *untagged_variant };
+    let disc = types.semantic().discriminant(enum_ty, variant).map_or(u64::from(variant), |d| d as u64);
     Some((variant, disc))
 }
 
 /// Normalize a raw discriminant constant to the canonical signed/unsigned representation of `dst_ty`.
-pub fn normalize_disc_for_ty_in(
-    types: &kfrc_body::RecordedTypes,
-    dst_ty: TyId,
-    disc: u128,
-) -> u64 {
+pub fn normalize_disc_for_ty_in(types: &kfrc_body::RecordedTypes, dst_ty: TyId, disc: u128) -> u64 {
     match crate::ir::scalar_int_info_in(types, dst_ty) {
         Some((bits, signed)) if bits < 64 => crate::eval::mask_or_sext(disc as u64, bits, signed),
         _ => disc as u64,
@@ -387,10 +309,7 @@ pub fn emit_niche_discriminant(
     let untagged_disc = normalize_disc_for_ty_in(
         types,
         dst_ty,
-        types
-            .semantic()
-            .discriminant(enum_ty, untagged_variant)
-            .unwrap_or(u128::from(untagged_variant)),
+        types.semantic().discriminant(enum_ty, untagged_variant).unwrap_or(u128::from(untagged_variant)),
     );
     let niche_start_masked = (niche_start as u64) & tag_mask;
     let niche_v = func.alloc_scalar(u128::from(niche_start_masked), tag_ty);
@@ -400,17 +319,10 @@ pub fn emit_niche_discriminant(
         let niche_disc = normalize_disc_for_ty_in(
             types,
             dst_ty,
-            types
-                .semantic()
-                .discriminant(enum_ty, start_v)
-                .unwrap_or(u128::from(start_v)),
+            types.semantic().discriminant(enum_ty, start_v).unwrap_or(u128::from(start_v)),
         );
         if (niche_disc == 1 && untagged_disc == 0) || (niche_disc == 0 && untagged_disc == 1) {
-            let cmp_op = if niche_disc == 1 {
-                kfrc_body::BinaryOp::Eq
-            } else {
-                kfrc_body::BinaryOp::Ne
-            };
+            let cmp_op = if niche_disc == 1 { kfrc_body::BinaryOp::Eq } else { kfrc_body::BinaryOp::Ne };
             let cmp = func.alloc_inst(
                 InstRec::binop(cmp_op, false, tag_val.0, niche_v.0),
                 dst_ty,
@@ -435,8 +347,7 @@ pub fn emit_niche_discriminant(
     }
 
     // Multi-variant niche enum (`start_v < end_v`): `rel = (tag_val - niche_start_masked) & tag_mask`.
-    let diff =
-        func.alloc_value(InstRec::binop(kfrc_body::BinaryOp::Sub, false, tag_val.0, niche_v.0), tag_ty);
+    let diff = func.alloc_value(InstRec::binop(kfrc_body::BinaryOp::Sub, false, tag_val.0, niche_v.0), tag_ty);
     out.push(diff);
     let rel = if tag_mask != u64::MAX {
         let mv = func.alloc_scalar(u128::from(tag_mask), tag_ty);
@@ -444,10 +355,7 @@ pub fn emit_niche_discriminant(
         let masked = func.alloc_inst(
             InstRec::binop(kfrc_body::BinaryOp::BitAnd, false, diff.0, mv.0),
             tag_ty,
-            ValueFact::UnsignedRange {
-                min: 0,
-                max: tag_mask,
-            },
+            ValueFact::UnsignedRange { min: 0, max: tag_mask },
         );
         out.push(masked);
         masked
@@ -460,10 +368,7 @@ pub fn emit_niche_discriminant(
         let d = normalize_disc_for_ty_in(
             types,
             dst_ty,
-            types
-                .semantic()
-                .discriminant(enum_ty, var)
-                .unwrap_or(u128::from(var)),
+            types.semantic().discriminant(enum_ty, var).unwrap_or(u128::from(var)),
         );
         d == u64::from(var)
     });
@@ -488,10 +393,7 @@ pub fn emit_niche_discriminant(
         } else {
             let bv = func.alloc_scalar(u128::from(start_v), dst_ty);
             out.push(bv);
-            let added = func.alloc_value(
-                InstRec::binop(kfrc_body::BinaryOp::Add, false, rel_dst.0, bv.0),
-                dst_ty,
-            );
+            let added = func.alloc_value(InstRec::binop(kfrc_body::BinaryOp::Add, false, rel_dst.0, bv.0), dst_ty);
             out.push(added);
             added
         };
@@ -517,10 +419,7 @@ pub fn emit_niche_discriminant(
         let d = normalize_disc_for_ty_in(
             types,
             dst_ty,
-            types
-                .semantic()
-                .discriminant(enum_ty, var)
-                .unwrap_or(u128::from(var)),
+            types.semantic().discriminant(enum_ty, var).unwrap_or(u128::from(var)),
         );
         let dv = func.alloc_scalar(u128::from(d), dst_ty);
         out.push(dv);
@@ -540,11 +439,7 @@ pub fn encode_variant_tag(types: &kfrc_body::RecordedTypes, enum_ty: TyId, varia
                 }
             }
             TagEncoding::Single { discriminant, .. } => return *discriminant as u64,
-            TagEncoding::Niche {
-                untagged_variant,
-                niche_start,
-                ..
-            } => {
+            TagEncoding::Niche { untagged_variant, niche_start, .. } => {
                 if let Some(bits) = encode_niche_tag(types, enum_ty, variant) {
                     return bits as u64;
                 }
@@ -557,8 +452,5 @@ pub fn encode_variant_tag(types: &kfrc_body::RecordedTypes, enum_ty: TyId, varia
             TagEncoding::Empty => return 0,
         }
     }
-    types
-        .semantic()
-        .discriminant(enum_ty, variant)
-        .unwrap_or(u128::from(variant)) as u64
+    types.semantic().discriminant(enum_ty, variant).unwrap_or(u128::from(variant)) as u64
 }

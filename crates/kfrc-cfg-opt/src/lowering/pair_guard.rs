@@ -9,17 +9,9 @@ use kfrc_cfg_ir::{
     ir::{BlockId, Function, InstRec, JumpTarget, Opcode, Terminator, ValueId},
 };
 
-fn tag_on_edge(
-    f: &Function,
-    src: BlockId,
-    join: BlockId,
-    tag: InstRec,
-    ty: kfrc_body::TyId,
-) -> Option<u64> {
+fn tag_on_edge(f: &Function, src: BlockId, join: BlockId, tag: InstRec, ty: kfrc_body::TyId) -> Option<u64> {
     let b = &f.blocks[src.index()];
-    if !matches!(b.term,Terminator::Goto(t) if t.block==join) {
-        return None;
-    }
+    if !matches!(b.term,Terminator::Goto(t) if t.block==join) { return None; }
     let r = f.inst(*b.insts.last()?);
     if r.op != Opcode::Store
         || r.is_dead()
@@ -49,31 +41,16 @@ fn independent(f: &Function, exit: BlockId, join: BlockId) -> bool {
     })
 }
 
-fn payload(
-    f: &Function,
-    full: BlockId,
-    ok: BlockId,
-    tag: InstRec,
-) -> Option<[(ValueId, ValueId); 2]> {
-    let &[.., value, _] = f.blocks[full.index()].insts.as_slice() else {
-        return None;
-    };
+fn payload(f: &Function, full: BlockId, ok: BlockId, tag: InstRec) -> Option<[(ValueId, ValueId); 2]> {
+    let &[.., value, _] = f.blocks[full.index()].insts.as_slice() else { return None; };
     let store = f.inst(value);
-    if store.op != Opcode::Store || store.is_dead() || store.alias != tag.alias || store.aux != 0 {
-        return None;
-    }
+    if store.op != Opcode::Store || store.is_dead() || store.alias != tag.alias || store.aux != 0 { return None; }
     let src = ValueId(store.b);
     let pair = f.inst(src);
-    if pair.op != Opcode::PackWords
-        || pair.is_dead()
-        || pair.aux != 0
-        || f.types.size_of(f.ty(src))? != 16
-    {
+    if pair.op != Opcode::PackWords || pair.is_dead() || pair.aux != 0 || f.types.size_of(f.ty(src))? != 16 {
         return None;
     }
-    let &[lo, hi, ..] = f.blocks[ok.index()].insts.as_slice() else {
-        return None;
-    };
+    let &[lo, hi, ..] = f.blocks[ok.index()].insts.as_slice() else { return None; };
     let lanes = [(lo, ValueId(pair.a)), (hi, ValueId(pair.b))];
     for (i, (dst, v)) in lanes.into_iter().enumerate() {
         let r = f.inst(dst);
@@ -88,9 +65,7 @@ fn payload(
             return None;
         }
         let field = f.inst(ValueId(r.a));
-        if field.op != Opcode::FieldAddr || field.a != tag.a || field.aux != 8 + 8 * i as u32 {
-            return None;
-        }
+        if field.op != Opcode::FieldAddr || field.a != tag.a || field.aux != 8 + 8 * i as u32 { return None; }
     }
     Some(lanes)
 }
@@ -104,9 +79,7 @@ fn rewrite(
     rpo: &[BlockId],
 ) -> Option<()> {
     let b = &f.blocks[join.index()];
-    let &[p, q] = preds[join.index()].as_slice() else {
-        return None;
-    };
+    let &[p, q] = preds[join.index()].as_slice() else { return None; };
     if [BlockId(0), p, q, join].contains(&ok.block)
         || [BlockId(0), p, q, join].contains(&fail.block)
         || ok.block == fail.block
@@ -126,13 +99,9 @@ fn rewrite(
     let cond = b.insts[0];
     let tag = f.inst(cond);
     let addr = f.inst(ValueId(tag.a));
-    if addr.op != Opcode::SlotAddr || tag.aux != 0 || integer(f, cond)?.0 != 64 {
-        return None;
-    }
+    if addr.op != Opcode::SlotAddr || tag.aux != 0 || integer(f, cond)?.0 != 64 { return None; }
     let slot = &f.slots[addr.aux as usize];
-    if slot.size < 24 || slot.is_indirect_ret || slot.alias != tag.alias {
-        return None;
-    }
+    if slot.size < 24 || slot.is_indirect_ret || slot.alias != tag.alias { return None; }
     let val = |src| tag_on_edge(f, src, join, tag, f.ty(cond));
     let (full, empty) = match (val(p)?, val(q)?) {
         (1, 0) => (p, q),
@@ -141,9 +110,7 @@ fn rewrite(
     };
     let lanes = payload(f, full, ok.block, tag)?;
     f.recompute_uses_in(rpo);
-    if f.inst(cond).uses != 1 {
-        return None;
-    }
+    if f.inst(cond).uses != 1 { return None; }
     f.set_term(empty, Terminator::Goto(fail));
     f.set_term(join, Terminator::Goto(ok));
     f.mark_dead(cond);
@@ -154,26 +121,16 @@ fn rewrite(
 }
 
 pub(super) fn fold(f: &mut Function) -> bool {
-    if !cfg!(target_endian = "little") || !f.slots.iter().any(|s| s.size >= 24) {
-        return false;
-    }
+    if !cfg!(target_endian = "little") || !f.slots.iter().any(|s| s.size >= 24) { return false; }
     let mut cfg = None;
     for i in 1..f.blocks.len() {
         let b = &f.blocks[i];
-        let Some((cond, then_target, else_target)) = b.term.as_branch() else {
-            continue;
-        };
-        if b.insts.as_slice() != [cond] {
-            continue;
-        }
+        let Some((cond, then_target, else_target)) = b.term.as_branch() else { continue; };
+        if b.insts.as_slice() != [cond] { continue; }
         let tag = f.inst(cond);
-        if tag.op != Opcode::Load || !tag.alias.is_local() || tag.is_pinned() || tag.is_dead() {
-            continue;
-        }
+        if tag.op != Opcode::Load || !tag.alias.is_local() || tag.is_pinned() || tag.is_dead() { continue; }
         let (preds, rpo) = cfg.get_or_insert_with(|| (f.predecessors(), f.compute_rpo()));
-        if rewrite(f, BlockId(i as u32), then_target, else_target, preds, rpo).is_some() {
-            return true;
-        }
+        if rewrite(f, BlockId(i as u32), then_target, else_target, preds, rpo).is_some() { return true; }
     }
     false
 }

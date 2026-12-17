@@ -6,16 +6,12 @@
 
 use kfrc_body::{BinaryOp, CastKind, TypeShape};
 
-use crate::ir::{
-    Function, Opcode, SlotId, ValueFact, ValueId, decode_binop, decode_cast,
-};
+use crate::ir::{Function, Opcode, SlotId, ValueFact, ValueId, decode_binop, decode_cast};
 
 /// Extract a non-float, non-vector scalar constant as `u64` from `ValueFact::Const` or `Opcode::Const`.
 #[inline]
 pub fn scalar_const_u64(func: &Function, v: ValueId) -> Option<u64> {
-    if !v.is_valid() || v.index() >= func.num_insts() {
-        return None;
-    }
+    if !v.is_valid() || v.index() >= func.num_insts() { return None; }
     let ty = func.ty(v);
     if matches!(
         func.types.shape(ty),
@@ -37,9 +33,7 @@ pub fn trace_base_offset_signed(func: &Function, mut ptr: ValueId, extra_off: u3
     let mut off = i64::from(extra_off);
     for _ in 0..8 {
         let Some(rec) = func.get_inst(ptr) else { break; };
-        if rec.is_dead() {
-            break;
-        }
+        if rec.is_dead() { break; }
         match rec.op {
             _ if rec.is_copy_or_pointer_cast() => ptr = ValueId(rec.a),
             Opcode::FieldAddr => {
@@ -117,9 +111,7 @@ fn trace_offset(func: &Function, mut v: ValueId, extended: bool) -> Option<(Valu
     let mut off = 0u64;
     for _ in 0..8 {
         let Some(rec) = func.get_inst(v) else { break; };
-        if rec.is_dead() {
-            break;
-        }
+        if rec.is_dead() { break; }
         match rec.op {
             Opcode::Copy => v = ValueId(rec.a),
             Opcode::Cast
@@ -133,9 +125,7 @@ fn trace_offset(func: &Function, mut v: ValueId, extended: bool) -> Option<(Valu
                 v = ValueId(rec.a);
             }
             Opcode::IndexAddr if extended => {
-                let Some(k) = scalar_const_u64(func, ValueId(rec.b)) else {
-                    break;
-                };
+                let Some(k) = scalar_const_u64(func, ValueId(rec.b)) else { break; };
                 let delta = k.checked_mul(u64::from(rec.aux))?;
                 off = off.checked_add(delta)?;
                 v = ValueId(rec.a);

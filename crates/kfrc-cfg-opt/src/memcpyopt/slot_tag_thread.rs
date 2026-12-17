@@ -42,19 +42,12 @@ fn inst_may_clobber_slot_range(
     slot_escaped: &[bool],
 ) -> bool {
     let r = func.inst(v);
-    if r.is_dead() {
-        return false;
-    }
+    if r.is_dead() { return false; }
     match r.op {
         Opcode::Store => {
             if let Some((ds, base_off)) = val_slot[r.a as usize] {
-                if ds != slot {
-                    return false;
-                }
-                let w = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(
-                    func,
-                    func.ty(ValueId(r.b)),
-                ));
+                if ds != slot { return false; }
+                let w = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(ValueId(r.b))));
                 if w > 0
                     && let Some(doff) = base_off.checked_add(u64::from(r.aux))
                 {
@@ -69,9 +62,7 @@ fn inst_may_clobber_slot_range(
             if args.len() >= 3
                 && let Some((ds, doff)) = val_slot[args[0] as usize]
             {
-                if ds != slot {
-                    return false;
-                }
+                if ds != slot { return false; }
                 if let Some(dlen) = const_copy_bytes(func, r) {
                     return ranges_overlap(off, len, doff, dlen);
                 }
@@ -103,9 +94,7 @@ fn match_slot_tag_cmp(
     branch: &EqualityBranch,
 ) -> Option<(ValueId, SlotId, u64, u64, u64)> {
     let cr = func.inst(branch.cond);
-    if cr.is_dead() || cr.is_pinned() {
-        return None;
-    }
+    if cr.is_dead() || cr.is_pinned() { return None; }
     let (lhs, rhs) = (branch.lhs, branch.rhs);
     let (load_v, k) = if let Some(kc) = scalar_const_of(func, rhs) {
         (lhs, kc)
@@ -115,9 +104,7 @@ fn match_slot_tag_cmp(
         return None;
     };
     let lr = func.inst(load_v);
-    if lr.is_dead() || lr.op != Opcode::Load || lr.is_pinned() {
-        return None;
-    }
+    if lr.is_dead() || lr.op != Opcode::Load || lr.is_pinned() { return None; }
     let (bits, _) = func.scalar_int_info(func.ty(load_v))?;
     let width = match bits {
         8 => 1u64,
@@ -132,13 +119,9 @@ fn match_slot_tag_cmp(
 }
 
 pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptStats) -> bool {
-    if kfrc_cfg_ir::PassEnv::get().is_disabled("slot_tag_thread") {
-        return false;
-    }
+    if kfrc_cfg_ir::PassEnv::get().is_disabled("slot_tag_thread") { return false; }
     let n_slots = func.slots.len();
-    if n_slots == 0 || func.blocks.len() < 3 {
-        return false;
-    }
+    if n_slots == 0 || func.blocks.len() < 3 { return false; }
 
     let mut total_threaded = false;
     for _round in 0..4 {
@@ -154,19 +137,16 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
         let mut threaded_round = false;
 
         'join_loop: for &join in &dom.rpo {
-            if join == BlockId(0) {
-                continue;
-            }
+            if join == BlockId(0) { continue; }
             let jb = &func.blocks[join.index()];
-            if !jb.params.is_empty() || jb.is_feature_guard {
-                continue;
-            }
-            let Some(branch) = EqualityBranch::read(func, join) else {
-                continue;
-            };
+            if !jb.params.is_empty() || jb.is_feature_guard { continue; }
+            let Some(branch) = EqualityBranch::read(func, join) else { continue; };
             let (equal, other) = (branch.equal, branch.other);
-            if equal.block == join || other.block == join || equal.block == other.block
-                || !equal.args.is_empty() || !other.args.is_empty()
+            if equal.block == join
+                || other.block == join
+                || equal.block == other.block
+                || !equal.args.is_empty()
+                || !other.args.is_empty()
             {
                 continue;
             }
@@ -175,30 +155,16 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                 .copied()
                 .filter(|&p| dom.rpo_pos[p.index()] != u32::MAX && p != join)
                 .collect();
-            if rpreds.len() < 2 {
-                continue;
-            }
-            let Some((tag_load, slot, tag_off, width, k)) = match_slot_tag_cmp(func, &val_slot, &branch)
-            else {
+            if rpreds.len() < 2 { continue; }
+            let Some((tag_load, slot, tag_off, width, k)) = match_slot_tag_cmp(func, &val_slot, &branch) else {
                 continue;
             };
-            if slot.index() >= n_slots || slot_escaped[slot.index()] {
-                continue;
-            }
-            if def_block[branch.cond.index()] != Some(join) || def_block[tag_load.index()] != Some(join) {
-                continue;
-            }
+            if slot.index() >= n_slots || slot_escaped[slot.index()] { continue; }
+            if def_block[branch.cond.index()] != Some(join) || def_block[tag_load.index()] != Some(join) { continue; }
 
             // Inspect all live instructions in `join`.
-            let live_insts: Vec<ValueId> = jb
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| !func.inst(v).is_dead())
-                .collect();
-            if live_insts.len() > 14 {
-                continue;
-            }
+            let live_insts: Vec<ValueId> = jb.insts.iter().copied().filter(|&v| !func.inst(v).is_dead()).collect();
+            if live_insts.len() > 14 { continue; }
             let mut copy_count = 0usize;
             let mut seen_tag_load = false;
             let mut side_effects: Vec<ValueId> = Vec::new();
@@ -224,11 +190,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                     seen_tag_load = true;
                 }
                 match r.op {
-                    Opcode::Const
-                    | Opcode::SlotAddr
-                    | Opcode::FieldAddr
-                    | Opcode::Copy
-                    | Opcode::BinOp => {
+                    Opcode::Const | Opcode::SlotAddr | Opcode::FieldAddr | Opcode::Copy | Opcode::BinOp => {
                         if r.is_pinned() {
                             continue 'join_loop;
                         }
@@ -255,14 +217,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             continue 'join_loop;
                         }
                         if !seen_tag_load
-                            && inst_may_clobber_slot_range(
-                                func, &val_slot,
-                                v,
-                                slot,
-                                tag_off,
-                                width,
-                                &slot_escaped,
-                            )
+                            && inst_may_clobber_slot_range(func, &val_slot, v, slot, tag_off, width, &slot_escaped)
                         {
                             continue 'join_loop;
                         }
@@ -276,23 +231,14 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
             let mut needed_in_join: HashSet<ValueId> = HashSet::default();
             let mut work: Vec<ValueId> = side_effects.clone();
             while let Some(w) = work.pop() {
-                if !needed_in_join.insert(w) {
-                    continue;
-                }
+                if !needed_in_join.insert(w) { continue; }
                 func.for_each_operand(w, |op| {
-                    if op.is_valid()
-                        && op.index() < def_block.len()
-                        && def_block[op.index()] == Some(join)
-                    {
+                    if op.is_valid() && op.index() < def_block.len() && def_block[op.index()] == Some(join) {
                         work.push(op);
                     }
                 });
             }
-            let clone_list: Vec<ValueId> = live_insts
-                .iter()
-                .copied()
-                .filter(|v| needed_in_join.contains(v))
-                .collect();
+            let clone_list: Vec<ValueId> = live_insts.iter().copied().filter(|v| needed_in_join.contains(v)).collect();
 
             let mask = width_mask(width);
             let k_masked = k & mask;
@@ -301,15 +247,9 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
             let mut to_thread: Vec<(BlockId, kfrc_cfg_ir::ir::JumpTarget)> = Vec::new();
             for &pred in &rpreds {
                 let pb = &func.blocks[pred.index()];
-                if pb.is_feature_guard || pb.required_features != jb.required_features {
-                    continue;
-                }
-                let Terminator::Goto(gt) = pb.term else {
-                    continue;
-                };
-                if gt.block != join || !gt.args.is_empty() {
-                    continue;
-                }
+                if pb.is_feature_guard || pb.required_features != jb.required_features { continue; }
+                let Terminator::Goto(gt) = pb.term else { continue; };
+                if gt.block != join || !gt.args.is_empty() { continue; }
                 // Verify all external operands of `clone_list` dominate `pred`.
                 let mut ext_ok = true;
                 for &cv in &clone_list {
@@ -325,9 +265,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         }
                     });
                 }
-                if !ext_ok {
-                    continue;
-                }
+                if !ext_ok { continue; }
 
                 // Scan `pred` backwards to determine known value of `(slot, tag_off, width)`.
                 let mut known_eq: Option<bool> = None;
@@ -337,10 +275,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         && let Some((ds, base_off)) = val_slot[pr.a as usize]
                         && ds == slot
                     {
-                        let sw = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(
-                            func,
-                            func.ty(ValueId(pr.b)),
-                        ));
+                        let sw = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(ValueId(pr.b))));
                         if let Some(doff) = base_off.checked_add(u64::from(pr.aux)) {
                             if doff == tag_off
                                 && sw == width
@@ -349,17 +284,13 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                                 known_eq = Some((c & mask) == k_masked);
                                 break;
                             }
-                            if sw == 0 || ranges_overlap(tag_off, width, doff, sw) {
-                                break;
-                            }
+                            if sw == 0 || ranges_overlap(tag_off, width, doff, sw) { break; }
                         } else {
                             break;
                         }
                     } else if pr.op == Opcode::CopyBytes {
                         let args = func.extra_slice(pr.a, pr.b);
-                        if args.len() < 3 || val_slot[args[0] as usize].is_none() {
-                            break;
-                        }
+                        if args.len() < 3 || val_slot[args[0] as usize].is_none() { break; }
                         if args.len() >= 3
                             && let Some((ds, doff)) = val_slot[args[0] as usize]
                             && ds == slot
@@ -368,8 +299,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                                 && tag_off >= doff
                                 && let Some(delta) = tag_off.checked_sub(doff)
                                 && delta.checked_add(width).is_some_and(|e| e <= dlen)
-                                && let Some((src_slot, src_base)) =
-                                    val_slot[args[1] as usize]
+                                && let Some((src_slot, src_base)) = val_slot[args[1] as usize]
                                 && src_slot != slot
                                 && let Some(src_off) = src_base.checked_add(delta)
                             {
@@ -377,14 +307,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             }
                             break;
                         }
-                    } else if inst_may_clobber_slot_range(
-                        func, &val_slot,
-                        pv,
-                        slot,
-                        tag_off,
-                        width,
-                        &slot_escaped,
-                    ) {
+                    } else if inst_may_clobber_slot_range(func, &val_slot, pv, slot, tag_off, width, &slot_escaped) {
                         break;
                     }
                 }
@@ -403,8 +326,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                         let guard_bb = pred_rpreds[0];
                         if let Some(guard) = EqualityBranch::read(func, guard_bb)
                             && (guard.equal.block == pred) != (guard.other.block == pred)
-                            && let Some((gload, gslot, goff, gw, gk)) =
-                                match_slot_tag_cmp(func, &val_slot, &guard)
+                            && let Some((gload, gslot, goff, gw, gk)) = match_slot_tag_cmp(func, &val_slot, &guard)
                             && gslot == src_slot
                             && goff == src_off
                             && gw == width
@@ -416,7 +338,8 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             let clobbered_in_guard = gload_pos.is_none_or(|gp| {
                                 ginsts[gp + 1..].iter().any(|&gv| {
                                     inst_may_clobber_slot_range(
-                                        func, &val_slot,
+                                        func,
+                                        &val_slot,
                                         gv,
                                         src_slot,
                                         src_off,
@@ -427,7 +350,8 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                             });
                             let clobbered_in_pred = pb.insts[..copy_pos].iter().any(|&pv| {
                                 inst_may_clobber_slot_range(
-                                    func, &val_slot,
+                                    func,
+                                    &val_slot,
                                     pv,
                                     src_slot,
                                     src_off,
@@ -453,28 +377,20 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
                 }
             }
 
-            if to_thread.is_empty() {
-                continue;
-            }
+            if to_thread.is_empty() { continue; }
 
             // Hoist any `SlotAddr` / `Const` used outside `join` to `idom(join)` first so
             // bypassing `join` preserves strict SSA dominance for all downstream uses!
             if !hoist_to_idom.is_empty() {
-                func.blocks[join.index()]
-                    .insts
-                    .retain(|v| !hoist_to_idom.contains(v));
-                func.blocks[idom_join.index()]
-                    .insts
-                    .extend(hoist_to_idom.iter().copied());
+                func.blocks[join.index()].insts.retain(|v| !hoist_to_idom.contains(v));
+                func.blocks[idom_join.index()].insts.extend(hoist_to_idom.iter().copied());
             }
 
             // Apply threading for all proven predecessors of `join`.
             for (pred, target) in to_thread {
                 let mut remap: HashMap<ValueId, ValueId> = HashMap::default();
                 for &orig in &clone_list {
-                    if hoist_to_idom.contains(&orig) {
-                        continue;
-                    }
+                    if hoist_to_idom.contains(&orig) { continue; }
                     let nv = func.clone_inst(pred, orig, |v| remap.get(&v).copied().unwrap_or(v));
                     remap.insert(orig, nv);
                 }
@@ -486,9 +402,7 @@ pub(super) fn run_slot_tag_threading(func: &mut Function, stats: &mut MemcpyOptS
             break;
         }
 
-        if !threaded_round {
-            break;
-        }
+        if !threaded_round { break; }
     }
 
     total_threaded

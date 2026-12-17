@@ -59,10 +59,7 @@ pub struct Place {
 
 impl Place {
     pub fn local(local: LocalId) -> Self {
-        Self {
-            local,
-            projection: ProjectionListId::EMPTY,
-        }
+        Self { local, projection: ProjectionListId::EMPTY }
     }
 
     pub fn is_local(self) -> bool {
@@ -156,8 +153,11 @@ impl DataObject {
     /// Literal tables have neither observable address identity nor a local
     /// relocation graph to import. Their bytes are shared across inlined IRs.
     pub fn shareable_table(&self) -> bool {
-        self.binding == DataBinding::Local && self.unnamed_address
-            && !self.writable && !self.thread_local && self.relocations.is_empty()
+        self.binding == DataBinding::Local
+            && self.unnamed_address
+            && !self.writable
+            && !self.thread_local
+            && self.relocations.is_empty()
     }
 }
 
@@ -384,16 +384,10 @@ pub enum AggregateKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IntegerIntrinsic {
-    BitCount {
-        kind: BitCountKind,
-        zero_poison: bool,
-    },
+    BitCount { kind: BitCountKind, zero_poison: bool },
     ByteSwap,
     BitReverse,
-    FunnelShift {
-        direction: FunnelDirection,
-        amount_in_range: bool,
-    },
+    FunnelShift { direction: FunnelDirection, amount_in_range: bool },
     SaturatingAdd,
     SaturatingSub,
 }
@@ -911,34 +905,15 @@ pub enum AsmRegSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AsmTemplatePiece {
     Str(String),
-    Placeholder {
-        operand_idx: u16,
-        modifier: Option<char>,
-    },
+    Placeholder { operand_idx: u16, modifier: Option<char> },
 }
 
 /// Operand of a `Terminator::InlineAsm`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AsmOperand {
-    In {
-        reg: AsmRegSpec,
-        val: Operand,
-        ty: TyId,
-    },
-    Out {
-        reg: AsmRegSpec,
-        late: bool,
-        place: Option<Place>,
-        ty: Option<TyId>,
-    },
-    InOut {
-        reg: AsmRegSpec,
-        late: bool,
-        in_val: Operand,
-        out_place: Option<Place>,
-        in_ty: TyId,
-        out_ty: Option<TyId>,
-    },
+    In { reg: AsmRegSpec, val: Operand, ty: TyId },
+    Out { reg: AsmRegSpec, late: bool, place: Option<Place>, ty: Option<TyId> },
+    InOut { reg: AsmRegSpec, late: bool, in_val: Operand, out_place: Option<Place>, in_ty: TyId, out_ty: Option<TyId> },
     Const(String),
     SymFn(String),
     SymStatic(String),
@@ -1013,9 +988,7 @@ impl Terminator {
     pub fn normal_successors(&self) -> impl Iterator<Item = BlockId> + '_ {
         let mut cases: &[(u128, BlockId)] = &[];
         let last = match self {
-            Self::Goto(target) | Self::Assert { target, .. } | Self::Drop { target, .. } => {
-                Some(*target)
-            }
+            Self::Goto(target) | Self::Assert { target, .. } | Self::Drop { target, .. } => Some(*target),
             Self::SwitchInt { targets, .. } => {
                 cases = &targets.cases;
                 Some(targets.otherwise)
@@ -1108,9 +1081,7 @@ impl Body {
     /// Look up frontend-certified `HeapAllocDecl` metadata for the `Terminator::Call`
     /// in `block`, if any.
     pub fn call_heap_alloc(&self, block: BlockId) -> Option<HeapAllocDecl> {
-        self.call_heap_allocs
-            .iter()
-            .find_map(|&(bb, decl)| (bb == block).then_some(decl))
+        self.call_heap_allocs.iter().find_map(|&(bb, decl)| (bb == block).then_some(decl))
     }
 
     /// Predecessor lists over normal edges.
@@ -1193,12 +1164,7 @@ impl BodyBuilder {
     }
 
     pub fn record_call_heap_alloc(&mut self, block: BlockId, decl: HeapAllocDecl) {
-        if let Some((_, existing)) = self
-            .body
-            .call_heap_allocs
-            .iter_mut()
-            .find(|(bb, _)| *bb == block)
-        {
+        if let Some((_, existing)) = self.body.call_heap_allocs.iter_mut().find(|(bb, _)| *bb == block) {
             *existing = decl;
         } else {
             self.body.call_heap_allocs.push((block, decl));
@@ -1210,12 +1176,7 @@ impl BodyBuilder {
     }
 
     pub fn add_data_object(&mut self, object: DataObject) {
-        if !self
-            .body
-            .data_objects
-            .iter()
-            .any(|existing| existing.symbol == object.symbol)
-        {
+        if !self.body.data_objects.iter().any(|existing| existing.symbol == object.symbol) {
             self.body.data_objects.push(object);
         }
     }
@@ -1230,12 +1191,7 @@ impl BodyBuilder {
     }
 
     pub fn add_constant(&mut self, constant: Constant) -> ConstantId {
-        if let Some(index) = self
-            .body
-            .constants
-            .iter()
-            .position(|existing| *existing == constant)
-        {
+        if let Some(index) = self.body.constants.iter().position(|existing| *existing == constant) {
             return ConstantId(index as u32);
         }
         self.body.constants.push(constant);
@@ -1254,12 +1210,7 @@ impl BodyBuilder {
         if elements.is_empty() {
             return ProjectionListId::EMPTY;
         }
-        if let Some(index) = self
-            .body
-            .projections
-            .iter()
-            .position(|existing| *existing == elements)
-        {
+        if let Some(index) = self.body.projections.iter().position(|existing| *existing == elements) {
             return ProjectionListId(index as u32);
         }
         self.body.projections.push(elements);
@@ -1309,24 +1260,12 @@ impl fmt::Display for Body {
             if index > 1 {
                 out.push_str(", ");
             }
-            let _ = write!(
-                out,
-                "_{index}: {}",
-                self.types.describe(self.locals[index].ty)
-            );
+            let _ = write!(out, "_{index}: {}", self.types.describe(self.locals[index].ty));
         }
         let _ = writeln!(out, ") -> {} {{", self.types.describe(self.return_ty()));
         for (index, local) in self.locals.iter().enumerate().skip(self.arg_count + 1) {
-            let name = local
-                .name
-                .as_deref()
-                .map(|name| format!(" // {name}"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "    let _{index}: {};{name}",
-                self.types.describe(local.ty)
-            );
+            let name = local.name.as_deref().map(|name| format!(" // {name}")).unwrap_or_default();
+            let _ = writeln!(out, "    let _{index}: {};{name}", self.types.describe(local.ty));
         }
         for (index, block) in self.blocks.iter().enumerate() {
             let cleanup = if block.is_cleanup { " (cleanup)" } else { "" };
@@ -1398,58 +1337,35 @@ impl Body {
                         format!("&raw {mutability:?} {}", self.place_text(*place))
                     }
                     Rvalue::BinaryOp(op, lhs, rhs) => {
-                        format!(
-                            "{op:?}({}, {})",
-                            self.operand_text(lhs),
-                            self.operand_text(rhs)
-                        )
+                        format!("{op:?}({}, {})", self.operand_text(lhs), self.operand_text(rhs))
                     }
                     Rvalue::UnaryOp(op, operand) => {
                         format!("{op:?}({})", self.operand_text(operand))
                     }
                     Rvalue::IntegerIntrinsic(op, operands) => {
-                        let operands: Vec<_> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{op:?}({})", operands.join(", "))
                     }
                     Rvalue::FloatIntrinsic(op, operands) => {
-                        let operands: Vec<_> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{op:?}({})", operands.join(", "))
                     }
                     Rvalue::Simd128(op, operands) => {
-                        let operands: Vec<_> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("simd128.{op:?}({})", operands.join(", "))
                     }
                     Rvalue::SimdWide { bits, op, args } => {
-                        let operands: Vec<_> = args
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<_> = args.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("simd{bits}.{op:?}({})", operands.join(", "))
                     }
                     Rvalue::Cast(kind, operand, ty) => {
-                        format!(
-                            "{} as {} ({kind:?})",
-                            self.operand_text(operand),
-                            self.types.describe(*ty)
-                        )
+                        format!("{} as {} ({kind:?})", self.operand_text(operand), self.types.describe(*ty))
                     }
                     Rvalue::Repeat(operand, length) => {
                         format!("[{}; {length}]", self.operand_text(operand))
                     }
                     Rvalue::Aggregate(kind, operands) => {
-                        let operands: Vec<String> = operands
-                            .iter()
-                            .map(|operand| self.operand_text(operand))
-                            .collect();
+                        let operands: Vec<String> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{kind:?}({})", operands.join(", "))
                     }
                     Rvalue::Discriminant(place) => {
@@ -1462,12 +1378,7 @@ impl Body {
                 format!("{} = {rvalue}", self.place_text(*place))
             }
             StatementKind::Assume(predicate) => format!("assume({})", self.operand_text(predicate)),
-            StatementKind::CopyNonOverlapping {
-                src,
-                dst,
-                count,
-                element_size,
-            } => format!(
+            StatementKind::CopyNonOverlapping { src, dst, count, element_size } => format!(
                 "copy_nonoverlapping({}, {}, {}, element_size={element_size})",
                 self.operand_text(src),
                 self.operand_text(dst),
@@ -1485,15 +1396,9 @@ impl Body {
     fn terminator_text(&self, terminator: &Terminator) -> String {
         match terminator {
             Terminator::Goto(target) => format!("goto -> bb{}", target.0),
-            Terminator::SwitchInt {
-                discriminant,
-                targets,
-            } => {
-                let cases: Vec<String> = targets
-                    .cases
-                    .iter()
-                    .map(|(value, target)| format!("{value}: bb{}", target.0))
-                    .collect();
+            Terminator::SwitchInt { discriminant, targets } => {
+                let cases: Vec<String> =
+                    targets.cases.iter().map(|(value, target)| format!("{value}: bb{}", target.0)).collect();
                 format!(
                     "switchInt({}) -> [{}, otherwise: bb{}]",
                     self.operand_text(discriminant),
@@ -1505,16 +1410,9 @@ impl Body {
             Terminator::Unreachable => "unreachable".to_owned(),
             Terminator::UnwindResume => "resume".to_owned(),
             Terminator::UnwindTerminate => "terminate".to_owned(),
-            Terminator::Call {
-                callee,
-                args,
-                destination,
-                target,
-                unwind,
-            } => {
+            Terminator::Call { callee, args, destination, target, unwind } => {
                 let args: Vec<String> = args.iter().map(|arg| self.operand_text(arg)).collect();
-                let target =
-                    target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
+                let target = target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
                 format!(
                     "{} = {}({}) -> [return: {target}, unwind: {unwind:?}]",
                     self.place_text(*destination),
@@ -1522,17 +1420,9 @@ impl Body {
                     args.join(", ")
                 )
             }
-            Terminator::CallIndirect {
-                function,
-                abi,
-                args,
-                destination,
-                target,
-                unwind,
-            } => {
+            Terminator::CallIndirect { function, abi, args, destination, target, unwind } => {
                 let args: Vec<String> = args.iter().map(|arg| self.operand_text(arg)).collect();
-                let target =
-                    target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
+                let target = target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
                 format!(
                     "{} = indirect {}({}) [{abi:?}] -> [return: {target}, unwind: {unwind:?}]",
                     self.place_text(*destination),
@@ -1540,33 +1430,17 @@ impl Body {
                     args.join(", ")
                 )
             }
-            Terminator::Assert {
-                condition,
-                expected,
-                message,
-                target,
-                unwind,
-            } => format!(
+            Terminator::Assert { condition, expected, message, target, unwind } => format!(
                 "assert({}{}, {message:?}) -> [success: bb{}, unwind: {unwind:?}]",
                 if *expected { "" } else { "!" },
                 self.operand_text(condition),
                 target.0
             ),
-            Terminator::Drop {
-                place,
-                target,
-                unwind,
-            } => {
-                format!(
-                    "drop({}) -> [return: bb{}, unwind: {unwind:?}]",
-                    self.place_text(*place),
-                    target.0
-                )
+            Terminator::Drop { place, target, unwind } => {
+                format!("drop({}) -> [return: bb{}, unwind: {unwind:?}]", self.place_text(*place), target.0)
             }
             Terminator::InlineAsm(asm) => {
-                let target = asm
-                    .target
-                    .map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
+                let target = asm.target.map_or("diverges".to_owned(), |target| format!("bb{}", target.0));
                 format!(
                     "asm!(ops={}, att={}) -> [return: {target}, unwind: {:?}]",
                     asm.operands.len(),

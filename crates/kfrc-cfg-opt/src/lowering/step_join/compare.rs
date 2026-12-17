@@ -16,12 +16,8 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     {
         return None;
     }
-    let &[advance, item] = f.edge_arg_slice(target.args) else {
-        return None;
-    };
-    let &[next, decoded] = b.params.as_slice() else {
-        return None;
-    };
+    let &[advance, item] = f.edge_arg_slice(target.args) else { return None; };
+    let &[next, decoded] = b.params.as_slice() else { return None; };
     let (index, one) = op(f, advance, BinaryOp::Add)?;
     if literal(f, one) != Some(1)
         || !word(f, index)
@@ -63,14 +59,10 @@ fn thread(f: &mut Function, pred: BlockId, target: JumpTarget) -> Option<()> {
     }
     // Count the exact uses in the join and in its backedge. All other
     // values (including a mismatch argument) must come from outside it.
-    if ![advance, next, decoded, key, cond]
-        .into_iter()
-        .all(|v| f.inst(v).uses == 1)
+    if ![advance, next, decoded, key, cond].into_iter().all(|v| f.inst(v).uses == 1)
         || !b.insts.contains(&key)
         || !b.insts.contains(&cond)
-        || b.insts
-            .iter()
-            .any(|&v| v != key && v != cond && !f.inst(v).is_dead())
+        || b.insts.iter().any(|&v| v != key && v != cond && !f.inst(v).is_dead())
     {
         return None;
     }

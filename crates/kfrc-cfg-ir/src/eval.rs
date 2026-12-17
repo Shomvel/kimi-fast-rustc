@@ -10,8 +10,7 @@ use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, UnaryOp};
 
 use crate::ir::{
-    BlockId, ConstData, Function, Opcode, Terminator, TrapKind, ValueId, decode_binop, decode_cast,
-    decode_unop,
+    BlockId, ConstData, Function, Opcode, Terminator, TrapKind, ValueId, decode_binop, decode_cast, decode_unop,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,14 +21,8 @@ pub enum EvalValue {
     Vec256([u8; 32]),
     Vec512([u8; 64]),
     Aggregate(Vec<EvalValue>),
-    Variant {
-        variant: u32,
-        fields: Vec<EvalValue>,
-    },
-    Slice {
-        ptr: u64,
-        len: u64,
-    },
+    Variant { variant: u32, fields: Vec<EvalValue> },
+    Slice { ptr: u64, len: u64 },
 }
 
 impl EvalValue {
@@ -40,9 +33,7 @@ impl EvalValue {
             Self::Vec256(b) => Ok(u64::from_le_bytes(b[0..8].try_into().unwrap())),
             Self::Vec512(b) => Ok(u64::from_le_bytes(b[0..8].try_into().unwrap())),
             Self::Unit => Ok(0),
-            other => Err(EvalError::TypeMismatch(format!(
-                "expected scalar, got {other:?}"
-            ))),
+            other => Err(EvalError::TypeMismatch(format!("expected scalar, got {other:?}"))),
         }
     }
 
@@ -58,9 +49,7 @@ impl EvalValue {
                 Ok(u128::from(lo) | (u128::from(hi) << 64))
             }
             Self::Unit => Ok(0),
-            other => Err(EvalError::TypeMismatch(format!(
-                "expected 128-bit scalar, got {other:?}"
-            ))),
+            other => Err(EvalError::TypeMismatch(format!("expected 128-bit scalar, got {other:?}"))),
         }
     }
 
@@ -76,9 +65,7 @@ impl EvalValue {
                 out[..n].copy_from_slice(&bs[..n]);
                 Ok(out)
             }
-            (other, _) => Err(EvalError::TypeMismatch(format!(
-                "expected {len}-byte vector, got {other:?}"
-            ))),
+            (other, _) => Err(EvalError::TypeMismatch(format!("expected {len}-byte vector, got {other:?}"))),
         }
     }
 
@@ -99,9 +86,7 @@ impl EvalValue {
                 b.copy_from_slice(bytes);
                 Ok(Self::Vec512(b))
             }
-            n => Err(EvalError::Unsupported(format!(
-                "unsupported vector byte width {n}"
-            ))),
+            n => Err(EvalError::Unsupported(format!("unsupported vector byte width {n}"))),
         }
     }
 }
@@ -214,9 +199,7 @@ impl Memory {
 
     pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), EvalError> {
         let a = usize::try_from(addr).map_err(|_| EvalError::MemoryOutOfBounds(addr))?;
-        let end = a
-            .checked_add(data.len())
-            .ok_or(EvalError::MemoryOutOfBounds(addr))?;
+        let end = a.checked_add(data.len()).ok_or(EvalError::MemoryOutOfBounds(addr))?;
         if end > self.bytes.len() {
             return Err(EvalError::MemoryOutOfBounds(addr));
         }
@@ -255,11 +238,8 @@ fn eval_with_memory(
     for (i, &p) in func.param_values.iter().enumerate() {
         vals[p.index()] = Some(args.get(i).cloned().unwrap_or(EvalValue::Scalar(0)));
     }
-    let slot_addrs: Vec<u64> = func
-        .slots
-        .iter()
-        .map(|s| mem.alloc(s.size.max(8) as usize, s.align.max(8) as usize))
-        .collect();
+    let slot_addrs: Vec<u64> =
+        func.slots.iter().map(|s| mem.alloc(s.size.max(8) as usize, s.align.max(8) as usize)).collect();
     let mut data_addrs: HashMap<&str, u64> = HashMap::default();
     for obj in &func.data_objects {
         let sz = obj.bytes.len().max(1);
@@ -285,9 +265,7 @@ fn eval_with_memory(
             stats.instructions_executed += 1;
 
             let get = |id: ValueId, vals: &[Option<EvalValue>]| -> Result<EvalValue, EvalError> {
-                vals.get(id.index())
-                    .and_then(|o| o.clone())
-                    .ok_or(EvalError::UndefinedValue(id))
+                vals.get(id.index()).and_then(|o| o.clone()).ok_or(EvalError::UndefinedValue(id))
             };
 
             let result = match rec.op {
@@ -347,9 +325,8 @@ fn eval_with_memory(
                     }
                 }
                 Opcode::CheckedBinOp => {
-                    let (bits, ty_signed) = func
-                        .scalar_int_info(func.ty(ValueId(rec.a)))
-                        .unwrap_or((64, rec.is_signed()));
+                    let (bits, ty_signed) =
+                        func.scalar_int_info(func.ty(ValueId(rec.a))).unwrap_or((64, rec.is_signed()));
                     let operand = |id| {
                         let value = get(ValueId(id), &vals)?;
                         if bits == 128 { value.as_u128() } else { value.as_u64().map(u128::from) }
@@ -360,11 +337,7 @@ fn eval_with_memory(
                     let (res, ovf) = checked_int(op, l, r, bits, signed)
                         .or_else(|| checked_int(op, l, r, 64, signed))
                         .unwrap_or((l, false));
-                    let value = if bits == 128 {
-                        EvalValue::Scalar128(res)
-                    } else {
-                        EvalValue::Scalar(res as u64)
-                    };
+                    let value = if bits == 128 { EvalValue::Scalar128(res) } else { EvalValue::Scalar(res as u64) };
                     EvalValue::Aggregate(vec![value, EvalValue::Scalar(u64::from(ovf))])
                 }
                 Opcode::UnaryOp => {
@@ -378,16 +351,12 @@ fn eval_with_memory(
                         EvalValue::Scalar128(out)
                     } else {
                         let x = get(ValueId(rec.a), &vals)?.as_u64()?;
-                        let out = eval_unop_typed(
-                            decode_unop(rec.aux),
-                            x,
-                            func.types.shape(func.ty(v)),
-                        )
-                        .unwrap_or_else(|| match decode_unop(rec.aux) {
-                            UnaryOp::Not => !x,
-                            UnaryOp::Neg => (x as i64).wrapping_neg() as u64,
-                            UnaryOp::PtrMetadata => x,
-                        });
+                        let out = eval_unop_typed(decode_unop(rec.aux), x, func.types.shape(func.ty(v)))
+                            .unwrap_or_else(|| match decode_unop(rec.aux) {
+                                UnaryOp::Not => !x,
+                                UnaryOp::Neg => (x as i64).wrapping_neg() as u64,
+                                UnaryOp::PtrMetadata => x,
+                            });
                         EvalValue::Scalar(out)
                     }
                 }
@@ -404,9 +373,7 @@ fn eval_with_memory(
                                         let s = mask_or_sext(src_val.as_u64()?, bits, true) as i64;
                                         (s as i128) as u128
                                     }
-                                    Some((bits, _)) => {
-                                        u128::from(mask_or_sext(src_val.as_u64()?, bits, false))
-                                    }
+                                    Some((bits, _)) => u128::from(mask_or_sext(src_val.as_u64()?, bits, false)),
                                     None => src_val.as_u128()?,
                                 };
                                 EvalValue::Scalar128(raw)
@@ -434,19 +401,11 @@ fn eval_with_memory(
                             let raw = mask_or_sext(src_val.as_u64()?, src_bits, src_signed);
                             match func.types.shape(func.ty(v)) {
                                 kfrc_body::TypeShape::Float { bits: 32 } => {
-                                    let f = if src_signed {
-                                        (raw as i64) as f32
-                                    } else {
-                                        raw as f32
-                                    };
+                                    let f = if src_signed { (raw as i64) as f32 } else { raw as f32 };
                                     EvalValue::Scalar(u64::from(f.to_bits()))
                                 }
                                 _ => {
-                                    let f = if src_signed {
-                                        (raw as i64) as f64
-                                    } else {
-                                        raw as f64
-                                    };
+                                    let f = if src_signed { (raw as i64) as f64 } else { raw as f64 };
                                     EvalValue::Scalar(f.to_bits())
                                 }
                             }
@@ -456,11 +415,7 @@ fn eval_with_memory(
                 }
                 Opcode::Select => {
                     let c = get(ValueId(rec.aux), &vals)?.as_u64()?;
-                    if c != 0 {
-                        get(ValueId(rec.a), &vals)?
-                    } else {
-                        get(ValueId(rec.b), &vals)?
-                    }
+                    if c != 0 { get(ValueId(rec.a), &vals)? } else { get(ValueId(rec.b), &vals)? }
                 }
                 Opcode::MakeAggregate => {
                     let mut fields = Vec::with_capacity(rec.b as usize);
@@ -484,9 +439,7 @@ fn eval_with_memory(
                             }
                         }
                         other => {
-                            return Err(EvalError::TypeMismatch(format!(
-                                "Field on non-aggregate {other:?}"
-                            )));
+                            return Err(EvalError::TypeMismatch(format!("Field on non-aggregate {other:?}")));
                         }
                     }
                 }
@@ -507,10 +460,7 @@ fn eval_with_memory(
                     for &raw in func.extra_slice(rec.a, rec.b) {
                         fields.push(get(ValueId(raw), &vals)?);
                     }
-                    EvalValue::Variant {
-                        variant: rec.aux,
-                        fields,
-                    }
+                    EvalValue::Variant { variant: rec.aux, fields }
                 }
                 Opcode::Discriminant => match get(ValueId(rec.a), &vals)? {
                     EvalValue::Variant { variant, .. } => {
@@ -523,20 +473,15 @@ fn eval_with_memory(
                     }
                     EvalValue::Scalar(s) => EvalValue::Scalar(s),
                     other => {
-                        return Err(EvalError::TypeMismatch(format!(
-                            "Discriminant on {other:?}"
-                        )));
+                        return Err(EvalError::TypeMismatch(format!("Discriminant on {other:?}")));
                     }
                 },
                 Opcode::VariantPayload => match get(ValueId(rec.a), &vals)? {
-                    EvalValue::Variant { fields, .. } => fields
-                        .get(rec.b as usize)
-                        .cloned()
-                        .unwrap_or(EvalValue::Scalar(0)),
+                    EvalValue::Variant { fields, .. } => {
+                        fields.get(rec.b as usize).cloned().unwrap_or(EvalValue::Scalar(0))
+                    }
                     other => {
-                        return Err(EvalError::TypeMismatch(format!(
-                            "VariantPayload on {other:?}"
-                        )));
+                        return Err(EvalError::TypeMismatch(format!("VariantPayload on {other:?}")));
                     }
                 },
                 Opcode::MakeSlice => {
@@ -680,9 +625,7 @@ fn eval_with_memory(
                     let align = get(ValueId(rec.b), &vals)?.as_u64()? as usize;
                     EvalValue::Scalar(mem.alloc(size, align))
                 }
-                Opcode::HeapFree | Opcode::Escape | Opcode::StorageLive | Opcode::StorageDead => {
-                    EvalValue::Unit
-                }
+                Opcode::HeapFree | Opcode::Escape | Opcode::StorageLive | Opcode::StorageDead => EvalValue::Unit,
                 Opcode::Call => {
                     stats.calls_executed += 1;
                     let callee_name = &func.callees[rec.aux as usize].symbol;
@@ -697,10 +640,7 @@ fn eval_with_memory(
                     eval_with_memory(callee_fn, &cargs, callees, mem, stats, depth + 1)?
                 }
                 Opcode::ExtractWord => match get(ValueId(rec.a), &vals)? {
-                    EvalValue::Aggregate(f) => f
-                        .get(rec.aux as usize)
-                        .cloned()
-                        .unwrap_or(EvalValue::Scalar(0)),
+                    EvalValue::Aggregate(f) => f.get(rec.aux as usize).cloned().unwrap_or(EvalValue::Scalar(0)),
                     EvalValue::Scalar128(v128) => {
                         if rec.aux == 0 {
                             EvalValue::Scalar(v128 as u64)
@@ -724,9 +664,7 @@ fn eval_with_memory(
                 Opcode::IntIntrinsic => {
                     let intr = &func.intrinsics[rec.aux as usize];
                     let ops = func.extra_slice(rec.a, rec.b);
-                    let bits = func
-                        .scalar_int_info(func.ty(v))
-                        .map_or(64, |(b, _)| b);
+                    let bits = func.scalar_int_info(func.ty(v)).map_or(64, |(b, _)| b);
                     let a0 = ops
                         .first()
                         .map(|&id| get(ValueId(id), &vals))
@@ -764,12 +702,10 @@ fn eval_with_memory(
                                 _ => u64::from(a0.trailing_zeros()),
                             },
                         },
-                        kfrc_body::IntegerIntrinsic::FunnelShift { direction, .. }
-                            if ops.len() >= 3 =>
-                        {
+                        kfrc_body::IntegerIntrinsic::FunnelShift { direction, .. } if ops.len() >= 3 => {
                             let a1 = get(ValueId(ops[1]), &vals)?.as_u64()?;
-                            let amt = (get(ValueId(ops[2]), &vals)?.as_u64()? as u32)
-                                & (u32::from(bits).saturating_sub(1));
+                            let amt =
+                                (get(ValueId(ops[2]), &vals)?.as_u64()? as u32) & (u32::from(bits).saturating_sub(1));
                             let mask = low_mask(bits);
                             let hi = a0 & mask;
                             let lo = a1 & mask;
@@ -805,20 +741,14 @@ fn eval_with_memory(
                         Opcode::VecBinOp => (ValueId(rec.a), Some(ValueId(rec.b)), None),
                         Opcode::VecOp3 => {
                             let ops = func.extra_slice(rec.a, rec.b);
-                            (
-                                ValueId(ops[0]),
-                                ops.get(1).copied().map(ValueId),
-                                ops.get(2).copied().map(ValueId),
-                            )
+                            (ValueId(ops[0]), ops.get(1).copied().map(ValueId), ops.get(2).copied().map(ValueId))
                         }
                         _ => unreachable!(),
                     };
                     let width_bits = if sop.is_scalar_result() {
                         func.vec_width_bits(func.ty(a_id)).unwrap_or(128)
                     } else {
-                        func.vec_width_bits(func.ty(v))
-                            .or_else(|| func.vec_width_bits(func.ty(a_id)))
-                            .unwrap_or(128)
+                        func.vec_width_bits(func.ty(v)).or_else(|| func.vec_width_bits(func.ty(a_id))).unwrap_or(128)
                     };
                     let width_bytes = usize::from(width_bits / 8);
                     let a_val = get(a_id, &vals)?;
@@ -826,24 +756,18 @@ fn eval_with_memory(
                     let c_val = c_id.map(|id| get(id, &vals)).transpose()?;
                     if sop == kfrc_body::Simd128Op::ScalarToVecZero {
                         let raw = a_val.as_u64()?;
-                        let src_bytes = crate::summary::mem_access_bytes(func, func.ty(a_id))
-                            .clamp(1, 8) as usize;
+                        let src_bytes = crate::summary::mem_access_bytes(func, func.ty(a_id)).clamp(1, 8) as usize;
                         let mut out = vec![0u8; width_bytes];
                         let bs = raw.to_le_bytes();
                         out[..src_bytes].copy_from_slice(&bs[..src_bytes]);
                         EvalValue::from_vec_bytes(&out)?
                     } else if sop == kfrc_body::Simd128Op::ExtractLane0 {
                         let ab = a_val.to_vec_bytes(width_bytes)?;
-                        let dst_bytes = crate::summary::mem_access_bytes(func, func.ty(v))
-                            .clamp(1, 8) as usize;
+                        let dst_bytes = crate::summary::mem_access_bytes(func, func.ty(v)).clamp(1, 8) as usize;
                         let mut le = [0u8; 8];
                         le[..dst_bytes].copy_from_slice(&ab[..dst_bytes]);
                         let signed = matches!(func.scalar_int_info(func.ty(v)), Some((_, true)));
-                        EvalValue::Scalar(mask_or_sext(
-                            u64::from_le_bytes(le),
-                            (dst_bytes * 8) as u8,
-                            signed,
-                        ))
+                        EvalValue::Scalar(mask_or_sext(u64::from_le_bytes(le), (dst_bytes * 8) as u8, signed))
                     } else if sop == kfrc_body::Simd128Op::ZeroExt128To256 {
                         let ab = a_val.to_vec_bytes(16)?;
                         let mut out = vec![0u8; width_bytes];
@@ -857,10 +781,7 @@ fn eval_with_memory(
                         }
                         EvalValue::from_vec_bytes(&out)?
                     } else if let kfrc_body::Simd128Op::Extract128(imm) = sop {
-                        let src_bytes = func
-                            .vec_width_bits(func.ty(ValueId(rec.a)))
-                            .unwrap_or(256) as usize
-                            / 8;
+                        let src_bytes = func.vec_width_bits(func.ty(ValueId(rec.a))).unwrap_or(256) as usize / 8;
                         let ab = a_val.to_vec_bytes(src_bytes)?;
                         let mask = (src_bytes / 16).saturating_sub(1) as u8;
                         let base = usize::from(imm & mask) * 16;
@@ -887,35 +808,17 @@ fn eval_with_memory(
 
         let next_target = match &block.term {
             Terminator::Goto(t) => *t,
-            Terminator::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
-                let c = vals[cond.index()]
-                    .as_ref()
-                    .ok_or(EvalError::UndefinedValue(*cond))?
-                    .as_u64()?;
+            Terminator::Branch { cond, then_target, else_target } => {
+                let c = vals[cond.index()].as_ref().ok_or(EvalError::UndefinedValue(*cond))?.as_u64()?;
                 if c != 0 { *then_target } else { *else_target }
             }
-            Terminator::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
-                let d = vals[discriminant.index()]
-                    .as_ref()
-                    .ok_or(EvalError::UndefinedValue(*discriminant))?
-                    .as_u64()?;
-                cases
-                    .iter()
-                    .find(|&&(k, _)| k == d)
-                    .map_or(*otherwise, |&(_, t)| t)
+            Terminator::Switch { discriminant, cases, otherwise } => {
+                let d =
+                    vals[discriminant.index()].as_ref().ok_or(EvalError::UndefinedValue(*discriminant))?.as_u64()?;
+                cases.iter().find(|&&(k, _)| k == d).map_or(*otherwise, |&(_, t)| t)
             }
             Terminator::Return(Some(v)) => {
-                return vals[v.index()]
-                    .clone()
-                    .ok_or(EvalError::UndefinedValue(*v));
+                return vals[v.index()].clone().ok_or(EvalError::UndefinedValue(*v));
             }
             Terminator::Return(None) => return Ok(EvalValue::Unit),
             Terminator::Trap { reason } => return Err(EvalError::Trap(*reason)),
@@ -926,11 +829,7 @@ fn eval_with_memory(
         let arg_ids = func.edge_arg_slice(next_target.args);
         let mut incoming = Vec::with_capacity(arg_ids.len());
         for &aid in arg_ids {
-            incoming.push(
-                vals[aid.index()]
-                    .clone()
-                    .ok_or(EvalError::UndefinedValue(aid))?,
-            );
+            incoming.push(vals[aid.index()].clone().ok_or(EvalError::UndefinedValue(aid))?);
         }
         let dst_params = &func.blocks[next_target.block.index()].params;
         for (&pid, val) in dst_params.iter().zip(incoming) {
@@ -949,21 +848,13 @@ pub fn eval_binop(op: BinaryOp, l: u64, r: u64, signed: bool) -> Result<u64, Eva
             if r == 0 {
                 return Err(EvalError::Trap(TrapKind::DivByZero));
             }
-            if signed {
-                (l as i64).wrapping_div(r as i64) as u64
-            } else {
-                l / r
-            }
+            if signed { (l as i64).wrapping_div(r as i64) as u64 } else { l / r }
         }
         BinaryOp::Rem => {
             if r == 0 {
                 return Err(EvalError::Trap(TrapKind::DivByZero));
             }
-            if signed {
-                (l as i64).wrapping_rem(r as i64) as u64
-            } else {
-                l % r
-            }
+            if signed { (l as i64).wrapping_rem(r as i64) as u64 } else { l % r }
         }
         BinaryOp::BitXor => l ^ r,
         BinaryOp::BitAnd => l & r,
@@ -983,11 +874,7 @@ pub fn eval_binop(op: BinaryOp, l: u64, r: u64, signed: bool) -> Result<u64, Eva
         BinaryOp::Gt => u64::from(if signed { (l as i64) > (r as i64) } else { l > r }),
         BinaryOp::Ge => u64::from(if signed { (l as i64) >= (r as i64) } else { l >= r }),
         BinaryOp::Cmp => {
-            let ord = if signed {
-                (l as i64).cmp(&(r as i64))
-            } else {
-                l.cmp(&r)
-            };
+            let ord = if signed { (l as i64).cmp(&(r as i64)) } else { l.cmp(&r) };
             match ord {
                 std::cmp::Ordering::Less => (-1i64) as u64,
                 std::cmp::Ordering::Equal => 0,
@@ -1028,29 +915,15 @@ fn checked_int(op: BinaryOp, l: u128, r: u128, bits: u8, signed: bool) -> Option
 }
 
 /// Word-sized checked arithmetic with canonical sign/zero extension.
-pub fn eval_checked_binop_typed(
-    op: BinaryOp,
-    l: u64,
-    r: u64,
-    bits: u8,
-    signed: bool,
-) -> Option<(u64, bool)> {
-    if bits > 64 {
-        return None;
-    }
+pub fn eval_checked_binop_typed(op: BinaryOp, l: u64, r: u64, bits: u8, signed: bool) -> Option<(u64, bool)> {
+    if bits > 64 { return None; }
     let (v, overflow) = checked_int(op, l.into(), r.into(), bits, signed)?;
     Some((v as u64, overflow))
 }
 
 /// Width-aware integer binary evaluation respecting exact Rust bit-width wraparound
 /// and canonical sign/zero extension for `bits` in `1..=64`.
-pub fn eval_binop_typed(
-    op: BinaryOp,
-    l: u64,
-    r: u64,
-    bits: u8,
-    signed: bool,
-) -> Result<u64, EvalError> {
+pub fn eval_binop_typed(op: BinaryOp, l: u64, r: u64, bits: u8, signed: bool) -> Result<u64, EvalError> {
     if bits == 0 || bits > 64 {
         return Err(EvalError::TypeMismatch(format!("unsupported int width {bits}")));
     }
@@ -1058,26 +931,15 @@ pub fn eval_binop_typed(
         return eval_binop(op, l, r, signed);
     }
     let ln = mask_or_sext(l, bits, signed);
-    let is_shift = matches!(
-        op,
-        BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked
-    );
+    let is_shift = matches!(op, BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked);
     let rn = if is_shift {
-        let mask = if bits.is_power_of_two() {
-            u64::from(bits - 1)
-        } else {
-            0
-        };
+        let mask = if bits.is_power_of_two() { u64::from(bits - 1) } else { 0 };
         r & mask
     } else {
         mask_or_sext(r, bits, signed)
     };
     let raw = eval_binop(op, ln, rn, signed)?;
-    if op.is_comparison() {
-        Ok(raw)
-    } else {
-        Ok(mask_or_sext(raw, bits, signed))
-    }
+    if op.is_comparison() { Ok(raw) } else { Ok(mask_or_sext(raw, bits, signed)) }
 }
 
 /// Width- and type-aware unary evaluation. Returns `None` for floats / 128-bit ints
@@ -1091,9 +953,7 @@ pub fn eval_unop_typed(op: UnaryOp, x: u64, shape: &kfrc_body::TypeShape) -> Opt
         },
         kfrc_body::TypeShape::Int { width, signed } => {
             let bits = width.bits(64);
-            if bits > 64 {
-                return None;
-            }
+            if bits > 64 { return None; }
             let xn = mask_or_sext(x, bits, *signed);
             match op {
                 UnaryOp::Not => Some(mask_or_sext(!xn, bits, *signed)),
@@ -1121,32 +981,20 @@ pub const fn low_mask(bits: u8) -> u64 {
 }
 
 pub fn mask_or_sext(val: u64, bits: u8, signed: bool) -> u64 {
-    if bits == 0 {
-        return 0;
-    }
+    if bits == 0 { return 0; }
     if bits >= 64 {
         return val;
     }
     let mask = low_mask(bits);
     let masked = val & mask;
-    if signed && (masked & (1u64 << (bits - 1))) != 0 {
-        masked | !mask
-    } else {
-        masked
-    }
+    if signed && (masked & (1u64 << (bits - 1))) != 0 { masked | !mask } else { masked }
 }
 
 fn eval_binop_128(op: BinaryOp, l: u128, r: u128, signed: bool) -> Result<EvalValue, EvalError> {
     Ok(match op {
-        BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::AddWithOverflow => {
-            EvalValue::Scalar128(l.wrapping_add(r))
-        }
-        BinaryOp::Sub | BinaryOp::SubUnchecked | BinaryOp::SubWithOverflow => {
-            EvalValue::Scalar128(l.wrapping_sub(r))
-        }
-        BinaryOp::Mul | BinaryOp::MulUnchecked | BinaryOp::MulWithOverflow => {
-            EvalValue::Scalar128(l.wrapping_mul(r))
-        }
+        BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::AddWithOverflow => EvalValue::Scalar128(l.wrapping_add(r)),
+        BinaryOp::Sub | BinaryOp::SubUnchecked | BinaryOp::SubWithOverflow => EvalValue::Scalar128(l.wrapping_sub(r)),
+        BinaryOp::Mul | BinaryOp::MulUnchecked | BinaryOp::MulWithOverflow => EvalValue::Scalar128(l.wrapping_mul(r)),
         BinaryOp::Div | BinaryOp::DivExact => {
             if r == 0 {
                 return Err(EvalError::Trap(TrapKind::DivByZero));
@@ -1170,9 +1018,7 @@ fn eval_binop_128(op: BinaryOp, l: u128, r: u128, signed: bool) -> Result<EvalVa
         BinaryOp::BitAnd => EvalValue::Scalar128(l & r),
         BinaryOp::BitOr | BinaryOp::BitOrDisjoint => EvalValue::Scalar128(l | r),
         BinaryOp::BitXor => EvalValue::Scalar128(l ^ r),
-        BinaryOp::Shl | BinaryOp::ShlUnchecked => {
-            EvalValue::Scalar128(l.wrapping_shl((r & 127) as u32))
-        }
+        BinaryOp::Shl | BinaryOp::ShlUnchecked => EvalValue::Scalar128(l.wrapping_shl((r & 127) as u32)),
         BinaryOp::Shr | BinaryOp::ShrUnchecked => {
             if signed {
                 EvalValue::Scalar128((l as i128).wrapping_shr((r & 127) as u32) as u128)
@@ -1182,32 +1028,12 @@ fn eval_binop_128(op: BinaryOp, l: u128, r: u128, signed: bool) -> Result<EvalVa
         }
         BinaryOp::Eq => EvalValue::Scalar(u64::from(l == r)),
         BinaryOp::Ne => EvalValue::Scalar(u64::from(l != r)),
-        BinaryOp::Lt => EvalValue::Scalar(u64::from(if signed {
-            (l as i128) < (r as i128)
-        } else {
-            l < r
-        })),
-        BinaryOp::Le => EvalValue::Scalar(u64::from(if signed {
-            (l as i128) <= (r as i128)
-        } else {
-            l <= r
-        })),
-        BinaryOp::Gt => EvalValue::Scalar(u64::from(if signed {
-            (l as i128) > (r as i128)
-        } else {
-            l > r
-        })),
-        BinaryOp::Ge => EvalValue::Scalar(u64::from(if signed {
-            (l as i128) >= (r as i128)
-        } else {
-            l >= r
-        })),
+        BinaryOp::Lt => EvalValue::Scalar(u64::from(if signed { (l as i128) < (r as i128) } else { l < r })),
+        BinaryOp::Le => EvalValue::Scalar(u64::from(if signed { (l as i128) <= (r as i128) } else { l <= r })),
+        BinaryOp::Gt => EvalValue::Scalar(u64::from(if signed { (l as i128) > (r as i128) } else { l > r })),
+        BinaryOp::Ge => EvalValue::Scalar(u64::from(if signed { (l as i128) >= (r as i128) } else { l >= r })),
         BinaryOp::Cmp => {
-            let ord = if signed {
-                (l as i128).cmp(&(r as i128))
-            } else {
-                l.cmp(&r)
-            };
+            let ord = if signed { (l as i128).cmp(&(r as i128)) } else { l.cmp(&r) };
             EvalValue::Scalar(match ord {
                 std::cmp::Ordering::Less => (-1i64) as u64,
                 std::cmp::Ordering::Equal => 0,

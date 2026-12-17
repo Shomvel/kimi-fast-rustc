@@ -11,15 +11,12 @@
 //! - [`run_tagsplit`]: specialize merge blocks on constant incoming tag/discriminant block params.
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{
-    BinaryOp, CastKind, DataBinding, DataObject, IntegerWidth, Mutability, TypeShape,
-};
+use kfrc_body::{BinaryOp, CastKind, DataBinding, DataObject, IntegerWidth, Mutability, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator,
-    ValueFact, ValueId, decode_binop, decode_cast,
+    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, Terminator, ValueFact, ValueId, decode_binop,
+    decode_cast,
 };
-
 
 #[cfg(test)]
 use kfrc_body::SizeAlign;
@@ -78,7 +75,6 @@ pub(crate) fn intern_ptr_u8(func: &mut Function) -> kfrc_body::TyId {
     let u8_ty = intern_u8(func);
     func.types.intern_thin_ptr(u8_ty, Mutability::Not)
 }
-
 
 #[cfg(test)]
 mod tests {

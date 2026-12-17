@@ -2,8 +2,8 @@
 
 use super::{BufferOwner, Converter};
 use kfrc_body::{
-    Callee, Constant, ConstantKind, FieldIndex, HeapAllocDecl, HeapAllocKind, Operand, PassMode,
-    Place, ProjectionElem, Rvalue, Terminator,
+    Callee, Constant, ConstantKind, FieldIndex, HeapAllocDecl, HeapAllocKind, Operand, PassMode, Place, ProjectionElem,
+    Rvalue, Terminator,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Instance, InstanceKind, TypingEnv};
@@ -15,20 +15,10 @@ impl<'tcx> Converter<'tcx> {
         args: ty::GenericArgsRef<'tcx>,
         span: rustc_span::Span,
     ) -> Result<Callee, String> {
-        let instance = Instance::expect_resolve(
-            self.tcx,
-            TypingEnv::fully_monomorphized(),
-            def_id,
-            args,
-            span,
-        );
+        let instance = Instance::expect_resolve(self.tcx, TypingEnv::fully_monomorphized(), def_id, args, span);
         match instance.def {
-            InstanceKind::Intrinsic(def_id) => Ok(Callee::Intrinsic {
-                name: self.tcx.item_name(def_id).to_string(),
-            }),
-            InstanceKind::Virtual(..) => Err(format!(
-                "virtual call `{instance}` (dyn arrives as an extension goal)"
-            )),
+            InstanceKind::Intrinsic(def_id) => Ok(Callee::Intrinsic { name: self.tcx.item_name(def_id).to_string() }),
+            InstanceKind::Virtual(..) => Err(format!("virtual call `{instance}` (dyn arrives as an extension goal)")),
             _ => self.function_callee(instance, None),
         }
     }
@@ -64,19 +54,8 @@ impl<'tcx> Converter<'tcx> {
         Ok(Callee::Function { symbol, abi })
     }
 
-    pub(super) fn call_terminator(
-        &mut self,
-        terminator: &mir::Terminator<'tcx>,
-    ) -> Result<Terminator, String> {
-        let mir::TerminatorKind::Call {
-            func,
-            args,
-            destination,
-            target,
-            unwind,
-            ..
-        } = &terminator.kind
-        else {
+    pub(super) fn call_terminator(&mut self, terminator: &mir::Terminator<'tcx>) -> Result<Terminator, String> {
+        let mir::TerminatorKind::Call { func, args, destination, target, unwind, .. } = &terminator.kind else {
             return Err("call converter received a non-call terminator".into());
         };
         let block = |target: &mir::BasicBlock| kfrc_body::BlockId(target.as_u32());
@@ -93,9 +72,7 @@ impl<'tcx> Converter<'tcx> {
                 ));
             }
             self.tcx.mk_type_list_from_iter(
-                args[fixed..]
-                    .iter()
-                    .map(|arg| self.monomorphize(arg.node.ty(&mir.local_decls, self.tcx))),
+                args[fixed..].iter().map(|arg| self.monomorphize(arg.node.ty(&mir.local_decls, self.tcx))),
             )
         } else {
             ty::List::empty()
@@ -106,9 +83,7 @@ impl<'tcx> Converter<'tcx> {
             if index + 1 == args.len()
                 && let Some(fields) = &tuple_fields
             {
-                if fields.is_empty() {
-                    continue;
-                }
+                if fields.is_empty() { continue; }
                 let place = match operand {
                     Operand::Copy(place) | Operand::Move(place) => place,
                     Operand::Constant(_) => {
@@ -118,9 +93,7 @@ impl<'tcx> Converter<'tcx> {
                         // indirect and pair constants already arrive in places.
                         let tuple_ty = self.monomorphize(arg.node.ty(&mir.local_decls, self.tcx));
                         let tuple_ty = self.ty(tuple_ty);
-                        let Operand::Copy(place) =
-                            self.cast_temporary(tuple_ty, Rvalue::Use(operand))
-                        else {
+                        let Operand::Copy(place) = self.cast_temporary(tuple_ty, Rvalue::Use(operand)) else {
                             unreachable!()
                         };
                         place
@@ -131,10 +104,7 @@ impl<'tcx> Converter<'tcx> {
                     let mut projection = self.builder.projection(place.projection).to_vec();
                     projection.push(ProjectionElem::Field(FieldIndex(field as u32), field_ty));
                     let projection = self.builder.add_projection(projection);
-                    converted.push(Operand::Copy(Place {
-                        local: place.local,
-                        projection,
-                    }));
+                    converted.push(Operand::Copy(Place { local: place.local, projection }));
                 }
             } else {
                 converted.push(operand);
@@ -221,12 +191,8 @@ impl<'tcx> Converter<'tcx> {
                 // The 256-bit stdarch wrapper itself only requires AVX.
                 // A caller with AVX2 can select the lane before inlining it.
                 let view_bits = match name {
-                    "_mm256_castsi256_si128"
-                    | "_mm256_castps256_ps128"
-                    | "_mm256_castpd256_pd128" => 256,
-                    "_mm512_castsi512_si128"
-                    | "_mm512_castps512_ps128"
-                    | "_mm512_castpd512_pd128" => 512,
+                    "_mm256_castsi256_si128" | "_mm256_castps256_ps128" | "_mm256_castpd256_pd128" => 256,
+                    "_mm512_castsi512_si128" | "_mm512_castps512_ps128" | "_mm512_castpd512_pd128" => 512,
                     _ => 0,
                 };
                 if view_bits != 0
@@ -234,23 +200,14 @@ impl<'tcx> Converter<'tcx> {
                     && !kfrc_cfg::PassEnv::get().is_disabled("simd_lane_view")
                     && let [src] = converted.as_slice()
                     && let [input] = fn_sig.inputs()
-                    && self
-                        .simd_type_any(*input)
-                        .is_ok_and(|t| t.lanes * t.bits == u64::from(view_bits))
-                    && self
-                        .simd_type_any(fn_sig.output())
-                        .is_ok_and(|t| t.lanes * t.bits == 128)
+                    && self.simd_type_any(*input).is_ok_and(|t| t.lanes * t.bits == u64::from(view_bits))
+                    && self.simd_type_any(fn_sig.output()).is_ok_and(|t| t.lanes * t.bits == 128)
                 {
                     let dest = self.place(*destination)?;
-                    self.builder
-                        .push_statement(kfrc_body::StatementKind::Assign(
-                            dest,
-                            Rvalue::SimdWide {
-                                bits: view_bits,
-                                op: kfrc_body::Simd128Op::Extract128(0),
-                                args: vec![*src],
-                            },
-                        ));
+                    self.builder.push_statement(kfrc_body::StatementKind::Assign(
+                        dest,
+                        Rvalue::SimdWide { bits: view_bits, op: kfrc_body::Simd128Op::Extract128(0), args: vec![*src] },
+                    ));
                     return Ok(Terminator::Goto(cont_bb));
                 }
                 // stdarch implements unsigned high multiply by widening each
@@ -263,7 +220,9 @@ impl<'tcx> Converter<'tcx> {
                     "_mm256_mulhi_epu16" if self.cfg_supports_simd_wide(256) => 256,
                     _ => 0,
                 };
-                if mulhi_bits != 0 && converted.len() == 2 && fn_sig.inputs() == [out, out]
+                if mulhi_bits != 0
+                    && converted.len() == 2
+                    && fn_sig.inputs() == [out, out]
                     && !kfrc_cfg::PassEnv::get().is_disabled("simd_mulhi16")
                     && self.simd_type(out).is_ok_and(|t| t.lanes * t.bits == u64::from(mulhi_bits))
                 {
@@ -279,14 +238,17 @@ impl<'tcx> Converter<'tcx> {
                     _ => None,
                 };
                 let wide = |op, args| Rvalue::SimdWide { bits: 256, op, args };
-                if let Some((lo, hi)) = pair && self.cfg_supports_simd_wide(256) {
+                if let Some((lo, hi)) = pair
+                    && self.cfg_supports_simd_wide(256)
+                {
                     let dest = self.place(*destination)?;
                     let ret_ty = self.monomorphize(out);
                     let zext = self.intrinsic_temp(ret_ty, wide(Simd128Op::ZeroExt128To256, vec![lo]));
                     self.builder.assign(dest, wide(Simd128Op::Insert128(1), vec![zext, hi]));
                     return Ok(Terminator::Goto(cont_bb));
                 }
-                if name == "_mm256_andnot_si256" && let &[a, b] = converted.as_slice()
+                if name == "_mm256_andnot_si256"
+                    && let &[a, b] = converted.as_slice()
                     && self.cfg_supports_simd_wide(256)
                 {
                     let dest = self.place(*destination)?;
@@ -300,9 +262,7 @@ impl<'tcx> Converter<'tcx> {
             let is_c_variadic = function_ty.fn_sig(self.tcx).skip_binder().c_variadic;
             let extra = (!extra_args.is_empty() || is_c_variadic).then_some(extra_args);
             let callee = self.function_callee(instance, extra)?;
-            let Callee::Function { abi, symbol } = &callee else {
-                unreachable!()
-            };
+            let Callee::Function { abi, symbol } = &callee else { unreachable!() };
             if instance.def.requires_caller_location(self.tcx) {
                 converted.push(self.caller_location(terminator.source_info)?);
             }
@@ -313,18 +273,10 @@ impl<'tcx> Converter<'tcx> {
                     abi.args.len()
                 ));
             }
-            self.maybe_record_heap_alloc_decl(
-                instance,
-                *destination,
-                &mir.local_decls,
-                converted.len(),
-                abi.ret,
-            );
+            self.maybe_record_heap_alloc_decl(instance, *destination, &mir.local_decls, converted.len(), abi.ret);
             let ty = self.ty(function_ty);
-            let callee = Operand::Constant(self.builder.add_constant(Constant {
-                ty,
-                kind: ConstantKind::Function(callee),
-            }));
+            let callee =
+                Operand::Constant(self.builder.add_constant(Constant { ty, kind: ConstantKind::Function(callee) }));
             return Ok(Terminator::Call {
                 callee,
                 args: converted,
@@ -337,11 +289,7 @@ impl<'tcx> Converter<'tcx> {
         // function pointer carries its dynamic address and a pointer ABI;
         // track-caller adapters are supplied when the pointer is reified.
         let function = self.operand(func)?;
-        let abi = crate::abi::call_fn_pointer_abi(
-            self.tcx,
-            function_ty.fn_sig(self.tcx),
-            extra_args,
-        )?;
+        let abi = crate::abi::call_fn_pointer_abi(self.tcx, function_ty.fn_sig(self.tcx), extra_args)?;
         if abi.args.len() != converted.len() {
             return Err(format!(
                 "indirect call passes {} arguments but its ABI has {}",
@@ -372,41 +320,24 @@ impl<'tcx> Converter<'tcx> {
         arg_count: usize,
         ret_mode: PassMode,
     ) {
-        if arg_count != 2 || ret_mode != PassMode::Direct {
-            return;
-        }
-        let is_exchange_malloc = self
-            .tcx
-            .is_lang_item(callee_inst.def_id(), rustc_hir::LangItem::ExchangeMalloc);
+        if arg_count != 2 || ret_mode != PassMode::Direct { return; }
+        let is_exchange_malloc = self.tcx.is_lang_item(callee_inst.def_id(), rustc_hir::LangItem::ExchangeMalloc);
         use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Attr;
         let flags = self.tcx.codegen_fn_attrs(callee_inst.def_id()).flags;
         let is_std_alloc = flags.contains(Attr::ALLOCATOR);
         let is_std_alloc_zeroed = flags.contains(Attr::ALLOCATOR_ZEROED);
-        if !is_exchange_malloc && !is_std_alloc && !is_std_alloc_zeroed {
-            return;
-        }
+        if !is_exchange_malloc && !is_std_alloc && !is_std_alloc_zeroed { return; }
 
         let (kind, elem_rustc_ty) = match (is_exchange_malloc, self.buffer) {
             (false, BufferOwner::Typed(element)) => (HeapAllocKind::GrowableBuf, Some(element)),
             (false, BufferOwner::Erased) => (HeapAllocKind::GrowableBuf, None),
             // MIR lowers Box::new<T> to exchange_malloc returning *mut u8.
             // Only this constructor proves the allocated type from its arguments.
-            (true, _)
-                if self
-                    .tcx
-                    .is_diagnostic_item(rustc_span::sym::box_new, self.instance.def_id()) =>
-            {
-                (
-                    HeapAllocKind::BoxedObject,
-                    Some(self.instance.args.type_at(0)),
-                )
+            (true, _) if self.tcx.is_diagnostic_item(rustc_span::sym::box_new, self.instance.def_id()) => {
+                (HeapAllocKind::BoxedObject, Some(self.instance.args.type_at(0)))
             }
             _ => {
-                let kind = if is_exchange_malloc {
-                    HeapAllocKind::BoxedObject
-                } else {
-                    HeapAllocKind::RawBytes
-                };
+                let kind = if is_exchange_malloc { HeapAllocKind::BoxedObject } else { HeapAllocKind::RawBytes };
                 let dst_ty = self.monomorphize(destination.ty(local_decls, self.tcx).ty);
                 let element = match *dst_ty.kind() {
                     ty::RawPtr(inner, _) if inner != self.tcx.types.u8 => Some(inner),

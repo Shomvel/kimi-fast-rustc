@@ -18,8 +18,7 @@ use kfrc_body::fx_hash::HashMap;
 
 use kfrc_body::{BinaryOp, FloatIntrinsic};
 use kfrc_cfg_ir::ir::{
-    BlockId, ConstData, DomTree, Function, Opcode, ValueFact, ValueId, decode_binop,
-    decode_float_intrinsic,
+    BlockId, ConstData, DomTree, Function, Opcode, ValueFact, ValueId, decode_binop, decode_float_intrinsic,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,22 +92,14 @@ fn is_pure_for_sched(func: &Function, v: ValueId) -> bool {
 fn is_expensive_op(func: &Function, v: ValueId) -> bool {
     let rec = func.inst(v);
     match rec.op {
-        Opcode::BinOp => matches!(
-            decode_binop(rec.aux),
-            BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem
-        ),
-        Opcode::FloatIntrinsic => matches!(
-            decode_float_intrinsic(rec.aux),
-            FloatIntrinsic::Sqrt
-        ),
+        Opcode::BinOp => matches!(decode_binop(rec.aux), BinaryOp::Div | BinaryOp::DivExact | BinaryOp::Rem),
+        Opcode::FloatIntrinsic => matches!(decode_float_intrinsic(rec.aux), FloatIntrinsic::Sqrt),
         _ => false,
     }
 }
 
 fn has_const_rhs(func: &Function, v: ValueId) -> bool {
-    if matches!(func.fact(v), ValueFact::Const(_)) {
-        return true;
-    }
+    if matches!(func.fact(v), ValueFact::Const(_)) { return true; }
     let rec = func.inst(v);
     rec.op == Opcode::Const && matches!(func.consts.get(rec.aux as usize), Some(ConstData::Scalar(_)))
 }
@@ -139,9 +130,7 @@ pub(crate) fn dom_lca(dom: &DomTree, mut a: BlockId, mut b: BlockId) -> BlockId 
 
 fn sink_constants(func: &mut Function) -> u32 {
     let nv = func.num_insts();
-    if nv == 0 {
-        return 0;
-    }
+    if nv == 0 { return 0; }
     let dom = DomTree::build(func);
     let mut def_bb = vec![BlockId::NONE; nv];
     let mut ncd = vec![BlockId::NONE; nv];
@@ -174,24 +163,13 @@ fn sink_constants(func: &mut Function) -> u32 {
     //    rather than occupying callee-saved registers from function entry).
     for (v, orig_bb) in sinkable_vals {
         let mut target = ncd[v.index()];
-        if !target.is_valid() || target == orig_bb {
-            continue;
-        }
-        if !dom.dominates(orig_bb, target) {
-            continue;
-        }
+        if !target.is_valid() || target == orig_bb { continue; }
+        if !dom.dominates(orig_bb, target) { continue; }
         let def_cold = func.blocks[orig_bb.index()].is_cold;
         let orig_depth = func.blocks[orig_bb.index()].loop_depth;
-        if func.blocks[target.index()].loop_depth > orig_depth
-            && (def_cold || !func.blocks[target.index()].is_cold)
-        {
-            if !sink_to_preheader {
-                continue;
-            }
-            while target != orig_bb
-                && target.is_valid()
-                && func.blocks[target.index()].loop_depth > orig_depth
-            {
+        if func.blocks[target.index()].loop_depth > orig_depth && (def_cold || !func.blocks[target.index()].is_cold) {
+            if !sink_to_preheader { continue; }
+            while target != orig_bb && target.is_valid() && func.blocks[target.index()].loop_depth > orig_depth {
                 target = dom.idom[target.index()];
             }
             if !target.is_valid()
@@ -240,22 +218,14 @@ fn sink_constants(func: &mut Function) -> u32 {
 
     for &bb in &dom.rpo {
         let len = func.blocks[bb.index()].insts.len();
-        if len < 3 || len > MAX_INSTS {
-            continue;
-        }
+        if len < 3 || len > MAX_INSTS { continue; }
         // Snapshot pure constant candidates in reverse so earlier moves don't disturb later indices.
         let snapshot = func.blocks[bb.index()].insts.clone();
         for &v in snapshot.iter().rev() {
             let Some(rec) = func.live_inst(v) else { continue };
-            if !matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) {
-                continue;
-            }
-            if used_outside[v.index()] || single_use_bb[v.index()] != bb {
-                continue;
-            }
-            let Some(cur_pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == v) else {
-                continue;
-            };
+            if !matches!(rec.op, Opcode::Const | Opcode::SymbolAddr | Opcode::SlotAddr) { continue; }
+            if used_outside[v.index()] || single_use_bb[v.index()] != bb { continue; }
+            let Some(cur_pos) = func.blocks[bb.index()].insts.iter().position(|&x| x == v) else { continue; };
             let first_use = func.blocks[bb.index()]
                 .insts
                 .iter()
@@ -287,41 +257,38 @@ fn sink_constants(func: &mut Function) -> u32 {
 // one through a long chain of early exits. If its sole use is the backedge,
 // compute it at the latch. The original definition dominates that use.
 fn sink_cursor_updates(f: &mut Function) -> u32 {
-    if !f.has_loops {
-        return 0;
-    }
+    if !f.has_loops { return 0; }
     let mut moves = Vec::new();
     for (i, latch) in f.blocks.iter().enumerate() {
-        if latch.loop_depth == 0 || latch.is_feature_guard {
-            continue;
-        }
+        if latch.loop_depth == 0 || latch.is_feature_guard { continue; }
         latch.term.for_each_target(|edge| {
             let header = &f.blocks[edge.block.index()];
-            if i == edge.block.index() || header.loop_depth != latch.loop_depth
-                || header.required_features != latch.required_features || header.is_feature_guard
+            if i == edge.block.index()
+                || header.loop_depth != latch.loop_depth
+                || header.required_features != latch.required_features
+                || header.is_feature_guard
             {
                 return;
             }
             for &v in f.edge_arg_slice(edge.args) {
                 let r = f.inst(v);
-                if r.op == Opcode::FieldAddr && !r.is_pinned() && !r.is_dead()
-                    && r.aux != 0 && header.insts.contains(&v)
+                if r.op == Opcode::FieldAddr
+                    && !r.is_pinned()
+                    && !r.is_dead()
+                    && r.aux != 0
+                    && header.insts.contains(&v)
                 {
                     moves.push((edge.block, BlockId(i as u32), v));
                 }
             }
         });
     }
-    if moves.is_empty() {
-        return 0;
-    }
+    if moves.is_empty() { return 0; }
     f.recompute_uses();
     let dom = DomTree::build(f);
     let mut n = 0;
     for (head, latch, v) in moves {
-        if f.inst(v).uses != 1 || !dom.dominates(head, latch) {
-            continue;
-        }
+        if f.inst(v).uses != 1 || !dom.dominates(head, latch) { continue; }
         f.blocks[head.index()].insts.retain(|&u| u != v);
         f.blocks[latch.index()].insts.push(v);
         n += 1;
@@ -334,9 +301,7 @@ fn sink_cursor_updates(f: &mut Function) -> u32 {
 
 fn sink_increments(func: &mut Function) -> u32 {
     let nv = func.num_insts();
-    if nv == 0 {
-        return 0;
-    }
+    if nv == 0 { return 0; }
     let mut moved = sink_cursor_updates(func);
     // Count uses per block and check whether any value is used in a terminator or across multiple blocks.
     let mut home_bb = vec![BlockId::NONE; nv];
@@ -362,9 +327,7 @@ fn sink_increments(func: &mut Function) -> u32 {
     for bi in 0..func.blocks.len() {
         let bb = BlockId(bi as u32);
         let len = func.blocks[bi].insts.len();
-        if len < 3 || len > MAX_INSTS {
-            continue;
-        }
+        if len < 3 || len > MAX_INSTS { continue; }
         let snapshot = func.blocks[bi].insts.clone();
         for &q in &snapshot {
             let Some(rec) = func.live_inst(q) else { continue };
@@ -384,12 +347,8 @@ fn sink_increments(func: &mut Function) -> u32 {
                 }
                 _ => continue,
             };
-            if multi_or_term[base.index()] || home_bb[base.index()] != bb {
-                continue;
-            }
-            let Some(q_pos) = func.blocks[bi].insts.iter().position(|&x| x == q) else {
-                continue;
-            };
+            if multi_or_term[base.index()] || home_bb[base.index()] != bb { continue; }
+            let Some(q_pos) = func.blocks[bi].insts.iter().position(|&x| x == q) else { continue; };
             // Find last in-block use of `base` and first in-block use of `q` after `q_pos`.
             let mut last_base_use = q_pos;
             let mut first_q_use = func.blocks[bi].insts.len();
@@ -428,13 +387,9 @@ fn sink_increments(func: &mut Function) -> u32 {
 fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
     let insts = func.blocks[bb.index()].insts.clone();
     let n = insts.len();
-    if n < 8 || n > MAX_INSTS {
-        return false;
-    }
+    if n < 8 || n > MAX_INSTS { return false; }
     let exp_count = insts.iter().filter(|&&v| is_expensive_op(func, v)).count();
-    if exp_count < 2 {
-        return false;
-    }
+    if exp_count < 2 { return false; }
 
     let mut pos: HashMap<ValueId, usize> = HashMap::default();
     pos.reserve(n);
@@ -488,17 +443,11 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
     let mut order: Vec<usize> = Vec::with_capacity(n);
 
     while !ready.is_empty() {
-        let consumes = |k: usize| {
-            preds[k]
-                .iter()
-                .any(|&p| users[p].contains(&k) && rem_users[p] > 0)
-        };
+        let consumes = |k: usize| preds[k].iter().any(|&p| users[p].contains(&k) && rem_users[p] > 0);
         let restrict = live >= CAP && ready.iter().any(|&k| consumes(k));
         let mut best: Option<usize> = None;
         for (ri, &k) in ready.iter().enumerate() {
-            if restrict && !consumes(k) {
-                continue;
-            }
+            if restrict && !consumes(k) { continue; }
             let better = match best {
                 None => true,
                 Some(bi) => {
@@ -532,9 +481,7 @@ fn schedule_block(func: &mut Function, bb: BlockId) -> bool {
         }
     }
 
-    if order.len() != n || order.iter().enumerate().all(|(a, &k)| a == k) {
-        return false;
-    }
+    if order.len() != n || order.iter().enumerate().all(|(a, &k)| a == k) { return false; }
     func.blocks[bb.index()].insts = order.into_iter().map(|k| insts[k]).collect();
     true
 }

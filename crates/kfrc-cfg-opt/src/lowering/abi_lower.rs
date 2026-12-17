@@ -12,17 +12,17 @@
 //! - `Assume` / `Escape` (erased)
 
 use kfrc_body::{
-    BinaryOp, CastKind, FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, TagEncoding,
-    TyId, TypeOracle, TypeShape,
+    BinaryOp, CastKind, FunctionAbi, IntegerWidth, Mutability, PassMode, RecordedTypes, TagEncoding, TyId, TypeOracle,
+    TypeShape,
 };
 use kfrc_cfg_ir::abi::{
-    emit_niche_discriminant, encode_niche_tag, encode_variant_tag, field_byte_offset_in,
-    niche_tag_mask, normalize_disc_for_ty_in,
+    emit_niche_discriminant, encode_niche_tag, encode_variant_tag, field_byte_offset_in, niche_tag_mask,
+    normalize_disc_for_ty_in,
 };
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode,
-    StackSlotDecl, Terminator, TrapKind, ValueFact, ValueId, encode_cast,
+    BlockId, CalleeDecl, ConstData, Function, InstRec, JumpTarget, Opcode, StackSlotDecl, Terminator, TrapKind,
+    ValueFact, ValueId, encode_cast,
 };
 
 /// True if `ty` is a scalar integer, bool, char, pointer, or reference (Bank-0 GPR value).
@@ -40,12 +40,7 @@ fn is_gpr_scalar_or_ptr(types: &RecordedTypes, ty: TyId) -> bool {
 
 /// Emit a value-copy or explicit bitcast (`Cast(Transmute)`) if `src` and `dst_ty` cross
 /// register banks (`Int <-> Float` or `ScalarPair <-> Vec`) or differ in scalar integer width (L41).
-fn copy_or_bitcast_rec(
-    func: &Function,
-    types: &RecordedTypes,
-    src: ValueId,
-    dst_ty: TyId,
-) -> InstRec {
+fn copy_or_bitcast_rec(func: &Function, types: &RecordedTypes, src: ValueId, dst_ty: TyId) -> InstRec {
     let src_ty = func.ty(src);
     let alias = func.value_ptr_alias(src);
     if src_ty == dst_ty {
@@ -57,37 +52,25 @@ fn copy_or_bitcast_rec(
         if d_vec == s_vec {
             return InstRec::new(Opcode::Copy, alias, 0, src.0, 0);
         }
-        return InstRec::new(
-            Opcode::Cast,
-            alias,
-            encode_cast(CastKind::Transmute),
-            src.0,
-            0,
-        );
+        return InstRec::new(Opcode::Cast, alias, encode_cast(CastKind::Transmute), src.0, 0);
     }
     let d = types.shape(dst_ty);
     let s = types.shape(src_ty);
     let needs_cast = match (d, s) {
         (TypeShape::Float { bits: db }, TypeShape::Float { bits: sb }) => db != sb,
         (TypeShape::Float { .. }, _) | (_, TypeShape::Float { .. }) => true,
-        (TypeShape::Int { width: dw, .. }, TypeShape::Int { width: sw, .. }) => {
-            dw.bits(64) != sw.bits(64)
+        (TypeShape::Int { width: dw, .. }, TypeShape::Int { width: sw, .. }) => dw.bits(64) != sw.bits(64),
+        (TypeShape::Bool, TypeShape::Int { width, .. }) | (TypeShape::Int { width, .. }, TypeShape::Bool) => {
+            width.bits(64) != 8
         }
-        (TypeShape::Bool, TypeShape::Int { width, .. })
-        | (TypeShape::Int { width, .. }, TypeShape::Bool) => width.bits(64) != 8,
-        (TypeShape::Char, TypeShape::Int { width, .. })
-        | (TypeShape::Int { width, .. }, TypeShape::Char) => width.bits(64) != 32,
+        (TypeShape::Char, TypeShape::Int { width, .. }) | (TypeShape::Int { width, .. }, TypeShape::Char) => {
+            width.bits(64) != 32
+        }
         (TypeShape::Bool, TypeShape::Char) | (TypeShape::Char, TypeShape::Bool) => true,
         _ => false,
     };
     if needs_cast {
-        InstRec::new(
-            Opcode::Cast,
-            alias,
-            encode_cast(CastKind::Transmute),
-            src.0,
-            0,
-        )
+        InstRec::new(Opcode::Cast, alias, encode_cast(CastKind::Transmute), src.0, 0)
     } else {
         InstRec::new(Opcode::Copy, alias, 0, src.0, 0)
     }
@@ -100,24 +83,12 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
     // Clear any stale lifetime snapshot; exact post-lowering/post-fsched coordinates are
     // extracted at the end of `post_lir::run_post_lir` right before `LirFunction::try_seal`.
     func.clear_slot_lifetimes();
-    let u64_ty = func.types.intern_shape(TypeShape::Int {
-        width: IntegerWidth::W64,
-        signed: false,
-    });
-    let usize_ty = func.types.intern_shape(TypeShape::Int {
-        width: IntegerWidth::Pointer,
-        signed: false,
-    });
+    let u64_ty = func.types.intern_shape(TypeShape::Int { width: IntegerWidth::W64, signed: false });
+    let usize_ty = func.types.intern_shape(TypeShape::Int { width: IntegerWidth::Pointer, signed: false });
     let bool_ty = func.types.intern_shape(TypeShape::Bool);
     let unit_ty = func.types.intern_shape(TypeShape::Unit);
-    let u8_ty = func.types.intern_shape(TypeShape::Int {
-        width: IntegerWidth::W8,
-        signed: false,
-    });
-    let raw_ptr_u8_ty = func.types.intern_shape(TypeShape::RawPointer {
-        pointee: u8_ty,
-        mutability: Mutability::Mut,
-    });
+    let u8_ty = func.types.intern_shape(TypeShape::Int { width: IntegerWidth::W8, signed: false });
+    let raw_ptr_u8_ty = func.types.intern_shape(TypeShape::RawPointer { pointee: u8_ty, mutability: Mutability::Mut });
 
     // Move `func.types` out (O(1), zero clone) so we can read layouts while mutating `func`.
     let types = std::mem::take(&mut func.types);
@@ -137,9 +108,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
 
         while let Some(v) = iter.next() {
             let rec = func.inst(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             match rec.op {
                 Opcode::MakeVariant
                 | Opcode::Discriminant
@@ -149,20 +118,17 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                 | Opcode::UpdateField => layout.lower(func, v, rec, &mut new_insts),
 
                 Opcode::MakeSlice => {
-                    *func.inst_mut(v) =
-                        InstRec::new(Opcode::PackWords, rec.alias, 0, rec.a, rec.b);
+                    *func.inst_mut(v) = InstRec::new(Opcode::PackWords, rec.alias, 0, rec.a, rec.b);
                     new_insts.push(v);
                 }
 
                 Opcode::SlicePtr => {
-                    *func.inst_mut(v) =
-                        InstRec::new(Opcode::ExtractWord, rec.alias, 0, rec.a, 0);
+                    *func.inst_mut(v) = InstRec::new(Opcode::ExtractWord, rec.alias, 0, rec.a, 0);
                     new_insts.push(v);
                 }
 
                 Opcode::SliceLen => {
-                    *func.inst_mut(v) =
-                        InstRec::extract_word(ValueId(rec.a), 1);
+                    *func.inst_mut(v) = InstRec::extract_word(ValueId(rec.a), 1);
                     new_insts.push(v);
                 }
 
@@ -177,9 +143,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                             let tb = func.new_block();
                             func.blocks[tb.index()].is_cold = true;
                             func.blocks[tb.index()].loop_depth = 0;
-                            func.blocks[tb.index()].term = Terminator::Trap {
-                                reason: TrapKind::BoundsCheck,
-                            };
+                            func.blocks[tb.index()].term = Terminator::Trap { reason: TrapKind::BoundsCheck };
                             shared_bounds_trap_bb = Some(tb);
                             tb
                         }
@@ -187,10 +151,7 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     let cont_bb = func.new_block();
                     let cur_depth = func.blocks[bi].loop_depth;
                     let cur_cold = func.blocks[bi].is_cold;
-                    let orig_term = std::mem::replace(
-                        &mut func.blocks[bi].term,
-                        Terminator::Unreachable,
-                    );
+                    let orig_term = std::mem::replace(&mut func.blocks[bi].term, Terminator::Unreachable);
                     let remaining: Vec<ValueId> = iter.collect();
                     func.blocks[cont_bb.index()].insts = remaining;
                     func.blocks[cont_bb.index()].term = orig_term;
@@ -206,11 +167,8 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                         ValueFact::UnsignedRange { min: 0, max: 1 },
                     );
                     new_insts.push(cond);
-                    func.blocks[bi].term = Terminator::branch(
-                        cond,
-                        JumpTarget::empty(cont_bb),
-                        JumpTarget::empty(trap_bb),
-                    );
+                    func.blocks[bi].term =
+                        Terminator::branch(cond, JumpTarget::empty(cont_bb), JumpTarget::empty(trap_bb));
                     did_split_block = true;
                     break;
                 }
@@ -221,16 +179,9 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     // and fallible nullable contract (`ValueFact::Unknown`).
                     let decl = func.heap_alloc_decl(rec.aux);
                     let symbol = if let Some(sid) = decl.alloc_sym {
-                        func.symbols
-                            .get(sid as usize)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                if decl.zeroed {
-                                    "__rust_alloc_zeroed".to_owned()
-                                } else {
-                                    "__rust_alloc".to_owned()
-                                }
-                            })
+                        func.symbols.get(sid as usize).cloned().unwrap_or_else(|| {
+                            if decl.zeroed { "__rust_alloc_zeroed".to_owned() } else { "__rust_alloc".to_owned() }
+                        })
                     } else if decl.zeroed {
                         "__rust_alloc_zeroed".to_owned()
                     } else {
@@ -238,13 +189,8 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     };
                     let callee_id = func.add_callee(CalleeDecl::sysv(symbol, FunctionAbi::direct(2)));
                     let (start, len) = func.push_extra(&[rec.a, rec.b]);
-                    *func.inst_mut(v) = InstRec::new(
-                        Opcode::Call,
-                        AliasDomain::SHARED_UNKNOWN,
-                        callee_id.0,
-                        start,
-                        len,
-                    );
+                    *func.inst_mut(v) =
+                        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, start, len);
                     func.set_fact(v, ValueFact::Unknown);
                     new_insts.push(v);
                 }
@@ -258,31 +204,20 @@ pub fn lower_abi_and_semantics(func: &mut Function) {
                     } else {
                         let align_v = func.alloc_scalar(1, usize_ty);
                         new_insts.push(align_v);
-                        (
-                            ops.first().copied().unwrap_or(0),
-                            ops.get(1).copied().unwrap_or(0),
-                            align_v.0,
-                        )
+                        (ops.first().copied().unwrap_or(0), ops.get(1).copied().unwrap_or(0), align_v.0)
                     };
                     let dealloc_symbol = if rec.aux >= 1 {
-                        func.symbols
-                            .get((rec.aux - 1) as usize)
-                            .cloned()
-                            .unwrap_or_else(|| "__rust_dealloc".to_owned())
+                        func.symbols.get((rec.aux - 1) as usize).cloned().unwrap_or_else(|| "__rust_dealloc".to_owned())
                     } else {
                         "__rust_dealloc".to_owned()
                     };
-                    let callee_id = func.add_callee(
-                        CalleeDecl::sysv(dealloc_symbol, FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore)),
-                    );
+                    let callee_id = func.add_callee(CalleeDecl::sysv(
+                        dealloc_symbol,
+                        FunctionAbi::fixed(vec![PassMode::Direct; 3], PassMode::Ignore),
+                    ));
                     let (start, len) = func.push_extra(&[ptr_raw, size_raw, align_raw]);
-                    *func.inst_mut(v) = InstRec::new(
-                        Opcode::Call,
-                        AliasDomain::SHARED_UNKNOWN,
-                        callee_id.0,
-                        start,
-                        len,
-                    );
+                    *func.inst_mut(v) =
+                        InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, callee_id.0, start, len);
                     new_insts.push(v);
                 }
 

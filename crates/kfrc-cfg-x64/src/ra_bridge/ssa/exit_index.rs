@@ -4,22 +4,9 @@
 use super::{AluOp, MBlock, MInst, MemOp, Reg, VReg};
 
 fn candidate(insts: &[MInst], args: &[VReg]) -> Option<(usize, VReg, Reg, i32)> {
-    let [
-        body @ ..,
-        MInst::CmpRR { .. } | MInst::CmpRI { .. },
-        MInst::Jcc { .. },
-    ] = insts
-    else {
-        return None;
-    };
+    let [body @ .., MInst::CmpRR { .. } | MInst::CmpRI { .. }, MInst::Jcc { .. }] = insts else { return None; };
     for (pos, op) in body.iter().enumerate().rev().take(12) {
-        let MInst::AluRI {
-            op: AluOp::Add,
-            dst: Reg::Virt(dst),
-            lhs: base @ Reg::Virt(_),
-            imm,
-            is_32: false,
-        } = *op
+        let MInst::AluRI { op: AluOp::Add, dst: Reg::Virt(dst), lhs: base @ Reg::Virt(_), imm, is_32: false } = *op
         else {
             // Nothing between the old ADD and the branch may observe
             // its flags. The final comparison defines all branch flags.
@@ -61,9 +48,7 @@ pub(super) fn sink(blocks: &mut [MBlock], preds: &[Vec<usize>], args: &[Vec<VReg
         {
             continue;
         }
-        let Some((pos, dst, base, disp)) = candidate(&blocks[src].insts, &args[edge]) else {
-            continue;
-        };
+        let Some((pos, dst, base, disp)) = candidate(&blocks[src].insts, &args[edge]) else { continue; };
         let uses = reads.get_or_insert_with(|| {
             let mut used = vec![0u8; count];
             let mut visit = |v: VReg| {
@@ -80,16 +65,11 @@ pub(super) fn sink(blocks: &mut [MBlock], preds: &[Vec<usize>], args: &[Vec<VReg
             }
             used
         });
-        if uses[dst.0 as usize] != 1 {
-            continue;
-        }
+        if uses[dst.0 as usize] != 1 { continue; }
         // Strict SSA makes base stable. LEA preserves flags and has the
         // same wrapping 64-bit result, even if the destination coalesces.
         blocks[src].insts.remove(pos);
-        blocks[edge].insts.insert(
-            0,
-            MInst::lea(dst, MemOp::base_disp(base, disp)),
-        );
+        blocks[edge].insts.insert(0, MInst::lea(dst, MemOp::base_disp(base, disp)));
     }
 }
 

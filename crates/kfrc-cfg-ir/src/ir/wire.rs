@@ -89,14 +89,8 @@ impl Wire for CalleeDecl {
             atomic_kind: match r.read_u8()? {
                 0 => None,
                 1 => Some(AtomicCallKind::Fence),
-                2 => Some(AtomicCallKind::Load {
-                    bytes: r.read_u8()?,
-                    signed: r.read_bool()?,
-                }),
-                3 => Some(AtomicCallKind::Store {
-                    bytes: r.read_u8()?,
-                    seq_cst: r.read_bool()?,
-                }),
+                2 => Some(AtomicCallKind::Load { bytes: r.read_u8()?, signed: r.read_bool()? }),
+                3 => Some(AtomicCallKind::Store { bytes: r.read_u8()?, seq_cst: r.read_bool()? }),
                 t => return Err(format!("kfrc-ir codec: bad AtomicCallKind {t}")),
             },
         })
@@ -175,21 +169,13 @@ impl Wire for Terminator {
                 w.write_u8(0);
                 t.encode(w);
             }
-            Self::Branch {
-                cond,
-                then_target,
-                else_target,
-            } => {
+            Self::Branch { cond, then_target, else_target } => {
                 w.write_u8(1);
                 cond.encode(w);
                 then_target.encode(w);
                 else_target.encode(w);
             }
-            Self::Switch {
-                discriminant,
-                cases,
-                otherwise,
-            } => {
+            Self::Switch { discriminant, cases, otherwise } => {
                 w.write_u8(2);
                 discriminant.encode(w);
                 cases.encode(w);
@@ -211,11 +197,7 @@ impl Wire for Terminator {
     fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
         match r.read_u8()? {
             0 => Ok(Self::Goto(Wire::decode(r)?)),
-            1 => Ok(Self::branch(
-                Wire::decode(r)?,
-                Wire::decode(r)?,
-                Wire::decode(r)?,
-            )),
+            1 => Ok(Self::branch(Wire::decode(r)?, Wire::decode(r)?, Wire::decode(r)?)),
             2 => Ok(Self::Switch {
                 discriminant: Wire::decode(r)?,
                 cases: Wire::decode(r)?,
@@ -223,9 +205,7 @@ impl Wire for Terminator {
             }),
             3 => Ok(Self::Return(None)),
             4 => Ok(Self::Return(Some(Wire::decode(r)?))),
-            5 => Ok(Self::Trap {
-                reason: Wire::decode(r)?,
-            }),
+            5 => Ok(Self::Trap { reason: Wire::decode(r)? }),
             6 => Ok(Self::Unreachable),
             t => Err(format!("kfrc-ir codec: bad Terminator {t}")),
         }

@@ -3,8 +3,7 @@
 use super::Converter;
 use crate::constants::LoweredConstant;
 use kfrc_body::{
-    AggregateKind, Constant, ConstantKind, FieldIndex, Mutability, Operand, Place,
-    ProjectionElem, Rvalue, VariantIndex,
+    AggregateKind, Constant, ConstantKind, FieldIndex, Mutability, Operand, Place, ProjectionElem, Rvalue, VariantIndex,
 };
 use rustc_middle::mir;
 use rustc_middle::ty::{self, Ty, TypingEnv};
@@ -14,8 +13,7 @@ impl<'tcx> Converter<'tcx> {
         let mut current_local = self.local_id(place.local);
         let mut elements = Vec::new();
         let body = self.tcx.instance_mir(self.instance.def);
-        let mut place_ty =
-            mir::PlaceTy::from_ty(self.monomorphize(body.local_decls[place.local].ty));
+        let mut place_ty = mir::PlaceTy::from_ty(self.monomorphize(body.local_decls[place.local].ty));
         let typing_env = TypingEnv::fully_monomorphized();
         for element in place.projection {
             let element = self.monomorphize(element);
@@ -24,21 +22,13 @@ impl<'tcx> Converter<'tcx> {
             if let mir::ProjectionElem::Field(field, field_ty) = element {
                 let field_ty = self.monomorphize(field_ty);
                 if !field_ty.is_sized(self.tcx, typing_env)
-                    && matches!(
-                        super::types::structural_tail(self.tcx, field_ty).kind(),
-                        ty::Dynamic(..)
-                    )
+                    && matches!(super::types::structural_tail(self.tcx, field_ty).kind(), ty::Dynamic(..))
                 {
                     let prefix_place = Place {
                         local: current_local,
                         projection: self.builder.add_projection(std::mem::take(&mut elements)),
                     };
-                    current_local = self.project_dyn_tail_field(
-                        prefix_place,
-                        prev_ty,
-                        field.as_usize(),
-                        field_ty,
-                    )?;
+                    current_local = self.project_dyn_tail_field(prefix_place, prev_ty, field.as_usize(), field_ty)?;
                     elements.push(ProjectionElem::Deref);
                     place_ty = next_place_ty;
                     continue;
@@ -52,31 +42,17 @@ impl<'tcx> Converter<'tcx> {
                 }
                 mir::ProjectionElem::Deref => ProjectionElem::Deref,
                 mir::ProjectionElem::Index(local) => ProjectionElem::Index(self.local_id(local)),
-                mir::ProjectionElem::ConstantIndex {
-                    offset,
-                    min_length,
-                    from_end,
-                } => ProjectionElem::ConstantIndex {
-                    offset,
-                    min_length,
-                    from_end,
-                },
-                mir::ProjectionElem::Subslice { from, to, from_end } => ProjectionElem::Subslice {
-                    from,
-                    to,
-                    from_end,
-                    result_ty: self.ty(place_ty.ty),
-                },
-                mir::ProjectionElem::Downcast(_, variant) => {
-                    ProjectionElem::Downcast(VariantIndex(variant.as_u32()))
+                mir::ProjectionElem::ConstantIndex { offset, min_length, from_end } => {
+                    ProjectionElem::ConstantIndex { offset, min_length, from_end }
                 }
+                mir::ProjectionElem::Subslice { from, to, from_end } => {
+                    ProjectionElem::Subslice { from, to, from_end, result_ty: self.ty(place_ty.ty) }
+                }
+                mir::ProjectionElem::Downcast(_, variant) => ProjectionElem::Downcast(VariantIndex(variant.as_u32())),
                 other => return Err(format!("place projection {other:?}")),
             });
         }
-        Ok(Place {
-            local: current_local,
-            projection: self.builder.add_projection(elements),
-        })
+        Ok(Place { local: current_local, projection: self.builder.add_projection(elements) })
     }
 
     pub(super) fn operand(&mut self, operand: &mir::Operand<'tcx>) -> Result<Operand, String> {
@@ -98,31 +74,22 @@ impl<'tcx> Converter<'tcx> {
                     return self.constant_value(evaluated, ty);
                 };
                 let ty = self.ty(ty);
-                Ok(Operand::Constant(
-                    self.builder.add_constant(Constant { ty, kind }),
-                ))
+                Ok(Operand::Constant(self.builder.add_constant(Constant { ty, kind })))
             }
             mir::Operand::RuntimeChecks(checks) => {
                 let ty = self.ty(self.tcx.types.bool);
-                Ok(Operand::Constant(self.builder.add_scalar(
-                    ty,
-                    u128::from(checks.value(self.tcx.sess)),
-                )))
+                Ok(Operand::Constant(self.builder.add_scalar(ty, u128::from(checks.value(self.tcx.sess)))))
             }
         }
     }
 
-    pub(super) fn constant_value(
-        &mut self,
-        value: mir::ConstValue,
-        ty: Ty<'tcx>,
-    ) -> Result<Operand, String> {
+    pub(super) fn constant_value(&mut self, value: mir::ConstValue, ty: Ty<'tcx>) -> Result<Operand, String> {
         let lowered = self.constants.lower(value, &mut self.builder)?;
         let type_id = self.ty(ty);
         match lowered {
-            LoweredConstant::Immediate(kind) => Ok(Operand::Constant(
-                self.builder.add_constant(Constant { ty: type_id, kind }),
-            )),
+            LoweredConstant::Immediate(kind) => {
+                Ok(Operand::Constant(self.builder.add_constant(Constant { ty: type_id, kind })))
+            }
             LoweredConstant::Pair { first, second } => {
                 let fields = self
                     .builder
@@ -133,61 +100,34 @@ impl<'tcx> Converter<'tcx> {
                     .fields
                     .clone();
                 if fields.len() != 2 {
-                    return Err(format!(
-                        "pair layout for `{ty}` has {} fields",
-                        fields.len()
-                    ));
+                    return Err(format!("pair layout for `{ty}` has {} fields", fields.len()));
                 }
-                let first = Operand::Constant(self.builder.add_constant(Constant {
-                    ty: fields[0].ty,
-                    kind: first,
-                }));
-                let second = Operand::Constant(self.builder.add_constant(Constant {
-                    ty: fields[1].ty,
-                    kind: second,
-                }));
+                let first = Operand::Constant(self.builder.add_constant(Constant { ty: fields[0].ty, kind: first }));
+                let second = Operand::Constant(self.builder.add_constant(Constant { ty: fields[1].ty, kind: second }));
                 let local = self.builder.add_unnamed(type_id, Mutability::Not);
-                self.builder.assign(
-                    Place::local(local),
-                    Rvalue::Aggregate(AggregateKind::Tuple, vec![first, second]),
-                );
+                self.builder.assign(Place::local(local), Rvalue::Aggregate(AggregateKind::Tuple, vec![first, second]));
                 Ok(Operand::Copy(Place::local(local)))
             }
             LoweredConstant::ByReference { symbol, offset } => {
                 let ptr_ty = self.ty(Ty::new_imm_ptr(self.tcx, ty));
                 let pointer = self.builder.add_unnamed(ptr_ty, Mutability::Not);
-                let addend =
-                    i64::try_from(offset).map_err(|_| "constant allocation offset exceeds i64")?;
-                let address = self.builder.add_constant(Constant {
-                    ty: ptr_ty,
-                    kind: ConstantKind::Address { symbol, addend },
-                });
+                let addend = i64::try_from(offset).map_err(|_| "constant allocation offset exceeds i64")?;
+                let address =
+                    self.builder.add_constant(Constant { ty: ptr_ty, kind: ConstantKind::Address { symbol, addend } });
                 self.builder.assign(Place::local(pointer), Rvalue::Use(Operand::Constant(address)));
                 let projection = self.builder.add_projection(vec![ProjectionElem::Deref]);
-                Ok(Operand::Copy(Place {
-                    local: pointer,
-                    projection,
-                }))
+                Ok(Operand::Copy(Place { local: pointer, projection }))
             }
         }
     }
 
-    pub(super) fn caller_location(
-        &mut self,
-        source_info: mir::SourceInfo,
-    ) -> Result<Operand, String> {
+    pub(super) fn caller_location(&mut self, source_info: mir::SourceInfo) -> Result<Operand, String> {
         let mir = self.tcx.instance_mir(self.instance.def);
-        let tracked = self
-            .caller_location
-            .map(|local| Operand::Copy(Place::local(local)));
-        let span_or_value =
-            mir.caller_location_span(source_info, tracked.map(Ok), self.tcx, |span| Err(span));
+        let tracked = self.caller_location.map(|local| Operand::Copy(Place::local(local)));
+        let span_or_value = mir.caller_location_span(source_info, tracked.map(Ok), self.tcx, |span| Err(span));
         match span_or_value {
             Ok(operand) => Ok(operand),
-            Err(span) => self.constant_value(
-                self.tcx.span_as_caller_location(span),
-                self.tcx.caller_location_ty(),
-            ),
+            Err(span) => self.constant_value(self.tcx.span_as_caller_location(span), self.tcx.caller_location_ty()),
         }
     }
 }

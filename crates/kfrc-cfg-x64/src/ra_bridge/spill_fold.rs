@@ -5,35 +5,19 @@ use super::{AluOp, MInst, MemOp, PReg, Reg};
 
 fn consumer(inst: &MInst, tmp: Reg, mem: MemOp, dead_after: bool) -> Option<MInst> {
     match *inst {
-        MInst::AluRR {
-            op,
-            dst,
-            lhs,
-            rhs,
-            is_32,
-        } if dead_after
-            && matches!(
-                op,
-                AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor
-            )
-            && ((dst == lhs && rhs == tmp && lhs != tmp)
-                || (dst == rhs
-                    && lhs == tmp
-                    && rhs != tmp
-                    && matches!(op, AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor))) =>
+        MInst::AluRR { op, dst, lhs, rhs, is_32 }
+            if dead_after
+                && matches!(op, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
+                && ((dst == lhs && rhs == tmp && lhs != tmp)
+                    || (dst == rhs
+                        && lhs == tmp
+                        && rhs != tmp
+                        && matches!(op, AluOp::Add | AluOp::And | AluOp::Or | AluOp::Xor))) =>
         {
             let other = if rhs == tmp { lhs } else { rhs };
-            Some(MInst::AluRM {
-                op,
-                dst,
-                lhs: other,
-                mem,
-                bytes: if is_32 { 4 } else { 8 },
-            })
+            Some(MInst::AluRM { op, dst, lhs: other, mem, bytes: if is_32 { 4 } else { 8 } })
         }
-        MInst::CmpRR { lhs, rhs, is_32 }
-            if dead_after && lhs != rhs && (lhs == tmp || rhs == tmp) =>
-        {
+        MInst::CmpRR { lhs, rhs, is_32 } if dead_after && lhs != rhs && (lhs == tmp || rhs == tmp) => {
             Some(MInst::CmpRM {
                 reg: if lhs == tmp { rhs } else { lhs },
                 mem,
@@ -42,11 +26,7 @@ fn consumer(inst: &MInst, tmp: Reg, mem: MemOp, dead_after: bool) -> Option<MIns
             })
         }
         MInst::CmpRI { lhs, imm, is_32 } if lhs == tmp && dead_after => {
-            Some(MInst::CmpMI {
-                mem,
-                imm,
-                bytes: if is_32 { 4 } else { 8 },
-            })
+            Some(MInst::CmpMI { mem, imm, bytes: if is_32 { 4 } else { 8 } })
         }
         // Keep `TestRI` unfused from reloads: `test reg, imm` + `jcc` macro-fuses on x86-64
         // while `test mem, imm` + `jcc` does not.
@@ -96,10 +76,9 @@ fn bit(r: Reg) -> u16 {
 fn before(inst: &MInst, mut live: u16) -> u16 {
     match inst {
         // Explicit return values plus the frame registers used by the epilogue.
-        MInst::Ret { ret_regs, .. } => ret_regs.iter().fold(
-            bit(Reg::Phys(PReg::Rsp)) | bit(Reg::Phys(PReg::Rbp)),
-            |mask, &p| mask | bit(Reg::Phys(p)),
-        ),
+        MInst::Ret { ret_regs, .. } => ret_regs
+            .iter()
+            .fold(bit(Reg::Phys(PReg::Rsp)) | bit(Reg::Phys(PReg::Rbp)), |mask, &p| mask | bit(Reg::Phys(p))),
         // These have complete, explicit GPR operands. Restrict the transfer
         // to full-register writes; partial writes and implicit operands default
         // to live rather than silently making a temporary dead.
@@ -121,10 +100,7 @@ fn before(inst: &MInst, mut live: u16) -> u16 {
         | MInst::TestMI { .. }
         | MInst::AluRI { .. }
         | MInst::AluRM { .. }
-        | MInst::AluRR {
-            op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
-            ..
-        } => {
+        | MInst::AluRR { op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor, .. } => {
             inst.for_each_def_reg(|r| live &= !bit(r));
             inst.for_each_use_reg(|r| live |= bit(r));
             live
@@ -134,9 +110,7 @@ fn before(inst: &MInst, mut live: u16) -> u16 {
 }
 
 pub(super) fn fold_reloads(insts: &mut Vec<MInst>, reloads: &[usize]) {
-    if reloads.is_empty() {
-        return;
-    }
+    if reloads.is_empty() { return; }
     let mut is_reload = vec![false; insts.len()];
     for &j in reloads {
         if j < is_reload.len() {
@@ -149,17 +123,10 @@ pub(super) fn fold_reloads(insts: &mut Vec<MInst>, reloads: &[usize]) {
     for i in (0..insts.len()).rev() {
         let min_j = i.saturating_sub(3);
         for j in (min_j..i).rev() {
-            if !is_reload[j] || removed[j] {
-                continue;
-            }
-            let MInst::Load { dst, mem, bytes: 8 } = insts[j] else {
-                continue;
-            };
-            let Some(folded) = consumer(&insts[i], dst, mem, live & bit(dst) == 0) else {
-                continue;
-            };
-            let gap_ok = ((j + 1)..i)
-                .all(|k| removed[k] || pure_reg_intervening_safe(&insts[k], dst, mem));
+            if !is_reload[j] || removed[j] { continue; }
+            let MInst::Load { dst, mem, bytes: 8 } = insts[j] else { continue; };
+            let Some(folded) = consumer(&insts[i], dst, mem, live & bit(dst) == 0) else { continue; };
+            let gap_ok = ((j + 1)..i).all(|k| removed[k] || pure_reg_intervening_safe(&insts[k], dst, mem));
             if gap_ok {
                 insts[i] = folded;
                 removed[j] = true;

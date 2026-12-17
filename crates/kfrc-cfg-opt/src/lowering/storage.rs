@@ -46,11 +46,7 @@ struct Span {
 
 impl Span {
     fn record(&mut self, marker: &Marker) {
-        let end = if marker.live {
-            &mut self.live
-        } else {
-            &mut self.dead
-        };
+        let end = if marker.live { &mut self.live } else { &mut self.dead };
         self.invalid |= end.replace((marker.block, marker.pos)).is_some();
     }
 
@@ -67,9 +63,7 @@ pub(crate) fn prepare_storage(func: &mut Function) {
     func.slot_liveness_verified.clear();
     func.slot_conflict_bits.clear();
     let list = markers(func);
-    if list.is_empty() {
-        return;
-    }
+    if list.is_empty() { return; }
     cross_block(func, &list);
     let mut spans = vec![Span::default(); func.slots.len()];
     for m in &list {
@@ -90,12 +84,7 @@ fn derived(rec: InstRec) -> bool {
 
 /// Cross-block analysis permits indexed addresses and call arguments while
 /// the allocation is live. The final single-block proof rejects both.
-fn escapes<const CROSS_BLOCK: bool>(
-    func: &Function,
-    v: ValueId,
-    r: InstRec,
-    mut mark: impl FnMut(ValueId),
-) {
+fn escapes<const CROSS_BLOCK: bool>(func: &Function, v: ValueId, r: InstRec, mut mark: impl FnMut(ValueId)) {
     match r.op {
         Opcode::SlotAddr
         | Opcode::Copy
@@ -121,9 +110,7 @@ fn escapes<const CROSS_BLOCK: bool>(
 }
 
 fn transfer(slot: usize, live: bool, cand: &[bool], cur: &mut [u64]) -> Option<usize> {
-    if cand.get(slot) != Some(&true) {
-        return None;
-    }
+    if cand.get(slot) != Some(&true) { return None; }
     let bit = 1 << (slot % 64);
     if live {
         cur[slot / 64] |= bit;
@@ -152,10 +139,7 @@ fn transfer(slot: usize, live: bool, cand: &[bool], cur: &mut [u64]) -> Option<u
 ///    access outside `[StorageLive, StorageDead]` immediately disqualifies the slot.
 fn cross_block(func: &mut Function, list: &[Marker]) {
     let n_slots = func.slots.len();
-    if n_slots > 512
-        || func.blocks.len() > 2048
-        || kfrc_cfg_ir::PassEnv::get().is_disabled("cross_block_slot_color")
-    {
+    if n_slots > 512 || func.blocks.len() > 2048 || kfrc_cfg_ir::PassEnv::get().is_disabled("cross_block_slot_color") {
         return;
     }
 
@@ -174,14 +158,8 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
             *flags |= if m.live { 1 } else { 2 };
         }
     }
-    let mut cand: Vec<_> = events
-        .iter()
-        .enumerate()
-        .map(|(i, &flags)| flags == 3 && eligible(func, i))
-        .collect();
-    if !cand.iter().any(|&c| c) {
-        return;
-    }
+    let mut cand: Vec<_> = events.iter().enumerate().map(|(i, &flags)| flags == 3 && eligible(func, i)).collect();
+    if !cand.iter().any(|&c| c) { return; }
 
     // Trace slot provenance through address ops and BlockParam joins (bounded fixpoint).
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -199,11 +177,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
                 let next = match rec.op {
                     Opcode::SlotAddr => {
                         let si = rec.aux as usize;
-                        if si < n_slots {
-                            Prov::Slot(si)
-                        } else {
-                            Prov::None
-                        }
+                        if si < n_slots { Prov::Slot(si) } else { Prov::None }
                     }
                     _ if derived(rec) => prov[rec.a as usize],
                     _ => continue,
@@ -217,10 +191,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
                 let dst_params = &func.blocks[t.block.index()].params;
                 let args = func.edge_arg_slice(t.args);
                 for (&arg, &param) in args.iter().zip(dst_params.iter()) {
-                    if !arg.is_valid()
-                        || arg.index() >= prov.len()
-                        || !param.is_valid()
-                        || param.index() >= prov.len()
+                    if !arg.is_valid() || arg.index() >= prov.len() || !param.is_valid() || param.index() >= prov.len()
                     {
                         continue;
                     }
@@ -244,9 +215,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
                 }
             });
         }
-        if !changed {
-            break;
-        }
+        if !changed { break; }
     }
 
     // If a BlockParam receives a slot pointer from one predecessor and a non-slot pointer from
@@ -274,9 +243,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
     for &bb in &rpo {
         let blk = &func.blocks[bb.index()];
         for (v, rec) in func.live_insts(&blk.insts) {
-            if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) {
-                continue;
-            }
+            if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) { continue; }
             escapes::<true>(func, v, rec, |op| {
                 if let Some(&Prov::Slot(si)) = prov.get(op.index()) {
                     cand[si] = false;
@@ -292,9 +259,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
         }
     }
 
-    if !cand.iter().any(|&c| c) {
-        return;
-    }
+    if !cand.iter().any(|&c| c) { return; }
 
     // Forward may-be-live dataflow over reachable blocks.
     let words = n_slots.div_ceil(64);
@@ -339,9 +304,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
             break;
         }
     }
-    if !converged {
-        return;
-    }
+    if !converged { return; }
 
     // Final validation & symmetric conflict bit-matrix construction.
     let mut conflicts: Vec<Vec<u64>> = vec![vec![0u64; words]; n_slots];
@@ -369,12 +332,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
         for (v, rec) in func.live_insts(&func.blocks[bi].insts) {
             match rec.op {
                 Opcode::StorageLive | Opcode::StorageDead => {
-                    if let Some(si) = transfer(
-                        rec.aux as usize,
-                        rec.op == Opcode::StorageLive,
-                        &cand,
-                        &mut cur,
-                    ) {
+                    if let Some(si) = transfer(rec.aux as usize, rec.op == Opcode::StorageLive, &cand, &mut cur) {
                         for cw in 0..words {
                             conflicts[si][cw] |= cur[cw];
                         }
@@ -388,11 +346,7 @@ fn cross_block(func: &mut Function, list: &[Marker]) {
                         }
                     }
                 }
-                Opcode::Load
-                | Opcode::Store
-                | Opcode::CopyBytes
-                | Opcode::Call
-                | Opcode::CallIndirect => {
+                Opcode::Load | Opcode::Store | Opcode::CopyBytes | Opcode::Call | Opcode::CallIndirect => {
                     func.for_each_operand(v, |op| {
                         if op.is_valid()
                             && op.index() < prov.len()
@@ -426,9 +380,7 @@ pub(crate) fn finish_storage(func: &mut Function) {
     let n = func.slots.len();
     func.slot_single_block_lifetime = vec![None; n];
     let list = markers(func);
-    if list.is_empty() {
-        return;
-    }
+    if list.is_empty() { return; }
 
     let mut spans = vec![Span::default(); n];
     let mut slots = vec![None; func.num_insts()];
@@ -464,9 +416,7 @@ pub(crate) fn finish_storage(func: &mut Function) {
 
     for (bi, block) in func.blocks.iter().enumerate() {
         for (pos, v, r) in func.live_positions(&block.insts) {
-            if matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) {
-                continue;
-            }
+            if matches!(r.op, Opcode::StorageLive | Opcode::StorageDead) { continue; }
             escapes::<false>(func, v, r, |op| {
                 if let Some(si) = slot(op) {
                     valid[si] = None;

@@ -10,12 +10,7 @@ use rustc_abi::{Reg, RegKind, Size};
 use rustc_middle::ty::TyCtxt;
 use rustc_target::callconv::{ArgAttribute, ArgExtension, CastTarget};
 
-pub(super) fn record_cast(
-    tcx: TyCtxt<'_>,
-    size: u64,
-    pad_i32: bool,
-    cast: &CastTarget,
-) -> Result<CastAbi, String> {
+pub(super) fn record_cast(tcx: TyCtxt<'_>, size: u64, pad_i32: bool, cast: &CastTarget) -> Result<CastAbi, String> {
     if cast.attrs.contains(ArgAttribute::InReg) {
         return Err("Cast ABI with an `inreg` attribute is not implemented".to_owned());
     }
@@ -31,39 +26,27 @@ pub(super) fn record_cast(
             RegKind::Integer => false,
             RegKind::Float => true,
             other => {
-                return Err(format!(
-                    "Cast ABI {other:?} register is not supported (integer/float lanes only)"
-                ));
+                return Err(format!("Cast ABI {other:?} register is not supported (integer/float lanes only)"));
             }
         };
         let bytes = register.size.bytes();
         if is_float {
             if !matches!(bytes, 4 | 8) {
-                return Err(format!(
-                    "Cast ABI float lane has {bytes} bytes (supported: 4 or 8)"
-                ));
+                return Err(format!("Cast ABI float lane has {bytes} bytes (supported: 4 or 8)"));
             }
         } else if !(1..=8).contains(&bytes) {
-            return Err(format!(
-                "Cast ABI integer lane has {bytes} bytes (supported: 1..=8)"
-            ));
+            return Err(format!("Cast ABI integer lane has {bytes} bytes (supported: 1..=8)"));
         }
         let Some(lane) = lanes.get_mut(count) else {
             return Err("Cast ABI has more than two lanes".to_owned());
         };
-        *lane = Some(CastLane {
-            offset: offset.bytes(),
-            bytes: bytes as u8,
-            is_float,
-        });
+        *lane = Some(CastLane { offset: offset.bytes(), bytes: bytes as u8, is_float });
         count += 1;
         Ok(())
     };
     if let Some(offset) = cast.rest_offset {
         if cast.prefix[1..].iter().any(Option::is_some) || cast.rest.unit.size != cast.rest.total {
-            return Err(
-                "Cast ABI rest_offset requires exactly one prefix and one rest register".to_owned(),
-            );
+            return Err("Cast ABI rest_offset requires exactly one prefix and one rest register".to_owned());
         }
         let first = cast.prefix[0].ok_or("Cast ABI rest_offset has no prefix register")?;
         push(Size::ZERO, first)?;
@@ -85,10 +68,7 @@ pub(super) fn record_cast(
                 return Err("Cast ABI has nonempty rest with a zero-sized unit".to_owned());
             }
             if !matches!(cast.rest.unit.kind, RegKind::Integer | RegKind::Float) {
-                return Err(format!(
-                    "Cast ABI {:?} rest is not supported",
-                    cast.rest.unit.kind
-                ));
+                return Err(format!("Cast ABI {:?} rest is not supported", cast.rest.unit.kind));
             }
             scalar_register(cast.rest.unit)?;
             let align = cast.rest.unit.align(&tcx);
@@ -110,21 +90,13 @@ pub(super) fn record_cast(
     if extension != CastExtension::None && count != 1 {
         return Err("Cast ABI extension on multiple integer lanes is not implemented".to_owned());
     }
-    Ok(CastAbi {
-        size,
-        lanes,
-        consecutive: cast.rest.is_consecutive,
-        pad_i32,
-        extension,
-    })
+    Ok(CastAbi { size, lanes, consecutive: cast.rest.is_consecutive, pad_i32, extension })
 }
 
 fn scalar_register(register: Reg) -> Result<(), String> {
     match register.kind {
         RegKind::Integer if (1..=8).contains(&register.size.bytes()) => Ok(()),
         RegKind::Float if matches!(register.size.bytes(), 4 | 8) => Ok(()),
-        _ => Err(format!(
-            "Cast ABI register `{register:?}` requires an integer (<=8B) or float (4/8B)"
-        )),
+        _ => Err(format!("Cast ABI register `{register:?}` requires an integer (<=8B) or float (4/8B)")),
     }
 }

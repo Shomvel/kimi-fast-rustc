@@ -61,28 +61,12 @@ impl IselCtx<'_> {
             {
                 r.hi = key;
             } else {
-                ranges.push(Range {
-                    lo: key,
-                    hi: key,
-                    dest,
-                });
+                ranges.push(Range { lo: key, hi: key, dest });
             }
         }
         let enable_cluster = !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_switch_cluster");
-        if self.try_emit_dense_or_bitset(
-            Some(discr),
-            dv,
-            is_32,
-            &ranges,
-            otherwise,
-            fallthrough,
-            out,
-        ) {
-            return;
-        }
-        if ranges.len() >= 7
-            || (enable_cluster && ranges.len() >= 3 && Self::find_dense_cluster(&ranges).is_some())
-        {
+        if self.try_emit_dense_or_bitset(Some(discr), dv, is_32, &ranges, otherwise, fallthrough, out) { return; }
+        if ranges.len() >= 7 || (enable_cluster && ranges.len() >= 3 && Self::find_dense_cluster(&ranges).is_some()) {
             self.switch_tree(dv, is_32, &ranges, otherwise, block, enable_cluster, out);
         } else {
             for r in ranges {
@@ -102,25 +86,13 @@ impl IselCtx<'_> {
         fallthrough: Option<BlockId>,
         out: &mut Vec<MInst>,
     ) -> bool {
-        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
-            return false;
-        };
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else { return false; };
         let span = last.hi - first.lo;
-        let total_keys: u64 = ranges
-            .iter()
-            .fold(0u64, |acc, r| acc.saturating_add(r.hi - r.lo + 1));
-        let bitset = total_keys >= 3
-            && ranges.len() >= 2
-            && span < 64
-            && ranges.iter().all(|r| r.dest == first.dest);
-        let table =
-            ranges.len() >= 4 && span <= 255 && span < total_keys.saturating_mul(3);
-        let Ok(lo) = i32::try_from(first.lo as i64) else {
-            return false;
-        };
-        if !(bitset || table) {
-            return false;
-        }
+        let total_keys: u64 = ranges.iter().fold(0u64, |acc, r| acc.saturating_add(r.hi - r.lo + 1));
+        let bitset = total_keys >= 3 && ranges.len() >= 2 && span < 64 && ranges.iter().all(|r| r.dest == first.dest);
+        let table = ranges.len() >= 4 && span <= 255 && span < total_keys.saturating_mul(3);
+        let Ok(lo) = i32::try_from(first.lo as i64) else { return false; };
+        if !(bitset || table) { return false; }
         let idx = self.switch_offset(dv, lo, is_32, table, out);
         // Omit the `cmp + ja` bounds guard when `ValueFact` proves `discr` is
         // already within `[first.lo, first.lo + 63]` (for 64-bit `bt` bitset) or
@@ -135,23 +107,11 @@ impl IselCtx<'_> {
         let guard_redundant = !kfrc_cfg_ir::PassEnv::get().is_disabled("typed_switch_guard")
             && first.lo <= i32::MAX as u64
             && discr_range.is_some_and(|(min, max)| {
-                min >= first.lo
-                    && if bitset {
-                        max <= first.lo.saturating_add(63)
-                    } else {
-                        max <= last.hi
-                    }
+                min >= first.lo && if bitset { max <= first.lo.saturating_add(63) } else { max <= last.hi }
             });
         if !guard_redundant {
-            out.push(MInst::CmpRI {
-                lhs: idx,
-                imm: span as i32,
-                is_32,
-            });
-            out.push(MInst::Jcc {
-                cc: CondCode::A,
-                target: otherwise,
-            });
+            out.push(MInst::CmpRI { lhs: idx, imm: span as i32, is_32 });
+            out.push(MInst::Jcc { cc: CondCode::A, target: otherwise });
         }
         if bitset {
             let mut bits = 0u64;
@@ -162,15 +122,8 @@ impl IselCtx<'_> {
             }
             let mask = Reg::Virt(self.alloc_vreg());
             out.push(MInst::mov_imm(mask, bits as i64));
-            out.push(MInst::Bt {
-                lhs: mask,
-                rhs: idx,
-                is_32: false,
-            });
-            out.push(MInst::Jcc {
-                cc: CondCode::B,
-                target: first.dest,
-            });
+            out.push(MInst::Bt { lhs: mask, rhs: idx, is_32: false });
+            out.push(MInst::Jcc { cc: CondCode::B, target: first.dest });
             self.switch_default(otherwise, fallthrough, out);
         } else {
             let mut targets = vec![otherwise; (span + 1) as usize];
@@ -179,11 +132,7 @@ impl IselCtx<'_> {
                     targets[(k - first.lo) as usize] = r.dest;
                 }
             }
-            out.push(MInst::JumpTable {
-                idx,
-                tmp: Reg::Virt(self.alloc_vreg()),
-                targets,
-            });
+            out.push(MInst::JumpTable { idx, tmp: Reg::Virt(self.alloc_vreg()), targets });
         }
         true
     }
@@ -193,32 +142,24 @@ impl IselCtx<'_> {
     /// than bisecting right through the middle of a dense ASCII/enum cluster.
     fn find_dense_cluster(ranges: &[Range]) -> Option<(usize, usize)> {
         let n = ranges.len();
-        if n < 3 || n > 256 {
-            return None;
-        }
+        if n < 3 || n > 256 { return None; }
         // Best tuple: `(is_table, range_count, total_keys, l, r)`.
         let mut best: Option<(bool, usize, u64, usize, usize)> = None;
         for l in 0..n {
-            if i32::try_from(ranges[l].lo as i64).is_err() {
-                continue;
-            }
+            if i32::try_from(ranges[l].lo as i64).is_err() { continue; }
             let base_lo = ranges[l].lo;
             let first_dest = ranges[l].dest;
             let mut all_same_dest = true;
             let mut total_keys = 0u64;
             for r in l..n {
                 let span = ranges[r].hi - base_lo;
-                if span > 255 {
-                    break;
-                }
+                if span > 255 { break; }
                 if ranges[r].dest != first_dest {
                     all_same_dest = false;
                 }
                 total_keys = total_keys.saturating_add(ranges[r].hi - ranges[r].lo + 1);
                 let count = r - l + 1;
-                if count == n {
-                    continue;
-                }
+                if count == n { continue; }
                 let is_bitset = all_same_dest && total_keys >= 3 && count >= 2 && span < 64;
                 let is_table = count >= 4 && span < total_keys.saturating_mul(3);
                 if is_table || is_bitset {
@@ -253,38 +194,26 @@ impl IselCtx<'_> {
         out.push(if lo == 0 {
             MInst::Mov32 { dst, src: dv }
         } else {
-            MInst::AluRI {
-                op: AluOp::Sub,
-                dst,
-                lhs: dv,
-                imm: lo,
-                is_32,
-            }
+            MInst::AluRI { op: AluOp::Sub, dst, lhs: dv, imm: lo, is_32 }
         });
         dst
     }
 
     fn switch_cmp(&mut self, dv: Reg, is_32: bool, key: u64, out: &mut Vec<MInst>) {
         if let Ok(imm) = i32::try_from(key as i64) {
-            out.push(MInst::CmpRI {
-                lhs: dv,
-                imm,
-                is_32,
-            });
+            out.push(MInst::CmpRI { lhs: dv, imm, is_32 });
         } else {
             let tmp = Reg::Virt(self.alloc_vreg());
             out.push(MInst::mov_imm(tmp, key as i64));
-            out.push(MInst::CmpRR {
-                lhs: dv,
-                rhs: tmp,
-                is_32,
-            });
+            out.push(MInst::CmpRR { lhs: dv, rhs: tmp, is_32 });
         }
     }
 
     fn switch_range(&mut self, dv: Reg, is_32: bool, r: Range, out: &mut Vec<MInst>) {
         if r.lo == r.hi {
-            let cc = if r.lo <= 1 && let Some(cc) = super::terminator::live_condition(out, dv) {
+            let cc = if r.lo <= 1
+                && let Some(cc) = super::terminator::live_condition(out, dv)
+            {
                 if r.lo == 0 { cc.invert() } else { cc }
             } else {
                 self.switch_cmp(dv, is_32, r.lo, out);
@@ -298,20 +227,11 @@ impl IselCtx<'_> {
                 let lo = Reg::Virt(self.alloc_vreg());
                 let idx = Reg::Virt(self.alloc_vreg());
                 out.push(MInst::mov_imm(lo, r.lo as i64));
-                out.push(MInst::AluRR {
-                    op: AluOp::Sub,
-                    dst: idx,
-                    lhs: dv,
-                    rhs: lo,
-                    is_32,
-                });
+                out.push(MInst::AluRR { op: AluOp::Sub, dst: idx, lhs: dv, rhs: lo, is_32 });
                 idx
             };
             self.switch_cmp(idx, is_32, r.hi - r.lo, out);
-            out.push(MInst::Jcc {
-                cc: CondCode::Be,
-                target: r.dest,
-            });
+            out.push(MInst::Jcc { cc: CondCode::Be, target: r.dest });
         }
     }
 
@@ -325,11 +245,7 @@ impl IselCtx<'_> {
         enable_cluster: bool,
         out: &mut Vec<MInst>,
     ) {
-        if enable_cluster
-            && self.try_emit_dense_or_bitset(None, dv, is_32, ranges, default, None, out)
-        {
-            return;
-        }
+        if enable_cluster && self.try_emit_dense_or_bitset(None, dv, is_32, ranges, default, None, out) { return; }
         if ranges.len() <= 3 {
             for &r in ranges {
                 self.switch_range(dv, is_32, r, out);
@@ -343,10 +259,7 @@ impl IselCtx<'_> {
                 // fallthrough handles `ranges[cl..]` keeping the cluster intact.
                 let left = self.alloc_synth_label();
                 self.switch_cmp(dv, is_32, ranges[cl].lo, out);
-                out.push(MInst::Jcc {
-                    cc: CondCode::B,
-                    target: left,
-                });
+                out.push(MInst::Jcc { cc: CondCode::B, target: left });
                 self.switch_tree(dv, is_32, &ranges[cl..], default, block, true, out);
                 let mut insts = Vec::new();
                 self.switch_tree(dv, is_32, &ranges[..cl], default, block, true, &mut insts);
@@ -363,21 +276,10 @@ impl IselCtx<'_> {
                 // fallthrough immediately emits the dense JumpTable/Bitset for `ranges[..=cr]`.
                 let right = self.alloc_synth_label();
                 self.switch_cmp(dv, is_32, ranges[cr + 1].lo, out);
-                out.push(MInst::Jcc {
-                    cc: CondCode::Ae,
-                    target: right,
-                });
+                out.push(MInst::Jcc { cc: CondCode::Ae, target: right });
                 self.switch_tree(dv, is_32, &ranges[..=cr], default, block, true, out);
                 let mut insts = Vec::new();
-                self.switch_tree(
-                    dv,
-                    is_32,
-                    &ranges[cr + 1..],
-                    default,
-                    block,
-                    true,
-                    &mut insts,
-                );
+                self.switch_tree(dv, is_32, &ranges[cr + 1..], default, block, true, &mut insts);
                 self.extra_blocks.push(MBlock {
                     label: right,
                     loop_depth: block.loop_depth,
@@ -392,36 +294,14 @@ impl IselCtx<'_> {
         let pivot = ranges[mid];
         let left = self.alloc_synth_label();
         self.switch_cmp(dv, is_32, pivot.lo, out);
-        out.push(MInst::Jcc {
-            cc: CondCode::B,
-            target: left,
-        });
+        out.push(MInst::Jcc { cc: CondCode::B, target: left });
         if pivot.hi != pivot.lo {
             self.switch_cmp(dv, is_32, pivot.hi, out);
         }
-        out.push(MInst::Jcc {
-            cc: CondCode::Be,
-            target: pivot.dest,
-        });
-        self.switch_tree(
-            dv,
-            is_32,
-            &ranges[mid + 1..],
-            default,
-            block,
-            enable_cluster,
-            out,
-        );
+        out.push(MInst::Jcc { cc: CondCode::Be, target: pivot.dest });
+        self.switch_tree(dv, is_32, &ranges[mid + 1..], default, block, enable_cluster, out);
         let mut insts = Vec::new();
-        self.switch_tree(
-            dv,
-            is_32,
-            &ranges[..mid],
-            default,
-            block,
-            enable_cluster,
-            &mut insts,
-        );
+        self.switch_tree(dv, is_32, &ranges[..mid], default, block, enable_cluster, &mut insts);
         self.extra_blocks.push(MBlock {
             label: left,
             loop_depth: block.loop_depth,

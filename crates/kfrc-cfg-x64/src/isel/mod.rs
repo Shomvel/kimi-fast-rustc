@@ -13,19 +13,17 @@
 
 use kfrc_body::fx_hash::{HashMap, HashSet};
 use kfrc_body::{
-    BinaryOp, BitCountKind, CastKind, FloatIntrinsic, FunctionAbi, FunnelDirection,
-    IntegerIntrinsic, PassMode, ScalarAbi, Simd128Op, TypeOracle, TypeShape, UnaryOp,
+    BinaryOp, BitCountKind, CastKind, FloatIntrinsic, FunctionAbi, FunnelDirection, IntegerIntrinsic, PassMode,
+    ScalarAbi, Simd128Op, TypeOracle, TypeShape, UnaryOp,
 };
 use kfrc_cfg_ir::LirFunction;
 use kfrc_cfg_ir::ir::{
-    BlockId, CallingConv, ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId,
-    decode_binop, decode_cast, decode_float_intrinsic, decode_simd128, decode_unop,
+    BlockId, CallingConv, ConstData, Function, JumpTarget, Opcode, Terminator, ValueFact, ValueId, decode_binop,
+    decode_cast, decode_float_intrinsic, decode_simd128, decode_unop,
 };
 use kfrc_cfg_regalloc::RegClass;
 
-pub use crate::mir::{
-    AluOp, CallStackArg, CondCode, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, XmmOperand, XmmReg,
-};
+pub use crate::mir::{AluOp, CallStackArg, CondCode, MBlock, MFunc, MInst, MemOp, PReg, Reg, VReg, XmmOperand, XmmReg};
 
 /// Physical x86-64 System V GPR ABI register sequences.
 pub const SYSV_ARG_REGS: [u8; 6] = [7, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
@@ -106,8 +104,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         }
         let lo = isel.alloc_vreg();
         isel.val_to_vreg[pv.index()] = Some(lo);
-        let hi = (locations[1].is_some() || matches!(mode, PassMode::Vector { .. }))
-            .then(|| isel.alloc_vreg());
+        let hi = (locations[1].is_some() || matches!(mode, PassMode::Vector { .. })).then(|| isel.alloc_vreg());
         isel.val_to_vreg_hi[pv.index()] = hi;
         for (v, loc) in [Some(lo), hi].into_iter().zip(locations) {
             if let (Some(v), Some(abi::ArgLoc::Gpr(preg))) = (v, loc) {
@@ -116,7 +113,6 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
             }
         }
     }
-
 
     for block in &func.blocks {
         for &bp in &block.params {
@@ -131,8 +127,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
                 isel.val_to_vreg[bp.index()] = Some(vr);
                 // Allocate a second VReg for 2-word SSA block parameters (`&str`, `&[T]`,
                 // `Option<usize>`, `Result<T, E>`, 16-byte tuples) so high words never drop across merges!
-                if func.types.size_of(func.ty(bp)).is_some_and(|size| size > 8 && size <= 16)
-                {
+                if func.types.size_of(func.ty(bp)).is_some_and(|size| size > 8 && size <= 16) {
                     let hi = isel.alloc_vreg();
                     isel.val_to_vreg_hi[bp.index()] = Some(hi);
                 }
@@ -150,8 +145,7 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         &isel.wide_edges.dead_addrs,
         &mut isel.slot_offsets,
         &mut isel.local_frame_bytes,
-        (flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD)
-            || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
+        (flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_SIMD) || flags.has(kfrc_cfg_ir::ir::FuncFlags::HAS_COPY_BYTES))
             .then_some(&mut isel.narrow_written_slots),
     );
 

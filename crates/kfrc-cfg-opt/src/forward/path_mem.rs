@@ -25,11 +25,7 @@ impl PathFacts {
     }
 
     pub(super) fn known_bool_of(&self, v: ValueId) -> Option<bool> {
-        self.known_bool
-            .iter()
-            .rev()
-            .find(|&&(k, _)| k == v)
-            .map(|&(_, b)| b)
+        self.known_bool.iter().rev().find(|&&(k, _)| k == v).map(|&(_, b)| b)
     }
 
     pub(super) fn subst_const(
@@ -39,11 +35,7 @@ impl PathFacts {
         v: ValueId,
         gvn: &mut HashMap<GvnKey, ValueId>,
     ) -> ValueId {
-        let cur = if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
-            self.rel.canonical_var(out, v)
-        } else {
-            v
-        };
+        let cur = if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") { self.rel.canonical_var(out, v) } else { v };
         if let Some(c) = self.known_const_of(cur) {
             let ty = out.ty(cur);
             if out.word_int_info(ty).is_some() {
@@ -65,12 +57,7 @@ impl PathFacts {
     }
 
     /// True if `idx <u len` is proven by an earlier dominating `Assume` or `BoundsCheck`.
-    pub(super) fn proves_u_lt_from_assume(
-        &self,
-        out: &Function,
-        idx: ValueId,
-        len: ValueId,
-    ) -> bool {
+    pub(super) fn proves_u_lt_from_assume(&self, out: &Function, idx: ValueId, len: ValueId) -> bool {
         self.rel.proves_u_lt_from_assume(out, idx, len)
     }
 
@@ -89,8 +76,7 @@ impl PathFacts {
     }
 
     pub(super) fn proves_u_ge_const(&self, out: &Function, v: ValueId, k: u64) -> bool {
-        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel))
-            .proves_u_ge_const(v, k, None)
+        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel)).proves_u_ge_const(v, k, None)
     }
 
     /// Bound a new unsigned subtraction under a dominating guard. Check the
@@ -107,32 +93,20 @@ impl PathFacts {
             offset = offset.checked_add(const_scalar_of(f, ValueId(r.b))?)?;
             base = ValueId(r.a);
         }
-        let ValueFact::UnsignedRange { min, max } = f.fact(base) else {
-            return None;
-        };
-        if max == u64::MAX || !self.proves_u_ge_const(f, base, offset) {
-            return None;
-        }
-        Some(ValueFact::UnsignedRange {
-            min: min.saturating_sub(offset),
-            max: max.checked_sub(offset)?,
-        })
+        let ValueFact::UnsignedRange { min, max } = f.fact(base) else { return None; };
+        if max == u64::MAX || !self.proves_u_ge_const(f, base, offset) { return None; }
+        Some(ValueFact::UnsignedRange { min: min.saturating_sub(offset), max: max.checked_sub(offset)? })
     }
 
     pub(super) fn max_u_of(&self, out: &Function, v: ValueId, depth: u8) -> Option<u64> {
-        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel))
-            .max_u_of(v, None, depth)
+        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel)).max_u_of(v, None, depth)
     }
 
     /// Bound both operands independently of the result. In particular,
     /// a strict comparison may exclude MAX without a constant bound.
     pub(super) fn unsigned_sum_fits(&self, f: &Function, ty: TyId, a: ValueId, b: ValueId) -> bool {
-        let Some((bits, false)) = crate::util::integer(f, a) else {
-            return false;
-        };
-        if f.ty(a) != ty || crate::util::integer(f, b) != Some((bits, false)) {
-            return false;
-        }
+        let Some((bits, false)) = crate::util::integer(f, a) else { return false; };
+        if f.ty(a) != ty || crate::util::integer(f, b) != Some((bits, false)) { return false; }
         let max = u64::MAX >> (64 - bits);
         let q = crate::semantic::SemanticQuery::with_block_rel(f, &[], Some(&self.rel));
         let upper = |v| {
@@ -150,8 +124,7 @@ impl PathFacts {
         a: ValueId,
         b: ValueId,
     ) -> Option<bool> {
-        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel))
-            .eval_cmp(op, is_signed, a, b, None)
+        crate::semantic::SemanticQuery::with_block_rel(out, &[], Some(&self.rel)).eval_cmp(op, is_signed, a, b, None)
     }
 }
 
@@ -164,11 +137,7 @@ pub(super) fn refine_path_facts_from_edge(
     facts: &mut PathFacts,
 ) {
     match &input.blocks[pred_old.index()].term {
-        Terminator::Branch {
-            cond,
-            then_target,
-            else_target,
-        } => {
+        Terminator::Branch { cond, then_target, else_target } => {
             if then_target.block == dst_old && else_target.block != dst_old {
                 let c = resolve_val(val_map, *cond);
                 if c.is_valid() && c.index() < out.num_insts() {
@@ -181,16 +150,8 @@ pub(super) fn refine_path_facts_from_edge(
                 }
             }
         }
-        Terminator::Switch {
-            discriminant,
-            cases,
-            otherwise,
-        } => {
-            let matching: Vec<u64> = cases
-                .iter()
-                .filter(|&&(_, t)| t.block == dst_old)
-                .map(|&(k, _)| k)
-                .collect();
+        Terminator::Switch { discriminant, cases, otherwise } => {
+            let matching: Vec<u64> = cases.iter().filter(|&&(_, t)| t.block == dst_old).map(|&(k, _)| k).collect();
             if !matching.is_empty() && otherwise.block != dst_old {
                 let d = resolve_val(val_map, *discriminant);
                 if d.is_valid() && d.index() < out.num_insts() {
@@ -208,18 +169,16 @@ pub(super) fn refine_path_facts_from_edge(
     }
 }
 
-
 /// A slice data projection through a change of slice view still addresses
 /// the original allocation. Keep the typed casts in IR; only canonicalize
 /// the memory-cache key, so the normal overlap and alias checks still apply.
 fn slice_data(f: &Function, mut v: ValueId) -> Option<ValueId> {
     for _ in 0..6 {
         let ty = f.ty(v);
-        let (TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. })
-            = f.types.shape(ty) else { return None };
-        if !matches!(f.types.shape(*pointee), TypeShape::Slice { .. } | TypeShape::Str)
-            || f.types.size_of(ty)? != 16
-        {
+        let (TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. }) = f.types.shape(ty) else {
+            return None;
+        };
+        if !matches!(f.types.shape(*pointee), TypeShape::Slice { .. } | TypeShape::Str) || f.types.size_of(ty)? != 16 {
             return None;
         }
         let r = f.inst(v);
@@ -270,18 +229,28 @@ pub(super) fn reads_literal_storage(f: &Function, mut base: ValueId) -> bool {
                 Some(ConstData::SymbolAddress { symbol, .. }) => f.symbols.get(symbol.index()),
                 _ => return false,
             },
-            Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => { base = ValueId(r.a); continue; }
-            Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
-                && f.types.size_of(f.ty(base)) == Some(8)
-                && f.types.size_of(f.ty(ValueId(r.a))) == Some(8) =>
+            Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => {
+                base = ValueId(r.a);
+                continue;
+            }
+            Opcode::Cast
+                if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
+                    && f.types.size_of(f.ty(base)) == Some(8)
+                    && f.types.size_of(f.ty(ValueId(r.a))) == Some(8) =>
             {
                 base = ValueId(r.a);
                 continue;
             }
             _ => return false,
         };
-        return sym.is_some_and(|name| f.data_objects.iter().any(|obj| obj.symbol == *name
-            && obj.binding == kfrc_body::DataBinding::Local && !obj.writable && !obj.thread_local));
+        return sym.is_some_and(|name| {
+            f.data_objects.iter().any(|obj| {
+                obj.symbol == *name
+                    && obj.binding == kfrc_body::DataBinding::Local
+                    && !obj.writable
+                    && !obj.thread_local
+            })
+        });
     }
     false
 }
@@ -295,9 +264,7 @@ pub(super) fn try_fold_rodata_load(
     gvn: &mut HashMap<GvnKey, ValueId>,
     stats: &mut ForwardStats,
 ) -> Option<ValueId> {
-    if out.data_objects.is_empty() {
-        return None;
-    }
+    if out.data_objects.is_empty() { return None; }
     let mut cur = addr;
     let mut total_off = i64::from(load_off);
     for _ in 0..8 {
@@ -310,12 +277,8 @@ pub(super) fn try_fold_rodata_load(
             }
             Opcode::IndexAddr => {
                 let idx_rec = out.inst(ValueId(rec.b));
-                if idx_rec.op != Opcode::Const {
-                    return None;
-                }
-                let ConstData::Scalar(c) = out.consts.get(idx_rec.aux as usize)? else {
-                    return None;
-                };
+                if idx_rec.op != Opcode::Const { return None; }
+                let ConstData::Scalar(c) = out.consts.get(idx_rec.aux as usize)? else { return None; };
                 let step = (*c as i64).checked_mul(i64::from(rec.aux))?;
                 total_off = total_off.checked_add(step)?;
                 cur = ValueId(rec.a);
@@ -358,9 +321,7 @@ pub(super) fn try_fold_rodata_load(
                 return fold_rodata_bytes(out, bb, &sym, total_off, ty, gvn, stats);
             }
             Opcode::Const => {
-                if let ConstData::SymbolAddress { symbol, addend } =
-                    out.consts.get(rec.aux as usize)?
-                {
+                if let ConstData::SymbolAddress { symbol, addend } = out.consts.get(rec.aux as usize)? {
                     let sym = out.symbols.get(symbol.index())?.clone();
                     let off = total_off.checked_add(*addend)?;
                     return fold_rodata_bytes(out, bb, &sym, off, ty, gvn, stats);
@@ -382,14 +343,10 @@ pub(super) fn fold_rodata_bytes(
     gvn: &mut HashMap<GvnKey, ValueId>,
     stats: &mut ForwardStats,
 ) -> Option<ValueId> {
-    if byte_off < 0 {
-        return None;
-    }
+    if byte_off < 0 { return None; }
     // L16 + Stage 2b: Never fold Bank-1 SIMD vectors into scalar PackWords; keep vector
     // `.rodata` loads as `Load(SymbolAddr)` (`AliasDomain::ReadOnlyConst` -> LICM hoists them).
-    if out.vec_width_bits(ty).is_some() || out.types.semantic().is_vector(ty) {
-        return None;
-    }
+    if out.vec_width_bits(ty).is_some() || out.types.semantic().is_vector(ty) { return None; }
     let off = byte_off as usize;
 
     enum RodataFold {
@@ -401,10 +358,7 @@ pub(super) fn fold_rodata_bytes(
 
     // Borrow `out.data_objects` immutably to inspect bytes/relocations with zero `Vec` clones.
     let plan = {
-        let obj = out
-            .data_objects
-            .iter()
-            .find(|o| o.symbol == sym && !o.writable && !o.thread_local)?;
+        let obj = out.data_objects.iter().find(|o| o.symbol == sym && !o.writable && !o.thread_local)?;
         let bytes = &obj.bytes;
         let relocs = &obj.relocations;
 
@@ -418,12 +372,8 @@ pub(super) fn fold_rodata_bytes(
         };
 
         let read_le = |start: usize, len: usize| -> Option<u64> {
-            if start.checked_add(len)? > bytes.len() || len == 0 || len > 8 {
-                return None;
-            }
-            if overlaps_reloc(start, len) {
-                return None;
-            }
+            if start.checked_add(len)? > bytes.len() || len == 0 || len > 8 { return None; }
+            if overlaps_reloc(start, len) { return None; }
             let mut buf = [0u8; 8];
             buf[..len].copy_from_slice(&bytes[start..start + len]);
             Some(u64::from_le_bytes(buf))
@@ -432,11 +382,7 @@ pub(super) fn fold_rodata_bytes(
         // 1. Scalar / 1-word load (`1..=8` bytes) with no overlapping relocation.
         if let Some((bits, _)) = out.scalar_int_info(ty) {
             let n = bits.div_ceil(8) as usize;
-            if let Some(val) = read_le(off, n) {
-                Some(RodataFold::Scalar(val))
-            } else {
-                None
-            }
+            if let Some(val) = read_le(off, n) { Some(RodataFold::Scalar(val)) } else { None }
         } else {
             None
         }
@@ -453,19 +399,13 @@ pub(super) fn fold_rodata_bytes(
                         out.types.shape(ty),
                         TypeShape::Reference { .. }
                             | TypeShape::RawPointer { .. }
-                            | TypeShape::Int {
-                                width: kfrc_body::IntegerWidth::W64,
-                                ..
-                            }
+                            | TypeShape::Int { width: kfrc_body::IntegerWidth::W64, .. }
                             | TypeShape::Adt { .. }
                             | TypeShape::Tuple(_)
                             | TypeShape::Other { .. }
                     )
                 {
-                    return Some(RodataFold::SymPtr {
-                        target: r.target.clone(),
-                        addend: r.addend,
-                    });
+                    return Some(RodataFold::SymPtr { target: r.target.clone(), addend: r.addend });
                 }
                 return None;
             }
@@ -482,20 +422,13 @@ pub(super) fn fold_rodata_bytes(
                 && !out.weak_extern_symbols.contains(&r.target)
                 && let Some(len_val) = read_le(off + 8, 8)
             {
-                return Some(RodataFold::FatPtr {
-                    target: r.target.clone(),
-                    addend: r.addend,
-                    len: len_val,
-                });
+                return Some(RodataFold::FatPtr { target: r.target.clone(), addend: r.addend, len: len_val });
             }
             if sa.size > 8 && sa.size <= 16 {
                 // L16: Always read the full 8-byte low word (`w0`) for 9..=16B enums so payload
                 // bytes packed in bytes `1..8` alongside a 1/2/4-byte tag are never zeroed!
                 let w0 = if (out.types.enum_layout(ty).is_some()
-                    || matches!(
-                        out.types.shape(ty),
-                        TypeShape::Adt { .. } | TypeShape::Tuple(_)
-                    ))
+                    || matches!(out.types.shape(ty), TypeShape::Adt { .. } | TypeShape::Tuple(_)))
                     && !matches!(out.types.shape(ty), TypeShape::Simd { .. })
                 {
                     read_le(off, 8)?
@@ -517,10 +450,7 @@ pub(super) fn fold_rodata_bytes(
         }
         RodataFold::SymPtr { target, addend } => {
             let sym_id = out.intern_symbol(&target);
-            let cid = out.add_const(ConstData::SymbolAddress {
-                symbol: sym_id,
-                addend,
-            });
+            let cid = out.add_const(ConstData::SymbolAddress { symbol: sym_id, addend });
             stats.constants_folded += 1;
             Some(out.append_inst(
                 bb,
@@ -529,20 +459,12 @@ pub(super) fn fold_rodata_bytes(
                 ValueFact::NonNull,
             ))
         }
-        RodataFold::FatPtr {
-            target,
-            addend,
-            len,
-        } => {
-            let u64_ty = out.types.intern_shape(kfrc_body::TypeShape::Int {
-                width: kfrc_body::IntegerWidth::W64,
-                signed: false,
-            });
+        RodataFold::FatPtr { target, addend, len } => {
+            let u64_ty = out
+                .types
+                .intern_shape(kfrc_body::TypeShape::Int { width: kfrc_body::IntegerWidth::W64, signed: false });
             let sym_id = out.intern_symbol(&target);
-            let cid = out.add_const(ConstData::SymbolAddress {
-                symbol: sym_id,
-                addend,
-            });
+            let cid = out.add_const(ConstData::SymbolAddress { symbol: sym_id, addend });
             let ptr_v = out.append_inst(
                 bb,
                 InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0),
@@ -555,10 +477,9 @@ pub(super) fn fold_rodata_bytes(
             Some(emit_gvn_inst(out, bb, nrec, ty, ValueFact::Unknown, gvn, stats))
         }
         RodataFold::TwoWords(w0, w1) => {
-            let u64_ty = out.types.intern_shape(kfrc_body::TypeShape::Int {
-                width: kfrc_body::IntegerWidth::W64,
-                signed: false,
-            });
+            let u64_ty = out
+                .types
+                .intern_shape(kfrc_body::TypeShape::Int { width: kfrc_body::IntegerWidth::W64, signed: false });
             let c0 = emit_const_scalar(out, bb, w0, u64_ty, gvn);
             let c1 = emit_const_scalar(out, bb, w1, u64_ty, gvn);
             let nrec = InstRec::pack_words(c0, c1);
@@ -567,7 +488,6 @@ pub(super) fn fold_rodata_bytes(
         }
     }
 }
-
 
 /// Inline small constant-length `memcpy`, `memmove`, and `memset` calls directly into
 /// scalar `Load`/`Store` sequences (or `CopyBytes` for 33..=64B `memcpy`).
@@ -600,7 +520,13 @@ pub(super) fn try_inline_mem_intrinsic_call(
         } else {
             out.append_inst(
                 bb,
-                InstRec::new(Opcode::Cast, out.value_ptr_alias(dst), kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute), dst.0, 0),
+                InstRec::new(
+                    Opcode::Cast,
+                    out.value_ptr_alias(dst),
+                    kfrc_cfg_ir::ir::encode_cast(CastKind::Transmute),
+                    dst.0,
+                    0,
+                ),
                 ret_ty,
                 out.fact(dst),
             )
@@ -637,9 +563,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
         }
         "memset" => {
             let byte = const_scalar_of(out, arg1).map(|v| v & 0xff);
-            if n > limit && (is_cold || byte.is_none() || n > 64) {
-                return None;
-            }
+            if n > limit && (is_cold || byte.is_none() || n > 64) { return None; }
             const REPEAT: u64 = 0x0101_0101_0101_0101;
             if let Some(byte) = byte {
                 let splat = byte * REPEAT;
@@ -651,9 +575,8 @@ pub(super) fn try_inline_mem_intrinsic_call(
                 }
             } else {
                 let word = out.types.intern_word(8, false);
-                let mut splat = if out.ty(arg1) == word { arg1 } else {
-                    out.emit_cast(bb, CastKind::IntToInt, arg1, word)
-                };
+                let mut splat =
+                    if out.ty(arg1) == word { arg1 } else { out.emit_cast(bb, CastKind::IntToInt, arg1, word) };
                 for (op, bits, fact) in [
                     (BinaryOp::BitAnd, 255, ValueFact::UnsignedRange { min: 0, max: 255 }),
                     (BinaryOp::Mul, REPEAT, ValueFact::Unknown),
@@ -665,9 +588,7 @@ pub(super) fn try_inline_mem_intrinsic_call(
                 }
                 for (off, width) in chunks() {
                     let ty = out.types.intern_word(width, false);
-                    let value = if width == 8 { splat } else {
-                        out.emit_cast(bb, CastKind::IntToInt, splat, ty)
-                    };
+                    let value = if width == 8 { splat } else { out.emit_cast(bb, CastKind::IntToInt, splat, ty) };
                     out.emit_store(bb, dst_dom, dst, off, value, unit_ty);
                 }
             }
@@ -714,4 +635,3 @@ fn slice_view_observes_the_last_overlapping_store() {
         assert_eq!(out.blocks[0].term, Terminator::Return(Some(out.param_values[expected])));
     }
 }
-

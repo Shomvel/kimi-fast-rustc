@@ -12,15 +12,9 @@ use super::*;
 /// then replaces `CopyBytes(dst, s, N)` right in place with direct `Store(dst + off, val)`
 /// for each store whose byte range lies within `[0, N)`, and marks the original `Store`s to `s`
 /// and `CopyBytes` dead!
-pub(super) fn run_narrow_and_inplace_copies(
-    func: &mut Function,
-    stats: &mut MemcpyOptStats,
-    rpo: &[BlockId],
-) {
+pub(super) fn run_narrow_and_inplace_copies(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId]) {
     let n_slots = func.slots.len();
-    if n_slots == 0 {
-        return;
-    }
+    if n_slots == 0 { return; }
 
     #[derive(Clone, Debug)]
     struct SlotStore {
@@ -54,8 +48,7 @@ pub(super) fn run_narrow_and_inplace_copies(
 
     let allow_pair = !kfrc_cfg_ir::PassEnv::get().is_disabled("inplace_pair");
     let allow_subcopy = !kfrc_cfg_ir::PassEnv::get().is_disabled("inplace_subcopy_merge");
-    let allow_alloc_subcopy = allow_subcopy
-        && !kfrc_cfg_ir::PassEnv::get().is_disabled("alloc_inplace_subcopy");
+    let allow_alloc_subcopy = allow_subcopy && !kfrc_cfg_ir::PassEnv::get().is_disabled("alloc_inplace_subcopy");
     let max_subcopies: usize = if allow_alloc_subcopy { 2 } else { 1 };
 
     let trace_alloc_root = |f: &Function, mut v: ValueId| -> Option<ValueId> {
@@ -63,12 +56,7 @@ pub(super) fn run_narrow_and_inplace_copies(
             let r = f.get_inst(v)?;
             match r.op {
                 Opcode::Copy | Opcode::FieldAddr => v = ValueId(r.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(r.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
+                Opcode::Cast if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute) => {
                     v = ValueId(r.a);
                 }
                 _ if crate::is_allocation(f, v) => return Some(v),
@@ -116,22 +104,16 @@ pub(super) fn run_narrow_and_inplace_copies(
                         } else if ss.write_block.is_some_and(|wb| wb != bb) {
                             // Written in multiple blocks -> ineligible!
                             ss.ineligible = true;
-                        } else if let (Some(off), Some(sz)) = (
-                            base_off.checked_add(u64::from(rec.aux)),
-                            func.types.size_of(func.ty(ValueId(rec.b))),
-                        ) && off.checked_add(sz).is_some_and(|end| end <= u64::from(func.slots[sid.index()].size))
+                        } else if let (Some(off), Some(sz)) =
+                            (base_off.checked_add(u64::from(rec.aux)), func.types.size_of(func.ty(ValueId(rec.b))))
+                            && off.checked_add(sz).is_some_and(|end| end <= u64::from(func.slots[sid.index()].size))
                             && (matches!(sz, 1 | 2 | 4 | 8)
-                            || (allow_pair && sz == 16 && return_place::pair_snapshot(func, ValueId(rec.b)))
-                            || (func.vec_width_bits(func.ty(ValueId(rec.b))).is_some()
-                                && matches!(sz, 16 | 32 | 64)))
+                                || (allow_pair && sz == 16 && return_place::pair_snapshot(func, ValueId(rec.b)))
+                                || (func.vec_width_bits(func.ty(ValueId(rec.b))).is_some()
+                                    && matches!(sz, 16 | 32 | 64)))
                         {
                             ss.write_block = Some(bb);
-                            ss.stores.push(SlotStore {
-                                inst: v,
-                                offset: off,
-                                size: sz,
-                                val: ValueId(rec.b),
-                            });
+                            ss.stores.push(SlotStore { inst: v, offset: off, size: sz, val: ValueId(rec.b) });
                         } else {
                             ss.ineligible = true;
                         }
@@ -145,12 +127,9 @@ pub(super) fn run_narrow_and_inplace_copies(
                         let len_v = ValueId(args[2]);
                         mark_inelig(len_v, &mut info);
                         let mut handled_dst_subcopy = false;
-                        if allow_subcopy
-                            && let Some((dsid, doff)) = val_slot[dst_v.index()]
-                        {
+                        if allow_subcopy && let Some((dsid, doff)) = val_slot[dst_v.index()] {
                             let dss = &mut info[dsid.index()];
-                            let src_same_slot = val_slot[src_v.index()]
-                                .is_some_and(|(ssid, _)| ssid == dsid);
+                            let src_same_slot = val_slot[src_v.index()].is_some_and(|(ssid, _)| ssid == dsid);
                             if !dss.seen_copy_read
                                 && dss.sub_copies.len() < max_subcopies
                                 && !src_same_slot
@@ -178,13 +157,8 @@ pub(super) fn run_narrow_and_inplace_copies(
                         }
                         if let Some((sid, src_off)) = val_slot[src_v.index()] {
                             let ss = &mut info[sid.index()];
-                            let dst_same_slot = val_slot[dst_v.index()]
-                                .is_some_and(|(dsid, _)| dsid == sid);
-                            if src_off != 0
-                                || ss.seen_copy_read
-                                || dst_same_slot
-                                || ss.write_block != Some(bb)
-                            {
+                            let dst_same_slot = val_slot[dst_v.index()].is_some_and(|(dsid, _)| dsid == sid);
+                            if src_off != 0 || ss.seen_copy_read || dst_same_slot || ss.write_block != Some(bb) {
                                 ss.ineligible = true;
                             } else if let Some(total_bytes) = const_copy_bytes(func, rec)
                                 && total_bytes > 0
@@ -218,10 +192,8 @@ pub(super) fn run_narrow_and_inplace_copies(
     // (`slot1 -> slot2 -> slot3`) in the same pass — otherwise deleting `slot1`'s stores while
     // replaying `CopyBytes(slot3, slot1)` reads uninitialized bytes!
     #[allow(clippy::type_complexity)]
-    let mut rewrites_by_block: HashMap<
-        BlockId,
-        Vec<(ValueId, ValueId, Vec<SlotSubCopy>, Vec<SlotStore>)>,
-    > = HashMap::default();
+    let mut rewrites_by_block: HashMap<BlockId, Vec<(ValueId, ValueId, Vec<SlotSubCopy>, Vec<SlotStore>)>> =
+        HashMap::default();
     let mut dead_stores: HashSet<ValueId> = HashSet::default();
     let mut rewritten_slots: HashSet<SlotId> = HashSet::default();
     let mut subcopy_src_slots: HashSet<SlotId> = HashSet::default();
@@ -231,26 +203,13 @@ pub(super) fn run_narrow_and_inplace_copies(
     for pass in 0..2u8 {
         for (si, ss) in info.iter().enumerate() {
             let sid = SlotId(si as u32);
-            if ss.ineligible || (ss.stores.is_empty() && ss.sub_copies.is_empty()) {
-                continue;
-            }
-            if (pass == 0) != ss.sub_copies.is_empty() {
-                continue;
-            }
-            if rewritten_slots.contains(&sid) || subcopy_src_slots.contains(&sid) {
-                continue;
-            }
-            let Some((bb, pos, copy_v, dst_v, total_bytes)) = ss.copy_read else {
-                continue;
-            };
+            if ss.ineligible || (ss.stores.is_empty() && ss.sub_copies.is_empty()) { continue; }
+            if (pass == 0) != ss.sub_copies.is_empty() { continue; }
+            if rewritten_slots.contains(&sid) || subcopy_src_slots.contains(&sid) { continue; }
+            let Some((bb, pos, copy_v, dst_v, total_bytes)) = ss.copy_read else { continue; };
             // Reject any store that partially straddles the copy boundary `total_bytes`.
-            let straddles = ss
-                .stores
-                .iter()
-                .any(|st| st.offset < total_bytes && st.offset + st.size > total_bytes);
-            if straddles {
-                continue;
-            }
+            let straddles = ss.stores.iter().any(|st| st.offset < total_bytes && st.offset + st.size > total_bytes);
+            if straddles { continue; }
             let mut valid_sub_copies: Vec<SlotSubCopy> = Vec::with_capacity(ss.sub_copies.len());
             if !ss.sub_copies.is_empty() {
                 let dst_dom = func.memory_access_alias(func.inst(copy_v));
@@ -262,8 +221,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                 }
                 let blk_insts = &func.blocks[bb.index()].insts;
                 let fresh_alloc_pos = if allow_alloc_subcopy {
-                    trace_alloc_root(func, dst_v)
-                        .and_then(|av| blk_insts[..pos].iter().position(|&iv| iv == av))
+                    trace_alloc_root(func, dst_v).and_then(|av| blk_insts[..pos].iter().position(|&iv| iv == av))
                 } else {
                     None
                 };
@@ -310,11 +268,8 @@ pub(super) fn run_narrow_and_inplace_copies(
                     }
                     let fresh_alloc_after_sc = fresh_alloc_pos.is_some_and(|ap| ap > sc.pos);
                     let disjoint_dst_src = fresh_alloc_after_sc
-                        || (sc.src != dst_v && disjoint_copy_endpoints(
-                            (dst_slot, dst_dom),
-                            (src_slot, sc.src_dom),
-                            esc,
-                        ));
+                        || (sc.src != dst_v
+                            && disjoint_copy_endpoints((dst_slot, dst_dom), (src_slot, sc.src_dom), esc));
                     if !disjoint_dst_src {
                         all_sub_ok = false;
                         break;
@@ -349,19 +304,13 @@ pub(super) fn run_narrow_and_inplace_copies(
                                 }
                             }
                             Opcode::HeapAlloc => {}
-                            Opcode::Call
-                                if allow_alloc_subcopy && crate::is_allocation(func, mid_v) =>
-                            {
+                            Opcode::Call if allow_alloc_subcopy && crate::is_allocation(func, mid_v) => {
                                 // A recognized allocator call cannot
                                 // mutate `sc.src` unless `src_slot` was passed as an operand.
                                 if let Some((ss_id, _)) = src_slot {
                                     let mut passed = false;
                                     func.for_each_operand(mid_v, |op| {
-                                        if val_slot
-                                            .get(op.index())
-                                            .and_then(|x| *x)
-                                            .is_some_and(|(s, _)| s == ss_id)
-                                        {
+                                        if val_slot.get(op.index()).and_then(|x| *x).is_some_and(|(s, _)| s == ss_id) {
                                             passed = true;
                                         }
                                     });
@@ -384,18 +333,12 @@ pub(super) fn run_narrow_and_inplace_copies(
                     }
                     valid_sub_copies.push(sc.clone());
                 }
-                if !all_sub_ok {
-                    continue;
-                }
+                if !all_sub_ok { continue; }
             }
-            let in_range: Vec<SlotStore> = ss
-                .stores
-                .iter()
-                .filter(|st| st.offset + st.size <= total_bytes)
-                .cloned()
-                .collect();
-            let written_bytes: u64 = in_range.iter().map(|s| s.size).sum::<u64>()
-                + valid_sub_copies.iter().map(|sc| sc.len).sum::<u64>();
+            let in_range: Vec<SlotStore> =
+                ss.stores.iter().filter(|st| st.offset + st.size <= total_bytes).cloned().collect();
+            let written_bytes: u64 =
+                in_range.iter().map(|s| s.size).sum::<u64>() + valid_sub_copies.iter().map(|sc| sc.len).sum::<u64>();
             // Profitability: always rewrite if <= 8 scalar stores (+ optional 1..=2 sub-copies,
             // eliminating tmp slot + outer memcpy!), or if narrow copy saves substantial bytes.
             let profitable = in_range.len() <= 8
@@ -425,9 +368,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         })
                         .take(in_range.len())
                         .eq(in_range.iter().rev().map(|st| st.inst)));
-            if !profitable {
-                continue;
-            }
+            if !profitable { continue; }
             rewritten_slots.insert(sid);
             for sc in &valid_sub_copies {
                 if let Some((ss_id, _)) = val_slot[sc.src.index()] {
@@ -440,16 +381,11 @@ pub(super) fn run_narrow_and_inplace_copies(
             for sc in &valid_sub_copies {
                 dead_stores.insert(sc.inst);
             }
-            rewrites_by_block
-                .entry(bb)
-                .or_default()
-                .push((copy_v, dst_v, valid_sub_copies, in_range));
+            rewrites_by_block.entry(bb).or_default().push((copy_v, dst_v, valid_sub_copies, in_range));
         }
     }
 
-    if rewrites_by_block.is_empty() {
-        return;
-    }
+    if rewrites_by_block.is_empty() { return; }
 
     let unit_ty = func.types.intern_unit();
     let u8_ty = func.types.intern_int(IntegerWidth::W8, false);
@@ -462,8 +398,7 @@ pub(super) fn run_narrow_and_inplace_copies(
     sorted_rewrites.sort_by_key(|(bb, _)| bb.0);
     for (bb, rewrites) in sorted_rewrites {
         #[allow(clippy::type_complexity)]
-        let mut by_copy: HashMap<ValueId, (ValueId, Vec<SlotSubCopy>, Vec<SlotStore>)> =
-            HashMap::default();
+        let mut by_copy: HashMap<ValueId, (ValueId, Vec<SlotSubCopy>, Vec<SlotStore>)> = HashMap::default();
         for (cv, dv, sc, stores) in rewrites {
             by_copy.insert(cv, (dv, sc, stores));
         }
@@ -497,10 +432,7 @@ pub(super) fn run_narrow_and_inplace_copies(
                         fa
                     };
                     let (ea, eb) = func.push_extra(&[sub_dst.0, sc.src.0, sc.len_v.0]);
-                    let cv = func.alloc_value(
-                        InstRec::new(Opcode::CopyBytes, copy_alias, sc.align, ea, eb),
-                        unit_ty,
-                    );
+                    let cv = func.alloc_value(InstRec::new(Opcode::CopyBytes, copy_alias, sc.align, ea, eb), unit_ty);
                     new_insts.push(cv);
                 }
                 for st in stores {
@@ -529,24 +461,14 @@ pub(super) fn run_narrow_and_inplace_copies(
 /// `CopyBytes`, and zero `func.slots[tmp].size`!
 pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId]) {
     let nrvo_fix = !kfrc_cfg_ir::PassEnv::get().is_disabled("sret_nrvo_fix");
-    if func.slots.is_empty() {
-        return;
-    }
+    if func.slots.is_empty() { return; }
     let (sret_p, sret_size, sret_align) = if nrvo_fix {
-        let Some(layout) = caller_sret_layout(func) else {
-            return;
-        };
+        let Some(layout) = caller_sret_layout(func) else { return; };
         layout
     } else {
-        if func.abi.ret != kfrc_body::PassMode::Indirect || func.param_values.is_empty() {
-            return;
-        }
+        if func.abi.ret != kfrc_body::PassMode::Indirect || func.param_values.is_empty() { return; }
         let layout = func.types.size_align(func.return_ty);
-        (
-            func.param_values[0],
-            layout.map_or(u64::MAX, |sa| sa.size),
-            layout.map_or(u64::MAX, |sa| sa.align),
-        )
+        (func.param_values[0], layout.map_or(u64::MAX, |sa| sa.size), layout.map_or(u64::MAX, |sa| sa.align))
     };
     let offsets = ReturnOffsets::trace(func, rpo, Some(sret_p), None);
     let mut sret_other_use = false;
@@ -570,13 +492,9 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats, rpo
                     if args.len() >= 3 {
                         let dst_v = ValueId(args[0]);
                         let src_v = ValueId(args[1]);
-                        if offsets.caller(src_v).is_some() {
-                            return;
-                        }
+                        if offsets.caller(src_v).is_some() { return; }
                         if let Some(doff) = offsets.caller(dst_v) {
-                            let Some((sid, 0)) = offsets.slot(src_v) else {
-                                return;
-                            };
+                            let Some((sid, 0)) = offsets.slot(src_v) else { return; };
                             let slot = &func.slots[sid.index()];
                             if doff != 0
                                 || nrvo_cand.is_some()
@@ -599,43 +517,22 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats, rpo
             }
         }
     }
-    if sret_other_use || (nrvo_fix && return_blocks != 1) {
-        return;
-    }
-    let Some((target_si, copy_v, copy_bb)) = nrvo_cand else {
-        return;
-    };
-    if !matches!(func.blocks[copy_bb.index()].term, Terminator::Return(_)) {
-        return;
-    }
-    let copy_pos = func.blocks[copy_bb.index()]
-        .insts
-        .iter()
-        .position(|&x| x == copy_v)
-        .unwrap_or(0);
+    if sret_other_use || (nrvo_fix && return_blocks != 1) { return; }
+    let Some((target_si, copy_v, copy_bb)) = nrvo_cand else { return; };
+    if !matches!(func.blocks[copy_bb.index()].term, Terminator::Return(_)) { return; }
+    let copy_pos = func.blocks[copy_bb.index()].insts.iter().position(|&x| x == copy_v).unwrap_or(0);
     for (v, rec) in func.live_insts(&func.blocks[copy_bb.index()].insts[copy_pos + 1..]) {
-        if matches!(
-            rec.op,
-            Opcode::Call
-                | Opcode::CallIndirect
-                | Opcode::InlineAsm
-                | Opcode::Store
-                | Opcode::CopyBytes
-        ) {
+        if matches!(rec.op, Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm | Opcode::Store | Opcode::CopyBytes)
+        {
             return;
         }
         let mut touches_si = false;
         func.for_each_operand(v, |op| {
-            if offsets
-                .slot(op)
-                .is_some_and(|(s, _)| s.index() == target_si)
-            {
+            if offsets.slot(op).is_some_and(|(s, _)| s.index() == target_si) {
                 touches_si = true;
             }
         });
-        if touches_si {
-            return;
-        }
+        if touches_si { return; }
     }
 
     let old_dom = func.slots[target_si].alias;
@@ -646,25 +543,15 @@ pub(super) fn run_sret_nrvo(func: &mut Function, stats: &mut MemcpyOptStats, rpo
         for &v in &block.insts {
             let v_ty = func.ty(v);
             let rec = func.inst_table.get_mut(v);
-            if rec.is_dead() {
-                continue;
-            }
+            if rec.is_dead() { continue; }
             if rec.op == Opcode::SlotAddr && rec.aux as usize == target_si {
                 *rec = if v_ty == sret_ty {
                     InstRec::new(Opcode::Copy, new_dom, 0, sret_p.0, 0)
                 } else {
-                    InstRec::new(
-                        Opcode::Cast,
-                        new_dom,
-                        encode_cast(CastKind::PtrToPtr),
-                        sret_p.0,
-                        0,
-                    )
+                    InstRec::new(Opcode::Cast, new_dom, encode_cast(CastKind::PtrToPtr), sret_p.0, 0)
                 };
                 func.inst_table.set_fact(v, ValueFact::NonNull);
-            } else if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead)
-                && rec.aux as usize == target_si
-            {
+            } else if matches!(rec.op, Opcode::StorageLive | Opcode::StorageDead) && rec.aux as usize == target_si {
                 // C5: Erase lifetime markers for retired NRVO slot immediately.
                 rec.mark_dead();
             } else if old_dom.is_local() && rec.alias == old_dom {
@@ -710,9 +597,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                 }
             }
         }
-        if store_cnt == 0 || (store_cnt < 2 && !has_storage_dead) {
-            continue;
-        }
+        if store_cnt == 0 || (store_cnt < 2 && !has_storage_dead) { continue; }
         let escape_out = func.blocks[bi].escape_out;
         pending.clear();
         let mut dead_stores: Vec<ValueId> = Vec::new();
@@ -751,26 +636,20 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                     }
                 }
                 Opcode::Load => {
-                    if pending.is_empty() {
-                        continue;
-                    }
+                    if pending.is_empty() { continue; }
                     let load_alias = func.memory_access_alias(rec);
                     let ld_w = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v)));
                     let ld_loc = trace_base_off(func, ValueId(rec.a))
                         .and_then(|(bp, bo)| bo.checked_add(u64::from(rec.aux)).map(|o| (bp, o)));
                     pending.retain(|ps| {
-                        if !write_may_clobber_read(ps.alias, load_alias, escape_out) {
-                            return true;
-                        }
+                        if !write_may_clobber_read(ps.alias, load_alias, escape_out) { return true; }
                         if ld_w > 0
                             && let Some((ld_bp, ld_off)) = ld_loc
                             && ld_bp == ps.base_ptr
                         {
                             let ps_end = ps.off.saturating_add(ps.len);
                             let ld_end = ld_off.saturating_add(ld_w);
-                            if ps_end <= ld_off || ld_end <= ps.off {
-                                return true;
-                            }
+                            if ps_end <= ld_off || ld_end <= ps.off { return true; }
                         }
                         false
                     });
@@ -790,19 +669,12 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                     let slot_idx = rec.aux;
                     let dom = AliasDomain::local(slot_idx);
                     if !dom.is_escaped(escape_out)
-                        && !func
-                            .slots
-                            .get(slot_idx as usize)
-                            .is_some_and(|s| s.is_indirect_ret)
+                        && !func.slots.get(slot_idx as usize).is_some_and(|s| s.is_indirect_ret)
                     {
                         let mut later_ref = false;
                         for (lv, lrec) in func.live_insts(&insts[pos + 1..]) {
-                            if lrec.op == Opcode::StorageLive && lrec.aux == slot_idx {
-                                break;
-                            }
-                            if lrec.op == Opcode::StorageDead {
-                                continue;
-                            }
+                            if lrec.op == Opcode::StorageLive && lrec.aux == slot_idx { break; }
+                            if lrec.op == Opcode::StorageDead { continue; }
                             if lrec.alias == dom {
                                 later_ref = true;
                                 break;
@@ -819,9 +691,7 @@ pub fn run_straight_line_overwrite_dse(func: &mut Function) -> u32 {
                                     }
                                 }
                             });
-                            if later_ref {
-                                break;
-                            }
+                            if later_ref { break; }
                         }
                         if !later_ref {
                             pending.retain(|ps| {
