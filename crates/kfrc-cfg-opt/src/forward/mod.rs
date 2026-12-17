@@ -231,6 +231,20 @@ struct GvnKey {
     ty: u32,
 }
 
+impl GvnKey {
+    fn new(rec: InstRec, ty: TyId) -> Self {
+        Self {
+            op: rec.op as u8,
+            flags: rec.flags,
+            aux: rec.aux,
+            a: rec.a,
+            b: rec.b,
+            c: 0,
+            ty: ty.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MemLocKey {
     base: ValueId,
@@ -1559,15 +1573,7 @@ fn emit_const_scalar(
 ) -> ValueId {
     let cid = out.add_const(ConstData::Scalar(u128::from(val)));
     let rec = InstRec::new(Opcode::Const, AliasDomain::NONE, cid.0, 0, 0);
-    let key = GvnKey {
-        op: rec.op as u8,
-        flags: rec.flags,
-        aux: rec.aux,
-        a: 0,
-        b: 0,
-        c: 0,
-        ty: ty.0,
-    };
+    let key = GvnKey::new(rec, ty);
     *gvn.entry(key).or_insert_with(|| out.append_inst(bb, rec, ty, ValueFact::Const(val)))
 }
 
@@ -1594,15 +1600,7 @@ fn emit_gvn_inst(
     } else {
         rec.aux
     };
-    let key = GvnKey {
-        op: rec.op as u8,
-        flags: rec.flags,
-        aux,
-        a: rec.a,
-        b: rec.b,
-        c: 0,
-        ty: ty.0,
-    };
+    let key = GvnKey { aux, ..GvnKey::new(rec, ty) };
     match gvn.entry(key) {
         Entry::Occupied(entry) => {
             let existing = *entry.get();
