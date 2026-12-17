@@ -6,6 +6,8 @@
 //! pointer/reference provenance (`non_null`, `align_log2`, `deref_bytes`) in a
 //! **single sparse optimistic fixpoint** directly over [`SemanticVal`].
 
+use kfrc_cfg_ir::eval::low_mask;
+use crate::semantic::facts::{compare_ranges, signed_limits};
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 
 use kfrc_cfg_ir::ir::{
@@ -372,11 +374,7 @@ pub fn solve_combined_lattice(func: &mut Function) -> LatticeResult {
                                 (SemanticVal::Known(f), Some((bits, true))) => {
                                     let (smin, smax) = f.signed_bounds(bits);
                                     if smax >= smin && (smax as i128 - smin as i128) <= 64 {
-                                        let mask = if bits == 64 {
-                                            u64::MAX
-                                        } else {
-                                            (1u64 << bits) - 1
-                                        };
+                                        let mask = low_mask(bits);
                                         (smin..=smax).any(|sv| {
                                             let k = (sv as u64) & mask;
                                             key_feasible(k)
@@ -508,16 +506,7 @@ fn assumed_integer_range(
         }
         let shift = 64 - bits;
         let sb = ((bound << shift) as i64) >> shift;
-        let ty_min = if bits == 64 {
-            i64::MIN
-        } else {
-            -(1i64 << (bits - 1))
-        };
-        let ty_max = if bits == 64 {
-            i64::MAX
-        } else {
-            (1i64 << (bits - 1)) - 1
-        };
+        let (ty_min, ty_max) = signed_limits(bits);
         let refined = match op {
             BinaryOp::Lt => SemanticFacts::signed_range(ty_min, sb.checked_sub(1)?, bits),
             BinaryOp::Le => SemanticFacts::signed_range(ty_min, sb, bits),
@@ -804,11 +793,7 @@ fn eval_inst_lattice(
                 let check_vr = |val_v: ValueId, c: u64| -> Option<SemanticVal> {
                     let vr = func.types.scalar_valid_range(func.ty(val_v))?;
                     if vr.bits() == bits && !vr.is_full() {
-                        let mask = if bits == 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
+                        let mask = low_mask(bits);
                         if !vr.contains(u128::from(c & mask)) {
                             return Some(SemanticVal::constant(u64::from(op == BinaryOp::Ne)));
                         }
@@ -863,11 +848,7 @@ fn eval_inst_lattice(
                     && bits <= 64
                     && let SemanticVal::Known(xf) = x
                 {
-                    let mask = if bits == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << bits) - 1
-                    };
+                    let mask = low_mask(bits);
                     let mut f = SemanticFacts::UNCONSTRAINED;
                     f.known_zero = (xf.known_one & mask) | !mask;
                     f.known_one = xf.known_zero & mask;
@@ -891,11 +872,7 @@ fn eval_inst_lattice(
             {
                 let src_info = func.scalar_int_info(func.ty(ValueId(rec.a)));
                 let is_signed_widen = src_info.is_some_and(|(sb, ss)| ss && bits > sb);
-                let mask = if bits >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << bits) - 1
-                };
+                let mask = low_mask(bits);
                 if !dst_signed && !is_signed_widen {
                     if let Some(xc) = x.as_const() {
                         return SemanticVal::constant(xc & mask);
@@ -971,19 +948,11 @@ fn eval_inst_lattice(
                     && let SemanticVal::Known(xf) = x
                 {
                     if let Some(xc) = x.as_const() {
-                        let mask = if bits >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
+                        let mask = low_mask(bits);
                         return SemanticVal::constant(xc & mask);
                     }
                     if !src_signed && !dst_signed {
-                        let mask = if bits >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
+                        let mask = low_mask(bits);
                         let mut f = SemanticFacts::UNCONSTRAINED;
                         f.known_zero = (xf.known_zero & mask) | !mask;
                         f.known_one = xf.known_one & mask;
@@ -1111,20 +1080,10 @@ fn eval_inst_lattice(
             let src_bits = func
                 .vec_width_bits(func.ty(ValueId(rec.a)))
                 .unwrap_or(128);
-            let mask_max = |lane_bits: u16| -> u64 {
-                let lanes = src_bits / lane_bits;
-                if lanes >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << lanes) - 1
-                }
-            };
-            match kfrc_cfg_ir::ir::decode_simd_op(rec.aux) {
-                kfrc_body::Simd128Op::Bitmask8 => SemanticVal::range(0, mask_max(8)),
-                kfrc_body::Simd128Op::Bitmask16 => SemanticVal::range(0, mask_max(16)),
-                kfrc_body::Simd128Op::Bitmask32 => SemanticVal::range(0, mask_max(32)),
-                kfrc_body::Simd128Op::Bitmask64 => SemanticVal::range(0, mask_max(64)),
-                _ => SemanticVal::Bottom,
+            let op = kfrc_cfg_ir::ir::decode_simd_op(rec.aux);
+            match op.bitmask_lane_bits() {
+                Some(bits) => SemanticVal::range(0, low_mask((src_bits / bits).min(64) as u8)),
+                None => SemanticVal::Bottom,
             }
         }
         Opcode::ExtractWord => {
@@ -1203,7 +1162,7 @@ fn eval_inst_lattice(
                     if l == SemanticVal::Top || r == SemanticVal::Top {
                         return SemanticVal::Top;
                     }
-                    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                    let mask = low_mask(bits);
                     let lf = l.facts();
                     let rf = r.facts();
                     let lmin = lf.umin.min(mask);
@@ -1259,17 +1218,12 @@ fn eval_binop_abstract(
     if matches!(l, SemanticVal::Bottom) && matches!(r, SemanticVal::Bottom) {
         return SemanticVal::Bottom;
     }
-    let type_max = if bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
+    let type_max = low_mask(bits);
     let narrow_default = || {
         if !signed && bits < 64 {
             SemanticVal::range(0, type_max)
         } else if signed && bits < 64 {
-            let ty_min = -(1i64 << (bits - 1));
-            let ty_max = (1i64 << (bits - 1)) - 1;
+            let (ty_min, ty_max) = signed_limits(bits);
             SemanticVal::signed_range(ty_min, ty_max, bits)
         } else {
             SemanticVal::Bottom
@@ -1305,8 +1259,9 @@ fn eval_binop_abstract(
             f.umax = !f.known_zero;
             SemanticVal::from_facts(f)
         }
-        BinaryOp::Add if !signed => {
-            if let (Some(min), Some(max)) = (lmin.checked_add(rmin), lmax.checked_add(rmax))
+        BinaryOp::Add | BinaryOp::Mul if !signed => {
+            let checked = if op == BinaryOp::Add { u64::checked_add } else { u64::checked_mul };
+            if let (Some(min), Some(max)) = (checked(lmin, rmin), checked(lmax, rmax))
                 && max <= type_max
             {
                 SemanticVal::range(min, max)
@@ -1314,30 +1269,31 @@ fn eval_binop_abstract(
                 narrow_default()
             }
         }
-        BinaryOp::AddUnchecked if !signed => {
-            let min = lmin.saturating_add(rmin).min(type_max);
-            let max = lmax.saturating_add(rmax).min(type_max);
+        BinaryOp::AddUnchecked | BinaryOp::MulUnchecked if !signed => {
+            let saturate = if op == BinaryOp::AddUnchecked {
+                u64::saturating_add
+            } else {
+                u64::saturating_mul
+            };
+            let min = saturate(lmin, rmin).min(type_max);
+            let max = saturate(lmax, rmax).min(type_max);
             if min <= max {
                 SemanticVal::range(min, max)
             } else {
                 narrow_default()
             }
         }
-        BinaryOp::AddUnchecked if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            let ty_min = if bits == 64 {
-                i64::MIN
+        BinaryOp::AddUnchecked | BinaryOp::SubUnchecked if signed && semantic_v2 => {
+            let (lo, hi) = lf.signed_bounds(bits);
+            let (blo, bhi) = rf.signed_bounds(bits);
+            let (ty_min, ty_max) = signed_limits(bits);
+            let (min, max) = if op == BinaryOp::AddUnchecked {
+                (lo.saturating_add(blo), hi.saturating_add(bhi))
             } else {
-                -(1i64 << (bits - 1))
+                (lo.saturating_sub(bhi), hi.saturating_sub(blo))
             };
-            let ty_max = if bits == 64 {
-                i64::MAX
-            } else {
-                (1i64 << (bits - 1)) - 1
-            };
-            let min = lsmin.saturating_add(rsmin).clamp(ty_min, ty_max);
-            let max = lsmax.saturating_add(rsmax).clamp(ty_min, ty_max);
+            let min = min.clamp(ty_min, ty_max);
+            let max = max.clamp(ty_min, ty_max);
             if min <= max {
                 SemanticVal::signed_range(min, max, bits)
             } else {
@@ -1351,45 +1307,6 @@ fn eval_binop_abstract(
             let max = lmax.min(type_max).saturating_sub(rmin);
             let min = lmin.saturating_sub(rmax).min(max);
             SemanticVal::range(min, max)
-        }
-        BinaryOp::SubUnchecked if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            let ty_min = if bits == 64 {
-                i64::MIN
-            } else {
-                -(1i64 << (bits - 1))
-            };
-            let ty_max = if bits == 64 {
-                i64::MAX
-            } else {
-                (1i64 << (bits - 1)) - 1
-            };
-            let min = lsmin.saturating_sub(rsmax).clamp(ty_min, ty_max);
-            let max = lsmax.saturating_sub(rsmin).clamp(ty_min, ty_max);
-            if min <= max {
-                SemanticVal::signed_range(min, max, bits)
-            } else {
-                narrow_default()
-            }
-        }
-        BinaryOp::Mul if !signed => {
-            if let (Some(min), Some(max)) = (lmin.checked_mul(rmin), lmax.checked_mul(rmax))
-                && max <= type_max
-            {
-                SemanticVal::range(min, max)
-            } else {
-                narrow_default()
-            }
-        }
-        BinaryOp::MulUnchecked if !signed => {
-            let min = lmin.saturating_mul(rmin).min(type_max);
-            let max = lmax.saturating_mul(rmax).min(type_max);
-            if min <= max {
-                SemanticVal::range(min, max)
-            } else {
-                narrow_default()
-            }
         }
         BinaryOp::Shr if !signed && rmax < u64::from(bits) && lmax <= type_max => {
             SemanticVal::range(lmin >> rmax, lmax >> rmin)
@@ -1428,84 +1345,15 @@ fn eval_binop_abstract(
         BinaryOp::Rem if !signed && rmin > 0 && lmax <= type_max => {
             SemanticVal::range(0, lmax.min(rmax - 1))
         }
-        BinaryOp::Lt if !signed => {
-            if lmax < rmin {
-                SemanticVal::constant(1)
-            } else if lmin >= rmax {
-                SemanticVal::constant(0)
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge if !signed || semantic_v2 => {
+            let result = if signed {
+                compare_ranges(op, lf.signed_bounds(bits), rf.signed_bounds(bits))
             } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Le if !signed => {
-            if lmax <= rmin {
-                SemanticVal::constant(1)
-            } else if lmin > rmax {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Gt if !signed => {
-            if lmin > rmax {
-                SemanticVal::constant(1)
-            } else if lmax <= rmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Ge if !signed => {
-            if lmin >= rmax {
-                SemanticVal::constant(1)
-            } else if lmax < rmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Lt if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmax < rsmin {
-                SemanticVal::constant(1)
-            } else if lsmin >= rsmax {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Le if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmax <= rsmin {
-                SemanticVal::constant(1)
-            } else if lsmin > rsmax {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Gt if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmin > rsmax {
-                SemanticVal::constant(1)
-            } else if lsmax <= rsmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
-            }
-        }
-        BinaryOp::Ge if signed && semantic_v2 => {
-            let (lsmin, lsmax) = lf.signed_bounds(bits);
-            let (rsmin, rsmax) = rf.signed_bounds(bits);
-            if lsmin >= rsmax {
-                SemanticVal::constant(1)
-            } else if lsmax < rsmin {
-                SemanticVal::constant(0)
-            } else {
-                SemanticVal::range(0, 1)
+                compare_ranges(op, (lmin, lmax), (rmin, rmax))
+            };
+            match result {
+                Some(value) => SemanticVal::constant(u64::from(value)),
+                None => SemanticVal::range(0, 1),
             }
         }
         BinaryOp::Eq | BinaryOp::Ne => {

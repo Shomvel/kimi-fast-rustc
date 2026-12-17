@@ -11,6 +11,7 @@
 //!   devirtualization fallback!
 //! - Return-value `IpLattice` propagation (`Const`, `Sym`, `UnsignedRange`, `NonNull`).
 
+use kfrc_cfg_ir::eval::low_mask;
 use std::collections::BTreeSet;
 
 use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet, HashSet as FxHashSet};
@@ -288,7 +289,6 @@ fn propagate(
     stats: &mut IpcpStats,
 ) -> bool {
     let ty = f.ty(value);
-    let mask = |bits: u8| if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
     let (replacement, counter) = match fact {
         IpLattice::Const(c) => {
             let Some((bits, _)) = f.scalar_int_info(ty) else { return false };
@@ -296,7 +296,7 @@ fn propagate(
                 return false;
             }
             // Narrow literals already have canonical sign/zero extension.
-            let c = if matches!(site, Site::Param { narrow: true }) { c } else { c & mask(bits) };
+            let c = if matches!(site, Site::Param { narrow: true }) { c } else { c & low_mask(bits) };
             let count = match site {
                 Site::Param { .. } => &mut stats.const_args_propagated,
                 Site::Return { .. } => &mut stats.const_returns_propagated,
@@ -323,7 +323,7 @@ fn propagate(
             }
             let inferred = match (fact, f.scalar_int_info(ty)) {
                 (IpLattice::Range { min, max, .. }, Some((bits, false))) => {
-                    let limit = mask(bits);
+                    let limit = low_mask(bits);
                     if max > limit || (min == 0 && max == limit) {
                         return false;
                     }

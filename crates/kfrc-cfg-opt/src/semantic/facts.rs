@@ -5,7 +5,33 @@
 //! provenance (`non_null`, `align_log2`, `deref_bytes`) into a single finite-height lattice
 //! with an O(1) reduction closure (`normalize`).
 
-use kfrc_body::{ScalarValidRange, TypeShape};
+use kfrc_cfg_ir::eval::low_mask;
+use kfrc_body::{BinaryOp, ScalarValidRange, TypeShape};
+
+/// Decide a predicate only if every pair from the inclusive input
+/// intervals agrees. Equality needs singleton or disjoint intervals.
+#[inline]
+pub(crate) fn compare_ranges<T: Ord + Copy>(
+    op: BinaryOp, (lo, hi): (T, T), (bl, bh): (T, T),
+) -> Option<bool> {
+    let (yes, no) = match op {
+        BinaryOp::Lt => (hi < bl, lo >= bh),
+        BinaryOp::Ge => (lo >= bh, hi < bl),
+        BinaryOp::Le => (hi <= bl, lo > bh),
+        BinaryOp::Gt => (lo > bh, hi <= bl),
+        BinaryOp::Eq => (lo == hi && lo == bl && bl == bh, hi < bl || bh < lo),
+        BinaryOp::Ne => (hi < bl || bh < lo, lo == hi && lo == bl && bl == bh),
+        _ => return None,
+    };
+    (yes || no).then_some(yes)
+}
+
+/// Bounds of a signed 1..=64-bit integer. Avoid overflowing at 64 bits.
+#[inline]
+pub(crate) const fn signed_limits(bits: u8) -> (i64, i64) {
+    let shift = 64 - bits;
+    (i64::MIN >> shift, i64::MAX >> shift)
+}
 
 /// Unified Rust semantic product lattice element for one SSA value.
 ///
@@ -143,11 +169,7 @@ impl SemanticFacts {
     #[inline]
     pub fn from_valid_range_typed(vr: ScalarValidRange, is_signed_ty: bool) -> Self {
         let bits = vr.bits();
-        let width_mask = if bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
+        let width_mask = low_mask(bits);
         let mut f = Self::UNCONSTRAINED;
         f.known_zero = !width_mask;
         f.umax = width_mask;
@@ -241,16 +263,7 @@ impl SemanticFacts {
             let sc = ((c << shift) as i64) >> shift;
             return (sc, sc);
         }
-        let ty_min = if bits == 64 {
-            i64::MIN
-        } else {
-            -(1i64 << (bits - 1))
-        };
-        let ty_max = if bits == 64 {
-            i64::MAX
-        } else {
-            (1i64 << (bits - 1)) - 1
-        };
+        let (ty_min, ty_max) = signed_limits(bits);
         let lo = if self.smin > ty_min { self.smin } else { ty_min };
         let hi = if self.smax < ty_max { self.smax } else { ty_max };
         if lo <= hi { (lo, hi) } else { (ty_min, ty_max) }
@@ -804,6 +817,24 @@ impl SemanticVal {
             (Self::Top, x) | (x, Self::Top) => x,
             (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
             (Self::Known(a), Self::Known(b)) => Self::from_facts(a.join(b)),
+        }
+    }
+}
+
+#[test]
+fn interval_comparison_agrees_with_every_endpoint_and_interior_pair() {
+    use BinaryOp::*;
+    for op in [Lt, Le, Gt, Ge, Eq, Ne] {
+        for lo in -3..=3 {
+            for hi in lo..=3 {
+                for bl in -3..=3 {
+                    for bh in bl..=3 {
+                        let expected = op.compare(lo, bl);
+                        let known = (lo..=hi).all(|x| (bl..=bh).all(|y| op.compare(x, y) == expected));
+                        assert_eq!(compare_ranges(op, (lo, hi), (bl, bh)), expected.filter(|_| known));
+                    }
+                }
+            }
         }
     }
 }

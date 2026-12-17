@@ -6,6 +6,8 @@
 //! uniform read-only query interface for `reduce`, `cfg_simplify`, `licm_bce`, `loops`, `scev`,
 //! and `memcpyopt`.
 
+use kfrc_cfg_ir::eval::low_mask;
+use super::facts::compare_ranges;
 use kfrc_body::{BinaryOp, CastKind, Mutability, TypeOracle, TypeShape};
 use kfrc_cfg_ir::ir::{
     BlockId, DomTree, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId, decode_binop,
@@ -718,11 +720,7 @@ impl<'a> SemanticQuery<'a> {
                         && let Some(c) = const_u64_with_vals(self.func, self.vals, ValueId(rec.b))
                         && let Some(need) = k.checked_add(c)
                     {
-                        let type_max = if bits >= 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        };
+                        let type_max = low_mask(bits);
                         if need <= type_max
                             && self.proves_u_ge_const_depth(
                                 ValueId(rec.a),
@@ -1162,11 +1160,7 @@ impl<'a> SemanticQuery<'a> {
 
         let fa = self.val_facts(lhs, at_block);
         let fb = self.val_facts(rhs, at_block);
-        let mask = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
+        let mask = low_mask(bits);
 
         match op {
             BinaryOp::Eq | BinaryOp::Ne => {
@@ -1200,104 +1194,26 @@ impl<'a> SemanticQuery<'a> {
                 None
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                if !is_signed {
-                    let u_in_width = fa.umax <= mask && fb.umax <= mask;
-                    match op {
-                        BinaryOp::Lt => {
-                            if u_in_width && fa.umax < fb.umin {
-                                Some(true)
-                            } else if u_in_width && fa.umin >= fb.umax {
-                                Some(false)
-                            } else if rel.is_some_and(|r| {
-                                r.lt_u.contains(&(lhs, rhs)) || r.lt_u.contains(&(cl, cr))
-                            }) || self.provably_lt_u_mulhi(lhs, rhs, at_block, Some(bits))
-                            {
-                                Some(true)
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Le => {
-                            if u_in_width && fa.umax <= fb.umin {
-                                Some(true)
-                            } else if u_in_width && fa.umin > fb.umax {
-                                Some(false)
-                            } else if self.provably_lt_u_mulhi(rhs, lhs, at_block, Some(bits)) {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Gt => {
-                            if u_in_width && fa.umin > fb.umax {
-                                Some(true)
-                            } else if u_in_width && fa.umax <= fb.umin {
-                                Some(false)
-                            } else if rel.is_some_and(|r| {
-                                r.lt_u.contains(&(rhs, lhs)) || r.lt_u.contains(&(cr, cl))
-                            }) || self.provably_lt_u_mulhi(rhs, lhs, at_block, Some(bits))
-                            {
-                                Some(true)
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Ge => {
-                            if u_in_width && fa.umin >= fb.umax {
-                                Some(true)
-                            } else if u_in_width && fa.umax < fb.umin {
-                                Some(false)
-                            } else if self.provably_lt_u_mulhi(lhs, rhs, at_block, Some(bits)) {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                } else {
-                    let (a_lo, a_hi) = fa.signed_bounds(bits);
-                    let (b_lo, b_hi) = fb.signed_bounds(bits);
-                    match op {
-                        BinaryOp::Lt => {
-                            if a_hi < b_lo {
-                                Some(true)
-                            } else if a_lo >= b_hi {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Le => {
-                            if a_hi <= b_lo {
-                                Some(true)
-                            } else if a_lo > b_hi {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Gt => {
-                            if a_lo > b_hi {
-                                Some(true)
-                            } else if a_hi <= b_lo {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        }
-                        BinaryOp::Ge => {
-                            if a_lo >= b_hi {
-                                Some(true)
-                            } else if a_hi < b_lo {
-                                Some(false)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
+                if is_signed {
+                    return compare_ranges(op, fa.signed_bounds(bits), fb.signed_bounds(bits));
                 }
+                if fa.umax <= mask && fb.umax <= mask
+                    && let Some(v) = compare_ranges(op, (fa.umin, fa.umax), (fb.umin, fb.umax))
+                {
+                    return Some(v);
+                }
+                // Orient the strict proof as a < b. For >= and <= only the
+                // multiply-high proof was available, and it disproves the query.
+                let strict = matches!(op, BinaryOp::Lt | BinaryOp::Gt);
+                let (a, b, ca, cb) = if matches!(op, BinaryOp::Lt | BinaryOp::Ge) {
+                    (lhs, rhs, cl, cr)
+                } else {
+                    (rhs, lhs, cr, cl)
+                };
+                let known = strict && rel.is_some_and(|r| {
+                    r.lt_u.contains(&(a, b)) || r.lt_u.contains(&(ca, cb))
+                });
+                (known || self.provably_lt_u_mulhi(a, b, at_block, Some(bits))).then_some(strict)
             }
             _ => None,
         }

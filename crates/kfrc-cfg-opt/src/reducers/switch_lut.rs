@@ -1,3 +1,4 @@
+use kfrc_cfg_ir::eval::low_mask;
 use super::*;
 
 /// 3. `switch_lut`: Lower dense constant-producing `Switch` terminators into:
@@ -196,11 +197,7 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                                         _ => 0,
                                     })
                                     .collect();
-                                let res_mask = if res_bits == 64 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << res_bits) - 1
-                                };
+                                let res_mask = low_mask(res_bits);
                                 // Check linear-in-input fold: `resolved_u64[i] == (i + base) & res_mask`
                                 let base_val = resolved_u64[0];
                                 let is_linear = resolved_u64.iter().enumerate().all(|(i, &v)| {

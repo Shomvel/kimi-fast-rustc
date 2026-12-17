@@ -1,3 +1,4 @@
+use kfrc_cfg_ir::eval::low_mask;
 use super::*;
 use super::single_block::{Latch, SingleBlock, as_word};
 
@@ -777,11 +778,7 @@ pub(super) fn run_bounded_div_loop_unroll(
                     ValueFact::Const(c) => c,
                     ValueFact::UnsignedRange { max, .. } => max,
                     _ => {
-                        if bits == 64 {
-                            u64::MAX
-                        } else {
-                            (1u64 << bits) - 1
-                        }
+                        low_mask(bits)
                     }
                 };
                 // Simulate worst-case maximum iterations!

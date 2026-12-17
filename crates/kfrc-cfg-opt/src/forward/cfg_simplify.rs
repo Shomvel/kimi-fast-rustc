@@ -1,3 +1,4 @@
+use kfrc_cfg_ir::eval::low_mask;
 use super::*;
 use kfrc_body::fx_hash::HashSet;
 
@@ -1608,11 +1609,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
         if signed || !matches!(bits, 8 | 16 | 32 | 64) {
             return None;
         }
-        let max_val: u64 = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
+        let max_val: u64 = low_mask(bits);
         if c > max_val {
             return None;
         }
@@ -1730,7 +1727,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
                 && func.edge_arg_slice(pass_t.args) == func.edge_arg_slice(fail_t.args)
             {
                 // Inverted: `b2` holds on the `fail` edge, so its complement holds on `pass`!
-                let max_val: u64 = if bits1 == 64 { u64::MAX } else { (1u64 << bits1) - 1 };
+                let max_val: u64 = low_mask(bits1);
                 match b2 {
                     BoundKind::Lower(lo2) if lo2 > 0 => Some((BoundKind::Upper(lo2 - 1), fail_t2)),
                     BoundKind::Upper(hi2) if hi2 < max_val => {
@@ -1749,7 +1746,7 @@ pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut Forw
                 | (BoundKind::Upper(hi), BoundKind::Lower(lo)) => (lo, hi),
                 _ => continue,
             };
-            let max_val: u64 = if bits1 == 64 { u64::MAX } else { (1u64 << bits1) - 1 };
+            let max_val: u64 = low_mask(bits1);
             if lo > hi || (lo == 0 && hi == max_val) {
                 continue;
             }

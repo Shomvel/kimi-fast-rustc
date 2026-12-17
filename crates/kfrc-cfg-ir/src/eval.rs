@@ -751,7 +751,7 @@ fn eval_with_memory(
                         },
                         kfrc_body::IntegerIntrinsic::BitCount { kind, .. } => match kind {
                             kfrc_body::BitCountKind::Ones => {
-                                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                let mask = low_mask(bits);
                                 u64::from((a0 & mask).count_ones())
                             }
                             kfrc_body::BitCountKind::LeadingZeros => match bits {
@@ -773,7 +773,7 @@ fn eval_with_memory(
                             let a1 = get(ValueId(ops[1]), &vals)?.as_u64()?;
                             let amt = (get(ValueId(ops[2]), &vals)?.as_u64()? as u32)
                                 & (u32::from(bits).saturating_sub(1));
-                            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                            let mask = low_mask(bits);
                             let hi = a0 & mask;
                             let lo = a1 & mask;
                             if amt == 0 {
@@ -1117,6 +1117,12 @@ pub fn eval_unop_typed(op: UnaryOp, x: u64, shape: &kfrc_body::TypeShape) -> Opt
     }
 }
 
+/// The low `bits` of a machine word, saturating at full width.
+#[inline]
+pub const fn low_mask(bits: u8) -> u64 {
+    if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }
+}
+
 pub fn mask_or_sext(val: u64, bits: u8, signed: bool) -> u64 {
     if bits == 0 {
         return 0;
@@ -1124,7 +1130,7 @@ pub fn mask_or_sext(val: u64, bits: u8, signed: bool) -> u64 {
     if bits >= 64 {
         return val;
     }
-    let mask = (1u64 << bits) - 1;
+    let mask = low_mask(bits);
     let masked = val & mask;
     if signed && (masked & (1u64 << (bits - 1))) != 0 {
         masked | !mask
@@ -1222,22 +1228,14 @@ fn eval_simd_op(
     b: Option<&EvalValue>,
     _c: Option<&EvalValue>,
 ) -> Result<EvalValue, EvalError> {
-    use kfrc_body::Simd128Op::*;
     if let Some(bits) = sop.splat_bits() {
         let mut out = vec![0; width_bytes];
         simd::splat(&a.as_u64()?.to_le_bytes(), bits, &mut out);
         return EvalValue::from_vec_bytes(&out);
     }
     let lhs = a.to_vec_bytes(width_bytes)?;
-    let element = match sop {
-        Bitmask8 => 1,
-        Bitmask16 => 2,
-        Bitmask32 => 4,
-        Bitmask64 => 8,
-        _ => 0,
-    };
-    if element != 0 {
-        return Ok(EvalValue::Scalar(simd::bitmask(&lhs, element)));
+    if let Some(bits) = sop.bitmask_lane_bits() {
+        return Ok(EvalValue::Scalar(simd::bitmask(&lhs, usize::from(bits / 8))));
     }
     let rhs = match b {
         Some(v) => v.to_vec_bytes(width_bytes)?,

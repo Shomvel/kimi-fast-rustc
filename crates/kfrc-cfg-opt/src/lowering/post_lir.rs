@@ -6,18 +6,13 @@
 
 use kfrc_body::{BinaryOp, CastKind, TypeOracle, TypeShape, UnaryOp};
 use kfrc_cfg_ir::PassEnv;
-use kfrc_cfg_ir::eval::{eval_binop, mask_or_sext};
+use kfrc_cfg_ir::eval::{eval_binop, low_mask as bit_mask, mask_or_sext};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     ConstData, Function, InstRec, JumpTarget, Opcode, SymbolId, Terminator, ValueFact, ValueId, decode_binop,
     decode_cast, decode_unop, encode_binop,
 };
 use kfrc_cfg_ir::pointer::scalar_const_u64;
-
-#[inline]
-fn bit_mask(bits: u8) -> u64 {
-    mask_or_sext(u64::MAX, bits, false)
-}
 
 #[inline]
 fn sign_extend(val: u64, bits: u8) -> i64 {

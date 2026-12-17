@@ -679,11 +679,18 @@ impl Simd128Op {
         }
     }
 
+    pub fn bitmask_lane_bits(self) -> Option<u16> {
+        match self {
+            Self::Bitmask8 => Some(8),
+            Self::Bitmask16 => Some(16),
+            Self::Bitmask32 => Some(32),
+            Self::Bitmask64 => Some(64),
+            _ => None,
+        }
+    }
+
     pub fn is_bitmask(self) -> bool {
-        matches!(
-            self,
-            Self::Bitmask8 | Self::Bitmask16 | Self::Bitmask32 | Self::Bitmask64
-        )
+        self.bitmask_lane_bits().is_some()
     }
 
     /// True for vector-to-scalar ops whose SIMD width comes from the input operand.

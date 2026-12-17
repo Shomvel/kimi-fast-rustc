@@ -11,6 +11,7 @@
 //!     extracted via `(x >> (8*k)) as u8` into a single 16/32/64-bit `Store`
 //!     (plus `IntegerIntrinsic::ByteSwap` for big-endian).
 
+use kfrc_cfg_ir::eval::low_mask as int_width_mask;
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{
     BinaryOp, CastKind, IntegerIntrinsic, IntegerWidth, SizeAlign, TypeShape,
@@ -551,17 +552,6 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
         func.recompute_uses();
     }
     stats
-}
-
-#[inline]
-fn int_width_mask(bits: u8) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else if bits == 0 {
-        0
-    } else {
-        (1u64 << bits) - 1
-    }
 }
 
 /// Conservative upper bound on bits that may be `1` in `v` (0 in returned mask = proven 0).

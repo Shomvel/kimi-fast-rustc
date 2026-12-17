@@ -35,23 +35,7 @@ pub(crate) fn compare(
     // the whole domain, so comparisons against an endpoint can still fold.
     let bias = if signed { 1 << 127 } else { 0 };
     let range = |v| bits128(f, v).map_or((0, u128::MAX), |x| (x ^ bias, x ^ bias));
-    let ((lo, hi), (bl, bh)) = (range(a), range(b));
-    let (yes, no) = match op {
-        BinaryOp::Lt => (hi < bl, lo >= bh),
-        BinaryOp::Ge => (lo >= bh, hi < bl),
-        BinaryOp::Le => (hi <= bl, lo > bh),
-        BinaryOp::Gt => (lo > bh, hi <= bl),
-        BinaryOp::Eq => (lo == hi && lo == bl && bl == bh, hi < bl || bh < lo),
-        BinaryOp::Ne => (hi < bl || bh < lo, lo == hi && lo == bl && bl == bh),
-        _ => unreachable!(),
-    };
-    if yes {
-        Some(true)
-    } else if no {
-        Some(false)
-    } else {
-        None
-    }
+    crate::semantic::facts::compare_ranges(op, range(a), range(b))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

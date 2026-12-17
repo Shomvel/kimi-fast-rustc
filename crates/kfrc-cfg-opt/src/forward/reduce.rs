@@ -1,3 +1,4 @@
+use kfrc_cfg_ir::eval::low_mask;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,14 +16,7 @@ pub(super) fn three_way_is_neg1(c: u64, rep: ThreeWayCmpRep, cmp_bits: u8) -> bo
                 || (cmp_bits == 8 && c == u64::MAX)
                 || (cmp_bits < 64 && c == ((1u64 << cmp_bits) - 1))
         }
-        ThreeWayCmpRep::SignedWide(w) => {
-            let eff = w.min(cmp_bits);
-            if eff < 64 {
-                c == ((1u64 << eff) - 1)
-            } else {
-                c == u64::MAX
-            }
-        }
+        ThreeWayCmpRep::SignedWide(w) => c == low_mask(w.min(cmp_bits)),
     }
 }
 
@@ -1151,11 +1145,7 @@ pub(super) fn reduce_single_inst(
                             })
                             && let Some(c1) = const_scalar_of(out, ValueId(lrec.b))
                         {
-                            let mask = if int_bits >= 64 {
-                                u64::MAX
-                            } else {
-                                (1u64 << int_bits) - 1
-                            };
+                            let mask = low_mask(int_bits);
                             let inner_sub = matches!(
                                 decode_binop(lrec.aux),
                                 BinaryOp::Sub | BinaryOp::SubUnchecked
@@ -1366,11 +1356,7 @@ pub(super) fn reduce_single_inst(
                         if lrec.binary_op() == Some(BinaryOp::Add)
                             && let Some(c1) = const_scalar_of(out, ValueId(lrec.b))
                         {
-                            let mask = if int_bits_u64 == 64 {
-                                u64::MAX
-                            } else {
-                                (1u64 << int_bits_u64) - 1
-                            };
+                            let mask = low_mask(int_bits);
                             let sum = c1.wrapping_add(rc) & mask;
                             stats.constants_folded += 1;
                             if sum == 0 {
@@ -2449,11 +2435,7 @@ pub(super) fn reduce_single_inst(
                                     )))
                         {
                             if let Some(cval) = const_scalar_of(out, cached.val) {
-                                let mask = if bits == 64 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << bits) - 1
-                                };
+                                let mask = low_mask(bits);
                                 found_const = Some(cval & mask);
                                 break;
                             } else if found_same_size.is_none() {
@@ -2466,11 +2448,7 @@ pub(super) fn reduce_single_inst(
                         {
                             let shift = (norm_off - ckey.offset) * 8;
                             if let Some(cval) = const_scalar_of(out, cached.val) {
-                                let mask = if bits == 64 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << bits) - 1
-                                };
+                                let mask = low_mask(bits);
                                 found_const = Some((cval >> shift) & mask);
                                 break;
                             } else if found_wider.is_none()
@@ -2908,32 +2886,12 @@ pub(super) fn reduce_single_inst(
             }
             // #4 + L13: Derive Bitmask* upper bound from source vector width (`128/256/512 / lane_bits`)!
             let src_bits = out.vec_width_bits(out.ty(src)).unwrap_or(128);
-            let mask_max = |lane_bits: u16| -> u64 {
-                let lanes = src_bits / lane_bits;
-                if lanes >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << lanes) - 1
-                }
-            };
-            let out_fact = match sop {
-                kfrc_body::Simd128Op::Bitmask8 => ValueFact::UnsignedRange {
+            let out_fact = match sop.bitmask_lane_bits() {
+                Some(bits) => ValueFact::UnsignedRange {
                     min: 0,
-                    max: mask_max(8),
+                    max: low_mask((src_bits / bits).min(64) as u8),
                 },
-                kfrc_body::Simd128Op::Bitmask16 => ValueFact::UnsignedRange {
-                    min: 0,
-                    max: mask_max(16),
-                },
-                kfrc_body::Simd128Op::Bitmask32 => ValueFact::UnsignedRange {
-                    min: 0,
-                    max: mask_max(32),
-                },
-                kfrc_body::Simd128Op::Bitmask64 => ValueFact::UnsignedRange {
-                    min: 0,
-                    max: mask_max(64),
-                },
-                _ => fact,
+                None => fact,
             };
             let nrec = InstRec::new(Opcode::VecUnary, AliasDomain::NONE, rec.aux, src.0, 0);
             emit_gvn_inst(out, bb, nrec, ty, out_fact, gvn, stats)
@@ -3167,13 +3125,13 @@ pub(super) fn reduce_single_inst(
                                 if !signed
                                     && let (Some(av), Some(bv)) = (ac, bc)
                                 {
-                                    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                    let mask = low_mask(bits);
                                     let res = (av & mask).saturating_sub(bv & mask);
                                     stats.constants_folded += 1;
                                     return emit_const_scalar(out, bb, res, ty, gvn);
                                 }
                                 if !signed && !PassEnv::get().is_disabled("reduce_select_niche") {
-                                    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                    let mask = low_mask(bits);
                                     let (amin, _) = unsigned_range_of(out, a_v, ac, mask);
                                     let (_, bmax) = unsigned_range_of(out, b_v, bc, mask);
                                     if amin >= bmax {
@@ -3195,13 +3153,13 @@ pub(super) fn reduce_single_inst(
                                 if !signed
                                     && let (Some(av), Some(bv)) = (ac, bc)
                                 {
-                                    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                    let mask = low_mask(bits);
                                     let res = (av & mask).saturating_add(bv & mask).min(mask);
                                     stats.constants_folded += 1;
                                     return emit_const_scalar(out, bb, res, ty, gvn);
                                 }
                                 if !signed && !PassEnv::get().is_disabled("reduce_select_niche") {
-                                    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                                    let mask = low_mask(bits);
                                     let (_, amax) = unsigned_range_of(out, a_v, ac, mask);
                                     let (_, bmax) = unsigned_range_of(out, b_v, bc, mask);
                                     if u128::from(amax) + u128::from(bmax) <= u128::from(mask) {
