@@ -905,10 +905,7 @@ fn match_unsigned_bounds_branch(
     let mut inverted = false;
     for _ in 0..4 {
         cond = peel_copies(func, cond);
-        if !cond.is_valid() || cond.index() >= func.num_insts() {
-            return None;
-        }
-        let rec = func.inst(cond);
+        let rec = func.get_inst(cond)?;
         if rec.is_dead() {
             return None;
         }
@@ -1096,19 +1093,8 @@ pub(crate) fn const_i64(func: &Function, mut v: ValueId) -> Option<i64> {
     None
 }
 
-fn peel_copies(func: &Function, mut v: ValueId) -> ValueId {
-    for _ in 0..6 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
-        if rec.op == Opcode::Copy {
-            v = ValueId(rec.a);
-        } else {
-            break;
-        }
-    }
-    v
+fn peel_copies(func: &Function, v: ValueId) -> ValueId {
+    func.strip_copies(v, 6)
 }
 
 fn match_affine_int_step(func: &Function, bp: ValueId, next_v: ValueId) -> Option<i64> {

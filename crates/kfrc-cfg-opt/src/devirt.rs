@@ -357,9 +357,7 @@ pub(crate) fn trace_vtable_load(
     offset: impl Fn(&Function, ValueId) -> Option<i64>,
 ) -> Option<(ValueId, u32)> {
     let passthrough = |r: InstRec| {
-        r.op == Opcode::Copy
-            || (r.op == Opcode::Cast
-                && matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute))
+        r.is_copy_or_pointer_cast()
     };
     for _ in 0..4 {
         let rec = func.inst(callee_ptr);

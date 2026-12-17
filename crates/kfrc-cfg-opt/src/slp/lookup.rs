@@ -15,7 +15,7 @@ use kfrc_cfg_ir::{
     alias::AliasDomain,
     ir::{
         BlockId, CompileTier, Function, InstRec, Opcode, Terminator, ValueFact, ValueId,
-        decode_binop, decode_cast,
+        decode_binop,
     },
     pointer::trace_field_offset,
 };
@@ -91,7 +91,7 @@ fn lane(f: &Function, store: InstRec, body: &[ValueId]) -> Option<Lane> {
     let table = ValueId(addr.a);
     let mut index = ValueId(addr.b);
     let cast = f.inst(index);
-    if cast.op == Opcode::Cast && decode_cast(cast.aux) == CastKind::IntToInt {
+    if cast.cast_kind() == Some(CastKind::IntToInt) {
         if !unsigned(f, index, 64) {
             return None;
         }
@@ -104,7 +104,7 @@ fn lane(f: &Function, store: InstRec, body: &[ValueId]) -> Option<Lane> {
         return None;
     }
     let mask = f.inst(index);
-    let masked = mask.op == Opcode::BinOp && decode_binop(mask.aux) == BinaryOp::BitAnd;
+    let masked = mask.binary_op() == Some(BinaryOp::BitAnd);
     if masked {
         if f.scalar_literal(ValueId(mask.b)) != Some((1 << KEY_BITS) - 1) {
             return None;
@@ -113,7 +113,7 @@ fn lane(f: &Function, store: InstRec, body: &[ValueId]) -> Option<Lane> {
     }
     let shr = f.inst(index);
     let (word, shift) =
-        if shr.op == Opcode::BinOp && decode_binop(shr.aux) == BinaryOp::Shr && !shr.is_signed() {
+        if shr.binary_op() == Some(BinaryOp::Shr) && !shr.is_signed() {
             (
                 ValueId(shr.a),
                 u64::try_from(f.scalar_literal(ValueId(shr.b))?).ok()?,

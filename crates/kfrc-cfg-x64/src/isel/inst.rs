@@ -426,8 +426,7 @@ impl<'a> IselCtx<'a> {
                         }
                     }
                 }
-                let dst_trunc_bits = if rec.op == Opcode::Cast
-                    && matches!(decode_cast(rec.aux), CastKind::IntToInt | CastKind::Transmute)
+                let dst_trunc_bits = if matches!(rec.cast_kind(), Some(CastKind::IntToInt | CastKind::Transmute))
                 {
                     if let Some((dst_bits, false)) = self.func.scalar_int_info(self.func.ty(v))
                         && dst_bits < 64
@@ -487,8 +486,7 @@ impl<'a> IselCtx<'a> {
                         .types
                         .size_align(self.func.ty(v))
                         .is_some_and(|sa| sa.size == 4);
-                let need_zext_32 = rec.op == Opcode::Cast
-                    && matches!(decode_cast(rec.aux), CastKind::IntToInt | CastKind::Transmute)
+                let need_zext_32 = matches!(rec.cast_kind(), Some(CastKind::IntToInt | CastKind::Transmute))
                     && (self.func.scalar_int_info(self.func.ty(v)) == Some((32, false))
                         || dst_is_4b_adt_from_signed)
                     && !matches!(

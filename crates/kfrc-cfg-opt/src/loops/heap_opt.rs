@@ -18,10 +18,7 @@ fn ptr_from_param_mask(func: &Function, mut ptr: ValueId, mask: u64) -> bool {
         return false;
     }
     for _ in 0..8 {
-        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
-            return false;
-        }
-        let rec = func.inst(ptr);
+        let Some(rec) = func.get_inst(ptr) else { return false; };
         match rec.op {
             Opcode::Param => {
                 let pi = rec.aux as usize;
@@ -418,8 +415,7 @@ pub fn run_loop_carried_perceus(
                                 let is_deriv = matches!(
                                     r.op,
                                     Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
-                                ) || (r.op == Opcode::Cast
-                                    && decode_cast(r.aux) == CastKind::PtrToPtr);
+                                ) || r.cast_kind() == Some(CastKind::PtrToPtr);
                                 if is_deriv && derived.contains(&ValueId(r.a)) {
                                     if !loop_blocks.contains(&BlockId(bi as u32)) {
                                         // Escapes outside loop!
@@ -946,7 +942,7 @@ pub fn run_loop_carried_perceus(
                     let is_d = matches!(
                         r.op,
                         Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
-                    ) || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::PtrToPtr);
+                    ) || r.cast_kind() == Some(CastKind::PtrToPtr);
                     if is_d && derived_after.contains(&ValueId(r.a)) {
                         derived_after.insert(v);
                         grew = true;

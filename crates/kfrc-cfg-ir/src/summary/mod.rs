@@ -560,11 +560,7 @@ impl FunctionSummary {
                         | Opcode::StorageLive
                         | Opcode::StorageDead
                 )
-                    || (rec.op == Opcode::Cast
-                        && matches!(
-                            crate::ir::decode_cast(rec.aux),
-                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                        ));
+                    || rec.is_pointer_cast();
                 let res_cost = path_cost::residual_cost(func, v, rec);
                 let emitted_insts = match rec.op {
                     Opcode::BinOp => 1,
@@ -1063,10 +1059,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
     let trace_param = |mut v: crate::ir::ValueId| -> Option<(u8, Option<u8>)> {
         let mut word: Option<u8> = None;
         for _ in 0..4 {
-            if !v.is_valid() || v.index() >= func.num_insts() {
-                return None;
-            }
-            let r = func.inst(v);
+            let r = func.get_inst(v)?;
             match r.op {
                 Opcode::Copy => v = crate::ir::ValueId(r.a),
                 Opcode::Param => {
@@ -1162,10 +1155,7 @@ fn compute_fast_exit_rule(func: &Function) -> Option<FastExitRule> {
 
 fn resolve_return_value(func: &Function, block: &crate::ir::BlockData, mut v: ValueId) -> ValueId {
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
+        let Some(rec) = func.get_inst(v) else { break; };
         if rec.op == Opcode::Copy {
             v = ValueId(rec.a);
             continue;

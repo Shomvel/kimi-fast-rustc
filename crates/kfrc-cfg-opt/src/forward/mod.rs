@@ -636,28 +636,7 @@ fn fused_forward_reduce_impl(
                 let mut arg_fn_mask = 0u8;
                 for (ai, &a) in args.iter().take(8).enumerate() {
                     let bit = 1u8 << ai;
-                    let mut cur = a;
-                    let mut has_const_slice_len = false;
-                    for _ in 0..4 {
-                        let arec = out.inst(cur);
-                        match arec.op {
-                            Opcode::Copy => cur = ValueId(arec.a),
-                            Opcode::Cast
-                                if matches!(
-                                    decode_cast(arec.aux),
-                                    CastKind::PtrToPtr | CastKind::Transmute
-                                ) =>
-                            {
-                                cur = ValueId(arec.a);
-                            }
-                            Opcode::MakeSlice | Opcode::PackWords => {
-                                has_const_slice_len =
-                                    const_scalar_of(&out, ValueId(arec.b)).is_some();
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
+                    let has_const_slice_len = const_slice_len(&out, a).is_some();
                     if matches!(
                         out.fact(a),
                         ValueFact::Const(_) | ValueFact::KnownVariant(_)
@@ -1563,8 +1542,7 @@ fn is_zero_or_one_val(func: &Function, v: ValueId) -> bool {
         return true;
     }
     let rec = func.inst(v);
-    rec.op == Opcode::BinOp
-        && decode_binop(rec.aux) == BinaryOp::BitAnd
+    rec.binary_op() == Some(BinaryOp::BitAnd)
         && const_scalar_of(func, ValueId(rec.b)) == Some(1)
 }
 
@@ -1668,42 +1646,41 @@ fn resolve_static_callee_symbol(func: &Function, v: ValueId) -> Option<String> {
     (off == 0).then_some(sym)
 }
 
-/// Returns `true` if `v` is a statically known function pointer OR a fat pointer
-/// (`MakeSlice`/`PackWords`/`MakeAggregate`) whose metadata/vtable word is a static symbol
-/// (e.g. `&mut dyn FnMut` passed to `hashbrown::RawTableInner::find_inner`).
-fn arg_has_static_fn_or_vtable(func: &Function, mut v: ValueId) -> bool {
-    if resolve_static_callee_symbol(func, v).is_some() {
+/// Both the inline cost preview and the call-site masks inspect at most
+/// four records, including the aggregate that supplies the metadata.
+fn call_argument(func: &Function, mut v: ValueId) -> Option<InstRec> {
+    for _ in 0..4 {
+        let r = func.get_inst(v)?;
+        if !r.is_copy_or_pointer_cast() {
+            return Some(r);
+        }
+        v = ValueId(r.a);
+    }
+    None
+}
+
+fn const_slice_len(func: &Function, v: ValueId) -> Option<u64> {
+    let r = call_argument(func, v)?;
+    match r.op {
+        Opcode::MakeSlice | Opcode::PackWords => const_scalar_of(func, ValueId(r.b)),
+        _ => None,
+    }
+}
+
+/// A direct function pointer or a fat pointer with a static vtable word.
+fn arg_has_static_fn_or_vtable(func: &Function, v: ValueId) -> bool {
+    let is_static = |id| resolve_static_callee_symbol(func, id).is_some();
+    if is_static(v) {
         return true;
     }
-    for _ in 0..4 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            return false;
+    let Some(r) = call_argument(func, v) else { return false };
+    match r.op {
+        Opcode::MakeSlice | Opcode::PackWords => is_static(ValueId(r.b)) || is_static(ValueId(r.a)),
+        Opcode::MakeAggregate if (1..=4).contains(&r.b) => {
+            func.extra_slice(r.a, r.b).iter().any(|&raw| is_static(ValueId(raw)))
         }
-        let rec = func.inst(v);
-        match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
-            Opcode::MakeSlice | Opcode::PackWords => {
-                return resolve_static_callee_symbol(func, ValueId(rec.b)).is_some()
-                    || resolve_static_callee_symbol(func, ValueId(rec.a)).is_some();
-            }
-            Opcode::MakeAggregate if rec.b >= 1 && rec.b <= 4 => {
-                return func
-                    .extra_slice(rec.a, rec.b)
-                    .iter()
-                    .any(|&raw| resolve_static_callee_symbol(func, ValueId(raw)).is_some());
-            }
-            _ => return false,
-        }
+        _ => false,
     }
-    false
 }
 
 /// Derive an intrinsic `ValueFact` from a Rust type (used on `Load` and promoted `BlockParam`s).
@@ -1733,10 +1710,7 @@ fn eval_fast_exit_proven(
             return Some(v);
         };
         for _ in 0..4 {
-            if !v.is_valid() || v.index() >= out.num_insts() {
-                return None;
-            }
-            let r = out.inst(v);
+            let r = out.get_inst(v)?;
             match r.op {
                 Opcode::Copy => v = ValueId(r.a),
                 Opcode::PackWords => {
@@ -1838,4 +1812,25 @@ fn eval_fast_exit_proven(
             false
         }
     }
+}
+
+#[test]
+fn slice_preview_includes_the_aggregate_in_its_depth_limit() {
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
+    let mut types = RecordedTypes::new();
+    let ty = types.intern_int(IntegerWidth::W64, false);
+    let mut f = Function::new("slice-preview", FunctionAbi::direct(0), ty, types);
+    let data = f.alloc_scalar(0, ty);
+    let len = f.alloc_scalar(23, ty);
+    let mut v = f.alloc_value(InstRec::pack_words(data, len), ty);
+    for depth in 0..=5 {
+        assert_eq!(const_slice_len(&f, v), (depth < 4).then_some(23));
+        let r = match depth % 3 {
+            0 => InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, v.0, 0),
+            1 => InstRec::cast(CastKind::PtrToPtr, v),
+            _ => InstRec::cast(CastKind::Transmute, v),
+        };
+        v = f.alloc_value(r, ty);
+    }
+    assert_eq!(const_slice_len(&f, ValueId::NONE), None);
 }

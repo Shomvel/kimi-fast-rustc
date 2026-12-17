@@ -20,7 +20,7 @@ fn byte_source(f: &Function, x: ValueId) -> Option<ValueId> {
     {
         return None;
     }
-    if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt {
+    if r.cast_kind() == Some(CastKind::IntToInt) {
         let v = ValueId(r.a);
         if matches!(
             f.types.shape(f.ty(v)),
@@ -32,7 +32,7 @@ fn byte_source(f: &Function, x: ValueId) -> Option<ValueId> {
             return Some(v);
         }
     }
-    if r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::BitAnd {
+    if r.binary_op() == Some(BinaryOp::BitAnd) {
         for (mask, value) in [(r.b, r.a), (r.a, r.b)] {
             if scalar_const_u64(f, ValueId(mask)) == Some(255) {
                 return Some(ValueId(value));

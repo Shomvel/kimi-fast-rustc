@@ -419,13 +419,7 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
     let mut cur = v;
     for _ in 0..4 {
         let rec = func.inst(cur);
-        if rec.op == Opcode::Copy
-            || (rec.op == Opcode::Cast
-                && matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ))
-        {
+        if rec.is_copy_or_pointer_cast() {
             if func.ty(cur) != func.ty(ValueId(rec.a)) {
                 break;
             }
@@ -654,7 +648,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                 let r = func.inst(cur_test);
                 if r.op == Opcode::Copy {
                     cur_test = ValueId(r.a);
-                } else if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt {
+                } else if r.cast_kind() == Some(CastKind::IntToInt) {
                     let inner = ValueId(r.a);
                     if let (Some((sb, _)), Some((db, _))) = (
                         func.scalar_int_info(func.ty(inner)),
@@ -683,8 +677,7 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
                         disc_ty: func.ty(cur_test),
                         cmp: None,
                     }
-                } else if trec.op == Opcode::BinOp
-                    && matches!(decode_binop(trec.aux), BinaryOp::Eq | BinaryOp::Ne)
+                } else if matches!(trec.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
                     && !matches!(func.types.shape(func.ty(ValueId(trec.a))), TypeShape::Float { .. })
                 {
                     let op = decode_binop(trec.aux);
@@ -1574,19 +1567,8 @@ pub(super) fn downgrade_dead_overflow_binops(
 /// Halves branch density in ASCII/byte-class `match` loops (`semver::parse::identifier`,
 /// `httparse`, `regex`) and eliminates diamond joins so load-CSE keeps the byte in a register.
 pub(super) fn fold_unsigned_range_branches(func: &mut Function, stats: &mut ForwardStats) {
-    fn strip_copies(func: &Function, mut v: ValueId) -> ValueId {
-        for _ in 0..4 {
-            if !v.is_valid() || v.index() >= func.num_insts() {
-                break;
-            }
-            let r = func.inst(v);
-            if r.op == Opcode::Copy {
-                v = ValueId(r.a);
-            } else {
-                break;
-            }
-        }
-        v
+    fn strip_copies(func: &Function, v: ValueId) -> ValueId {
+        func.strip_copies(v, 4)
     }
 
     #[derive(Clone, Copy)]

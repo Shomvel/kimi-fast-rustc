@@ -367,20 +367,9 @@ impl PtrBase {
 fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64)> {
     let mut off = 0i64;
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
+        let Some(rec) = func.get_inst(v) else { break; };
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => {
                 off = off.checked_add(i64::from(rec.aux))?;
                 v = ValueId(rec.a);
@@ -434,11 +423,7 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
                             BinaryOp::Sub | BinaryOp::SubUnchecked => Some(-(k as i64)),
                             BinaryOp::BitOr => {
                                 let lrec = func.inst(lhs);
-                                (lrec.op == Opcode::BinOp
-                                    && matches!(
-                                        decode_binop(lrec.aux),
-                                        BinaryOp::Shl | BinaryOp::ShlUnchecked
-                                    )
+                                (matches!(lrec.binary_op(), Some(BinaryOp::Shl | BinaryOp::ShlUnchecked))
                                     && matches!(
                                         func.fact(ValueId(lrec.b)),
                                         ValueFact::Const(s) if s >= 1 && s < 64 && k < (1u64 << s)
@@ -468,10 +453,7 @@ fn trace_indexed_offset(func: &Function, mut v: ValueId) -> Option<(PtrBase, i64
 /// `func.data_objects` with `!writable && !thread_local`, or an immutable `&T` static
 /// tagged `AliasDomain::READONLY_CONST` such as crate-level lookup tables).
 fn is_readonly_rodata_ptr(func: &Function, root: ValueId) -> bool {
-    if !root.is_valid() || root.index() >= func.num_insts() {
-        return false;
-    }
-    let rec = func.inst(root);
+    let Some(rec) = func.get_inst(root) else { return false; };
     let sym_id = match rec.op {
         Opcode::SymbolAddr => Some(rec.aux as usize),
         Opcode::Const => match func.consts.get(rec.aux as usize) {

@@ -36,20 +36,9 @@ pub struct IdiomStats {
 fn trace_ptr_const_off(func: &Function, mut v: ValueId) -> Option<(ValueId, u64)> {
     let mut off = 0u64;
     for _ in 0..8 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let rec = func.inst(v);
+        let Some(rec) = func.get_inst(v) else { break; };
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => {
                 off = off.checked_add(u64::from(rec.aux))?;
                 v = ValueId(rec.a);
@@ -85,8 +74,7 @@ fn match_byte_extract(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     };
     let irec = func.inst(inner);
     // Optional `& 0xff` mask before truncating cast.
-    let shifted = if irec.op == Opcode::BinOp
-        && decode_binop(irec.aux) == BinaryOp::BitAnd
+    let shifted = if irec.binary_op() == Some(BinaryOp::BitAnd)
         && const_u64(func, ValueId(irec.b)) == Some(0xff)
     {
         ValueId(irec.a)
@@ -94,11 +82,7 @@ fn match_byte_extract(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
         inner
     };
     let srec = func.inst(shifted);
-    if srec.op == Opcode::BinOp
-        && matches!(
-            decode_binop(srec.aux),
-            BinaryOp::Shr | BinaryOp::ShrUnchecked
-        )
+    if matches!(srec.binary_op(), Some(BinaryOp::Shr | BinaryOp::ShrUnchecked))
         && let Some(sh) = const_u64(func, ValueId(srec.b))
         && let Some(sh) = scalar_shift_count(func, ValueId(srec.a), sh)
         && sh % 8 == 0
@@ -123,11 +107,7 @@ fn match_shifted_byte_load(
     let mut cur = v;
     let mut shift_byte = 0u8;
     let rec = func.inst(cur);
-    if rec.op == Opcode::BinOp
-        && matches!(
-            decode_binop(rec.aux),
-            BinaryOp::Shl | BinaryOp::ShlUnchecked
-        )
+    if matches!(rec.binary_op(), Some(BinaryOp::Shl | BinaryOp::ShlUnchecked))
         && let Some(sh) = const_u64(func, ValueId(rec.b))
         && let Some(sh) = scalar_shift_count(func, ValueId(rec.a), sh)
         && sh % 8 == 0
@@ -141,7 +121,7 @@ fn match_shifted_byte_load(
         let r = func.inst(load_v);
         if r.op == Opcode::Copy {
             load_v = ValueId(r.a);
-        } else if r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt {
+        } else if r.cast_kind() == Some(CastKind::IntToInt) {
             let src = ValueId(r.a);
             if func.scalar_int_info(func.ty(src)).is_some_and(|(_, signed)| signed) {
                 return None;
@@ -176,11 +156,7 @@ fn collect_bitor_leaves(
         return false;
     }
     let rec = func.inst(v);
-    if rec.op == Opcode::BinOp
-        && matches!(
-            decode_binop(rec.aux),
-            BinaryOp::BitOr | BinaryOp::BitOrDisjoint
-        )
+    if matches!(rec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint))
         && pos_map.contains_key(&v)
     {
         collect_bitor_leaves(func, ValueId(rec.a), pos_map, out)
@@ -431,11 +407,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                 if rec.is_dead()
                     || rec.is_pinned()
                     || consumed_roots.contains_key(&v)
-                    || rec.op != Opcode::BinOp
-                    || !matches!(
-                        decode_binop(rec.aux),
-                        BinaryOp::BitOr | BinaryOp::BitOrDisjoint
-                    )
+                    || !matches!(rec.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint))
                 {
                     continue;
                 }
@@ -516,11 +488,7 @@ pub fn run_endian_combine(func: &mut Function) -> IdiomStats {
                 while let Some(cur) = mark_stack.pop() {
                     if consumed_roots.insert(cur, ()).is_none() {
                         let cr = func.inst(cur);
-                        if cr.op == Opcode::BinOp
-                            && matches!(
-                                decode_binop(cr.aux),
-                                BinaryOp::BitOr | BinaryOp::BitOrDisjoint
-                            )
+                        if matches!(cr.binary_op(), Some(BinaryOp::BitOr | BinaryOp::BitOrDisjoint))
                         {
                             mark_stack.push(ValueId(cr.a));
                             mark_stack.push(ValueId(cr.b));
@@ -682,8 +650,7 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                         // Short-circuit `trunc(ext(orig))` even when `orig` has multiple uses!
                         let srec = func.inst(src_v);
                         if !srec.is_dead()
-                            && srec.op == Opcode::Cast
-                            && decode_cast(srec.aux) == CastKind::IntToInt
+                            && srec.cast_kind() == Some(CastKind::IntToInt)
                         {
                             let orig_v = ValueId(srec.a);
                             if let Some((orig_bits, orig_signed)) =

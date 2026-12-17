@@ -2,9 +2,9 @@
 //! non-capturing internal callees (`deref_args` + `AliasDomain::unique`).
 
 use kfrc_body::fx_hash::{HashMap, HashMap as FxHashMap, HashSet, HashSet as FxHashSet};
-use kfrc_body::{BinaryOp, CastKind, PassMode, TypeShape};
+use kfrc_body::{BinaryOp, PassMode, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{Function, Opcode, Terminator, ValueId, decode_binop, decode_cast};
+use kfrc_cfg_ir::ir::{Function, Opcode, Terminator, ValueId, decode_binop};
 
 use super::{ArgFactsStats, collect_ir_addr_taken};
 
@@ -103,15 +103,7 @@ fn slot_offset_of(func: &Function, mut v: ValueId) -> Option<(usize, u32)> {
     for _ in 0..8 {
         let rec = func.inst(v);
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => {
                 off = off.checked_add(u64::from(rec.aux))?;
                 v = ValueId(rec.a);

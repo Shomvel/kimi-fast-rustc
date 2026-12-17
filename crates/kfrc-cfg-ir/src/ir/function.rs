@@ -1464,6 +1464,26 @@ impl Function {
         self.inst_table.set_fact(v, fact);
     }
 
+    /// Checked lookup for optional or externally supplied value IDs.
+    /// Like `inst`, this includes records awaiting compaction.
+    #[inline]
+    pub fn get_inst(&self, v: ValueId) -> Option<InstRec> {
+        self.insts().get(v.index()).copied()
+    }
+
+    /// Stop at the first non-copy value, invalid ID or traversal limit.
+    #[inline]
+    pub fn strip_copies(&self, mut v: ValueId, depth: usize) -> ValueId {
+        for _ in 0..depth {
+            let Some(r) = self.get_inst(v) else { break };
+            if r.op != Opcode::Copy {
+                break;
+            }
+            v = ValueId(r.a);
+        }
+        v
+    }
+
     /// Fetch a live record without borrowing the function across a rewrite.
     #[inline]
     pub fn live_inst(&self, v: ValueId) -> Option<InstRec> {
@@ -2527,4 +2547,27 @@ fn branch_keeps_arguments_on_parallel_edges() {
     }
     assert_eq!(Terminator::Goto(yes).as_branch(), None);
     assert_eq!(Terminator::Return(Some(cond)).as_branch(), None);
+}
+
+#[test]
+fn copy_depth_and_opcode_specific_payloads() {
+    let mut types = RecordedTypes::new();
+    let ty = types.intern_int(kfrc_body::IntegerWidth::W32, false);
+    let mut f = Function::new("copies", FunctionAbi::direct(0), ty, types);
+    let mut ids = vec![f.alloc_scalar(0, ty)];
+    for _ in 0..8 {
+        let prev = *ids.last().unwrap();
+        let r = InstRec::new(Opcode::Copy, AliasDomain::NONE, u32::MAX, prev.0, 0);
+        assert_eq!((r.binary_op(), r.cast_kind()), (None, None));
+        ids.push(f.alloc_value(r, ty));
+    }
+    for depth in 0..=9 {
+        assert_eq!(f.strip_copies(ids[8], depth), ids[8usize.saturating_sub(depth)]);
+    }
+    assert!(f.get_inst(ValueId::NONE).is_none());
+    assert!(f.get_inst(ValueId(ids.len() as u32)).is_none());
+    let cast = InstRec::cast(CastKind::IntToInt, ids[0]);
+    assert_eq!(cast.cast_kind(), Some(CastKind::IntToInt));
+    assert!(!cast.is_copy_or_pointer_cast());
+    assert!(InstRec::cast(CastKind::PtrToPtr, ids[0]).is_pointer_cast());
 }

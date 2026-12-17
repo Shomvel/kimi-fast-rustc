@@ -352,8 +352,7 @@ impl<'a> IselCtx<'a> {
                             break;
                         }
                         if cr.op == Opcode::Copy
-                            || (cr.op == Opcode::Cast
-                                && decode_cast(cr.aux) == CastKind::IntToInt
+                            || (cr.cast_kind() == Some(CastKind::IntToInt)
                                 && matches!(
                                     self.func.types.shape(self.func.ty(ValueId(cr.a))),
                                     TypeShape::Bool
@@ -500,8 +499,7 @@ impl<'a> IselCtx<'a> {
                 if r.is_dead() {
                     continue;
                 }
-                let is_low_extract = (r.op == Opcode::Cast
-                    && decode_cast(r.aux) == CastKind::IntToInt
+                let is_low_extract = (r.cast_kind() == Some(CastKind::IntToInt)
                     && self
                         .func
                         .scalar_int_info(self.func.ty(v))
@@ -533,8 +531,7 @@ impl<'a> IselCtx<'a> {
         let mut bit_test = fused_test_and.and_then(|(_, shift, mask, _, cc)| {
             let sr = self.func.inst(shift);
             if mask != 1
-                || sr.op != Opcode::BinOp
-                || decode_binop(sr.aux) != BinaryOp::Shr
+                || sr.binary_op() != Some(BinaryOp::Shr)
                 || sr.is_pinned()
                 || sr.uses != 1
                 || !inst_pos.contains_key(&shift)
@@ -576,8 +573,7 @@ impl<'a> IselCtx<'a> {
             let ar = self.func.inst(and_v);
             if ar.is_dead()
                 || ar.is_pinned()
-                || ar.op != Opcode::BinOp
-                || decode_binop(ar.aux) != BinaryOp::BitAnd
+                || ar.binary_op() != Some(BinaryOp::BitAnd)
                 || !inst_pos.contains_key(&and_v)
                 || skipped.contains_key(&and_v)
             {
@@ -594,8 +590,7 @@ impl<'a> IselCtx<'a> {
                 let mut extra = [ValueId::NONE; 3];
                 let mut n_extra = 0usize;
                 let cr = self.func.inst(cur);
-                let is_low_trunc = (cr.op == Opcode::Cast
-                    && decode_cast(cr.aux) == CastKind::IntToInt
+                let is_low_trunc = (cr.cast_kind() == Some(CastKind::IntToInt)
                     && self
                         .func
                         .scalar_int_info(self.func.ty(cur))
@@ -616,8 +611,7 @@ impl<'a> IselCtx<'a> {
                 if sr.is_dead()
                     || sr.is_pinned()
                     || sr.uses != 1
-                    || sr.op != Opcode::BinOp
-                    || !matches!(decode_binop(sr.aux), BinaryOp::Shr | BinaryOp::ShrUnchecked)
+                    || !matches!(sr.binary_op(), Some(BinaryOp::Shr | BinaryOp::ShrUnchecked))
                     || !inst_pos.contains_key(&cur)
                     || skipped.contains_key(&cur)
                 {
@@ -641,8 +635,7 @@ impl<'a> IselCtx<'a> {
                     if sr.is_dead()
                         || sr.is_pinned()
                         || sr.uses != 1
-                        || sr.op != Opcode::BinOp
-                        || !matches!(decode_binop(sr.aux), BinaryOp::Shl | BinaryOp::ShlUnchecked)
+                        || !matches!(sr.binary_op(), Some(BinaryOp::Shl | BinaryOp::ShlUnchecked))
                         || !inst_pos.contains_key(&sh_v)
                         || skipped.contains_key(&sh_v)
                     {
@@ -675,8 +668,7 @@ impl<'a> IselCtx<'a> {
                 if !cr.is_dead()
                     && !cr.is_pinned()
                     && cr.uses == 1
-                    && cr.op == Opcode::BinOp
-                    && matches!(decode_binop(cr.aux), BinaryOp::Eq | BinaryOp::Ne)
+                    && matches!(cr.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
                     && inst_pos.contains_key(&cond)
                 {
                     let ca = ValueId(cr.a);
@@ -710,7 +702,7 @@ impl<'a> IselCtx<'a> {
             if !ir.is_dead()
                 && !ir.is_pinned()
                 && ir.uses == 1
-                && ((ir.op == Opcode::Cast && decode_cast(ir.aux) == CastKind::IntToInt)
+                && (ir.cast_kind() == Some(CastKind::IntToInt)
                     || (ir.op == Opcode::ExtractWord && ir.aux == 0))
                 && inst_pos.contains_key(&inner)
             {
@@ -765,7 +757,7 @@ impl<'a> IselCtx<'a> {
                 (ValueId(cr.a), cc)
             } else { (cond, CondCode::Ne) };
             let ar = self.func.inst(and);
-            if ar.op != Opcode::BinOp || decode_binop(ar.aux) != BinaryOp::BitAnd
+            if ar.binary_op() != Some(BinaryOp::BitAnd)
                 || ar.uses != 1 || !inst_pos.contains_key(&and) { return None; }
             let a = ValueId(ar.a);
             let b = ValueId(ar.b);
@@ -981,8 +973,7 @@ impl<'a> IselCtx<'a> {
                             break;
                         }
                         let is_trans_copy = r.op == Opcode::Copy
-                            || (r.op == Opcode::Cast
-                                && decode_cast(r.aux) == CastKind::Transmute);
+                            || r.cast_kind() == Some(CastKind::Transmute);
                         if !is_trans_copy {
                             break;
                         }
@@ -1069,7 +1060,7 @@ impl<'a> IselCtx<'a> {
                             break;
                         }
                         if r.op == Opcode::Copy
-                            || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::Transmute)
+                            || r.cast_kind() == Some(CastKind::Transmute)
                         {
                             inter[n_inter] = cur;
                             n_inter += 1;
@@ -1259,7 +1250,7 @@ impl<'a> IselCtx<'a> {
                     if !ir.is_dead()
                         && !ir.is_pinned()
                         && ir.uses == 1
-                        && ((ir.op == Opcode::Cast && decode_cast(ir.aux) == CastKind::IntToInt)
+                        && (ir.cast_kind() == Some(CastKind::IntToInt)
                             || (ir.op == Opcode::ExtractWord && ir.aux == 0))
                         && inst_pos.contains_key(&inner)
                         && !skipped_loads.contains_key(&inner)
@@ -1322,8 +1313,7 @@ impl<'a> IselCtx<'a> {
                         if !ir.is_dead()
                             && !ir.is_pinned()
                             && ir.uses == 1
-                            && ((ir.op == Opcode::Cast
-                                && decode_cast(ir.aux) == CastKind::IntToInt)
+                            && (ir.cast_kind() == Some(CastKind::IntToInt)
                                 || (ir.op == Opcode::ExtractWord && ir.aux == 0))
                             && inst_pos.contains_key(&inner)
                             && !skipped_loads.contains_key(&inner)

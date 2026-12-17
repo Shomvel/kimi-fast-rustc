@@ -169,8 +169,7 @@ pub(super) fn fold(f: &mut Function) -> bool {
             continue;
         };
         let r = f.inst(first);
-        if r.op != Opcode::BinOp
-            || !matches!(decode_binop(r.aux), BinaryOp::Eq | BinaryOp::Ne)
+        if !matches!(r.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
             || branch(f, yes.block).is_none()
             || branch(f, no.block).is_none()
         {

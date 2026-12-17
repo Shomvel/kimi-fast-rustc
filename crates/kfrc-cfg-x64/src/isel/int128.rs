@@ -160,10 +160,7 @@ impl<'a> IselCtx<'a> {
             }
             BinaryOp::Mul | BinaryOp::MulUnchecked => {
                 let ir_hi_zero = |vid: ValueId| -> bool {
-                    if !vid.is_valid() || vid.index() >= self.func.num_insts() {
-                        return false;
-                    }
-                    let r = self.func.inst(vid);
+                    let Some(r) = self.func.get_inst(vid) else { return false; };
                     match r.op {
                         Opcode::Const => matches!(
                             self.func.consts.get(r.aux as usize),

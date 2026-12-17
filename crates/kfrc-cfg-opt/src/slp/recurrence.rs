@@ -5,7 +5,7 @@ use kfrc_body::{BinaryOp, CastKind, Simd128Op as S, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, Terminator, ValueId,
-    decode_binop, decode_cast,
+    decode_binop,
 };
 
 use super::simd;
@@ -63,8 +63,7 @@ fn byte_address(f: &Function, load: InstRec) -> Option<(ValueId, u64)> {
 
 fn addend(f: &Function, param: ValueId, update: ValueId) -> Option<ValueId> {
     let r = f.inst(update);
-    if r.op != Opcode::BinOp
-        || decode_binop(r.aux) != BinaryOp::Add
+    if r.binary_op() != Some(BinaryOp::Add)
         || f.scalar_int_info(f.ty(update)) != Some((32, false))
         || f.ty(param) != f.ty(update)
         || f.inst(param).uses != 1
@@ -131,8 +130,7 @@ fn match_pack(f: &Function, head: BlockId, preds: &[Vec<BlockId>]) -> Option<Pac
     for (accum, cast) in updates.iter().enumerate() {
         let Some(cast) = *cast else { continue };
         let cr = f.inst(cast);
-        if cr.op != Opcode::Cast
-            || decode_cast(cr.aux) != CastKind::IntToInt
+        if cr.cast_kind() != Some(CastKind::IntToInt)
             || cr.uses != 1
             || f.scalar_int_info(f.ty(cast)) != Some((32, false))
             || !h.insts.contains(&cast)

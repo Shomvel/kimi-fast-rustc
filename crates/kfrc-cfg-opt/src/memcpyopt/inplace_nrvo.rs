@@ -60,10 +60,7 @@ pub(super) fn run_narrow_and_inplace_copies(
 
     let trace_alloc_root = |f: &Function, mut v: ValueId| -> Option<ValueId> {
         for _ in 0..8 {
-            if !v.is_valid() || v.index() >= f.num_insts() {
-                return None;
-            }
-            let r = f.inst(v);
+            let r = f.get_inst(v)?;
             match r.op {
                 Opcode::Copy | Opcode::FieldAddr => v = ValueId(r.a),
                 Opcode::Cast

@@ -28,30 +28,7 @@ pub(super) fn preview_const_pruned_residual_cost(
             match caller.fact(actual) {
                 ValueFact::Const(c) => const_vals[pv.index()] = Some(c),
                 ValueFact::KnownVariant(vi) => var_vals[pv.index()] = Some(vi),
-                _ => {
-                    let mut cur = actual;
-                    for _ in 0..4 {
-                        let arec = caller.inst(cur);
-                        match arec.op {
-                            Opcode::Copy => cur = ValueId(arec.a),
-                            Opcode::Cast
-                                if matches!(
-                                    decode_cast(arec.aux),
-                                    CastKind::PtrToPtr | CastKind::Transmute
-                                ) =>
-                            {
-                                cur = ValueId(arec.a);
-                            }
-                            Opcode::MakeSlice | Opcode::PackWords => {
-                                if let Some(len_c) = const_scalar_of(caller, ValueId(arec.b)) {
-                                    slice_len_vals[pv.index()] = Some(len_c);
-                                }
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
-                }
+                _ => slice_len_vals[pv.index()] = const_slice_len(caller, actual),
             }
         }
     }

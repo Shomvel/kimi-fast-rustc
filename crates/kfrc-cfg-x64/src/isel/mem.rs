@@ -524,15 +524,7 @@ impl<'a> IselCtx<'a> {
                 {
                     return Some((kfrc_cfg_ir::ir::SymbolId(r.aux), off));
                 }
-                Opcode::Copy => ptr = ValueId(r.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(r.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    ptr = ValueId(r.a);
-                }
+                _ if r.is_copy_or_pointer_cast() => ptr = ValueId(r.a),
                 Opcode::FieldAddr => {
                     off = off.checked_add(i64::from(r.aux))?;
                     ptr = ValueId(r.a);

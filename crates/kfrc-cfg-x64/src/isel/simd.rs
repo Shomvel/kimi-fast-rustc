@@ -479,73 +479,40 @@ impl<'a> IselCtx<'a> {
         out.push(self.vector_op(cls, sop, dst, lhs, rhs, extra));
     }
 
-    pub(super) fn const_i32(&self, mut v: ValueId) -> Option<i32> {
-        for _ in 0..4 {
-            if let kfrc_cfg_ir::ir::ValueFact::Const(c) = self.func.fact(v) {
-                return i32::try_from(c as i64).ok();
-            }
-            let rec = self.func.inst(v);
-            match rec.op {
-                Opcode::Const => {
-                    if let ConstData::Scalar(c) = self.func.consts[rec.aux as usize] {
-                        return i32::try_from(c as i64).ok();
-                    }
-                    return None;
-                }
-                Opcode::Copy => {
-                    v = ValueId(rec.a);
-                }
-                _ => return None,
-            }
-        }
-        None
+    pub(super) fn const_i32(&self, v: ValueId) -> Option<i32> {
+        i32::try_from(self.scalar_bits(v, 32)? as i64).ok()
     }
 
-    pub(super) fn const_u64(&self, mut v: ValueId) -> Option<u64> {
+    pub(super) fn const_u64(&self, v: ValueId) -> Option<u64> {
+        Some(self.scalar_bits(v, 64)? as u64)
+    }
+
+    pub(super) fn const_u128(&self, v: ValueId) -> Option<u128> {
+        self.scalar_bits(v, 128)
+    }
+
+    /// Narrow immediates prefer propagated facts. A 128-bit query needs
+    /// both words, so follow copies to the literal before consulting facts.
+    fn scalar_bits(&self, mut v: ValueId, bits: u8) -> Option<u128> {
         for _ in 0..4 {
-            if let kfrc_cfg_ir::ir::ValueFact::Const(c) = self.func.fact(v) {
+            let fact = || match self.func.fact(v) {
+                ValueFact::Const(c) => Some(u128::from(c)),
+                _ => None,
+            };
+            if bits != 128 && let Some(c) = fact() {
                 return Some(c);
             }
-            let rec = self.func.inst(v);
-            match rec.op {
+            let r = self.func.inst(v);
+            match r.op {
+                Opcode::Copy => v = ValueId(r.a),
                 Opcode::Const => {
-                    if let ConstData::Scalar(c) = self.func.consts[rec.aux as usize]
-                        && self.is_128_int(self.func.ty(v)).is_none()
-                    {
-                        return Some(c as u64);
-                    }
-                    return None;
+                    let ConstData::Scalar(c) = self.func.consts[r.aux as usize] else {
+                        return None;
+                    };
+                    return (bits != 64 || self.is_128_int(self.func.ty(v)).is_none()).then_some(c);
                 }
-                Opcode::Copy => {
-                    v = ValueId(rec.a);
-                }
+                _ if bits == 128 && self.is_128_int(self.func.ty(v)).is_none() => return fact(),
                 _ => return None,
-            }
-        }
-        None
-    }
-
-    pub(super) fn const_u128(&self, mut v: ValueId) -> Option<u128> {
-        for _ in 0..4 {
-            let rec = self.func.inst(v);
-            match rec.op {
-                Opcode::Const => {
-                    if let ConstData::Scalar(c) = self.func.consts[rec.aux as usize] {
-                        return Some(c);
-                    }
-                    return None;
-                }
-                Opcode::Copy => {
-                    v = ValueId(rec.a);
-                }
-                _ => {
-                    if self.is_128_int(self.func.ty(v)).is_none()
-                        && let kfrc_cfg_ir::ir::ValueFact::Const(c) = self.func.fact(v)
-                    {
-                        return Some(u128::from(c));
-                    }
-                    return None;
-                }
             }
         }
         None

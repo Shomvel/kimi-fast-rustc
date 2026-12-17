@@ -576,8 +576,7 @@ pub fn build_function(body: &Body) -> Result<Function, BuildError> {
                     && *expected
                 {
                     let crec = func.inst(cond_val);
-                    if crec.op == Opcode::BinOp && crate::ir::decode_binop(crec.aux) == BinaryOp::Lt
-                    {
+                    if crec.binary_op() == Some(BinaryOp::Lt) {
                         func.emit(
                             pt.src_cfg,
                             InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, crec.a, crec.b),

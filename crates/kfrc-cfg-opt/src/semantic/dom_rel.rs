@@ -1117,8 +1117,7 @@ impl<'a> SemanticQuery<'a> {
                     let (lo_base, lo_off) = split_add_const(self.func, self.vals, lo_v);
                     if lo_off > 0 && lo_off <= (i64::MAX as u64) {
                         let lo_rec = self.func.inst(lo_v);
-                        let no_wrap = (lo_rec.op == Opcode::BinOp
-                            && decode_binop(lo_rec.aux) == BinaryOp::AddUnchecked)
+                        let no_wrap = lo_rec.binary_op() == Some(BinaryOp::AddUnchecked)
                             || (self.val_facts(hi_v, at_block).umax <= i64::MAX as u64
                                 && r.known_cmps.iter().any(|&(k2, s2, a2, b2)| {
                                     !s2 && ((k2 == BinaryOp::Lt && a2 == lo_base && b2 == hi_v)
@@ -1438,8 +1437,7 @@ impl<'a> SemanticQuery<'a> {
         let wide_bits = idx_bits * 2;
         let irec = self.func.inst(idx);
         if irec.is_dead()
-            || irec.op != Opcode::Cast
-            || decode_cast(irec.aux) != CastKind::IntToInt
+            || irec.cast_kind() != Some(CastKind::IntToInt)
         {
             return false;
         }
@@ -1490,11 +1488,7 @@ impl<'a> SemanticQuery<'a> {
             // (3) `b == i + 1` (Add / AddUnchecked) where `i <u len`
             let brec = self.func.inst(b);
             if !brec.is_dead()
-                && brec.op == Opcode::BinOp
-                && matches!(
-                    decode_binop(brec.aux),
-                    BinaryOp::Add | BinaryOp::AddUnchecked
-                )
+                && matches!(brec.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked))
             {
                 for (lhs_a, rhs_a) in [
                     (ValueId(brec.a), ValueId(brec.b)),
@@ -1522,7 +1516,7 @@ impl<'a> SemanticQuery<'a> {
                 return None;
             }
             let r = self.func.inst(v);
-            if r.is_dead() || r.op != Opcode::Cast || decode_cast(r.aux) != CastKind::IntToInt {
+            if r.is_dead() || r.cast_kind() != Some(CastKind::IntToInt) {
                 return None;
             }
             let src = unwrap_copy(ValueId(r.a));
@@ -1538,8 +1532,7 @@ impl<'a> SemanticQuery<'a> {
             }
             let mrec = self.func.inst(mv);
             if mrec.is_dead()
-                || mrec.op != Opcode::BinOp
-                || decode_binop(mrec.aux) != BinaryOp::Mul
+                || mrec.binary_op() != Some(BinaryOp::Mul)
             {
                 return false;
             }
@@ -1663,20 +1656,9 @@ impl<'a> SemanticQuery<'a> {
         let mut cur = ValueId(rec.a);
         let mut off = u64::from(rec.aux);
         for _ in 0..8 {
-            if !cur.is_valid() || cur.index() >= self.func.num_insts() {
-                return false;
-            }
-            let pr = self.func.inst(cur);
+            let Some(pr) = self.func.get_inst(cur) else { return false; };
             match pr.op {
-                Opcode::Copy => cur = ValueId(pr.a),
-                Opcode::Cast
-                    if matches!(
-                        decode_cast(pr.aux),
-                        CastKind::PtrToPtr | CastKind::Transmute
-                    ) =>
-                {
-                    cur = ValueId(pr.a);
-                }
+                _ if pr.is_copy_or_pointer_cast() => cur = ValueId(pr.a),
                 Opcode::FieldAddr => {
                     let Some(next_off) = off.checked_add(u64::from(pr.aux)) else {
                         return false;
@@ -1826,8 +1808,7 @@ fn difference_zero_test(
     rhs: u64,
 ) -> Option<(ValueId, ValueId, bool)> {
     let rec = func.inst(diff);
-    if rec.op != Opcode::BinOp
-        || !matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+    if !matches!(rec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
     {
         return None;
     }
@@ -1971,8 +1952,7 @@ fn unsigned_const_bound_implies(known: BinaryOp, c: u64, query: BinaryOp, d: u64
 
 fn split_add_const(func: &Function, vals: &[SemanticVal], v: ValueId) -> (ValueId, u64) {
     let rec = func.inst(v);
-    if rec.op == Opcode::BinOp
-        && matches!(decode_binop(rec.aux), BinaryOp::Add | BinaryOp::AddUnchecked)
+    if matches!(rec.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked))
     {
         if let Some(c) = const_u64_with_vals(func, vals, ValueId(rec.b)) {
             return (ValueId(rec.a), c);
@@ -1986,8 +1966,7 @@ fn split_add_const(func: &Function, vals: &[SemanticVal], v: ValueId) -> (ValueI
 
 fn split_sub_const(func: &Function, vals: &[SemanticVal], v: ValueId) -> Option<(ValueId, u64)> {
     let rec = func.inst(v);
-    if rec.op == Opcode::BinOp
-        && matches!(decode_binop(rec.aux), BinaryOp::Sub | BinaryOp::SubUnchecked)
+    if matches!(rec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
         && let Some(c) = const_u64_with_vals(func, vals, ValueId(rec.b))
     {
         return Some((ValueId(rec.a), c));

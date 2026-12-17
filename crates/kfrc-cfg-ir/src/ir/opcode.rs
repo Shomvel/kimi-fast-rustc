@@ -376,6 +376,29 @@ impl InstRec {
         }
     }
 
+    /// Decode only the operation whose payload the instruction owns.
+    #[inline]
+    pub fn cast_kind(self) -> Option<CastKind> {
+        (self.op == Opcode::Cast).then(|| decode_cast(self.aux))
+    }
+
+    #[inline]
+    pub fn binary_op(self) -> Option<BinaryOp> {
+        (self.op == Opcode::BinOp).then(|| decode_binop(self.aux))
+    }
+
+    /// Representation changes accepted by pointer provenance walks.
+    /// Callers still check widths and destination types when required.
+    #[inline]
+    pub fn is_pointer_cast(self) -> bool {
+        matches!(self.cast_kind(), Some(CastKind::PtrToPtr | CastKind::Transmute))
+    }
+
+    #[inline]
+    pub fn is_copy_or_pointer_cast(self) -> bool {
+        self.op == Opcode::Copy || self.is_pointer_cast()
+    }
+
     #[inline]
     pub const fn is_dead(self) -> bool {
         (self.flags & inst_flags::DEAD) != 0

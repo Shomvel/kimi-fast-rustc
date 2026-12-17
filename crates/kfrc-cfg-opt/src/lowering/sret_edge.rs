@@ -4,7 +4,7 @@
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 use kfrc_cfg_ir::PassEnv;
 use kfrc_cfg_ir::ir::{
-    BlockId, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId, decode_binop,
+    BlockId, Function, JumpTarget, Opcode, SlotId, Terminator, ValueId,
 };
 
 mod retest;
@@ -88,7 +88,7 @@ pub(super) fn sink_result_lanes(f: &mut Function) {
             _ => continue,
         };
         let cmp = f.inst(cond);
-        if cmp.op != Opcode::BinOp || !matches!(decode_binop(cmp.aux), BinaryOp::Eq | BinaryOp::Ne)
+        if !matches!(cmp.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
         {
             continue;
         }

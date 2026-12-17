@@ -181,7 +181,7 @@ fn normalize_tag_reads(func: &mut Function, rpo: &[BlockId]) {
     let mut candidates = Vec::new();
     for block in &func.blocks {
         for (v, cast) in func.live_insts(&block.insts) {
-            if cast.op != Opcode::Cast || decode_cast(cast.aux) != CastKind::IntToInt {
+            if cast.cast_kind() != Some(CastKind::IntToInt) {
                 continue;
             }
             let src = ValueId(cast.a);
@@ -367,7 +367,7 @@ fn private_word_snapshots(
     for &bb in rpo {
         let block = &func.blocks[bb.index()];
         for (pos, v, r) in func.live_positions(&block.insts) {
-            if r.op == Opcode::Escape || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::PtrToPtr) {
+            if r.op == Opcode::Escape || r.cast_kind() == Some(CastKind::PtrToPtr) {
                 continue;
             }
             // Escape is a marker on raw pointer formation. Reject actual address
@@ -1349,7 +1349,7 @@ fn private_raw_store(
     let [cast, store, ..] = *tail else { return false };
     let ptr = f.inst(cast);
     let st = f.inst(store);
-    ptr.op == Opcode::Cast && decode_cast(ptr.aux) == CastKind::PtrToPtr
+    ptr.cast_kind() == Some(CastKind::PtrToPtr)
         && ptr.a == addr && !ptr.is_dead() && !ptr.is_pinned()
         && matches!(f.types.shape(f.ty(cast)), TypeShape::RawPointer { .. })
         && st.op == Opcode::Store && st.a == cast.0 && st.aux == 0 && !st.is_dead()

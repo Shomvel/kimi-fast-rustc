@@ -68,16 +68,8 @@ pub(super) fn match_const_increment(func: &Function, n: ValueId) -> Option<(Valu
     }
 }
 
-pub(super) fn peel_copy(func: &Function, mut v: ValueId) -> ValueId {
-    for _ in 0..8 {
-        let rec = func.inst(v);
-        if rec.op == Opcode::Copy {
-            v = ValueId(rec.a);
-        } else {
-            break;
-        }
-    }
-    v
+pub(super) fn peel_copy(func: &Function, v: ValueId) -> ValueId {
+    func.strip_copies(v, 8)
 }
 
 pub(super) fn natural_loop_blocks(_func: &Function, dom: &DomTree, preds: &[Vec<BlockId>], h: BlockId) -> HashSet<BlockId> {

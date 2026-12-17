@@ -292,8 +292,7 @@ pub(super) fn split_retest(f: &mut Function, join: BlockId, preds: &[Vec<BlockId
         if discriminant != cond {
             let d = f.inst(discriminant);
             let (width, _) = f.scalar_int_info(f.ty(discriminant))?;
-            if d.op != Opcode::Cast
-                || decode_cast(d.aux) != CastKind::IntToInt
+            if d.cast_kind() != Some(CastKind::IntToInt)
                 || d.a != cond.0
                 || signed
                 || bits > width

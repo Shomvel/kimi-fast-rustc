@@ -1,8 +1,8 @@
 use kfrc_body::fx_hash::{HashMap, HashSet};
-use kfrc_body::{BinaryOp, CastKind};
+use kfrc_body::BinaryOp;
 use kfrc_cfg_ir::ir::{
     BlockId, ConstData, DomTree, Function, Opcode,
-    ValueId, decode_binop, decode_cast,
+    ValueId, decode_binop,
 };
 
 use crate::forward::{NoCallees, fused_forward_reduce};
@@ -17,15 +17,7 @@ fn is_rodata_ptr(func: &Function, mut v: ValueId) -> bool {
     for _ in 0..8 {
         let rec = func.inst(v);
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => v = ValueId(rec.a),
             Opcode::IndexAddr => {
                 if scalar_const_i64(func, ValueId(rec.b)).is_none() {
@@ -90,15 +82,7 @@ fn strip_ptr_const_offset(func: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..8 {
         let rec = func.inst(v);
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::FieldAddr => v = ValueId(rec.a),
             Opcode::IndexAddr if scalar_const_i64(func, ValueId(rec.b)).is_some() => {
                 v = ValueId(rec.a);
@@ -486,6 +470,7 @@ pub fn run_peel(func: &mut Function) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use kfrc_body::CastKind;
     use super::*;
     use kfrc_body::IntegerWidth;
     use kfrc_cfg_ir::alias::AliasDomain;

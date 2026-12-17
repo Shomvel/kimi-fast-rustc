@@ -101,8 +101,7 @@ pub(super) fn sites(f: &Function) -> HashMap<ValueId, u8> {
     // could distinguish 1 from the original nonzero libc result.
     for block in &f.blocks {
         for (v, r) in f.live_insts(&block.insts) {
-            if r.op == Opcode::BinOp
-                && matches!(decode_binop(r.aux), BinaryOp::Eq | BinaryOp::Ne)
+            if matches!(r.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
                 && (scalar_const_u64(f, ValueId(r.a)) == Some(0)
                     || scalar_const_u64(f, ValueId(r.b)) == Some(0))
             {

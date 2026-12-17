@@ -65,16 +65,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
                             for _ in 0..4 {
                                 let cr = f.inst(cur);
                                 match cr.op {
-                                    Opcode::Copy => cur = ValueId(cr.a),
-                                    Opcode::Cast
-                                        if matches!(
-                                            kfrc_cfg_ir::ir::decode_cast(cr.aux),
-                                            kfrc_body::CastKind::PtrToPtr
-                                                | kfrc_body::CastKind::Transmute
-                                        ) =>
-                                    {
-                                        cur = ValueId(cr.a);
-                                    }
+                                    _ if cr.is_copy_or_pointer_cast() => cur = ValueId(cr.a),
                                     Opcode::FieldAddr => {
                                         acc = acc.saturating_add(cr.aux);
                                         cur = ValueId(cr.a);

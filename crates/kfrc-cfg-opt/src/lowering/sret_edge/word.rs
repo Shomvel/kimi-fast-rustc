@@ -3,7 +3,7 @@
 use super::*;
 use crate::util::const_scalar_of;
 use kfrc_body::CastKind;
-use kfrc_cfg_ir::ir::{InstRec, ValueFact, decode_cast};
+use kfrc_cfg_ir::ir::{InstRec, ValueFact};
 
 fn unsigned_bits(f: &Function, v: ValueId) -> Option<u8> {
     let ty = f.ty(v);
@@ -30,14 +30,13 @@ fn offset(f: &Function, after: &[ValueId], v: ValueId, bits: u8) -> Option<u32> 
     if r.op == Opcode::Load {
         return after.contains(&v).then_some(r.aux);
     }
-    if bits < 16 || r.op != Opcode::BinOp || decode_binop(r.aux) != BinaryOp::BitOr {
+    if bits < 16 || r.binary_op() != Some(BinaryOp::BitOr) {
         return None;
     }
     let shift = ValueId(r.b);
     let sh = f.inst(shift);
     let half = bits / 2;
-    if sh.op != Opcode::BinOp
-        || decode_binop(sh.aux) != BinaryOp::Shl
+    if sh.binary_op() != Some(BinaryOp::Shl)
         || unsigned_bits(f, shift)? != bits
         || const_scalar_of(f, ValueId(sh.b))? != u64::from(half)
     {
@@ -45,8 +44,7 @@ fn offset(f: &Function, after: &[ValueId], v: ValueId, bits: u8) -> Option<u32> 
     }
     let part = |v| {
         let cast = f.inst(v);
-        if cast.op != Opcode::Cast
-            || decode_cast(cast.aux) != CastKind::IntToInt
+        if cast.cast_kind() != Some(CastKind::IntToInt)
             || unsigned_bits(f, v)? != bits
         {
             return None;
@@ -91,7 +89,7 @@ pub(super) fn fold(f: &mut Function) {
                 .enumerate()
                 .filter_map(|(pos, &v)| {
                     let r = f.inst(v);
-                    if r.op != Opcode::BinOp || decode_binop(r.aux) != BinaryOp::BitOr {
+                    if r.binary_op() != Some(BinaryOp::BitOr) {
                         return None;
                     }
                     let bits = unsigned_bits(f, v)?;

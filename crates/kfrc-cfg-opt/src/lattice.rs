@@ -709,8 +709,7 @@ fn eval_inst_lattice(
                     }
                     let inner_vr = func.types.scalar_valid_range(base_ty).or_else(|| {
                         let br = func.inst(base_v);
-                        if br.op == Opcode::Cast
-                            && decode_cast(br.aux) == CastKind::Transmute
+                        if br.cast_kind() == Some(CastKind::Transmute)
                             && kfrc_cfg_ir::summary::mem_access_bytes(
                                 func,
                                 func.ty(ValueId(br.a)),
@@ -830,8 +829,7 @@ fn eval_inst_lattice(
             // x - x % k is floor(x / k) * k.
             if op == BinaryOp::Sub && !signed {
                 let rem = func.inst(ValueId(rec.b));
-                if rem.op == Opcode::BinOp
-                    && decode_binop(rem.aux) == BinaryOp::Rem
+                if rem.binary_op() == Some(BinaryOp::Rem)
                     && rem.a == rec.a
                     && !rem.is_signed()
                     && func.ty(ValueId(rec.b)) == lhs_ty

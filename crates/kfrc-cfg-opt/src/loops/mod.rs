@@ -370,24 +370,13 @@ fn is_owned_move_param_ptr(func: &Function, mut ptr: ValueId) -> bool {
         return false;
     }
     for _ in 0..8 {
-        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
-            return false;
-        }
-        let rec = func.inst(ptr);
+        let Some(rec) = func.get_inst(ptr) else { return false; };
         match rec.op {
             Opcode::Param => {
                 let pi = rec.aux as usize;
                 return pi < 64 && (func.owned_move_params & (1u64 << pi)) != 0;
             }
-            Opcode::Copy => ptr = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    kfrc_cfg_ir::ir::decode_cast(rec.aux),
-                    kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                ) =>
-            {
-                ptr = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => ptr = ValueId(rec.a),
             Opcode::Field
                 if func
                     .types
@@ -539,8 +528,7 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
                     let derives = matches!(
                         rec.op,
                         Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr
-                    ) || (rec.op == Opcode::Cast
-                        && kfrc_cfg_ir::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr);
+                    ) || rec.cast_kind() == Some(kfrc_body::CastKind::PtrToPtr);
                     if derives && ptr_set.contains(&ValueId(rec.a)) && ptr_set.insert(v) {
                         grew = true;
                     }
@@ -634,8 +622,7 @@ fn run_heap_to_stack_elision(func: &mut Function, stats: &mut LoopOptStats) {
                         | Opcode::Store
                         | Opcode::FieldAddr
                         | Opcode::IndexAddr
-                ) || (rec.op == Opcode::Cast
-                    && kfrc_cfg_ir::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr))
+                ) || rec.cast_kind() == Some(kfrc_body::CastKind::PtrToPtr))
                 && ptr_set.contains(&ValueId(rec.a))
             {
                 func.inst_mut(vi).alias = alias;
@@ -716,13 +703,7 @@ fn clone_inst_into_block(
             let mut peeled = cur_ptr;
             for _ in 0..4 {
                 let pr = func.inst(peeled);
-                if pr.op == Opcode::Copy
-                    || (pr.op == Opcode::Cast
-                        && matches!(
-                            kfrc_cfg_ir::ir::decode_cast(pr.aux),
-                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                        ))
-                {
+                if pr.is_copy_or_pointer_cast() {
                     peeled = ValueId(pr.a);
                 } else {
                     break;
@@ -759,10 +740,7 @@ fn const_u64(func: &Function, v: ValueId) -> Option<u64> {
 fn canonicalize_ptr_offset(func: &Function, mut ptr: ValueId, extra_off: u32) -> Option<(ValueId, u64)> {
     let mut total = u64::from(extra_off);
     for _ in 0..8 {
-        if !ptr.is_valid() || ptr.index() >= func.num_insts() {
-            return None;
-        }
-        let rec = func.inst(ptr);
+        let rec = func.get_inst(ptr)?;
         match rec.op {
             Opcode::Copy => ptr = ValueId(rec.a),
             Opcode::Cast if kfrc_cfg_ir::ir::decode_cast(rec.aux) == kfrc_body::CastKind::PtrToPtr => {

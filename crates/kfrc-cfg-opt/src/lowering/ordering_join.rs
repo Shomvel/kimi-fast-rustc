@@ -73,7 +73,7 @@ fn incoming(f: &Function, v: ValueId, op: BinaryOp) -> Option<InstRec> {
         return None;
     }
     let c = f.inst(source(f, v)?);
-    if c.op != Opcode::BinOp || decode_binop(c.aux) != BinaryOp::Cmp {
+    if c.binary_op() != Some(BinaryOp::Cmp) {
         return None;
     }
     let ty = f.ty(ValueId(c.a));

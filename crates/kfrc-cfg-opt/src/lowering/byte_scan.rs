@@ -8,7 +8,6 @@ use kfrc_cfg_ir::{
     alias::AliasDomain,
     ir::{
         BlockId, Function, InstRec, Opcode, Terminator, ValueFact, ValueId, decode_binop,
-        decode_cast,
     },
 };
 
@@ -18,7 +17,7 @@ fn ptr_base(f: &Function, mut v: ValueId) -> Option<ValueId> {
         if r.is_pinned() || r.is_dead() || f.scalar_int_info(f.ty(v))?.0 != 64 {
             return None;
         }
-        if r.op != Opcode::Cast || decode_cast(r.aux) != CastKind::PtrToPtr {
+        if r.cast_kind() != Some(CastKind::PtrToPtr) {
             return Some(v);
         }
         v = ValueId(r.a);

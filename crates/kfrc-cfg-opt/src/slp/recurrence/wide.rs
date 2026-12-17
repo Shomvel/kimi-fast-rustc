@@ -51,11 +51,7 @@ impl Countdown {
             _ => return None,
         };
         let sub = f.inst(rem);
-        if sub.op != Opcode::BinOp
-            || !matches!(
-                decode_binop(sub.aux),
-                BinaryOp::Sub | BinaryOp::SubUnchecked
-            )
+        if !matches!(sub.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
             || scalar_const_u64(f, ValueId(sub.b)) != Some(4)
             || !matches!(f.scalar_int_info(f.ty(rem)), Some((32 | 64, false)))
         {
@@ -73,8 +69,7 @@ impl Countdown {
         let param = h.params[scalar[ptr]];
         // ABI lowering may type the loop phi as a machine word and restore the pointer via PtrToPtr.
         if base != param
-            && !(br.op == Opcode::Cast
-                && decode_cast(br.aux) == CastKind::PtrToPtr
+            && !(br.cast_kind() == Some(CastKind::PtrToPtr)
                 && br.a == param.0)
         {
             return None;

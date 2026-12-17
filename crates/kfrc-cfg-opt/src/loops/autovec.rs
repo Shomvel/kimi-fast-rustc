@@ -180,18 +180,13 @@ pub(super) fn run_guardless_simd_autovec(
                 let matches_u8_zext = |cand: ValueId| -> bool {
                     let c = peel_ptr_copy(func, cand);
                     let r = func.inst(c);
-                    r.op == Opcode::Cast
-                        && kfrc_cfg_ir::ir::decode_cast(r.aux) == kfrc_body::CastKind::IntToInt
+                    r.cast_kind() == Some(kfrc_body::CastKind::IntToInt)
                         && peel_ptr_copy(func, ValueId(r.a)) == ld_v
                 };
                 let is_byte_sum = is_u8_load
                     && is_64b_acc
                     && addr_form.is_some()
-                    && acc_rec.op == Opcode::BinOp
-                    && matches!(
-                        decode_binop(acc_rec.aux),
-                        BinaryOp::Add | BinaryOp::AddUnchecked
-                    )
+                    && matches!(acc_rec.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked))
                     && ((peel_ptr_copy(func, ValueId(acc_rec.a)) == acc_param
                         && matches_u8_zext(ValueId(acc_rec.b)))
                         || (peel_ptr_copy(func, ValueId(acc_rec.b)) == acc_param

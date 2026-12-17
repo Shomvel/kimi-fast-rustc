@@ -73,17 +73,8 @@ pub(super) fn run_tiny_self_loop_unroll(
 /// Helper: peel `Copy` / `Cast(PtrToPtr | Transmute)` to find the underlying SSA value.
 pub(super) fn peel_ptr_copy(func: &Function, mut v: ValueId) -> ValueId {
     for _ in 0..4 {
-        if !v.is_valid() || v.index() >= func.num_insts() {
-            break;
-        }
-        let r = func.inst(v);
-        if r.op == Opcode::Copy
-            || (r.op == Opcode::Cast
-                && matches!(
-                    kfrc_cfg_ir::ir::decode_cast(r.aux),
-                    kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                ))
-        {
+        let Some(r) = func.get_inst(v) else { break; };
+        if r.is_copy_or_pointer_cast() {
             v = ValueId(r.a);
         } else {
             break;
@@ -131,11 +122,7 @@ pub(super) fn match_iv_step_signed(func: &Function, iv_next: ValueId, iv_param: 
     }
     let base_next = peel_ptr_copy(func, iv_next);
     let irec = func.inst(base_next);
-    if irec.op == Opcode::BinOp
-        && matches!(
-            decode_binop(irec.aux),
-            BinaryOp::Sub | BinaryOp::SubUnchecked
-        )
+    if matches!(irec.binary_op(), Some(BinaryOp::Sub | BinaryOp::SubUnchecked))
         && peel_ptr_copy(func, ValueId(irec.a)) == iv_param
         && let Some(step) = const_u64(func, ValueId(irec.b))
         && step > 0
@@ -159,7 +146,7 @@ fn pointer_trip_bound(f: &Function, base: ValueId, end: ValueId, step: u64) -> O
     if !matches!(f.scalar_int_info(f.ty(count)), Some((1..=64, false))) { return None; }
     if let ValueFact::UnsignedRange { max, .. } = f.fact(count) { return Some(max); }
     let r = f.inst(count);
-    if r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::BitAnd {
+    if r.binary_op() == Some(BinaryOp::BitAnd) {
         return const_u64(f, ValueId(r.b)).or_else(|| const_u64(f, ValueId(r.a)));
     }
     None
@@ -560,11 +547,7 @@ pub(super) fn run_const_trip_full_unroll_with_budget(
                 .filter(|&&v| {
                     let r = func.inst(v);
                     !matches!(r.op, Opcode::Copy | Opcode::Assume | Opcode::Escape)
-                        && !(r.op == Opcode::Cast
-                            && matches!(
-                                kfrc_cfg_ir::ir::decode_cast(r.aux),
-                                kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                            ))
+                        && !r.is_pointer_cast()
                 })
                 .count();
             let indexes_slot = budget_cfg == super::cloner::FullUnrollBudget::HOT_LOOP
@@ -969,12 +952,7 @@ pub(super) fn run_runtime_unroll_4x(
             let live_insts = &shape.body;
             let is_zero_cost_noop = |v: ValueId| -> bool {
                 let r = func.inst(v);
-                r.op == Opcode::Copy
-                    || (r.op == Opcode::Cast
-                        && matches!(
-                            kfrc_cfg_ir::ir::decode_cast(r.aux),
-                            kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                        ))
+                r.is_copy_or_pointer_cast()
             };
             let has_simd = shape.has_simd(func);
             let non_noop_len = live_insts
@@ -1070,7 +1048,7 @@ pub(super) fn run_runtime_unroll_4x(
                     let a4 = iter_cur_in[4][pi];
                     let extract_add_rhs = |f: &Function, v: ValueId, prev: ValueId| -> Option<ValueId> {
                         let r = f.inst(v);
-                        if r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Add {
+                        if r.binary_op() == Some(BinaryOp::Add) {
                             if ValueId(r.a) == prev {
                                 Some(ValueId(r.b))
                             } else if ValueId(r.b) == prev {

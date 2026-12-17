@@ -575,15 +575,7 @@ fn sym_addr_const(func: &Function, mut v: ValueId) -> Option<(String, i64)> {
     for _ in 0..6 {
         let rec = func.inst(v);
         match rec.op {
-            Opcode::Copy => v = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                v = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => v = ValueId(rec.a),
             Opcode::SymbolAddr => {
                 return Some((func.symbols.get(rec.aux as usize)?.clone(), 0));
             }

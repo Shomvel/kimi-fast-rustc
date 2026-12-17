@@ -6,8 +6,7 @@ use kfrc_cfg_ir::pointer::scalar_const_u64;
 
 fn predicate(f: &Function, v: ValueId) -> Option<ValueId> {
     let r = f.inst(v);
-    let bit = if r.op == Opcode::Cast
-        && decode_cast(r.aux) == CastKind::IntToInt
+    let bit = if r.cast_kind() == Some(CastKind::IntToInt)
         && matches!(f.types.shape(f.ty(v)), TypeShape::Int { .. })
         && f.scalar_int_info(f.ty(v))?.0 <= 64
     {

@@ -3,7 +3,7 @@
 //! Keep the existing bounds/overflow guards.
 use kfrc_body::{BinaryOp, TyId, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, InstRec, Opcode, ValueId, decode_binop};
+use kfrc_cfg_ir::ir::{BlockId, DomTree, Function, InstRec, Opcode, ValueId};
 use kfrc_cfg_ir::pointer::scalar_const_u64;
 
 fn int64(f: &Function, ty: TyId) -> bool {
@@ -14,8 +14,7 @@ fn mul(f: &Function, v: ValueId) -> Option<(ValueId, ValueId)> {
     let r = f.inst(v);
     if r.is_dead()
         || r.is_pinned()
-        || r.op != Opcode::BinOp
-        || decode_binop(r.aux) != BinaryOp::Mul
+        || r.binary_op() != Some(BinaryOp::Mul)
         || !int64(f, f.ty(v))
     {
         return None;
@@ -65,11 +64,7 @@ pub(crate) fn reduce(f: &mut Function) -> bool {
                 continue;
             };
             let add = f.inst(next);
-            if add.op != Opcode::BinOp
-                || !matches!(
-                    decode_binop(add.aux),
-                    BinaryOp::Add | BinaryOp::AddUnchecked
-                )
+            if !matches!(add.binary_op(), Some(BinaryOp::Add | BinaryOp::AddUnchecked))
                 || !int64(f, f.ty(ValueId(add.b)))
                 || scalar_const_u64(f, ValueId(add.b)) != Some(1)
             {
@@ -162,8 +157,7 @@ fn offset_pair(
         let r = f.inst(v);
         (!r.is_dead()
             && !r.is_pinned()
-            && r.op == Opcode::BinOp
-            && decode_binop(r.aux) == BinaryOp::Add)
+            && r.binary_op() == Some(BinaryOp::Add))
             .then_some((ValueId(r.a), ValueId(r.b)))
     };
     let (start, k) = add(end)?;

@@ -20,8 +20,7 @@ struct Interval {
 fn interval(f: &Function, bb: BlockId) -> Option<Interval> {
     let (cond, hit, miss) = f.blocks[bb.index()].term.as_branch()?;
     let cmp = f.inst(cond);
-    if cmp.op != Opcode::BinOp
-        || decode_binop(cmp.aux) != BinaryOp::Le
+    if cmp.binary_op() != Some(BinaryOp::Le)
         || cmp.is_signed()
         || cmp.is_pinned()
     {
@@ -29,7 +28,7 @@ fn interval(f: &Function, bb: BlockId) -> Option<Interval> {
     }
     let sub = ValueId(cmp.a);
     let s = f.inst(sub);
-    if s.op != Opcode::BinOp || decode_binop(s.aux) != BinaryOp::Sub || s.is_pinned() {
+    if s.binary_op() != Some(BinaryOp::Sub) || s.is_pinned() {
         return None;
     }
     let x = ValueId(s.a);

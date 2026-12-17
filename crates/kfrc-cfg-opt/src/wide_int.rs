@@ -3,7 +3,7 @@
 mod tests;
 use kfrc_body::{BinaryOp, CastKind, IntegerWidth, TypeShape, fx_hash::HashMap};
 use kfrc_cfg_ir::ir::{
-    Function, InstRec, Opcode, ValueFact, ValueId, decode_binop, decode_cast,
+    Function, InstRec, Opcode, ValueFact, ValueId,
 };
 
 fn bits128(f: &Function, v: ValueId) -> Option<u128> {
@@ -91,7 +91,7 @@ fn low_input(f: &Function, v: ValueId) -> Option<Word> {
         return Some(Word::Bits(n as u64));
     }
     if r.op == Opcode::PackWords
-        || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::IntToInt)
+        || r.cast_kind() == Some(CastKind::IntToInt)
     {
         return word(f, ValueId(r.a));
     }
@@ -110,8 +110,7 @@ pub(crate) fn reuse_low_products(f: &mut Function) -> bool {
             let v = f.blocks[bi].insts[i];
             let r = f.inst(v);
             if r.is_dead()
-                || r.op != Opcode::BinOp
-                || !matches!(decode_binop(r.aux), BinaryOp::Mul | BinaryOp::MulUnchecked)
+                || !matches!(r.binary_op(), Some(BinaryOp::Mul | BinaryOp::MulUnchecked))
             {
                 continue;
             }

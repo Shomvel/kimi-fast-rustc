@@ -1,7 +1,6 @@
 //! Validate cross-block storage conflicts before CFG cleanup, then derive
 //! exact single-block intervals after instruction scheduling.
-use kfrc_body::CastKind;
-use kfrc_cfg_ir::ir::{Function, InstRec, Opcode, SlotId, Terminator, ValueId, decode_cast};
+use kfrc_cfg_ir::ir::{Function, InstRec, Opcode, SlotId, Terminator, ValueId};
 
 #[derive(Clone, Copy)]
 struct Marker {
@@ -85,16 +84,8 @@ pub(crate) fn prepare_storage(func: &mut Function) {
     }
 }
 
-fn pointer_cast(rec: InstRec) -> bool {
-    rec.op == Opcode::Cast
-        && matches!(
-            decode_cast(rec.aux),
-            CastKind::PtrToPtr | CastKind::Transmute
-        )
-}
-
 fn derived(rec: InstRec) -> bool {
-    matches!(rec.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr) || pointer_cast(rec)
+    matches!(rec.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr) || rec.is_pointer_cast()
 }
 
 /// Cross-block analysis permits indexed addresses and call arguments while
@@ -112,7 +103,7 @@ fn escapes<const CROSS_BLOCK: bool>(
         | Opcode::Load
         | Opcode::StorageLive
         | Opcode::StorageDead => {}
-        Opcode::Cast if pointer_cast(r) => {}
+        Opcode::Cast if r.is_pointer_cast() => {}
         Opcode::Store => mark(ValueId(r.b)),
         Opcode::CopyBytes => {
             for &op in func.extra_slice(r.a, r.b).iter().skip(2) {

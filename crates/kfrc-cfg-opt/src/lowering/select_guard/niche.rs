@@ -160,8 +160,7 @@ fn bounded_case(f: &Function, tag: ValueId, k: u64) -> Option<(ValueId, u64)> {
         return None;
     }
     let sub = f.inst(x);
-    if sub.op == Opcode::BinOp
-        && decode_binop(sub.aux) == BinaryOp::Sub
+    if sub.binary_op() == Some(BinaryOp::Sub)
         && !sub.is_pinned()
         && f.ty(ValueId(sub.a)) == f.ty(x)
         && f.ty(ValueId(sub.b)) == f.ty(x)

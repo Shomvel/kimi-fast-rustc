@@ -61,8 +61,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
         // Check `iv_next = iv + 1` (unsigned step +1).
         let iv_next_rec = func.inst(iv_next);
         if iv_next_rec.is_dead()
-            || iv_next_rec.op != Opcode::BinOp
-            || decode_binop(iv_next_rec.aux) != BinaryOp::Add
+            || iv_next_rec.binary_op() != Some(BinaryOp::Add)
         {
             continue;
         }
@@ -177,15 +176,7 @@ pub(super) fn run_loop_idiom_recognize(func: &mut Function, stats: &mut LoopOptS
                 for _ in 0..4 {
                     let r = f.inst(ptr);
                     match r.op {
-                        Opcode::Copy => ptr = ValueId(r.a),
-                        Opcode::Cast
-                            if matches!(
-                                kfrc_cfg_ir::ir::decode_cast(r.aux),
-                                kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
-                            ) =>
-                        {
-                            ptr = ValueId(r.a);
-                        }
+                        _ if r.is_copy_or_pointer_cast() => ptr = ValueId(r.a),
                         Opcode::IndexAddr if r.aux == expected_stride && ValueId(r.b) == iv => {
                             let base = ValueId(r.a);
                             if !defined_in_loop.contains(&base) {

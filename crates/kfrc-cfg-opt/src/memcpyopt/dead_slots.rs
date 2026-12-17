@@ -40,7 +40,7 @@ struct Origins(Vec<Option<SlotId>>);
 
 fn projection(r: InstRec) -> bool {
     matches!(r.op, Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr)
-        || (r.op == Opcode::Cast && decode_cast(r.aux) == CastKind::PtrToPtr)
+        || r.cast_kind() == Some(CastKind::PtrToPtr)
 }
 
 impl Origins {

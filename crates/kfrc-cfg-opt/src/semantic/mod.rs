@@ -219,10 +219,7 @@ fn projection_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
 /// for `Param`, `Load`, Rust-ABI `Call`, `ExtractWord`/`Field` (`ScalarValidity::Pair`),
 /// `SliceLen`, `BinaryOp::Cmp`, and `Discriminant`.
 pub fn seed_value_facts(func: &Function, v: ValueId) -> Option<SemanticFacts> {
-    if !v.is_valid() || v.index() >= func.num_insts() {
-        return None;
-    }
-    let rec = func.inst(v);
+    let rec = func.get_inst(v)?;
     if rec.is_dead() {
         return None;
     }

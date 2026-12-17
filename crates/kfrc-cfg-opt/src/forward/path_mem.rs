@@ -236,10 +236,7 @@ fn slice_data(f: &Function, mut v: ValueId) -> Option<ValueId> {
 
 pub(super) fn normalize_mem_base_off(out: &Function, mut addr: ValueId, mut off: u32) -> (ValueId, u32) {
     for _ in 0..8 {
-        if !addr.is_valid() || addr.index() >= out.num_insts() {
-            break;
-        }
-        let rec = out.inst(addr);
+        let Some(rec) = out.get_inst(addr) else { break; };
         match rec.op {
             Opcode::Copy => addr = ValueId(rec.a),
             Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => addr = ValueId(rec.a),
@@ -306,15 +303,7 @@ pub(super) fn try_fold_rodata_load(
     for _ in 0..8 {
         let rec = out.inst(cur);
         match rec.op {
-            Opcode::Copy => cur = ValueId(rec.a),
-            Opcode::Cast
-                if matches!(
-                    decode_cast(rec.aux),
-                    CastKind::PtrToPtr | CastKind::Transmute
-                ) =>
-            {
-                cur = ValueId(rec.a);
-            }
+            _ if rec.is_copy_or_pointer_cast() => cur = ValueId(rec.a),
             Opcode::FieldAddr => {
                 total_off = total_off.checked_add(i64::from(rec.aux))?;
                 cur = ValueId(rec.a);

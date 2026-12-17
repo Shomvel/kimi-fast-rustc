@@ -28,8 +28,7 @@ fn origin(f: &Function, mut v: ValueId) -> Option<ValueId> {
         if r.is_dead() || r.is_pinned() || f.scalar_int_info(f.ty(v))?.0 != 64 {
             return None;
         }
-        if r.op == Opcode::Cast
-            && matches!(decode_cast(r.aux), CastKind::IntToInt | CastKind::PtrToPtr)
+        if matches!(r.cast_kind(), Some(CastKind::IntToInt | CastKind::PtrToPtr))
         {
             v = ValueId(r.a);
         } else {

@@ -71,8 +71,7 @@ fn projection(
         .filter(|&v| !f.inst(v).is_dead() && f.inst(v).op != Opcode::Const);
     let cmp = f.inst(cond);
     if it.next()? != cond
-        || cmp.op != Opcode::BinOp
-        || !matches!(decode_binop(cmp.aux), BinaryOp::Eq | BinaryOp::Ne)
+        || !matches!(cmp.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne))
         || cmp.uses != 1
         || f.inst(ValueId(cmp.b)).op != Opcode::Const
     {

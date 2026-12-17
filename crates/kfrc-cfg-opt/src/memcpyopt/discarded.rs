@@ -29,7 +29,7 @@ fn candidate(f: &Function, bb: BlockId) -> Option<Plan> {
         return None;
     }
     let cmp = f.inst(cond);
-    if cmp.op != Opcode::BinOp || !matches!(decode_binop(cmp.aux), BinaryOp::Eq | BinaryOp::Ne) {
+    if !matches!(cmp.binary_op(), Some(BinaryOp::Eq | BinaryOp::Ne)) {
         return None;
     }
     let tag = tail.next()?;
