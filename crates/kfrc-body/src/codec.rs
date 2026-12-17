@@ -12,7 +12,7 @@ use crate::body::{
     AsmOptions, AsmReg, AsmRegClass, AsmRegSpec, AsmTemplatePiece, BitCountKind, DataBinding,
     DataObject, DataRelocation, FunctionAbi, FunnelDirection, IntegerIntrinsic,
 };
-use crate::fx_hash::HashMap;
+use crate::fx_hash::{HashMap, HashSet};
 use crate::oracle::{
     AggregateLayout, CastAbi, CastExtension, CastLane, EnumLayout, FieldLayout, FieldPerm,
     PassMode, RecordedTypes, ScalarAbi, SemanticAggregate, SizeAlign, TagEncoding, VectorLayout,
@@ -105,18 +105,8 @@ impl BinWriter {
     }
 
     #[inline]
-    pub fn write_var_u64(&mut self, mut v: u64) {
-        loop {
-            let mut byte = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                byte |= 0x80;
-            }
-            self.body.push(byte);
-            if v == 0 {
-                break;
-            }
-        }
+    pub fn write_var_u64(&mut self, v: u64) {
+        write_var_u64_raw(&mut self.body, v);
     }
 
     #[inline]
@@ -208,7 +198,9 @@ impl<'a> BinReader<'a> {
         };
         let n_strings = reader.read_usize()?;
         if n_strings > 1_000_000 {
-            return Err(format!("kfrc-ir codec: unreasonable string table size {n_strings}"));
+            return Err(format!(
+                "kfrc-ir codec: unreasonable string table size {n_strings}"
+            ));
         }
         let mut strings = Vec::with_capacity(n_strings);
         for _ in 0..n_strings {
@@ -247,14 +239,12 @@ impl<'a> BinReader<'a> {
 
     #[inline]
     pub fn read_u16(&mut self) -> Result<u16, String> {
-        u16::try_from(self.read_var_u64()?)
-            .map_err(|_| "kfrc-ir codec: u16 overflow".to_owned())
+        u16::try_from(self.read_var_u64()?).map_err(|_| "kfrc-ir codec: u16 overflow".to_owned())
     }
 
     #[inline]
     pub fn read_u32(&mut self) -> Result<u32, String> {
-        u32::try_from(self.read_var_u64()?)
-            .map_err(|_| "kfrc-ir codec: u32 overflow".to_owned())
+        u32::try_from(self.read_var_u64()?).map_err(|_| "kfrc-ir codec: u32 overflow".to_owned())
     }
 
     #[inline]
@@ -344,620 +334,283 @@ impl<'a> BinReader<'a> {
 
 // --- `kfrc-body` domain encoders & decoders ---
 
-pub fn encode_ty_id(w: &mut BinWriter, ty: TyId) {
-    w.write_u32(ty.0);
+/// One field on the versioned IR wire. The order of record fields and
+/// numeric enum tags is part of the format, independent of Rust layout.
+pub trait Wire: Sized {
+    /// Older fields use distinct diagnostics for invalid presence bytes.
+    const PRESENCE: &'static str = "Option tag";
+    fn encode(&self, w: &mut BinWriter);
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String>;
 }
 
-pub fn decode_ty_id(r: &mut BinReader<'_>) -> Result<TyId, String> {
-    Ok(TyId(r.read_u32()?))
+macro_rules! scalar {
+    ($($ty:ty => $write:ident, $read:ident;)*) => {$(
+        impl Wire for $ty {
+            #[inline]
+            fn encode(&self, w: &mut BinWriter) { w.$write(*self) }
+            #[inline]
+            fn decode(r: &mut BinReader<'_>) -> Result<Self, String> { r.$read() }
+        }
+    )*};
 }
 
-pub fn encode_mutability(w: &mut BinWriter, m: Mutability) {
-    w.write_u8(match m {
-        Mutability::Not => 0,
-        Mutability::Mut => 1,
-    });
+scalar! {
+    bool => write_bool, read_bool;
+    u8 => write_u8, read_u8;
+    u16 => write_u16, read_u16;
+    u32 => write_u32, read_u32;
+    u64 => write_u64, read_u64;
+    u128 => write_u128, read_u128;
+    i64 => write_i64, read_i64;
+    usize => write_usize, read_usize;
 }
 
-pub fn decode_mutability(r: &mut BinReader<'_>) -> Result<Mutability, String> {
-    match r.read_u8()? {
-        0 => Ok(Mutability::Not),
-        1 => Ok(Mutability::Mut),
-        t => Err(format!("kfrc-ir codec: bad Mutability tag {t}")),
+impl Wire for String {
+    fn encode(&self, w: &mut BinWriter) {
+        w.write_str(self)
+    }
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        r.read_str()
     }
 }
 
-pub fn encode_type_shape(w: &mut BinWriter, s: &TypeShape) {
-    match s {
-        TypeShape::Param { index, name } => {
-            w.write_u8(0);
-            w.write_u32(*index);
-            w.write_str(name);
+impl<T: Wire> Wire for Option<T> {
+    fn encode(&self, w: &mut BinWriter) {
+        w.write_bool(self.is_some());
+        if let Some(value) = self {
+            value.encode(w);
         }
-        TypeShape::Bool => w.write_u8(1),
-        TypeShape::Char => w.write_u8(2),
-        TypeShape::Int { width, signed } => {
-            w.write_u8(3);
-            w.write_u8(match width {
-                IntegerWidth::W8 => 0,
-                IntegerWidth::W16 => 1,
-                IntegerWidth::W32 => 2,
-                IntegerWidth::W64 => 3,
-                IntegerWidth::W128 => 4,
-                IntegerWidth::Pointer => 5,
-            });
-            w.write_bool(*signed);
-        }
-        TypeShape::Float { bits } => {
-            w.write_u8(4);
-            w.write_u8(*bits);
-        }
-        TypeShape::Simd {
-            element,
-            lanes,
-            nominal,
-        } => {
-            w.write_u8(5);
-            encode_ty_id(w, *element);
-            w.write_u16(*lanes);
-            match nominal {
-                None => w.write_u8(0),
-                Some(n) => {
-                    w.write_u8(1);
-                    w.write_str(n);
-                }
-            }
-        }
-        TypeShape::Unit => w.write_u8(6),
-        TypeShape::Never => w.write_u8(7),
-        TypeShape::Tuple(elems) => {
-            w.write_u8(8);
-            w.write_usize(elems.len());
-            for &e in elems {
-                encode_ty_id(w, e);
-            }
-        }
-        TypeShape::Array { element, length } => {
-            w.write_u8(9);
-            encode_ty_id(w, *element);
-            w.write_u64(*length);
-        }
-        TypeShape::Slice { element } => {
-            w.write_u8(10);
-            encode_ty_id(w, *element);
-        }
-        TypeShape::Str => w.write_u8(11),
-        TypeShape::Reference {
-            mutability,
-            pointee,
-        } => {
-            w.write_u8(12);
-            encode_mutability(w, *mutability);
-            encode_ty_id(w, *pointee);
-        }
-        TypeShape::RawPointer {
-            mutability,
-            pointee,
-        } => {
-            w.write_u8(13);
-            encode_mutability(w, *mutability);
-            encode_ty_id(w, *pointee);
-        }
-        TypeShape::PlaceAddress { pointee } => {
-            w.write_u8(14);
-            encode_ty_id(w, *pointee);
-        }
-        TypeShape::Adt { name } => {
-            w.write_u8(15);
-            w.write_str(name);
-        }
-        TypeShape::FunctionItem { name } => {
-            w.write_u8(16);
-            w.write_str(name);
-        }
-        TypeShape::Other { name } => {
-            w.write_u8(17);
-            w.write_str(name);
+    }
+
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        match r.read_u8()? {
+            0 => Ok(None),
+            1 => T::decode(r).map(Some),
+            t => Err(format!("kfrc-ir codec: bad {} {t}", T::PRESENCE)),
         }
     }
 }
 
-pub fn decode_type_shape(r: &mut BinReader<'_>) -> Result<TypeShape, String> {
-    match r.read_u8()? {
-        0 => Ok(TypeShape::Param {
-            index: r.read_u32()?,
-            name: r.read_str()?,
-        }),
-        1 => Ok(TypeShape::Bool),
-        2 => Ok(TypeShape::Char),
-        3 => {
-            let width = match r.read_u8()? {
-                0 => IntegerWidth::W8,
-                1 => IntegerWidth::W16,
-                2 => IntegerWidth::W32,
-                3 => IntegerWidth::W64,
-                4 => IntegerWidth::W128,
-                5 => IntegerWidth::Pointer,
-                t => return Err(format!("kfrc-ir codec: bad IntegerWidth tag {t}")),
-            };
-            Ok(TypeShape::Int {
-                width,
-                signed: r.read_bool()?,
-            })
-        }
-        4 => Ok(TypeShape::Float { bits: r.read_u8()? }),
-        5 => {
-            let element = decode_ty_id(r)?;
-            let lanes = r.read_u16()?;
-            let nominal = match r.read_u8()? {
-                0 => None,
-                1 => Some(r.read_str()?),
-                t => return Err(format!("kfrc-ir codec: bad Option tag {t}")),
-            };
-            Ok(TypeShape::Simd {
-                element,
-                lanes,
-                nominal,
-            })
-        }
-        6 => Ok(TypeShape::Unit),
-        7 => Ok(TypeShape::Never),
-        8 => {
-            let n = r.read_usize()?;
-            let mut elems = Vec::with_capacity(n);
-            for _ in 0..n {
-                elems.push(decode_ty_id(r)?);
-            }
-            Ok(TypeShape::Tuple(elems))
-        }
-        9 => Ok(TypeShape::Array {
-            element: decode_ty_id(r)?,
-            length: r.read_u64()?,
-        }),
-        10 => Ok(TypeShape::Slice {
-            element: decode_ty_id(r)?,
-        }),
-        11 => Ok(TypeShape::Str),
-        12 => Ok(TypeShape::Reference {
-            mutability: decode_mutability(r)?,
-            pointee: decode_ty_id(r)?,
-        }),
-        13 => Ok(TypeShape::RawPointer {
-            mutability: decode_mutability(r)?,
-            pointee: decode_ty_id(r)?,
-        }),
-        14 => Ok(TypeShape::PlaceAddress {
-            pointee: decode_ty_id(r)?,
-        }),
-        15 => Ok(TypeShape::Adt { name: r.read_str()? }),
-        16 => Ok(TypeShape::FunctionItem { name: r.read_str()? }),
-        17 => Ok(TypeShape::Other { name: r.read_str()? }),
-        t => Err(format!("kfrc-ir codec: bad TypeShape tag {t}")),
-    }
-}
-
-pub fn encode_size_align(w: &mut BinWriter, sa: SizeAlign) {
-    w.write_u64(sa.size);
-    w.write_u64(sa.align);
-}
-
-pub fn decode_size_align(r: &mut BinReader<'_>) -> Result<SizeAlign, String> {
-    Ok(SizeAlign {
-        size: r.read_u64()?,
-        align: r.read_u64()?,
-    })
-}
-
-pub fn encode_field_layout(w: &mut BinWriter, fl: FieldLayout) {
-    encode_ty_id(w, fl.ty);
-    w.write_u64(fl.offset);
-}
-
-pub fn decode_field_layout(r: &mut BinReader<'_>) -> Result<FieldLayout, String> {
-    Ok(FieldLayout {
-        ty: decode_ty_id(r)?,
-        offset: r.read_u64()?,
-    })
-}
-
-pub fn encode_aggregate_layout(w: &mut BinWriter, a: &AggregateLayout) {
-    w.write_usize(a.fields.len());
-    for &f in &a.fields {
-        encode_field_layout(w, f);
-    }
-    w.write_usize(a.variants.len());
-    for v in &a.variants {
-        w.write_usize(v.len());
-        for &f in v {
-            encode_field_layout(w, f);
+impl<T: Wire> Wire for Vec<T> {
+    fn encode(&self, w: &mut BinWriter) {
+        w.write_usize(self.len());
+        for value in self {
+            value.encode(w);
         }
     }
-}
 
-pub fn decode_aggregate_layout(r: &mut BinReader<'_>) -> Result<AggregateLayout, String> {
-    let nf = r.read_usize()?;
-    let mut fields = Vec::with_capacity(nf);
-    for _ in 0..nf {
-        fields.push(decode_field_layout(r)?);
-    }
-    let nv = r.read_usize()?;
-    let mut variants = Vec::with_capacity(nv);
-    for _ in 0..nv {
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
         let len = r.read_usize()?;
-        let mut vf = Vec::with_capacity(len);
+        let mut values = Vec::with_capacity(len.min(r.remaining()));
         for _ in 0..len {
-            vf.push(decode_field_layout(r)?);
+            values.push(T::decode(r)?);
         }
-        variants.push(vf);
+        Ok(values)
     }
-    Ok(AggregateLayout { fields, variants })
 }
 
-pub fn encode_enum_layout(w: &mut BinWriter, e: &EnumLayout) {
-    match e.tag {
-        None => w.write_u8(0),
-        Some(fl) => {
-            w.write_u8(1);
-            encode_field_layout(w, fl);
-        }
+impl<T: Wire> Wire for [T; 2] {
+    fn encode(&self, w: &mut BinWriter) {
+        self[0].encode(w);
+        self[1].encode(w);
     }
-    match &e.encoding {
-        TagEncoding::Empty => w.write_u8(0),
-        TagEncoding::Single {
-            variant,
-            discriminant,
-        } => {
-            w.write_u8(1);
-            w.write_u32(*variant);
-            w.write_u128(*discriminant);
-        }
-        TagEncoding::Direct { discriminants } => {
-            w.write_u8(2);
-            w.write_usize(discriminants.len());
-            for &d in discriminants {
-                w.write_u128(d);
+
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        Ok([T::decode(r)?, T::decode(r)?])
+    }
+}
+
+impl Wire for std::ops::RangeInclusive<u32> {
+    fn encode(&self, w: &mut BinWriter) {
+        w.write_u32(*self.start());
+        w.write_u32(*self.end());
+    }
+
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        Ok(r.read_u32()?..=r.read_u32()?)
+    }
+}
+
+// These macros are shared with kfrc-cfg-ir. Requiring exhaustive patterns
+// keeps additions to a record or variant from silently dropping fields.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! wire_record {
+    ($ty:ty $(, $label:literal)? => $($field:tt),+ $(,)?) => {
+        impl $crate::codec::Wire for $ty {
+            $(const PRESENCE: &'static str = $label;)?
+            fn encode(&self, w: &mut $crate::codec::BinWriter) {
+                $($crate::codec::Wire::encode(&self.$field, w);)+
+            }
+            fn decode(r: &mut $crate::codec::BinReader<'_>) -> Result<Self, String> {
+                Ok(Self { $($field: $crate::codec::Wire::decode(r)?),+ })
             }
         }
-        TagEncoding::Niche {
-            untagged_variant,
-            niche_variants,
-            niche_start,
-        } => {
-            w.write_u8(3);
-            w.write_u32(*untagged_variant);
-            w.write_u32(*niche_variants.start());
-            w.write_u32(*niche_variants.end());
-            w.write_u128(*niche_start);
-        }
-    }
-}
-
-pub fn decode_enum_layout(r: &mut BinReader<'_>) -> Result<EnumLayout, String> {
-    let tag = match r.read_u8()? {
-        0 => None,
-        1 => Some(decode_field_layout(r)?),
-        t => return Err(format!("kfrc-ir codec: bad Option tag {t}")),
     };
-    let encoding = match r.read_u8()? {
-        0 => TagEncoding::Empty,
-        1 => TagEncoding::Single {
-            variant: r.read_u32()?,
-            discriminant: r.read_u128()?,
-        },
-        2 => {
-            let n = r.read_usize()?;
-            let mut discriminants = Vec::with_capacity(n);
-            for _ in 0..n {
-                discriminants.push(r.read_u128()?);
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! wire_enum {
+    ($ty:ty, $label:literal { $($tag:literal => $variant:ident $(($item:ident))? $({$($field:ident),*})?),+ $(,)? }) => {
+        impl $crate::codec::Wire for $ty {
+            fn encode(&self, w: &mut $crate::codec::BinWriter) {
+                match self {
+                    $(Self::$variant $(($item))? $({$($field),*})? => {
+                        w.write_u8($tag);
+                        $($crate::codec::Wire::encode($item, w);)?
+                        $($($crate::codec::Wire::encode($field, w);)*)?
+                    })+
+                }
             }
-            TagEncoding::Direct { discriminants }
-        }
-        3 => {
-            let untagged_variant = r.read_u32()?;
-            let start = r.read_u32()?;
-            let end = r.read_u32()?;
-            let niche_start = r.read_u128()?;
-            TagEncoding::Niche {
-                untagged_variant,
-                niche_variants: start..=end,
-                niche_start,
+            #[deny(unreachable_patterns)]
+            fn decode(r: &mut $crate::codec::BinReader<'_>) -> Result<Self, String> {
+                match r.read_u8()? {
+                    $($tag => Ok(Self::$variant
+                        $(({ let $item = $crate::codec::Wire::decode(r)?; $item }))?
+                        $({$($field: $crate::codec::Wire::decode(r)?),*})?
+                    ),)+
+                    t => Err(format!("kfrc-ir codec: bad {} {t}", $label)),
+                }
             }
         }
-        t => return Err(format!("kfrc-ir codec: bad TagEncoding tag {t}")),
     };
-    Ok(EnumLayout { tag, encoding })
 }
 
-pub fn encode_vector_layout(w: &mut BinWriter, vl: VectorLayout) {
-    encode_ty_id(w, vl.element);
-    w.write_u32(vl.lanes);
-}
+wire_record!(TyId => 0);
+wire_record!(SizeAlign, "layout option" => size, align);
+wire_record!(FieldLayout => ty, offset);
+wire_record!(AggregateLayout => fields, variants);
+wire_record!(EnumLayout => tag, encoding);
+wire_record!(VectorLayout => element, lanes);
+wire_record!(SemanticAggregate => fields, variants);
+wire_record!(ScalarAbi => bits, extension, is_float);
+wire_record!(CastLane, "CastLane tag" => offset, bytes, is_float);
+wire_record!(CastAbi => size, lanes, consecutive, pad_i32, extension);
+wire_record!(FunctionAbi => args, ret, c_variadic);
+wire_record!(DataRelocation => offset, target, addend);
+wire_record!(SemanticLoopHint => kind, header_bb, step_bytes);
 
-pub fn decode_vector_layout(r: &mut BinReader<'_>) -> Result<VectorLayout, String> {
-    Ok(VectorLayout {
-        element: decode_ty_id(r)?,
-        lanes: r.read_u32()?,
-    })
-}
+wire_enum!(Mutability, "Mutability tag" { 0 => Not, 1 => Mut });
+wire_enum!(IntegerWidth, "IntegerWidth tag" {
+    0 => W8, 1 => W16, 2 => W32, 3 => W64, 4 => W128, 5 => Pointer,
+});
+wire_enum!(TypeShape, "TypeShape tag" {
+    0 => Param { index, name },
+    1 => Bool,
+    2 => Char,
+    3 => Int { width, signed },
+    4 => Float { bits },
+    5 => Simd { element, lanes, nominal },
+    6 => Unit,
+    7 => Never,
+    8 => Tuple(elems),
+    9 => Array { element, length },
+    10 => Slice { element },
+    11 => Str,
+    12 => Reference { mutability, pointee },
+    13 => RawPointer { mutability, pointee },
+    14 => PlaceAddress { pointee },
+    15 => Adt { name },
+    16 => FunctionItem { name },
+    17 => Other { name },
+});
+wire_enum!(TagEncoding, "TagEncoding tag" {
+    0 => Empty,
+    1 => Single { variant, discriminant },
+    2 => Direct { discriminants },
+    3 => Niche { untagged_variant, niche_variants, niche_start },
+});
+wire_enum!(ScalarValidity, "ScalarValidity tag" {
+    0 => Scalar(range),
+    1 => Pair { first, second, second_offset },
+});
+wire_enum!(FieldPerm, "FieldPerm tag" { 0 => None, 1 => Frozen, 2 => Unique });
+wire_enum!(CastExtension, "CastExtension tag" { 0 => None, 1 => Zero, 2 => Sign });
+wire_enum!(PassMode, "PassMode tag" {
+    0 => Ignore,
+    1 => Direct,
+    2 => DirectScalar(abi),
+    3 => Pair,
+    4 => ScalarPair(pair),
+    5 => Vector { bytes },
+    6 => Cast(cast),
+    7 => Indirect,
+    8 => IndirectOnStack,
+});
+wire_enum!(DataBinding, "DataBinding tag" {
+    0 => Local, 1 => Global { hidden }, 2 => Weak { hidden },
+});
+wire_enum!(BitCountKind, "BitCountKind" {
+    0 => Ones, 1 => LeadingZeros, 2 => TrailingZeros,
+});
+wire_enum!(FunnelDirection, "FunnelDirection" { 0 => Left, 1 => Right });
+wire_enum!(IntegerIntrinsic, "IntegerIntrinsic" {
+    0 => BitCount { kind, zero_poison },
+    1 => ByteSwap,
+    2 => BitReverse,
+    3 => FunnelShift { direction, amount_in_range },
+    4 => SaturatingAdd,
+    5 => SaturatingSub,
+});
+wire_enum!(HeapAllocKind, "HeapAllocKind" {
+    0 => BoxedObject, 1 => GrowableBuf, 2 => RawBytes,
+});
+wire_enum!(SemanticLoopKind, "SemanticLoopKind" {
+    0 => CountedSlice, 1 => ChunksExact, 2 => Windows,
+    3 => SliceIter, 4 => SliceCopyFromSlice, 5 => SliceEqCmp,
+});
+wire_enum!(AsmReg, "AsmReg" {
+    0 => Gpr(n), 1 => Xmm(n), 2 => Ymm(n), 3 => Zmm(n), 4 => OtherClobber,
+});
+wire_enum!(AsmRegClass, "AsmRegClass" {
+    0 => Reg, 1 => RegAbcd, 2 => RegByte, 3 => XmmReg, 4 => YmmReg, 5 => ZmmReg,
+});
+wire_enum!(AsmRegSpec, "AsmRegSpec" { 0 => Explicit(reg), 1 => Class(class) });
 
-pub fn encode_semantic_aggregate(w: &mut BinWriter, sa: &SemanticAggregate) {
-    w.write_usize(sa.fields.len());
-    for &f in &sa.fields {
-        encode_ty_id(w, f);
+impl Wire for ScalarValidRange {
+    fn encode(&self, w: &mut BinWriter) {
+        w.write_u8(self.bits());
+        w.write_u128(self.start());
+        w.write_u128(self.end());
     }
-    w.write_usize(sa.variants.len());
-    for v in &sa.variants {
-        w.write_usize(v.len());
-        for &f in v {
-            encode_ty_id(w, f);
-        }
-    }
-}
 
-pub fn decode_semantic_aggregate(r: &mut BinReader<'_>) -> Result<SemanticAggregate, String> {
-    let nf = r.read_usize()?;
-    let mut fields = Vec::with_capacity(nf);
-    for _ in 0..nf {
-        fields.push(decode_ty_id(r)?);
-    }
-    let nv = r.read_usize()?;
-    let mut variants = Vec::with_capacity(nv);
-    for _ in 0..nv {
-        let len = r.read_usize()?;
-        let mut vf = Vec::with_capacity(len);
-        for _ in 0..len {
-            vf.push(decode_ty_id(r)?);
-        }
-        variants.push(vf);
-    }
-    Ok(SemanticAggregate { fields, variants })
-}
-
-fn encode_valid_range(w: &mut BinWriter, vr: ScalarValidRange) {
-    w.write_u8(vr.bits());
-    w.write_u128(vr.start());
-    w.write_u128(vr.end());
-}
-
-fn decode_valid_range(r: &mut BinReader<'_>) -> Result<ScalarValidRange, String> {
-    let bits = r.read_u8()?;
-    let start = r.read_u128()?;
-    let end = r.read_u128()?;
-    ScalarValidRange::new(bits, start, end)
-        .ok_or_else(|| format!("kfrc-ir codec: invalid ScalarValidRange ({bits}, {start}, {end})"))
-}
-
-pub fn encode_scalar_validity(w: &mut BinWriter, sv: ScalarValidity) {
-    match sv {
-        ScalarValidity::Scalar(vr) => {
-            w.write_u8(0);
-            encode_valid_range(w, vr);
-        }
-        ScalarValidity::Pair {
-            first,
-            second,
-            second_offset,
-        } => {
-            w.write_u8(1);
-            match first {
-                None => w.write_u8(0),
-                Some(vr) => {
-                    w.write_u8(1);
-                    encode_valid_range(w, vr);
-                }
-            }
-            match second {
-                None => w.write_u8(0),
-                Some(vr) => {
-                    w.write_u8(1);
-                    encode_valid_range(w, vr);
-                }
-            }
-            w.write_u64(second_offset);
-        }
-    }
-}
-
-pub fn decode_scalar_validity(r: &mut BinReader<'_>) -> Result<ScalarValidity, String> {
-    match r.read_u8()? {
-        0 => Ok(ScalarValidity::Scalar(decode_valid_range(r)?)),
-        1 => {
-            let first = match r.read_u8()? {
-                0 => None,
-                1 => Some(decode_valid_range(r)?),
-                t => return Err(format!("kfrc-ir codec: bad Option tag {t}")),
-            };
-            let second = match r.read_u8()? {
-                0 => None,
-                1 => Some(decode_valid_range(r)?),
-                t => return Err(format!("kfrc-ir codec: bad Option tag {t}")),
-            };
-            let second_offset = r.read_u64()?;
-            Ok(ScalarValidity::Pair {
-                first,
-                second,
-                second_offset,
-            })
-        }
-        t => Err(format!("kfrc-ir codec: bad ScalarValidity tag {t}")),
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        let bits = r.read_u8()?;
+        let start = r.read_u128()?;
+        let end = r.read_u128()?;
+        Self::new(bits, start, end).ok_or_else(|| {
+            format!("kfrc-ir codec: invalid ScalarValidRange ({bits}, {start}, {end})")
+        })
     }
 }
 
-pub fn encode_field_perm(w: &mut BinWriter, p: FieldPerm) {
-    w.write_u8(match p {
-        FieldPerm::None => 0,
-        FieldPerm::Frozen => 1,
-        FieldPerm::Unique => 2,
-    });
+// Keep the original by-value and borrowed public codec entry points.
+macro_rules! codec_api {
+    ($($encode:ident, $decode:ident, $arg:ty => $ty:ty;)*) => {$(
+        pub fn $encode(w: &mut BinWriter, value: $arg) { value.encode(w); }
+        pub fn $decode(r: &mut BinReader<'_>) -> Result<$ty, String> { Wire::decode(r) }
+    )*};
 }
 
-pub fn decode_field_perm(r: &mut BinReader<'_>) -> Result<FieldPerm, String> {
-    match r.read_u8()? {
-        0 => Ok(FieldPerm::None),
-        1 => Ok(FieldPerm::Frozen),
-        2 => Ok(FieldPerm::Unique),
-        t => Err(format!("kfrc-ir codec: bad FieldPerm tag {t}")),
-    }
-}
-
-fn encode_cast_ext(w: &mut BinWriter, ext: CastExtension) {
-    w.write_u8(match ext {
-        CastExtension::None => 0,
-        CastExtension::Zero => 1,
-        CastExtension::Sign => 2,
-    });
-}
-
-fn decode_cast_ext(r: &mut BinReader<'_>) -> Result<CastExtension, String> {
-    match r.read_u8()? {
-        0 => Ok(CastExtension::None),
-        1 => Ok(CastExtension::Zero),
-        2 => Ok(CastExtension::Sign),
-        t => Err(format!("kfrc-ir codec: bad CastExtension tag {t}")),
-    }
-}
-
-fn encode_scalar_abi(w: &mut BinWriter, s: ScalarAbi) {
-    w.write_u8(s.bits);
-    encode_cast_ext(w, s.extension);
-    w.write_bool(s.is_float);
-}
-
-fn decode_scalar_abi(r: &mut BinReader<'_>) -> Result<ScalarAbi, String> {
-    Ok(ScalarAbi {
-        bits: r.read_u8()?,
-        extension: decode_cast_ext(r)?,
-        is_float: r.read_bool()?,
-    })
-}
-
-pub fn encode_pass_mode(w: &mut BinWriter, pm: PassMode) {
-    match pm {
-        PassMode::Ignore => w.write_u8(0),
-        PassMode::Direct => w.write_u8(1),
-        PassMode::DirectScalar(s) => {
-            w.write_u8(2);
-            encode_scalar_abi(w, s);
-        }
-        PassMode::Pair => w.write_u8(3),
-        PassMode::ScalarPair([a, b]) => {
-            w.write_u8(4);
-            encode_scalar_abi(w, a);
-            encode_scalar_abi(w, b);
-        }
-        PassMode::Vector { bytes } => {
-            w.write_u8(5);
-            w.write_u8(bytes);
-        }
-        PassMode::Cast(c) => {
-            w.write_u8(6);
-            w.write_u64(c.size);
-            for lane in c.lanes {
-                match lane {
-                    None => w.write_u8(0),
-                    Some(l) => {
-                        w.write_u8(1);
-                        w.write_u64(l.offset);
-                        w.write_u8(l.bytes);
-                        w.write_bool(l.is_float);
-                    }
-                }
-            }
-            w.write_bool(c.consecutive);
-            w.write_bool(c.pad_i32);
-            encode_cast_ext(w, c.extension);
-        }
-        PassMode::Indirect => w.write_u8(7),
-        PassMode::IndirectOnStack => w.write_u8(8),
-    }
-}
-
-pub fn decode_pass_mode(r: &mut BinReader<'_>) -> Result<PassMode, String> {
-    match r.read_u8()? {
-        0 => Ok(PassMode::Ignore),
-        1 => Ok(PassMode::Direct),
-        2 => Ok(PassMode::DirectScalar(decode_scalar_abi(r)?)),
-        3 => Ok(PassMode::Pair),
-        4 => Ok(PassMode::ScalarPair([
-            decode_scalar_abi(r)?,
-            decode_scalar_abi(r)?,
-        ])),
-        5 => Ok(PassMode::Vector { bytes: r.read_u8()? }),
-        6 => {
-            let size = r.read_u64()?;
-            let mut lanes = [None; 2];
-            for slot in &mut lanes {
-                *slot = match r.read_u8()? {
-                    0 => None,
-                    1 => Some(CastLane {
-                        offset: r.read_u64()?,
-                        bytes: r.read_u8()?,
-                        is_float: r.read_bool()?,
-                    }),
-                    t => return Err(format!("kfrc-ir codec: bad CastLane tag {t}")),
-                };
-            }
-            Ok(PassMode::Cast(CastAbi {
-                size,
-                lanes,
-                consecutive: r.read_bool()?,
-                pad_i32: r.read_bool()?,
-                extension: decode_cast_ext(r)?,
-            }))
-        }
-        7 => Ok(PassMode::Indirect),
-        8 => Ok(PassMode::IndirectOnStack),
-        t => Err(format!("kfrc-ir codec: bad PassMode tag {t}")),
-    }
-}
-
-pub fn encode_function_abi(w: &mut BinWriter, abi: &FunctionAbi) {
-    w.write_usize(abi.args.len());
-    for &a in &abi.args {
-        encode_pass_mode(w, a);
-    }
-    encode_pass_mode(w, abi.ret);
-    w.write_bool(abi.c_variadic);
-}
-
-pub fn decode_function_abi(r: &mut BinReader<'_>) -> Result<FunctionAbi, String> {
-    let n = r.read_usize()?;
-    let mut args = Vec::with_capacity(n);
-    for _ in 0..n {
-        args.push(decode_pass_mode(r)?);
-    }
-    Ok(FunctionAbi {
-        args,
-        ret: decode_pass_mode(r)?,
-        c_variadic: r.read_bool()?,
-    })
-}
-
-pub fn encode_data_binding(w: &mut BinWriter, b: DataBinding) {
-    match b {
-        DataBinding::Local => w.write_u8(0),
-        DataBinding::Global { hidden } => {
-            w.write_u8(1);
-            w.write_bool(hidden);
-        }
-        DataBinding::Weak { hidden } => {
-            w.write_u8(2);
-            w.write_bool(hidden);
-        }
-    }
-}
-
-pub fn decode_data_binding(r: &mut BinReader<'_>) -> Result<DataBinding, String> {
-    match r.read_u8()? {
-        0 => Ok(DataBinding::Local),
-        1 => Ok(DataBinding::Global {
-            hidden: r.read_bool()?,
-        }),
-        2 => Ok(DataBinding::Weak {
-            hidden: r.read_bool()?,
-        }),
-        t => Err(format!("kfrc-ir codec: bad DataBinding tag {t}")),
-    }
+codec_api! {
+    encode_ty_id, decode_ty_id, TyId => TyId;
+    encode_mutability, decode_mutability, Mutability => Mutability;
+    encode_type_shape, decode_type_shape, &TypeShape => TypeShape;
+    encode_size_align, decode_size_align, SizeAlign => SizeAlign;
+    encode_field_layout, decode_field_layout, FieldLayout => FieldLayout;
+    encode_aggregate_layout, decode_aggregate_layout, &AggregateLayout => AggregateLayout;
+    encode_enum_layout, decode_enum_layout, &EnumLayout => EnumLayout;
+    encode_vector_layout, decode_vector_layout, VectorLayout => VectorLayout;
+    encode_semantic_aggregate, decode_semantic_aggregate, &SemanticAggregate => SemanticAggregate;
+    encode_scalar_validity, decode_scalar_validity, ScalarValidity => ScalarValidity;
+    encode_field_perm, decode_field_perm, FieldPerm => FieldPerm;
+    encode_pass_mode, decode_pass_mode, PassMode => PassMode;
+    encode_function_abi, decode_function_abi, &FunctionAbi => FunctionAbi;
+    encode_data_binding, decode_data_binding, DataBinding => DataBinding;
+    encode_integer_intrinsic, decode_integer_intrinsic, &IntegerIntrinsic => IntegerIntrinsic;
+    encode_semantic_loop_hint, decode_semantic_loop_hint, SemanticLoopHint => SemanticLoopHint;
+    encode_asm_reg_spec, decode_asm_reg_spec, AsmRegSpec => AsmRegSpec;
 }
 
 pub fn encode_data_object(w: &mut BinWriter, obj: &DataObject) {
@@ -969,12 +622,7 @@ pub fn encode_data_object(w: &mut BinWriter, obj: &DataObject) {
         | (u8::from(obj.thread_local) << 1)
         | (u8::from(obj.unnamed_address) << 2);
     w.write_u8(flags);
-    w.write_usize(obj.relocations.len());
-    for rel in &obj.relocations {
-        w.write_u64(rel.offset);
-        w.write_str(&rel.target);
-        w.write_i64(rel.addend);
-    }
+    obj.relocations.encode(w);
 }
 
 pub fn decode_data_object(r: &mut BinReader<'_>) -> Result<DataObject, String> {
@@ -983,15 +631,7 @@ pub fn decode_data_object(r: &mut BinReader<'_>) -> Result<DataObject, String> {
     let bytes = Arc::new(r.read_bytes()?);
     let align = r.read_u64()?;
     let flags = r.read_u8()?;
-    let n_rel = r.read_usize()?;
-    let mut relocations = Vec::with_capacity(n_rel);
-    for _ in 0..n_rel {
-        relocations.push(DataRelocation {
-            offset: r.read_u64()?,
-            target: r.read_str()?,
-            addend: r.read_i64()?,
-        });
-    }
+    let relocations = Vec::decode(r)?;
     Ok(DataObject {
         symbol,
         binding,
@@ -1004,108 +644,21 @@ pub fn decode_data_object(r: &mut BinReader<'_>) -> Result<DataObject, String> {
     })
 }
 
-pub fn encode_integer_intrinsic(w: &mut BinWriter, intr: &IntegerIntrinsic) {
-    match intr {
-        IntegerIntrinsic::BitCount { kind, zero_poison } => {
-            w.write_u8(0);
-            w.write_u8(match kind {
-                BitCountKind::Ones => 0,
-                BitCountKind::LeadingZeros => 1,
-                BitCountKind::TrailingZeros => 2,
-            });
-            w.write_bool(*zero_poison);
-        }
-        IntegerIntrinsic::ByteSwap => w.write_u8(1),
-        IntegerIntrinsic::BitReverse => w.write_u8(2),
-        IntegerIntrinsic::FunnelShift {
-            direction,
-            amount_in_range,
-        } => {
-            w.write_u8(3);
-            w.write_u8(match direction {
-                FunnelDirection::Left => 0,
-                FunnelDirection::Right => 1,
-            });
-            w.write_bool(*amount_in_range);
-        }
-        IntegerIntrinsic::SaturatingAdd => w.write_u8(4),
-        IntegerIntrinsic::SaturatingSub => w.write_u8(5),
-    }
-}
-
-pub fn decode_integer_intrinsic(r: &mut BinReader<'_>) -> Result<IntegerIntrinsic, String> {
-    match r.read_u8()? {
-        0 => {
-            let kind = match r.read_u8()? {
-                0 => BitCountKind::Ones,
-                1 => BitCountKind::LeadingZeros,
-                2 => BitCountKind::TrailingZeros,
-                t => return Err(format!("kfrc-ir codec: bad BitCountKind {t}")),
-            };
-            Ok(IntegerIntrinsic::BitCount {
-                kind,
-                zero_poison: r.read_bool()?,
-            })
-        }
-        1 => Ok(IntegerIntrinsic::ByteSwap),
-        2 => Ok(IntegerIntrinsic::BitReverse),
-        3 => {
-            let direction = match r.read_u8()? {
-                0 => FunnelDirection::Left,
-                1 => FunnelDirection::Right,
-                t => return Err(format!("kfrc-ir codec: bad FunnelDirection {t}")),
-            };
-            Ok(IntegerIntrinsic::FunnelShift {
-                direction,
-                amount_in_range: r.read_bool()?,
-            })
-        }
-        4 => Ok(IntegerIntrinsic::SaturatingAdd),
-        5 => Ok(IntegerIntrinsic::SaturatingSub),
-        t => Err(format!("kfrc-ir codec: bad IntegerIntrinsic {t}")),
-    }
-}
-
 pub fn encode_heap_alloc_decl(w: &mut BinWriter, d: HeapAllocDecl) {
-    w.write_u8(d.kind as u8);
-    match d.elem_ty {
-        None => w.write_u8(0),
-        Some(ty) => {
-            w.write_u8(1);
-            encode_ty_id(w, ty);
-        }
-    }
+    d.kind.encode(w);
+    d.elem_ty.encode(w);
     let flags = u8::from(d.zeroed)
         | (u8::from(d.elem_needs_drop) << 1)
         | (u8::from(d.elidable_std_alloc) << 2);
     w.write_u8(flags);
-    match d.alloc_sym {
-        None => w.write_u8(0),
-        Some(s) => {
-            w.write_u8(1);
-            w.write_u32(s);
-        }
-    }
+    d.alloc_sym.encode(w);
 }
 
 pub fn decode_heap_alloc_decl(r: &mut BinReader<'_>) -> Result<HeapAllocDecl, String> {
-    let kind = match r.read_u8()? {
-        0 => HeapAllocKind::BoxedObject,
-        1 => HeapAllocKind::GrowableBuf,
-        2 => HeapAllocKind::RawBytes,
-        t => return Err(format!("kfrc-ir codec: bad HeapAllocKind {t}")),
-    };
-    let elem_ty = match r.read_u8()? {
-        0 => None,
-        1 => Some(decode_ty_id(r)?),
-        t => return Err(format!("kfrc-ir codec: bad Option tag {t}")),
-    };
+    let kind = HeapAllocKind::decode(r)?;
+    let elem_ty = Option::decode(r)?;
     let flags = r.read_u8()?;
-    let alloc_sym = match r.read_u8()? {
-        0 => None,
-        1 => Some(r.read_u32()?),
-        t => return Err(format!("kfrc-ir codec: bad Option tag {t}")),
-    };
+    let alloc_sym = Option::decode(r)?;
     Ok(HeapAllocDecl {
         kind,
         elem_ty,
@@ -1114,96 +667,6 @@ pub fn decode_heap_alloc_decl(r: &mut BinReader<'_>) -> Result<HeapAllocDecl, St
         elidable_std_alloc: (flags & 4) != 0,
         alloc_sym,
     })
-}
-
-pub fn encode_semantic_loop_hint(w: &mut BinWriter, h: SemanticLoopHint) {
-    w.write_u8(h.kind as u8);
-    w.write_u32(h.header_bb);
-    w.write_u32(h.step_bytes);
-}
-
-pub fn decode_semantic_loop_hint(r: &mut BinReader<'_>) -> Result<SemanticLoopHint, String> {
-    let kind = match r.read_u8()? {
-        0 => SemanticLoopKind::CountedSlice,
-        1 => SemanticLoopKind::ChunksExact,
-        2 => SemanticLoopKind::Windows,
-        3 => SemanticLoopKind::SliceIter,
-        4 => SemanticLoopKind::SliceCopyFromSlice,
-        5 => SemanticLoopKind::SliceEqCmp,
-        t => return Err(format!("kfrc-ir codec: bad SemanticLoopKind {t}")),
-    };
-    Ok(SemanticLoopHint {
-        kind,
-        header_bb: r.read_u32()?,
-        step_bytes: r.read_u32()?,
-    })
-}
-
-pub fn encode_asm_reg_spec(w: &mut BinWriter, spec: AsmRegSpec) {
-    match spec {
-        AsmRegSpec::Explicit(reg) => {
-            w.write_u8(0);
-            match reg {
-                AsmReg::Gpr(n) => {
-                    w.write_u8(0);
-                    w.write_u8(n);
-                }
-                AsmReg::Xmm(n) => {
-                    w.write_u8(1);
-                    w.write_u8(n);
-                }
-                AsmReg::Ymm(n) => {
-                    w.write_u8(2);
-                    w.write_u8(n);
-                }
-                AsmReg::Zmm(n) => {
-                    w.write_u8(3);
-                    w.write_u8(n);
-                }
-                AsmReg::OtherClobber => w.write_u8(4),
-            }
-        }
-        AsmRegSpec::Class(cls) => {
-            w.write_u8(1);
-            w.write_u8(match cls {
-                AsmRegClass::Reg => 0,
-                AsmRegClass::RegAbcd => 1,
-                AsmRegClass::RegByte => 2,
-                AsmRegClass::XmmReg => 3,
-                AsmRegClass::YmmReg => 4,
-                AsmRegClass::ZmmReg => 5,
-            });
-        }
-    }
-}
-
-pub fn decode_asm_reg_spec(r: &mut BinReader<'_>) -> Result<AsmRegSpec, String> {
-    match r.read_u8()? {
-        0 => {
-            let reg = match r.read_u8()? {
-                0 => AsmReg::Gpr(r.read_u8()?),
-                1 => AsmReg::Xmm(r.read_u8()?),
-                2 => AsmReg::Ymm(r.read_u8()?),
-                3 => AsmReg::Zmm(r.read_u8()?),
-                4 => AsmReg::OtherClobber,
-                t => return Err(format!("kfrc-ir codec: bad AsmReg {t}")),
-            };
-            Ok(AsmRegSpec::Explicit(reg))
-        }
-        1 => {
-            let cls = match r.read_u8()? {
-                0 => AsmRegClass::Reg,
-                1 => AsmRegClass::RegAbcd,
-                2 => AsmRegClass::RegByte,
-                3 => AsmRegClass::XmmReg,
-                4 => AsmRegClass::YmmReg,
-                5 => AsmRegClass::ZmmReg,
-                t => return Err(format!("kfrc-ir codec: bad AsmRegClass {t}")),
-            };
-            Ok(AsmRegSpec::Class(cls))
-        }
-        t => Err(format!("kfrc-ir codec: bad AsmRegSpec {t}")),
-    }
 }
 
 pub fn encode_asm_template_piece(w: &mut BinWriter, p: &AsmTemplatePiece) {
@@ -1273,6 +736,44 @@ pub fn decode_asm_options(r: &mut BinReader<'_>) -> Result<AsmOptions, String> {
         nostack: (bits & (1 << 6)) != 0,
         clobber_abi_c: (bits & (1 << 7)) != 0,
     })
+}
+
+// Sort by type ID for a stable stream independent of hash table order.
+impl<T: Wire> Wire for HashMap<TyId, T> {
+    fn encode(&self, w: &mut BinWriter) {
+        let mut entries: Vec<_> = self.iter().collect();
+        entries.sort_unstable_by_key(|(ty, _)| ty.0);
+        w.write_usize(entries.len());
+        for (ty, value) in entries {
+            ty.encode(w);
+            value.encode(w);
+        }
+    }
+
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        let mut map = Self::default();
+        for _ in 0..r.read_usize()? {
+            map.insert(TyId::decode(r)?, T::decode(r)?);
+        }
+        Ok(map)
+    }
+}
+
+impl Wire for HashSet<TyId> {
+    fn encode(&self, w: &mut BinWriter) {
+        let mut keys: Vec<_> = self.iter().copied().collect();
+        keys.sort_unstable();
+        keys.encode(w);
+    }
+
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        let n = r.read_usize()?;
+        let mut set = Self::with_capacity_and_hasher(n.min(r.remaining()), Default::default());
+        for _ in 0..n {
+            set.insert(TyId::decode(r)?);
+        }
+        Ok(set)
+    }
 }
 
 /// Encode only the local layer of `RecordedTypes` (skipping `base`, which is encoded once per crate).

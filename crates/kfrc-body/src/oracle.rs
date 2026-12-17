@@ -467,6 +467,33 @@ pub struct RecordedTypes {
     field_permissions: HashMap<TyId, Vec<FieldPerm>>,
 }
 
+macro_rules! type_layer {
+    ($($field:ident),+ $(,)?) => {
+        pub(crate) fn encode_layer(&self, w: &mut crate::codec::BinWriter) {
+            use crate::codec::Wire;
+            let shapes = self.table.shapes();
+            w.write_usize(shapes.len());
+            for shape in shapes {
+                shape.encode(w);
+            }
+            $(self.$field.encode(w);)+
+        }
+
+        pub(crate) fn decode_layer(
+            r: &mut crate::codec::BinReader<'_>,
+            base: Option<std::sync::Arc<RecordedTypes>>,
+        ) -> Result<Self, String> {
+            use crate::codec::Wire;
+            let mut out = base.map_or_else(Self::new, Self::with_base);
+            for _ in 0..r.read_usize()? {
+                out.table.intern(TypeShape::decode(r)?);
+            }
+            $(out.$field = Wire::decode(r)?;)+
+            Ok(out)
+        }
+    };
+}
+
 impl RecordedTypes {
     pub fn new() -> Self {
         Self::default()
@@ -496,273 +523,14 @@ impl RecordedTypes {
         self.base.as_ref()
     }
 
-    /// Encode this `RecordedTypes` layer (excluding `self.base`, which is encoded once per crate).
-    pub(crate) fn encode_layer(&self, w: &mut crate::codec::BinWriter) {
-        use crate::codec::*;
-        let shapes = self.table.shapes();
-        w.write_usize(shapes.len());
-        for shape in shapes {
-            encode_type_shape(w, shape);
-        }
-        w.write_usize(self.layouts.len());
-        for sa in &self.layouts {
-            match sa {
-                None => w.write_u8(0),
-                Some(v) => {
-                    w.write_u8(1);
-                    encode_size_align(w, *v);
-                }
-            }
-        }
-        let mut aggs: Vec<_> = self.aggregates.iter().collect();
-        aggs.sort_by_key(|(k, _)| k.0);
-        w.write_usize(aggs.len());
-        for (&k, v) in aggs {
-            encode_ty_id(w, k);
-            encode_aggregate_layout(w, v);
-        }
-        let mut pairs: Vec<_> = self.abi_pairs.iter().collect();
-        pairs.sort_by_key(|(k, _)| k.0);
-        w.write_usize(pairs.len());
-        for (&k, v) in pairs {
-            encode_ty_id(w, k);
-            encode_field_layout(w, v[0]);
-            encode_field_layout(w, v[1]);
-        }
-        let mut enums: Vec<_> = self.enums.iter().collect();
-        enums.sort_by_key(|(k, _)| k.0);
-        w.write_usize(enums.len());
-        for (&k, v) in enums {
-            encode_ty_id(w, k);
-            encode_enum_layout(w, v);
-        }
-        let encode_ty_set = |w: &mut BinWriter, set: &HashSet<TyId>| {
-            let mut items: Vec<TyId> = set.iter().copied().collect();
-            items.sort_by_key(|t| t.0);
-            w.write_usize(items.len());
-            for t in items {
-                encode_ty_id(w, t);
-            }
-        };
-        encode_ty_set(w, &self.unions);
-        let mut vecs: Vec<_> = self.vectors.iter().collect();
-        vecs.sort_by_key(|(k, _)| k.0);
-        w.write_usize(vecs.len());
-        for (&k, &v) in vecs {
-            encode_ty_id(w, k);
-            encode_vector_layout(w, v);
-        }
-        let mut mu: Vec<_> = self.maybe_uninit.iter().collect();
-        mu.sort_by_key(|(k, _)| k.0);
-        w.write_usize(mu.len());
-        for (&k, &v) in mu {
-            encode_ty_id(w, k);
-            encode_ty_id(w, v);
-        }
-        encode_ty_set(w, &self.unsized_types);
-        encode_ty_set(w, &self.thin_unsized);
-        let mut sst: Vec<_> = self.static_slice_tails.iter().collect();
-        sst.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sst.len());
-        for (&k, &v) in sst {
-            encode_ty_id(w, k);
-            w.write_u32(v);
-        }
-        encode_ty_set(w, &self.ordering);
-        let mut re: Vec<_> = self.result_err.iter().collect();
-        re.sort_by_key(|(k, _)| k.0);
-        w.write_usize(re.len());
-        for (&k, &v) in re {
-            encode_ty_id(w, k);
-            w.write_u32(v);
-        }
-        let mut sa: Vec<_> = self.semantic_aggregates.iter().collect();
-        sa.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sa.len());
-        for (&k, v) in sa {
-            encode_ty_id(w, k);
-            encode_semantic_aggregate(w, v);
-        }
-        let mut sd: Vec<_> = self.semantic_discriminants.iter().collect();
-        sd.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sd.len());
-        for (&k, v) in sd {
-            encode_ty_id(w, k);
-            w.write_usize(v.len());
-            for &d in v {
-                w.write_u128(d);
-            }
-        }
-        let mut si: Vec<_> = self.semantic_inhabited_variants.iter().collect();
-        si.sort_by_key(|(k, _)| k.0);
-        w.write_usize(si.len());
-        for (&k, v) in si {
-            encode_ty_id(w, k);
-            w.write_usize(v.len());
-            for &iv in v {
-                w.write_u32(iv);
-            }
-        }
-        let mut sv: Vec<_> = self.scalar_validity.iter().collect();
-        sv.sort_by_key(|(k, _)| k.0);
-        w.write_usize(sv.len());
-        for (&k, &v) in sv {
-            encode_ty_id(w, k);
-            encode_scalar_validity(w, v);
-        }
-        encode_ty_set(w, &self.freeze_types);
-        encode_ty_set(w, &self.unpin_types);
-        encode_ty_set(w, &self.unsafe_cells);
-        let mut ffm: Vec<_> = self.field_freeze_masks.iter().collect();
-        ffm.sort_by_key(|(k, _)| k.0);
-        w.write_usize(ffm.len());
-        for (&k, &v) in ffm {
-            encode_ty_id(w, k);
-            w.write_u64(v);
-        }
-        let mut fp: Vec<_> = self.field_permissions.iter().collect();
-        fp.sort_by_key(|(k, _)| k.0);
-        w.write_usize(fp.len());
-        for (&k, v) in fp {
-            encode_ty_id(w, k);
-            w.write_usize(v.len());
-            for &p in v {
-                encode_field_perm(w, p);
-            }
-        }
-    }
-
-    pub(crate) fn decode_layer(
-        r: &mut crate::codec::BinReader<'_>,
-        base: Option<std::sync::Arc<RecordedTypes>>,
-    ) -> Result<Self, String> {
-        use crate::codec::*;
-        let mut out = match base {
-            Some(b) => Self::with_base(b),
-            None => Self::new(),
-        };
-        let n_shapes = r.read_usize()?;
-        for _ in 0..n_shapes {
-            let shape = decode_type_shape(r)?;
-            out.table.intern(shape);
-        }
-        let n_layouts = r.read_usize()?;
-        out.layouts = Vec::with_capacity(n_layouts);
-        for _ in 0..n_layouts {
-            let v = match r.read_u8()? {
-                0 => None,
-                1 => Some(decode_size_align(r)?),
-                t => return Err(format!("kfrc-ir codec: bad layout option {t}")),
-            };
-            out.layouts.push(v);
-        }
-        let n_aggs = r.read_usize()?;
-        for _ in 0..n_aggs {
-            let k = decode_ty_id(r)?;
-            let v = decode_aggregate_layout(r)?;
-            out.aggregates.insert(k, v);
-        }
-        let n_pairs = r.read_usize()?;
-        for _ in 0..n_pairs {
-            let k = decode_ty_id(r)?;
-            let a = decode_field_layout(r)?;
-            let b = decode_field_layout(r)?;
-            out.abi_pairs.insert(k, [a, b]);
-        }
-        let n_enums = r.read_usize()?;
-        for _ in 0..n_enums {
-            let k = decode_ty_id(r)?;
-            let v = decode_enum_layout(r)?;
-            out.enums.insert(k, v);
-        }
-        let decode_ty_set = |r: &mut BinReader<'_>| -> Result<HashSet<TyId>, String> {
-            let n = r.read_usize()?;
-            let mut s = HashSet::with_capacity_and_hasher(n, Default::default());
-            for _ in 0..n {
-                s.insert(decode_ty_id(r)?);
-            }
-            Ok(s)
-        };
-        out.unions = decode_ty_set(r)?;
-        let n_vecs = r.read_usize()?;
-        for _ in 0..n_vecs {
-            let k = decode_ty_id(r)?;
-            let v = decode_vector_layout(r)?;
-            out.vectors.insert(k, v);
-        }
-        let n_mu = r.read_usize()?;
-        for _ in 0..n_mu {
-            let k = decode_ty_id(r)?;
-            let v = decode_ty_id(r)?;
-            out.maybe_uninit.insert(k, v);
-        }
-        out.unsized_types = decode_ty_set(r)?;
-        out.thin_unsized = decode_ty_set(r)?;
-        let n_sst = r.read_usize()?;
-        for _ in 0..n_sst {
-            let k = decode_ty_id(r)?;
-            let v = r.read_u32()?;
-            out.static_slice_tails.insert(k, v);
-        }
-        out.ordering = decode_ty_set(r)?;
-        let n_re = r.read_usize()?;
-        for _ in 0..n_re {
-            let k = decode_ty_id(r)?;
-            let v = r.read_u32()?;
-            out.result_err.insert(k, v);
-        }
-        let n_sa = r.read_usize()?;
-        for _ in 0..n_sa {
-            let k = decode_ty_id(r)?;
-            let v = decode_semantic_aggregate(r)?;
-            out.semantic_aggregates.insert(k, v);
-        }
-        let n_sd = r.read_usize()?;
-        for _ in 0..n_sd {
-            let k = decode_ty_id(r)?;
-            let len = r.read_usize()?;
-            let mut ds = Vec::with_capacity(len);
-            for _ in 0..len {
-                ds.push(r.read_u128()?);
-            }
-            out.semantic_discriminants.insert(k, ds);
-        }
-        let n_si = r.read_usize()?;
-        for _ in 0..n_si {
-            let k = decode_ty_id(r)?;
-            let len = r.read_usize()?;
-            let mut ivs = Vec::with_capacity(len);
-            for _ in 0..len {
-                ivs.push(r.read_u32()?);
-            }
-            out.semantic_inhabited_variants.insert(k, ivs);
-        }
-        let n_sv = r.read_usize()?;
-        for _ in 0..n_sv {
-            let k = decode_ty_id(r)?;
-            let v = decode_scalar_validity(r)?;
-            out.scalar_validity.insert(k, v);
-        }
-        out.freeze_types = decode_ty_set(r)?;
-        out.unpin_types = decode_ty_set(r)?;
-        out.unsafe_cells = decode_ty_set(r)?;
-        let n_ffm = r.read_usize()?;
-        for _ in 0..n_ffm {
-            let k = decode_ty_id(r)?;
-            let v = r.read_u64()?;
-            out.field_freeze_masks.insert(k, v);
-        }
-        let n_fp = r.read_usize()?;
-        for _ in 0..n_fp {
-            let k = decode_ty_id(r)?;
-            let len = r.read_usize()?;
-            let mut perms = Vec::with_capacity(len);
-            for _ in 0..len {
-                perms.push(decode_field_perm(r)?);
-            }
-            out.field_permissions.insert(k, perms);
-        }
-        Ok(out)
+    // Only local entries are serialized. Interning the shapes in their
+    // original order preserves the layer's indices relative to the base.
+    type_layer! {
+        layouts, aggregates, abi_pairs, enums, unions, vectors, maybe_uninit,
+        unsized_types, thin_unsized, static_slice_tails, ordering, result_err,
+        semantic_aggregates, semantic_discriminants, semantic_inhabited_variants,
+        scalar_validity, freeze_types, unpin_types, unsafe_cells, field_freeze_masks,
+        field_permissions,
     }
 
     #[inline]
