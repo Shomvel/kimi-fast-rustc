@@ -321,9 +321,7 @@ fn run_one_round(func: &mut Function, stats: &mut MemcpyOptStats, rpo: &[BlockId
                 let r = func.inst(v);
                 if r.is_dead() { return false; }
                 match r.op {
-                    Opcode::StorageDead => {
-                        matches!(dest, ElideDest::LocalSlot { sid, .. } if sid.0 == r.aux)
-                    }
+                    Opcode::StorageDead => matches!(dest, ElideDest::LocalSlot { sid, .. } if sid.0 == r.aux),
                     Opcode::Load | Opcode::Store => {
                         touches(ValueId(r.a), func.memory_access_alias(r), r.op == Opcode::Store)
                     }

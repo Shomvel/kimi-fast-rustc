@@ -1305,21 +1305,13 @@ impl Body {
                 let constant = self.constant(*id);
                 match &constant.kind {
                     ConstantKind::Address { symbol, addend } => format!("&{symbol}{addend:+}"),
-                    ConstantKind::Scalar(bits) => {
-                        format!("const {bits}_{}", self.types.describe(constant.ty))
-                    }
-                    ConstantKind::ZeroSized => {
-                        format!("const ZST::{}", self.types.describe(constant.ty))
-                    }
-                    ConstantKind::Function(Callee::Function { symbol, .. }) => {
-                        format!("const fn {symbol}")
-                    }
+                    ConstantKind::Scalar(bits) => format!("const {bits}_{}", self.types.describe(constant.ty)),
+                    ConstantKind::ZeroSized => format!("const ZST::{}", self.types.describe(constant.ty)),
+                    ConstantKind::Function(Callee::Function { symbol, .. }) => format!("const fn {symbol}"),
                     ConstantKind::Function(Callee::RuntimeComparison(comparison)) => {
                         format!("const runtime {}", comparison.symbol())
                     }
-                    ConstantKind::Function(Callee::Intrinsic { name }) => {
-                        format!("const intrinsic {name}")
-                    }
+                    ConstantKind::Function(Callee::Intrinsic { name }) => format!("const intrinsic {name}"),
                 }
             }
         }
@@ -1333,15 +1325,11 @@ impl Body {
                     Rvalue::Expect(op, value) => format!("Expect({}, {value})", self.operand_text(op)),
                     Rvalue::Opaque(operand) => format!("Opaque({})", self.operand_text(operand)),
                     Rvalue::Ref(kind, place) => format!("&{kind:?} {}", self.place_text(*place)),
-                    Rvalue::RawPointer(mutability, place) => {
-                        format!("&raw {mutability:?} {}", self.place_text(*place))
-                    }
+                    Rvalue::RawPointer(mutability, place) => format!("&raw {mutability:?} {}", self.place_text(*place)),
                     Rvalue::BinaryOp(op, lhs, rhs) => {
                         format!("{op:?}({}, {})", self.operand_text(lhs), self.operand_text(rhs))
                     }
-                    Rvalue::UnaryOp(op, operand) => {
-                        format!("{op:?}({})", self.operand_text(operand))
-                    }
+                    Rvalue::UnaryOp(op, operand) => format!("{op:?}({})", self.operand_text(operand)),
                     Rvalue::IntegerIntrinsic(op, operands) => {
                         let operands: Vec<_> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{op:?}({})", operands.join(", "))
@@ -1361,16 +1349,12 @@ impl Body {
                     Rvalue::Cast(kind, operand, ty) => {
                         format!("{} as {} ({kind:?})", self.operand_text(operand), self.types.describe(*ty))
                     }
-                    Rvalue::Repeat(operand, length) => {
-                        format!("[{}; {length}]", self.operand_text(operand))
-                    }
+                    Rvalue::Repeat(operand, length) => format!("[{}; {length}]", self.operand_text(operand)),
                     Rvalue::Aggregate(kind, operands) => {
                         let operands: Vec<String> = operands.iter().map(|operand| self.operand_text(operand)).collect();
                         format!("{kind:?}({})", operands.join(", "))
                     }
-                    Rvalue::Discriminant(place) => {
-                        format!("discriminant({})", self.place_text(*place))
-                    }
+                    Rvalue::Discriminant(place) => format!("discriminant({})", self.place_text(*place)),
                     Rvalue::Len(place) => format!("Len({})", self.place_text(*place)),
                     Rvalue::ThreadLocalRef { symbol } => format!("thread_local_address({symbol})"),
                     Rvalue::Unsupported(what) => format!("<unsupported {what}>"),

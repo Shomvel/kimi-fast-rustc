@@ -116,9 +116,7 @@ fn pointer_trip_bound(f: &Function, base: ValueId, end: ValueId, step: u64) -> O
             if matches!(decode_binop(end.aux), BinaryOp::Add | BinaryOp::AddUnchecked | BinaryOp::Offset)
                 && base == peel_ptr_copy(f, ValueId(end.a))
                 && step == 1 =>
-        {
-            ValueId(end.b)
-        }
+        ValueId(end.b),
         _ => return None,
     };
     if !matches!(f.scalar_int_info(f.ty(count)), Some((1..=64, false))) { return None; }

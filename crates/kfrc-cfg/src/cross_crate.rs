@@ -810,9 +810,7 @@ pub fn freeze_unwritten_statics(
                                 decode_cast(rec.aux),
                                 kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                             ) =>
-                        {
-                            val_sym.get(rec.a as usize).copied().flatten()
-                        }
+                        val_sym.get(rec.a as usize).copied().flatten(),
                         _ => None,
                     };
                     if let Some(s) = derived {
@@ -963,9 +961,7 @@ pub fn freeze_unwritten_statics(
                                 decode_cast(rec.aux),
                                 kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
                             ) =>
-                        {
-                            val_frozen.get(rec.a as usize).and_then(|o| o.clone())
-                        }
+                        val_frozen.get(rec.a as usize).and_then(|o| o.clone()),
                         _ => None,
                     };
                     if let Some(sym) = derived {

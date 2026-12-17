@@ -399,9 +399,7 @@ pub(super) fn live_condition(insts: &[MInst], mut value: Reg) -> Option<CondCode
                     | MInst::TestMI { .. } => Some(cc),
                     MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }
                         if cc == CondCode::B =>
-                    {
-                        Some(cc)
-                    }
+                    Some(cc),
                     _ => None,
                 };
             }

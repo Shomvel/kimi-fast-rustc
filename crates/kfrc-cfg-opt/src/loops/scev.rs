@@ -806,9 +806,7 @@ fn preheader_checks_iv_bound(
     let (guard_bb, enter_bb) = match func.blocks[preheader.index()].term {
         Terminator::Branch { then_target, else_target, .. }
             if (then_target.block == header) != (else_target.block == header) =>
-        {
-            (preheader, header)
-        }
+        (preheader, header),
         Terminator::Goto(t) if t.block == header && preds[preheader.index()].len() == 1 => {
             (preds[preheader.index()][0], preheader)
         }

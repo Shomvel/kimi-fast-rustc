@@ -133,9 +133,7 @@ fn private_caller_slots(caller: &Function, nocapture: &HashMap<String, Vec<bool>
                             | BinaryOp::SubUnchecked
                             | BinaryOp::Offset
                     ) =>
-                {
-                    val_slot[rec.a as usize].or(val_slot[rec.b as usize])
-                }
+                val_slot[rec.a as usize].or(val_slot[rec.b as usize]),
                 _ => None,
             };
         }

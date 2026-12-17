@@ -214,9 +214,7 @@ impl SemanticTypes<'_> {
             TypeShape::PlaceAddress { pointee } => Some(*pointee),
             TypeShape::Reference { pointee, .. } | TypeShape::RawPointer { pointee, .. }
                 if !self.is_product(ty) && !self.requires_pointer_metadata(*pointee) =>
-            {
-                Some(*pointee)
-            }
+            Some(*pointee),
             _ => None,
         }
     }

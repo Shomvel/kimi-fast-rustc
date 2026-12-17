@@ -90,9 +90,7 @@ fn split<'a>(
             if f.ty(tag) == f.ty(key)
                 && f.inst(key).op == Opcode::Const
                 && matches!(f.types.shape(f.ty(tag)), TypeShape::Int { width, signed: false } if width.bits(64) == 32) =>
-        {
-            u64::from(u32::try_from(scalar_const_u64(f, key)?).ok()?)
-        }
+        u64::from(u32::try_from(scalar_const_u64(f, key)?).ok()?),
         _ => return None,
     };
     Some((value, &f.blocks[then_target.block.index()], &f.blocks[else_target.block.index()]))

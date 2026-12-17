@@ -268,9 +268,7 @@ fn propagate(
                 }
                 (IpLattice::SymSet(_) | IpLattice::Range { non_null: true, .. }, _)
                     if f.types.shape(ty).is_rust_pointer() =>
-                {
-                    ValueFact::NonNull
-                }
+                ValueFact::NonNull,
                 _ => return false,
             };
             f.set_fact(value, inferred);

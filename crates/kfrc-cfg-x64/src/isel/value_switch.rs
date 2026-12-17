@@ -47,9 +47,7 @@ impl IselCtx<'_> {
                         self.func.abi.ret,
                         PassMode::Direct | PassMode::DirectScalar(ScalarAbi { is_float: false, .. })
                     ) =>
-            {
-                Some((Destination::Return, vec![self.scalar_literal(v)?]))
-            }
+            Some((Destination::Return, vec![self.scalar_literal(v)?])),
             _ => None,
         }
     }

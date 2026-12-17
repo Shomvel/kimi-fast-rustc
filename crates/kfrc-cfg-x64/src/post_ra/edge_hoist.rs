@@ -92,9 +92,7 @@ pub(crate) fn run(blocks: &mut [MBlock], frame: Option<PReg>, spill: (i32, i32))
                             && mem.index.is_none()
                             && mem.disp >= spill.0
                             && i64::from(mem.disp) + 8 <= i64::from(spill.1) =>
-                    {
-                        dst
-                    }
+                    dst,
                     _ => return false,
                 };
                 let Reg::Phys(p) = dst else { return false; };

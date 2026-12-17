@@ -216,9 +216,7 @@ impl WideUses {
                         if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute)
                             && f.types.size_of(f.ty(u)) == Some(8)
                             && f.types.size_of(f.ty(p)) == Some(8) =>
-                    {
-                        Some(off)
-                    }
+                    Some(off),
                     Opcode::FieldAddr => off.checked_add(r.aux),
                     _ => None,
                 };

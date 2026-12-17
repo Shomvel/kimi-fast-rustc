@@ -525,9 +525,7 @@ fn can_legalize_inst(func: &Function, v: ValueId) -> bool {
     match rec.op {
         Opcode::Const => dst_128 && matches!(func.consts[rec.aux as usize], ConstData::Scalar(_)),
         Opcode::Copy | Opcode::PackWords | Opcode::Select => dst_128,
-        Opcode::ExtractWord => {
-            matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _)))
-        }
+        Opcode::ExtractWord => matches!(func.scalar_int_info(func.ty(ValueId(rec.a))), Some((128, _))),
         Opcode::Cast if decode_cast(rec.aux) == CastKind::IntToInt => {
             let src_info = func.scalar_int_info(func.ty(ValueId(rec.a)));
             let dst_info = func.scalar_int_info(func.ty(v));

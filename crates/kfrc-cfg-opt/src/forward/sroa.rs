@@ -784,9 +784,7 @@ impl Builder<'_> {
                 Opcode::MakeAggregate
                     if off.checked_add(16).is_some_and(|end| end <= self.f.slots[si].size)
                         && fields.iter().any(|&(o, n, _)| n <= 8 && o >= off && o < off + 16) =>
-                {
-                    aggregate_store_words(self.f, value, off, fields).map(|words| (8, words))
-                }
+                aggregate_store_words(self.f, value, off, fields).map(|words| (8, words)),
                 Opcode::Const if off == 0 => {
                     packed_i32_initializer(self.f, si, value, fields, self.insts).map(|words| (4, words))
                 }

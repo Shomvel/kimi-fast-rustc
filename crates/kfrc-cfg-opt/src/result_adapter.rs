@@ -133,9 +133,7 @@ pub(super) fn summarize(f: &Function) -> Option<Adapter> {
         [c, s] => (None, c, s),
         [field, load, c, write, s]
             if word(f, load) && payload_load(f, tmp, field, load) && stores(f, write, out, 8, load) =>
-        {
-            (Some(Payload::Field(load)), c, s)
-        }
+        (Some(Payload::Field(load)), c, s),
         [field, ref middle @ .., s] if middle.len() >= 5 && middle.len() % 2 == 1 => {
             let n = middle.len() / 2;
             let count = u8::try_from(n).ok()?;

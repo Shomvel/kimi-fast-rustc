@@ -342,9 +342,7 @@ fn sink_increments(func: &mut Function) -> u32 {
                             | BinaryOp::SubUnchecked
                             | BinaryOp::Offset
                     ) && has_const_rhs(func, ValueId(rec.b)) =>
-                {
-                    ValueId(rec.a)
-                }
+                ValueId(rec.a),
                 _ => continue,
             };
             if multi_or_term[base.index()] || home_bb[base.index()] != bb { continue; }

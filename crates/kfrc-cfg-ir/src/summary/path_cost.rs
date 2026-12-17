@@ -23,9 +23,7 @@ pub(super) fn residual_cost(func: &Function, v: ValueId, rec: InstRec) -> u32 {
                 crate::ir::decode_cast(rec.aux),
                 kfrc_body::CastKind::PtrToPtr | kfrc_body::CastKind::Transmute
             ) =>
-        {
-            0
-        }
+        0,
         Opcode::Load => {
             let sz = mem_access_bytes(func, func.ty(v));
             sz.div_ceil(8).clamp(1, 4)

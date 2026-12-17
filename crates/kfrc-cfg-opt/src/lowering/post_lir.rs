@@ -692,18 +692,14 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                 if fold_edges
                     && !block.is_feature_guard
                     && cases.iter().all(|&(_, t)| same_edge(func, t, *otherwise)) =>
-            {
-                Some(Terminator::Goto(*otherwise))
-            }
+            Some(Terminator::Goto(*otherwise)),
             Terminator::Branch { then_target, else_target, .. }
                 if fold_edges
                     && !block.is_feature_guard
                     && (same_edge(func, *then_target, *else_target)
                         || (cfg_changed
                             && same_edge(func, empty_edge(func, *then_target), empty_edge(func, *else_target)))) =>
-            {
-                Some(Terminator::Goto(*then_target))
-            }
+            Some(Terminator::Goto(*then_target)),
             Terminator::Branch { cond, then_target, else_target } => scalar_const_u64(func, *cond)
                 .map(|c| Terminator::Goto(if c != 0 { *then_target } else { *else_target }))
                 .or_else(|| if select_truth { select_branch(func, *cond, *then_target, *else_target) } else { None }),

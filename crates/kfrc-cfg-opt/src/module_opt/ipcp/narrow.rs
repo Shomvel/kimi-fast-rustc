@@ -39,9 +39,7 @@ fn shape(f: &Function, v: ValueId, abi: ScalarAbi) -> Option<bool> {
                     CastExtension::Zero => !signed,
                     CastExtension::Sign => signed,
                 } =>
-        {
-            Some(signed)
-        }
+        Some(signed),
         _ => None,
     }
 }

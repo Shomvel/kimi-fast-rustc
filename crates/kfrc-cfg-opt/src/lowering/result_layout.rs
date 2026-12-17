@@ -10,9 +10,7 @@ pub(super) fn mark_err_returns(f: &mut Function) {
         kfrc_body::TypeShape::PlaceAddress { pointee }
             if (sret_cold_en && kfrc_cfg_ir::abi::sret_return_size(f).is_some())
                 || f.slots.iter().any(|s| s.is_indirect_ret) =>
-        {
-            (*pointee, f.param_values.first().copied())
-        }
+        (*pointee, f.param_values.first().copied()),
         _ => (f.return_ty, None),
     };
     let Some(err) = f.types.semantic().result_err(ret) else { return; };

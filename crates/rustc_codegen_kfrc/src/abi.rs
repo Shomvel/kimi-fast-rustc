@@ -171,9 +171,7 @@ fn record_abi<'tcx>(
 
 fn uses_float_or_vector_repr(repr: &rustc_abi::BackendRepr) -> bool {
     match repr {
-        rustc_abi::BackendRepr::Scalar(scalar) => {
-            matches!(scalar.primitive(), rustc_abi::Primitive::Float(_))
-        }
+        rustc_abi::BackendRepr::Scalar(scalar) => matches!(scalar.primitive(), rustc_abi::Primitive::Float(_)),
         rustc_abi::BackendRepr::ScalarPair(a, b) => {
             matches!(a.primitive(), rustc_abi::Primitive::Float(_))
                 || matches!(b.primitive(), rustc_abi::Primitive::Float(_))
@@ -192,9 +190,7 @@ fn pass_mode<'tcx>(
         callconv::PassMode::Ignore => PassMode::Ignore,
         callconv::PassMode::Direct(_)
             if matches!(argument.layout.backend_repr, rustc_abi::BackendRepr::SimdVector { .. }) =>
-        {
-            vector::direct(argument.layout.size.bytes())?
-        }
+        vector::direct(argument.layout.size.bytes())?,
         callconv::PassMode::Direct(attributes) if !legacy => match argument.layout.backend_repr {
             rustc_abi::BackendRepr::Scalar(scalar) => {
                 let scalar = scalar_abi(tcx, scalar, attributes)?;
@@ -202,9 +198,7 @@ fn pass_mode<'tcx>(
             }
             _ if attributes.arg_ext == callconv::ArgExtension::None
                 && !attributes.contains(callconv::ArgAttribute::InReg) =>
-            {
-                PassMode::Direct
-            }
+            PassMode::Direct,
             _ => return Err("non-scalar direct ABI attributes are not implemented".to_owned()),
         },
         callconv::PassMode::Pair(first, second) if !legacy => {

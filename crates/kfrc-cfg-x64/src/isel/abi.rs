@@ -513,9 +513,7 @@ impl<'a> IselCtx<'a> {
                     if self.func.types.size_of(ty).is_none_or(|size| size > 8)
                         && (self.val_to_vreg_hi[av.index()].is_some()
                             || self.vec_class_of_ty(ty) == Some(RegClass::Vec128)) =>
-                {
-                    Some(if self.is_128_int(ty).is_some() { 16 } else { 8 })
-                }
+                Some(if self.is_128_int(ty).is_some() { 16 } else { 8 }),
                 _ => None,
             };
             let mode = mode.unwrap_or(PassMode::Direct);

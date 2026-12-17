@@ -533,6 +533,17 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
     // mask than the full integer width is demanded by its sole consumer).
     let mut demanded: Vec<Option<u64>> = vec![None; func.num_insts()];
 
+    fn demand(f: &Function, masks: &mut [Option<u64>], value: ValueId, mask: u64) {
+        if value.index() < masks.len() && f.inst(value).uses == 1 {
+            masks[value.index()] = Some(mask);
+        }
+    }
+
+    fn copy(f: &mut Function, dst: ValueId, src: ValueId) {
+        f.insts_mut()[dst.index()] = InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, src.0, 0);
+        f.facts_mut()[dst.index()] = f.fact(src);
+    }
+
     let rpo = func.compute_rpo();
     for &bb in rpo.iter().rev() {
         let insts = func.blocks[bb.index()].insts.clone();
@@ -543,8 +554,8 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                 Opcode::Store => {
                     let val_v = ValueId(rec.b);
                     let w = kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(val_v));
-                    if matches!(w, 1 | 2 | 4) && val_v.index() < demanded.len() && func.inst(val_v).uses == 1 {
-                        demanded[val_v.index()] = Some(int_width_mask((w * 8) as u8));
+                    if matches!(w, 1 | 2 | 4) {
+                        demand(func, &mut demanded, val_v, int_width_mask((w * 8) as u8));
                     }
                 }
                 Opcode::Cast if decode_cast(rec.aux) == CastKind::IntToInt => {
@@ -557,26 +568,15 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                         if !srec.is_dead() && srec.cast_kind() == Some(CastKind::IntToInt) {
                             let orig_v = ValueId(srec.a);
                             if let Some((orig_bits, orig_signed)) = func.scalar_int_info(func.ty(orig_v)) {
-                                // Case 1: `dst_bits <= orig_bits < src_bits` -> `ext` bits are all discarded!
-                                if dst_bits <= orig_bits && orig_bits < src_bits {
+                                let discarded = dst_bits <= orig_bits && orig_bits < src_bits;
+                                let zero_extended = !orig_signed && !src_signed && !dst_signed
+                                    && orig_bits < dst_bits && dst_bits < src_bits;
+                                if discarded || zero_extended {
                                     if func.ty(orig_v) == func.ty(v) {
-                                        func.insts_mut()[v.index()] =
-                                            InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, orig_v.0, 0);
-                                        func.facts_mut()[v.index()] = func.fact(orig_v);
+                                        copy(func, v, orig_v);
                                     } else {
                                         func.insts_mut()[v.index()].a = orig_v.0;
                                     }
-                                    simplified += 1;
-                                    continue;
-                                }
-                                // Case 2: unsigned `orig_bits < dst_bits < src_bits` -> direct zext `orig -> dst`!
-                                if !orig_signed
-                                    && !src_signed
-                                    && !dst_signed
-                                    && orig_bits < dst_bits
-                                    && dst_bits < src_bits
-                                {
-                                    func.insts_mut()[v.index()].a = orig_v.0;
                                     simplified += 1;
                                     continue;
                                 }
@@ -595,117 +595,47 @@ pub fn run_demanded_bits(func: &mut Function) -> u32 {
                     let op = decode_binop(rec.aux);
                     let lhs = ValueId(rec.a);
                     let rhs = ValueId(rec.b);
-                    match op {
+                    let mask = match op {
                         BinaryOp::BitAnd => {
-                            if let Some(m) = const_u64(func, rhs) {
-                                if (m & cur_dem) == cur_dem {
-                                    // Mask preserves every demanded bit -> drop `BitAnd`!
-                                    func.insts_mut()[v.index()] =
-                                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, lhs.0, 0);
-                                    func.facts_mut()[v.index()] = func.fact(lhs);
-                                    if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
-                                        demanded[lhs.index()] = Some(cur_dem);
-                                    }
+                            let masked = const_u64(func, rhs).map(|m| (lhs, m))
+                                .or_else(|| const_u64(func, lhs).map(|m| (rhs, m)));
+                            if let Some((input, m)) = masked {
+                                if m & cur_dem == cur_dem {
+                                    copy(func, v, input);
                                     simplified += 1;
-                                    continue;
                                 }
-                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
-                                    demanded[lhs.index()] = Some(cur_dem & m);
-                                }
-                            } else if let Some(m) = const_u64(func, lhs) {
-                                if (m & cur_dem) == cur_dem {
-                                    func.insts_mut()[v.index()] =
-                                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, rhs.0, 0);
-                                    func.facts_mut()[v.index()] = func.fact(rhs);
-                                    if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
-                                        demanded[rhs.index()] = Some(cur_dem);
-                                    }
-                                    simplified += 1;
-                                    continue;
-                                }
-                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
-                                    demanded[rhs.index()] = Some(cur_dem & m);
-                                }
-                            } else if cur_dem != full {
-                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
-                                    demanded[lhs.index()] = Some(cur_dem);
-                                }
-                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
-                                    demanded[rhs.index()] = Some(cur_dem);
-                                }
+                                demand(func, &mut demanded, input, cur_dem & m);
+                                continue;
                             }
+                            cur_dem
                         }
-                        BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor => {
-                            if cur_dem != full {
-                                if (possible_one_bits(func, rhs) & cur_dem) == 0 {
-                                    func.insts_mut()[v.index()] =
-                                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, lhs.0, 0);
-                                    func.facts_mut()[v.index()] = func.fact(lhs);
-                                    if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
-                                        demanded[lhs.index()] = Some(cur_dem);
-                                    }
-                                    simplified += 1;
-                                    continue;
-                                }
-                                if (possible_one_bits(func, lhs) & cur_dem) == 0 {
-                                    func.insts_mut()[v.index()] =
-                                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, rhs.0, 0);
-                                    func.facts_mut()[v.index()] = func.fact(rhs);
-                                    if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
-                                        demanded[rhs.index()] = Some(cur_dem);
-                                    }
-                                    simplified += 1;
-                                    continue;
-                                }
-                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
-                                    demanded[lhs.index()] = Some(cur_dem);
-                                }
-                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
-                                    demanded[rhs.index()] = Some(cur_dem);
-                                }
-                            }
-                        }
-                        BinaryOp::Add | BinaryOp::Sub => {
-                            if cur_dem != full && cur_dem != 0 {
-                                // Carries propagate strictly upward: bits `0..=msb(cur_dem)` are needed.
-                                let low_mask = u64::MAX >> cur_dem.leading_zeros();
-                                if (possible_one_bits(func, rhs) & low_mask) == 0 {
-                                    func.insts_mut()[v.index()] =
-                                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, lhs.0, 0);
-                                    func.facts_mut()[v.index()] = func.fact(lhs);
-                                    if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
-                                        demanded[lhs.index()] = Some(low_mask);
-                                    }
-                                    simplified += 1;
-                                    continue;
-                                }
-                                if op == BinaryOp::Add && (possible_one_bits(func, lhs) & low_mask) == 0 {
-                                    func.insts_mut()[v.index()] =
-                                        InstRec::new(Opcode::Copy, AliasDomain::NONE, 0, rhs.0, 0);
-                                    func.facts_mut()[v.index()] = func.fact(rhs);
-                                    if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
-                                        demanded[rhs.index()] = Some(low_mask);
-                                    }
-                                    simplified += 1;
-                                    continue;
-                                }
-                                if lhs.index() < demanded.len() && func.inst(lhs).uses == 1 {
-                                    demanded[lhs.index()] = Some(low_mask);
-                                }
-                                if rhs.index() < demanded.len() && func.inst(rhs).uses == 1 {
-                                    demanded[rhs.index()] = Some(low_mask);
-                                }
-                            }
-                        }
-                        _ => {}
+                        BinaryOp::BitOr | BinaryOp::BitOrDisjoint | BinaryOp::BitXor => cur_dem,
+                        // Carries can affect every bit through the highest demanded bit.
+                        BinaryOp::Add | BinaryOp::Sub if cur_dem != 0 => u64::MAX >> cur_dem.leading_zeros(),
+                        _ => continue,
+                    };
+                    if cur_dem == full { continue; }
+                    let keep = if op == BinaryOp::BitAnd {
+                        None
+                    } else if possible_one_bits(func, rhs) & mask == 0 {
+                        Some(lhs)
+                    } else if op != BinaryOp::Sub && possible_one_bits(func, lhs) & mask == 0 {
+                        Some(rhs)
+                    } else {
+                        None
+                    };
+                    if let Some(src) = keep {
+                        copy(func, v, src);
+                        simplified += 1;
+                        demand(func, &mut demanded, src, mask);
+                    } else {
+                        demand(func, &mut demanded, lhs, mask);
+                        demand(func, &mut demanded, rhs, mask);
                     }
                 }
                 Opcode::Copy => {
-                    if let Some(d) = demanded[v.index()] {
-                        let src_v = ValueId(rec.a);
-                        if src_v.index() < demanded.len() && func.inst(src_v).uses == 1 {
-                            demanded[src_v.index()] = Some(d);
-                        }
+                    if let Some(mask) = demanded[v.index()] {
+                        demand(func, &mut demanded, ValueId(rec.a), mask);
                     }
                 }
                 _ => {}

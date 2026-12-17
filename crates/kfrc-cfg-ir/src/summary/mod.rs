@@ -1141,9 +1141,7 @@ fn join_return_facts(a: ValueFact, b: ValueFact) -> ValueFact {
         (ValueFact::NonNull, ValueFact::UnsignedRange { min, .. })
         | (ValueFact::UnsignedRange { min, .. }, ValueFact::NonNull)
             if min >= 1 =>
-        {
-            ValueFact::NonNull
-        }
+        ValueFact::NonNull,
         _ => ValueFact::Unknown,
     }
 }

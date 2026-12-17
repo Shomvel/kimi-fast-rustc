@@ -133,14 +133,10 @@ pub fn run_switch_lut(func: &mut Function) -> u32 {
                         match resolve_outcome(func, otherwise) {
                             Some(TargetOutcome::Return(v))
                                 if merge_kind.is_none() && matches!(v, ConstArmVal::SliceSym(..)) == slice_mode =>
-                            {
-                                Some(v)
-                            }
+                            Some(v),
                             Some(TargetOutcome::GotoMerge(m, v))
                                 if merge_kind == Some(m) && matches!(v, ConstArmVal::SliceSym(..)) == slice_mode =>
-                            {
-                                Some(v)
-                            }
+                            Some(v),
                             _ => None,
                         }
                     } else {

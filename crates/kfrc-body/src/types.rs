@@ -220,9 +220,7 @@ impl fmt::Display for TypeDisplay<'_> {
                 }
                 formatter.write_str(")")
             }
-            TypeShape::Array { element, length } => {
-                write!(formatter, "[{}; {length}]", self.table.display(*element))
-            }
+            TypeShape::Array { element, length } => write!(formatter, "[{}; {length}]", self.table.display(*element)),
             TypeShape::Slice { element } => write!(formatter, "[{}]", self.table.display(*element)),
             TypeShape::Str => formatter.write_str("str"),
             TypeShape::Reference { mutability, pointee } => {
@@ -233,9 +231,7 @@ impl fmt::Display for TypeDisplay<'_> {
                 let mutability = if *mutability == Mutability::Mut { "mut" } else { "const" };
                 write!(formatter, "*{mutability} {}", self.table.display(*pointee))
             }
-            TypeShape::PlaceAddress { pointee } => {
-                write!(formatter, "addr({})", self.table.display(*pointee))
-            }
+            TypeShape::PlaceAddress { pointee } => write!(formatter, "addr({})", self.table.display(*pointee)),
             TypeShape::Adt { name } | TypeShape::FunctionItem { name } | TypeShape::Other { name } => {
                 formatter.write_str(name)
             }

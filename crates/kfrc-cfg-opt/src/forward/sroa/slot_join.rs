@@ -144,9 +144,7 @@ fn region(f: &Function, graph: &SlotGraph, join: BlockId, choice: &Choice, uses:
                         && bb == join
                         && local_address(f, a, f.ty(v))
                         && local_address(f, ValueId(r.b), f.ty(v)) =>
-                {
-                    addresses.push(v)
-                }
+                addresses.push(v),
                 Opcode::Field if Some(a) == param => {
                     let TypeShape::Tuple(fields) = f.types.shape(f.ty(a)) else { return None; };
                     if fields.get(r.aux as usize) != Some(&f.ty(v)) { return None; }

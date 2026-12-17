@@ -33,9 +33,7 @@ impl<'tcx> Converter<'tcx> {
             ty::Uint(_) if self.intrinsic_layout(result_ty)?.0 * 8 == expected_bits => false,
             ty::Array(element, length)
                 if *element == self.tcx.types.u8 && length.try_to_target_usize(self.tcx) == Some(expected_bytes) =>
-            {
-                true
-            }
+            true,
             _ => return Err(format!("invalid SIMD bitmask result type `{result_ty}`")),
         };
         if !byte_array && expected_bits > 64 {

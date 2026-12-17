@@ -1274,9 +1274,7 @@ pub(super) fn emit_minst(
                 tmp2.map(|x| x.to_phys().0),
             );
         }
-        MInst::ParallelCopyXmm(_) => {
-            unreachable!("ParallelCopyXmm must be eliminated during SSA construction")
-        }
+        MInst::ParallelCopyXmm(_) => unreachable!("ParallelCopyXmm must be eliminated during SSA construction"),
         MInst::InlineAsm { code, relocs, align, .. } => {
             if *align >= 2 {
                 let a = *align as usize;

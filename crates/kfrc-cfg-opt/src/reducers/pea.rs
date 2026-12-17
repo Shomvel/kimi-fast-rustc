@@ -197,9 +197,7 @@ fn collect_derived_ptrs(
                     Opcode::Cast if r.cast_kind() == Some(CastKind::PtrToPtr) => base,
                     Opcode::Cast
                         if r.cast_kind() == Some(CastKind::Transmute) && word(v) && (size.is_none() || word(base)) =>
-                    {
-                        base
-                    }
+                    base,
                     Opcode::MakeAggregate if size.is_some() && word(v) => {
                         // A pointer field plus zero-sized fields, in any order.
                         let mut fields = f
