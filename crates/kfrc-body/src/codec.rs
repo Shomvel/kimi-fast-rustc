@@ -383,10 +383,16 @@ impl<T: Wire> Wire for Option<T> {
     }
 
     fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
-        match r.read_u8()? {
+        r.read_option(T::PRESENCE)
+    }
+}
+
+impl BinReader<'_> {
+    pub fn read_option<T: Wire>(&mut self, label: &str) -> Result<Option<T>, String> {
+        match self.read_u8()? {
             0 => Ok(None),
-            1 => T::decode(r).map(Some),
-            t => Err(format!("kfrc-ir codec: bad {} {t}", T::PRESENCE)),
+            1 => T::decode(self).map(Some),
+            t => Err(format!("kfrc-ir codec: bad {label} {t}")),
         }
     }
 }
@@ -406,6 +412,17 @@ impl<T: Wire> Wire for Vec<T> {
             values.push(T::decode(r)?);
         }
         Ok(values)
+    }
+}
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn encode(&self, w: &mut BinWriter) {
+        self.0.encode(w);
+        self.1.encode(w);
+    }
+
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        Ok((A::decode(r)?, B::decode(r)?))
     }
 }
 
@@ -452,7 +469,12 @@ macro_rules! wire_record {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! wire_enum {
-    ($ty:ty, $label:literal { $($tag:literal => $variant:ident $(($item:ident))? $({$($field:ident),*})?),+ $(,)? }) => {
+    (@read $r:ident) => { $crate::codec::Wire::decode($r)? };
+    (@read $r:ident, $label:literal) => { $r.read_option($label)? };
+    ($ty:ty, $label:literal {
+        $($tag:literal => $variant:ident $(($item:ident))?
+            $({$($field:ident $(: $presence:literal)?),*})?),+ $(,)?
+    }) => {
         impl $crate::codec::Wire for $ty {
             fn encode(&self, w: &mut $crate::codec::BinWriter) {
                 match self {
@@ -468,7 +490,7 @@ macro_rules! wire_enum {
                 match r.read_u8()? {
                     $($tag => Ok(Self::$variant
                         $(({ let $item = $crate::codec::Wire::decode(r)?; $item }))?
-                        $({$($field: $crate::codec::Wire::decode(r)?),*})?
+                        $({$($field: $crate::wire_enum!(@read r $(, $presence)?)),*})?
                     ),)+
                     t => Err(format!("kfrc-ir codec: bad {} {t}", $label)),
                 }
@@ -611,6 +633,36 @@ codec_api! {
     encode_integer_intrinsic, decode_integer_intrinsic, &IntegerIntrinsic => IntegerIntrinsic;
     encode_semantic_loop_hint, decode_semantic_loop_hint, SemanticLoopHint => SemanticLoopHint;
     encode_asm_reg_spec, decode_asm_reg_spec, AsmRegSpec => AsmRegSpec;
+}
+
+// Packed flags, byte blobs and character sentinels have custom encodings.
+macro_rules! packed {
+    ($ty:ty, $write:ident, $read:ident) => {
+        impl Wire for $ty {
+            fn encode(&self, w: &mut BinWriter) {
+                $write(w, *self);
+            }
+            fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+                $read(r)
+            }
+        }
+    };
+}
+
+packed!(
+    HeapAllocDecl,
+    encode_heap_alloc_decl,
+    decode_heap_alloc_decl
+);
+packed!(AsmOptions, encode_asm_options, decode_asm_options);
+
+impl Wire for AsmTemplatePiece {
+    fn encode(&self, w: &mut BinWriter) {
+        encode_asm_template_piece(w, self);
+    }
+    fn decode(r: &mut BinReader<'_>) -> Result<Self, String> {
+        decode_asm_template_piece(r)
+    }
 }
 
 pub fn encode_data_object(w: &mut BinWriter, obj: &DataObject) {

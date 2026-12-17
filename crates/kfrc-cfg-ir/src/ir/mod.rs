@@ -18,6 +18,7 @@ mod builder;
 mod function;
 mod inst_table;
 mod opcode;
+mod wire;
 
 pub use function::*;
 pub use inst_table::*;
