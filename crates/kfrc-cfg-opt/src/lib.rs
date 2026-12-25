@@ -719,13 +719,6 @@ pub fn optimize_function_with_cha(
                 pass_state.record(&mut reduced, "endian_combine", PreservedAnalyses::CFG_ONLY);
             }
         }
-        if !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
-            let merged = crate::memcpyopt::run_store_merge(&mut reduced);
-            if merged > 0 {
-                stats.memcpyopt.narrow_or_inplace_copies += merged;
-                pass_state.record(&mut reduced, "store_merge", PreservedAnalyses::CFG_ONLY);
-            }
-        }
         if !env.is_disabled("slp") {
             pass_state.ensure_escapes(&mut reduced);
             let slp_st = slp::run_slp(&mut reduced);
@@ -736,12 +729,57 @@ pub fn optimize_function_with_cha(
         }
     }
 
+    // Phase 3 (Stage 3 / M1): Semantic table-driven & short-sequence expansion (`prefix_lut` +
+    // `CopyingPhase(CopyChain/SmallCopy/SliceCmp/SwitchLut)`) runs BEFORE the unified
+    // `post_loops_cleanup` so newly expanded branches/loads fold via `PathFacts` & `SemanticAnalysis`.
+    let mut phase3_changed = false;
+    if cfg.run_loops {
+        if reduced.has_loops && !env.is_disabled("prefix_lut") && reducers::prefix_lut::run(&mut reduced) {
+            stats.scalar_ext.prefix_tables += 1;
+            phase3_changed = true;
+            pass_state.record(&mut reduced, "prefix_lut", PreservedAnalyses::NONE);
+        }
+        let late_flags = reduced.compute_flags();
+        let enable_scmp = !env.is_disabled("slice_cmp");
+        let has_scmp_callee = enable_scmp
+            && late_flags.has(FuncFlags::HAS_CALLS)
+            && reduced.callees.iter().any(|c| c.symbol == "memcmp" || c.symbol == "bcmp");
+        let phase3_sem = if has_scmp_callee
+            && !env.is_disabled("lattice")
+            && !env.is_disabled("slice_cmp_semantic")
+        {
+            Some(cache.semantic(&mut reduced, true))
+        } else {
+            None
+        };
+        let (post_late, late_stats) = phase::run_phase3_late_lower_with_semantic(
+            reduced,
+            late_flags,
+            phase3_sem,
+            !env.is_disabled("switch_lut"),
+            enable_scmp,
+            !env.is_disabled("smallcopy"),
+        );
+        reduced = post_late;
+        if late_stats.switches_lut_lowered > 0
+            || late_stats.slice_cmps_inlined > 0
+            || late_stats.smallcopies_inlined > 0
+        {
+            stats.scalar_ext.switches_lut_lowered += late_stats.switches_lut_lowered;
+            stats.scalar_ext.slice_cmps_inlined += late_stats.slice_cmps_inlined;
+            stats.scalar_ext.smallcopies_inlined += late_stats.smallcopies_inlined;
+            phase3_changed = true;
+            env.post_pass(&reduced, "phase3_late_lower");
+        }
+    }
+
     // Stage 3: `legalize_i128` now runs at the S-IR → L-IR lowering boundary (`lowering::lower_sir_to_lir`),
     // followed by 3-step `post_lir` (`lir_cleanup` + `cleanup_layout_cfg` + `fsched`).
 
-    // Cleanup sweep if Phase 2 unlocked new folding/forwarding/DCE opportunities.
+    // Unified final S-IR cleanup sweep if Phase 2 or Phase 3 unlocked new folding/forwarding/DCE.
     if !env.is_disabled("forward")
-        && (stats.loops.changed()
+        && (phase3_changed
+            || stats.loops.changed()
             || stats.idioms.endian_loads_combined > 0
             || stats.idioms.endian_stores_combined > 0
             || stats.idioms.demanded_bits_simplified > 0
@@ -765,52 +803,47 @@ pub fn optimize_function_with_cha(
             panic!("verify post-loops-cleanup `{}` failed: {e}", cleaned.symbol);
         }
         env.post_pass(&cleaned, "post_loops_cleanup");
-        // Wave F1: Preserve post-cleanup `store_coalesce` after `post_loops_cleanup`!
+        let f2_branches = f2.branches_folded;
         stats.forward += f2;
         reduced = cleaned;
-        if cfg.run_loops && !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
-            let merged2 = crate::memcpyopt::run_store_merge(&mut reduced);
-            if merged2 > 0 {
-                stats.memcpyopt.narrow_or_inplace_copies += merged2;
-                reduced.bump_mem_epoch();
-                reduced.bump_def_epoch();
-                env.post_pass(&reduced, "store_merge_post");
+        if f2_branches > 0
+            && reduced.has_opcode_flag(FuncFlags::HAS_BOUNDS_CHECK)
+            && !env.is_disabled("post_thread_bce_cleanup")
+        {
+            // When `post_loops_cleanup`'s CFG threading eliminates a `Zip::next` / `Option`
+            // join block, run one lightweight forward sweep so newly constant slice lengths
+            // fold remaining `BoundsCheck`s before `abi_lower`.
+            let (cleaned2, f3) = fused_forward_reduce_with_semantic(reduced, None, callees, false);
+            if env.verify
+                && let Err(e) = kfrc_cfg_ir::verify::verify_function(&cleaned2)
+            {
+                panic!("verify post-thread-bce-cleanup `{}` failed: {e}", cleaned2.symbol);
             }
+            env.post_pass(&cleaned2, "post_thread_bce_cleanup");
+            stats.forward += f3;
+            reduced = cleaned2;
         }
     }
 
-    // Phase 3: Static Turboshaft CopyingPhase Late Lowering Stack (`CopyChain` + `SmallCopy` +
-    // `SliceCmp` + `SwitchLut`) in one single-pass RPO double-buffered sweep (zero `rewrite_val_everywhere`),
-    // followed by `bump` loop rewrite when loops remain.
-    if cfg.run_loops {
-        if reduced.has_loops && !env.is_disabled("prefix_lut") && reducers::prefix_lut::run(&mut reduced) {
-            stats.scalar_ext.prefix_tables += 1;
-            env.post_pass(&reduced, "prefix_lut");
+    // Run `store_merge` once AFTER `post_loops_cleanup` so adjacent scalar stores on private
+    // stack slots (e.g. `Zip` iterator fields) are forwarded/retired before vector store merging.
+    if cfg.run_loops && !env.is_disabled("memcpyopt") && !env.is_disabled("store_merge") {
+        let merged = crate::memcpyopt::run_store_merge(&mut reduced);
+        if merged > 0 {
+            stats.memcpyopt.narrow_or_inplace_copies += merged;
+            reduced.bump_mem_epoch();
+            reduced.bump_def_epoch();
+            env.post_pass(&reduced, "store_merge_post");
         }
-        let late_flags = reduced.compute_flags();
-        let (post_late, late_stats) = phase::run_phase3_late_lower(
-            reduced,
-            late_flags,
-            !env.is_disabled("switch_lut"),
-            !env.is_disabled("slice_cmp"),
-            !env.is_disabled("smallcopy"),
-        );
-        reduced = post_late;
-        if late_stats.switches_lut_lowered > 0
-            || late_stats.slice_cmps_inlined > 0
-            || late_stats.smallcopies_inlined > 0
-        {
-            stats.scalar_ext.switches_lut_lowered += late_stats.switches_lut_lowered;
-            stats.scalar_ext.slice_cmps_inlined += late_stats.slice_cmps_inlined;
-            stats.scalar_ext.smallcopies_inlined += late_stats.smallcopies_inlined;
-            env.post_pass(&reduced, "phase3_late_lower");
-        }
-        if late_flags.has(FuncFlags::HAS_LOOPS) && !env.is_disabled("bump") {
-            let bp = loop_ext::run_bump(&mut reduced);
-            if bp > 0 {
-                stats.loop_ext.bump_rewrites += bp;
-                env.post_pass(&reduced, "bump");
-            }
+    }
+
+    // Late loop address bump stays after `post_loops_cleanup` so algebraic `Sub(Add(p, c), c)`
+    // folding does not undo live-range splitting for negative-displacement `[n - c]` addressing.
+    if cfg.run_loops && reduced.has_loops && !env.is_disabled("bump") {
+        let bp = loop_ext::run_bump(&mut reduced);
+        if bp > 0 {
+            stats.loop_ext.bump_rewrites += bp;
+            env.post_pass(&reduced, "bump");
         }
     }
 

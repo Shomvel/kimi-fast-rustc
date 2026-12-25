@@ -99,6 +99,9 @@ fn select_branch(f: &Function, v: ValueId, yes: JumpTarget, no: JumpTarget) -> O
             }
             _ => {}
         }
+        if bits == 64 && is_non_null_select_arm(f, arm) {
+            return Some(true);
+        }
         // If substituting zero would force the opposite branch, this
         // arm cannot be zero. No nonnull assumption about raw pointers.
         let cmp = f.inst(guard);
@@ -151,6 +154,46 @@ fn is_non_null_symbol_value(func: &Function, mut v: ValueId) -> bool {
                 } else {
                     return false;
                 }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// True when 8-byte `Select` arm `v` is proven non-null on its active branch
+/// (including in-bounds `FieldAddr` / `IndexAddr` from a non-null pointer base).
+fn is_non_null_select_arm(func: &Function, mut v: ValueId) -> bool {
+    for _ in 0..6 {
+        let rec = func.inst(v);
+        if rec.is_dead() { return false; }
+        if func.types.size_of(func.ty(v)) == Some(8)
+            && (matches!(func.fact(v), ValueFact::NonNull | ValueFact::UnsignedRange { min: 1.., .. })
+                || func.types.is_thin_non_null(func.ty(v))
+                || func
+                    .types
+                    .scalar_valid_range(func.ty(v))
+                    .is_some_and(|vr| vr.bits() == 64 && vr.start() > 0 && vr.start() <= vr.end()))
+        {
+            return true;
+        }
+        match rec.op {
+            Opcode::SlotAddr => return true,
+            Opcode::SymbolAddr => return !func.is_weak_extern_symbol(SymbolId(rec.aux)),
+            Opcode::Const => {
+                return matches!(
+                    func.consts.get(rec.aux as usize),
+                    Some(ConstData::SymbolAddress { symbol, addend })
+                        if !(*addend == 0 && func.is_weak_extern_symbol(*symbol))
+                );
+            }
+            Opcode::Copy | Opcode::FieldAddr | Opcode::IndexAddr => v = ValueId(rec.a),
+            Opcode::Cast
+                if matches!(decode_cast(rec.aux), CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt)
+                    && func.types.size_of(func.ty(v)) == Some(8)
+                    && func.types.size_of(func.ty(ValueId(rec.a))) == Some(8) =>
+            {
+                v = ValueId(rec.a);
             }
             _ => return false,
         }
@@ -486,7 +529,10 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                             }
                             // Fold `Eq/Ne(Select(c, t, e), k)` when `k` matches one arm and is
                             // disjoint from the other (e.g. niche enum / `GraphemeState` checks).
-                            if matches!(func.types.shape(dst_ty), TypeShape::Bool) {
+                            if matches!(func.types.shape(dst_ty), TypeShape::Bool)
+                                || func.scalar_int_info(dst_ty).is_some_and(|(db, _)| db <= 64)
+                            {
+                                let dst_is_bool = matches!(func.types.shape(dst_ty), TypeShape::Bool);
                                 let mut select_folded = false;
                                 for (sel_v, k_opt) in [(a, cb), (b, ca)] {
                                     let Some(kv) = k_opt else { continue };
@@ -505,7 +551,8 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                         }
                                         if km == 0
                                             && (func.fact(arm) == ValueFact::NonNull
-                                                || is_non_null_symbol_value(func, arm))
+                                                || is_non_null_symbol_value(func, arm)
+                                                || (op_bits == 64 && is_non_null_select_arm(func, arm)))
                                         {
                                             return Some(false);
                                         }
@@ -528,15 +575,25 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
                                         let want_eq = bop == BinaryOp::Eq;
                                         if t_eq == e_eq {
                                             fold_to_scalar_const(func, v, u64::from(t_eq == want_eq));
-                                        } else if t_eq == want_eq && func.same_bank_and_scalar_width(dst_ty, func.ty(c))
-                                        {
-                                            alias_map[v.index()] = c;
-                                        } else if t_eq != want_eq {
+                                            folded_any = true;
+                                            select_folded = true;
+                                            break;
+                                        } else if t_eq == want_eq {
+                                            if func.same_bank_and_scalar_width(dst_ty, func.ty(c)) {
+                                                alias_map[v.index()] = c;
+                                            } else {
+                                                *func.inst_mut(v) = InstRec::cast(CastKind::IntToInt, c);
+                                                func.set_fact(v, ValueFact::UnsignedRange { min: 0, max: 1 });
+                                            }
+                                            folded_any = true;
+                                            select_folded = true;
+                                            break;
+                                        } else if dst_is_bool {
                                             *func.inst_mut(v) = InstRec::unary(UnaryOp::Not, c);
+                                            folded_any = true;
+                                            select_folded = true;
+                                            break;
                                         }
-                                        folded_any = true;
-                                        select_folded = true;
-                                        break;
                                     }
                                 }
                                 if select_folded { continue; }
@@ -674,7 +731,20 @@ pub fn lir_cleanup(func: &mut Function) -> bool {
             Some(Terminator::Goto(*then_target)),
             Terminator::Branch { cond, then_target, else_target } => scalar_const_u64(func, *cond)
                 .map(|c| Terminator::Goto(if c != 0 { *then_target } else { *else_target }))
-                .or_else(|| if select_truth { select_branch(func, *cond, *then_target, *else_target) } else { None }),
+                .or_else(|| {
+                    let crec = func.inst(*cond);
+                    if post_lir_fold
+                        && !crec.is_dead()
+                        && crec.cast_kind() == Some(CastKind::IntToInt)
+                        && matches!(func.types.shape(func.ty(ValueId(crec.a))), TypeShape::Bool)
+                    {
+                        Some(Terminator::branch(ValueId(crec.a), *then_target, *else_target))
+                    } else if select_truth {
+                        select_branch(func, *cond, *then_target, *else_target)
+                    } else {
+                        None
+                    }
+                }),
             Terminator::Switch { discriminant, cases, otherwise } => {
                 let d = *discriminant;
                 if let Some(dv) = scalar_const_u64(func, d) {
@@ -876,11 +946,18 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
 
     // Empty-block threading & linear block merging (refreshes `loop_depth` if CFG changed).
     let before_blocks = func.blocks.len();
-    crate::forward::cleanup_layout_cfg(func);
+    let cfg_cleaned = crate::forward::cleanup_layout_cfg(func);
     let exposed = optimize
         && !env.is_disabled("wide_ret_join")
         && !env.is_disabled("wide_edges_general")
         && super::wide_return::expose_returns(func);
+    if optimize && (cfg_cleaned || exposed) && !env.is_disabled("post_cfg_lir_cleanup") {
+        // `cleanup_layout_cfg` exposes constant `Copy`s, `Select`s, and `Branch`es when
+        // merging linear blocks or dropping redundant `BlockParam`s — fold them immediately.
+        if lir_cleanup(func) {
+            term_folded = true;
+        }
+    }
     if exposed || term_folded || func.blocks.len() != before_blocks || func.has_loops {
         func.analyze_cfg_and_escapes();
     }

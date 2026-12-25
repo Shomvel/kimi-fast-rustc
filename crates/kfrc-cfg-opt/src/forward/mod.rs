@@ -1145,17 +1145,22 @@ fn fused_forward_reduce_impl(
                         term
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 0 {
                         stats.branches_folded += 1;
-                        Terminator::branch(d, mo, mapped_cases[0].1)
+                        let br_cond = reduce::unwrap_bool_arm(&out, d).unwrap_or(d);
+                        Terminator::branch(br_cond, mo, mapped_cases[0].1)
                     } else if mapped_cases.len() == 1 && mapped_cases[0].0 == 1 && is_zero_or_one_val(&out, d) {
                         stats.branches_folded += 1;
-                        Terminator::branch(d, mapped_cases[0].1, mo)
+                        let br_cond = reduce::unwrap_bool_arm(&out, d).unwrap_or(d);
+                        Terminator::branch(br_cond, mapped_cases[0].1, mo)
                     } else {
                         let _ = &mut mo;
                         Terminator::Switch { discriminant: d, cases: mapped_cases, otherwise: mo }
                     }
                 }
             }
-            Terminator::Return(rv) => Terminator::Return(rv.map(|v| resolve_val(&val_map, v))),
+            Terminator::Return(rv) => Terminator::Return(rv.map(|v| {
+                let r = resolve_val(&val_map, v);
+                path_by_block.get(start_bb.index()).map_or(r, |pf| pf.fold_dominated_select(&out, r))
+            })),
             Terminator::Trap { reason } => Terminator::Trap { reason: *reason },
             Terminator::Unreachable => Terminator::Unreachable,
         };

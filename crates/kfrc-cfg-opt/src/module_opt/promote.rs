@@ -194,16 +194,17 @@ impl Edits {
     }
 }
 
-/// Collect every caller before mutating any body. A late-discovered
-/// reference in an IR symbol table or relocation closes the opportunity.
-pub fn run(
-    functions: &mut FxHashMap<String, LirFunction>,
+/// Collect edits across any map of S-IR `Function` or sealed `LirFunction` bodies.
+fn collect_edits<F>(
+    functions: &FxHashMap<String, F>,
+    as_func: impl Fn(&F) -> &Function,
     internal: &HashSet<String>,
     taken: &HashSet<String>,
     excluded: impl Fn(&str) -> bool,
-) -> Result<usize, VerifyError> {
+) -> (FxHashMap<String, Edits>, usize) {
     let mut incoming: FxHashMap<&str, Vec<Site<'_>>> = FxHashMap::default();
-    for (name, f) in functions.iter() {
+    for (name, raw) in functions.iter() {
+        let f = as_func(raw);
         if internal.contains(name)
             && !taken.contains(name)
             && !excluded(name)
@@ -214,11 +215,12 @@ pub fn run(
         }
     }
     if incoming.is_empty() {
-        return Ok(0);
+        return (FxHashMap::default(), 0);
     }
-    for (caller, f) in functions.iter() {
+    for (caller, raw) in functions.iter() {
+        let f = as_func(raw);
         if !f.inline_asms.is_empty() {
-            return Ok(0);
+            return (FxHashMap::default(), 0);
         }
         for s in &f.symbols {
             incoming.remove(s.as_str());
@@ -244,12 +246,12 @@ pub fn run(
     let mut count = 0;
     for (name, sites) in incoming {
         if sites.is_empty() { continue; }
-        let callee = &functions[name];
+        let callee = as_func(&functions[name]);
         for arg in 0..callee.param_values.len() {
             let Some(param) = formal(callee, arg) else { continue; };
             let Some(args) = sites
                 .iter()
-                .map(|site| actual(&functions[site.caller], site.call, callee, &param))
+                .map(|site| actual(as_func(&functions[site.caller]), site.call, callee, &param))
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
@@ -261,6 +263,41 @@ pub fn run(
             count += 1;
         }
     }
+    (edits, count)
+}
+
+/// Stage 0 S-IR variant of private argument promotion: runs before inlining/SROA/loops so
+/// promoted scalar arguments immediately drive constant propagation, inline cost, and BCE.
+/// Returns the list of mutated function symbols so Stage 0 refreshes their summaries.
+pub fn run_sir(
+    functions: &mut FxHashMap<String, Function>,
+    internal: &HashSet<String>,
+    taken: &HashSet<String>,
+    excluded: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let (edits, _) = collect_edits(functions, |f| f, internal, taken, excluded);
+    let mut touched = Vec::with_capacity(edits.len());
+    for (name, change) in edits {
+        if let Some(f) = functions.get_mut(&name) {
+            change.apply(f);
+            f.bump_cfg_epoch();
+            f.bump_mem_epoch();
+            f.bump_def_epoch();
+            touched.push(name);
+        }
+    }
+    touched
+}
+
+/// Collect every caller before mutating any body. A late-discovered
+/// reference in an IR symbol table or relocation closes the opportunity.
+pub fn run(
+    functions: &mut FxHashMap<String, LirFunction>,
+    internal: &HashSet<String>,
+    taken: &HashSet<String>,
+    excluded: impl Fn(&str) -> bool,
+) -> Result<usize, VerifyError> {
+    let (edits, count) = collect_edits(functions, |f| f, internal, taken, excluded);
     for (name, change) in edits {
         let mut f = functions.remove(&name).unwrap().into_unsealed();
         change.apply(&mut f);

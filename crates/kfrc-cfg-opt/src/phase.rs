@@ -377,10 +377,25 @@ impl Reducer for CopyChainReducer {
     }
 }
 
+/// Known length facts for a dynamic `memcmp`/`bcmp` callsite derived from [`crate::semantic::SemanticAnalysis`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SliceCmpLenFact {
+    may_be_zero: bool,
+    may_be_one: bool,
+    known_le_one: bool,
+}
+
+impl Default for SliceCmpLenFact {
+    fn default() -> Self {
+        Self { may_be_zero: true, may_be_one: true, known_le_one: false }
+    }
+}
+
 /// Phase 3 `SliceCmpReducer`: inline first-byte fast path before `memcmp`/`bcmp` calls on
 /// unknown lengths directly inside [`CopyingPhase`] with **zero `rewrite_val_everywhere`**!
 pub struct SliceCmpReducer {
     short_sites: kfrc_body::fx_hash::HashMap<ValueId, u8>,
+    len_facts: kfrc_body::fx_hash::HashMap<ValueId, SliceCmpLenFact>,
     pub enabled: bool,
     pub slice_cmps_inlined: u32,
     max_short_sites: u32,
@@ -388,12 +403,60 @@ pub struct SliceCmpReducer {
 
 impl SliceCmpReducer {
     pub fn from_input(input: &Function, enabled: bool) -> Self {
-        Self {
-            short_sites: if enabled { short_equality::sites(input) } else { Default::default() },
-            enabled,
-            slice_cmps_inlined: 0,
-            max_short_sites: 16,
+        Self::from_input_with_semantic(input, None, enabled)
+    }
+
+    pub fn from_input_with_semantic(
+        input: &Function,
+        semantic: Option<&crate::semantic::SemanticAnalysis>,
+        enabled: bool,
+    ) -> Self {
+        let short_sites = if enabled { short_equality::sites(input) } else { Default::default() };
+        let mut len_facts = kfrc_body::fx_hash::HashMap::default();
+        if enabled
+            && let Some(sem) = semantic
+            && !kfrc_cfg_ir::PassEnv::get().is_disabled("slice_cmp_semantic")
+        {
+            for (bi, blk) in input.blocks.iter().enumerate() {
+                if blk.is_cold { continue; }
+                let has_dyn_cmp = blk.insts.iter().any(|&v| {
+                    let r = input.inst(v);
+                    !r.is_dead()
+                        && r.op == Opcode::Call
+                        && r.b == 3
+                        && !short_sites.contains_key(&v)
+                        && input
+                            .callees
+                            .get(r.aux as usize)
+                            .is_some_and(|c| c.symbol == "memcmp" || c.symbol == "bcmp")
+                });
+                if !has_dyn_cmp { continue; }
+                let mut local_rel =
+                    sem.dom_rel.as_ref().and_then(|dr| dr.entry.get(bi).cloned()).unwrap_or_default();
+                for (v, rec) in input.live_insts(&blk.insts) {
+                    if matches!(rec.op, Opcode::Assume | Opcode::BoundsCheck) {
+                        local_rel.step_inst(input, &sem.vals, v);
+                        continue;
+                    }
+                    if rec.op != Opcode::Call || rec.b != 3 || short_sites.contains_key(&v) { continue; }
+                    let Some(c) = input.callees.get(rec.aux as usize) else { continue; };
+                    if c.symbol != "memcmp" && c.symbol != "bcmp" { continue; }
+                    if input.scalar_int_info(input.ty(v)) != Some((32, true)) { continue; }
+                    let len = ValueId(input.extra_slice(rec.a, rec.b)[2]);
+                    if !input.scalar_int_info(input.ty(len)).is_some_and(|(_, signed)| !signed) {
+                        continue;
+                    }
+                    let q = crate::semantic::SemanticQuery::with_block_rel(input, &sem.vals, Some(&local_rel));
+                    let may_be_zero = q.may_equal_const(len, 0, None) && !q.proves_u_ge_const(len, 1, None);
+                    let may_be_one = q.may_equal_const(len, 1, None) && !q.proves_u_ge_const(len, 2, None);
+                    let known_le_one = q.max_u_of(len, None, 3).is_some_and(|m| m <= 1);
+                    if !may_be_zero || !may_be_one || known_le_one {
+                        len_facts.insert(v, SliceCmpLenFact { may_be_zero, may_be_one, known_le_one });
+                    }
+                }
+            }
         }
+        Self { short_sites, len_facts, enabled, slice_cmps_inlined: 0, max_short_sites: 16 }
     }
 }
 
@@ -427,55 +490,96 @@ impl Reducer for SliceCmpReducer {
             return ReduceAction::Keep;
         }
 
+        let fact = self.len_facts.get(&in_v).copied().unwrap_or_default();
+        // Contradictory/unreachable path facts: keep original call rather than fabricating UB.
+        if !fact.may_be_zero && !fact.may_be_one && fact.known_le_one {
+            return ReduceAction::Keep;
+        }
+
         let u8_ty = intern_u8(&mut ctx.output);
         let i32_ty = ctx.output.types.intern_int(IntegerWidth::W32, true);
         let u64_ty = intern_u64(&mut ctx.output);
         let bool_ty = intern_bool(&mut ctx.output);
-
         let cur = ctx.cur_out_blk;
-        let bb_first = ctx.new_block_like_cur();
-        let bb_fallback = ctx.new_block_like_cur();
+
+        // Provably `len == 0`: constant 0 with zero memory loads or branches.
+        if fact.may_be_zero && !fact.may_be_one && fact.known_le_one {
+            let zero32 = ctx.emit_scalar_const(cur, 0, ret_ty);
+            self.slice_cmps_inlined += 1;
+            return ReduceAction::Replace(zero32);
+        }
+        // Provably `len == 1`: exact single-byte signed difference, zero branches or libc call.
+        if !fact.may_be_zero && fact.may_be_one && fact.known_le_one {
+            let xa = ctx.output.emit_load(cur, AliasDomain::SHARED_UNKNOWN, a, 0, u8_ty);
+            let xb = ctx.output.emit_load(cur, AliasDomain::SHARED_UNKNOWN, b, 0, u8_ty);
+            let xa32 = ctx.output.emit_cast(cur, CastKind::IntToInt, xa, ret_ty);
+            let xb32 = ctx.output.emit_cast(cur, CastKind::IntToInt, xb, ret_ty);
+            let diff = ctx.output.emit_binop(cur, BinaryOp::Sub, xa32, xb32, ret_ty);
+            self.slice_cmps_inlined += 1;
+            return ReduceAction::Replace(diff);
+        }
+
         let bb_cont = ctx.new_block_like_cur();
         let res_param = ctx.output.add_block_param(bb_cont, i32_ty);
 
         let len_ty = ctx.output.ty(len);
-        let len64 = if ctx.output.scalar_int_info(len_ty).is_some_and(|(bits, _)| bits == 64) {
+        let need_len64 = fact.may_be_zero || (fact.may_be_one && !fact.known_le_one);
+        let len64 = if !need_len64 {
+            len
+        } else if ctx.output.scalar_int_info(len_ty).is_some_and(|(bits, _)| bits == 64) {
             len
         } else {
             ctx.output.emit_cast(cur, CastKind::IntToInt, len, u64_ty)
         };
-        let zero64 = ctx.emit_scalar_const(cur, 0, u64_ty);
-        let zero32 = ctx.emit_scalar_const(cur, 0, i32_ty);
-        let nonempty = ctx.output.emit_binop(cur, BinaryOp::Ne, len64, zero64, bool_ty);
-        let e_empty = ctx.output.push_edge_args(&[zero32]);
-        ctx.output.blocks[cur.index()].term =
-            Terminator::branch(nonempty, plain_target(bb_first), JumpTarget::new(bb_cont, e_empty));
 
-        // `bb_first`: compare first unsigned byte; return `diff` if `diff != 0 || len == 1`.
-        let xa = ctx.output.emit_load(bb_first, AliasDomain::SHARED_UNKNOWN, a, 0, u8_ty);
-        let xb = ctx.output.emit_load(bb_first, AliasDomain::SHARED_UNKNOWN, b, 0, u8_ty);
-        let xa32 = ctx.output.emit_cast(bb_first, CastKind::IntToInt, xa, i32_ty);
-        let xb32 = ctx.output.emit_cast(bb_first, CastKind::IntToInt, xb, i32_ty);
-        let diff = ctx.output.emit_binop(bb_first, BinaryOp::Sub, xa32, xb32, i32_ty);
-        let zero32_f = ctx.emit_scalar_const(bb_first, 0, i32_ty);
-        let is_ne = ctx.output.emit_binop(bb_first, BinaryOp::Ne, diff, zero32_f, bool_ty);
-        let one64 = ctx.emit_scalar_const(bb_first, 1, u64_ty);
-        let is_len1 = ctx.output.emit_binop(bb_first, BinaryOp::Eq, len64, one64, bool_ty);
-        let done = ctx.output.emit_binop(bb_first, BinaryOp::BitOr, is_ne, is_len1, bool_ty);
+        let first_blk = if fact.may_be_zero {
+            let bb_first = ctx.new_block_like_cur();
+            let zero64 = ctx.emit_scalar_const(cur, 0, u64_ty);
+            let zero32 = ctx.emit_scalar_const(cur, 0, i32_ty);
+            let nonempty = ctx.output.emit_binop(cur, BinaryOp::Ne, len64, zero64, bool_ty);
+            let e_empty = ctx.output.push_edge_args(&[zero32]);
+            ctx.output.blocks[cur.index()].term =
+                Terminator::branch(nonempty, plain_target(bb_first), JumpTarget::new(bb_cont, e_empty));
+            bb_first
+        } else {
+            cur
+        };
+
+        // `first_blk`: compare first unsigned byte; return `diff` if `diff != 0` (or `len == 1` when possible).
+        let xa = ctx.output.emit_load(first_blk, AliasDomain::SHARED_UNKNOWN, a, 0, u8_ty);
+        let xb = ctx.output.emit_load(first_blk, AliasDomain::SHARED_UNKNOWN, b, 0, u8_ty);
+        let xa32 = ctx.output.emit_cast(first_blk, CastKind::IntToInt, xa, i32_ty);
+        let xb32 = ctx.output.emit_cast(first_blk, CastKind::IntToInt, xb, i32_ty);
+        let diff = ctx.output.emit_binop(first_blk, BinaryOp::Sub, xa32, xb32, i32_ty);
         let e_diff = ctx.output.push_edge_args(&[diff]);
-        ctx.output.blocks[bb_first.index()].term =
-            Terminator::branch(done, JumpTarget::new(bb_cont, e_diff), plain_target(bb_fallback));
+        if fact.known_le_one {
+            // `len <= 1` and `len != 0` here => `len == 1`, no fallback call needed.
+            ctx.output.blocks[first_blk.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, e_diff));
+        } else {
+            let bb_fallback = ctx.new_block_like_cur();
+            let zero32_f = ctx.emit_scalar_const(first_blk, 0, i32_ty);
+            let is_ne = ctx.output.emit_binop(first_blk, BinaryOp::Ne, diff, zero32_f, bool_ty);
+            let done = if fact.may_be_one {
+                let one64 = ctx.emit_scalar_const(first_blk, 1, u64_ty);
+                let is_len1 = ctx.output.emit_binop(first_blk, BinaryOp::Eq, len64, one64, bool_ty);
+                ctx.output.emit_binop(first_blk, BinaryOp::BitOr, is_ne, is_len1, bool_ty)
+            } else {
+                is_ne
+            };
+            ctx.output.blocks[first_blk.index()].term =
+                Terminator::branch(done, JumpTarget::new(bb_cont, e_diff), plain_target(bb_fallback));
 
-        // `bb_fallback`: invoke original `memcmp`/`bcmp` and forward result to `bb_cont`.
-        let (es, el) = ctx.output.push_extra(&[a.0, b.0, len.0]);
-        let call_out = ctx.output.append_inst(
-            bb_fallback,
-            InstRec::new(Opcode::Call, rec.alias, rec.aux, es, el),
-            ret_ty,
-            ctx.input.fact(in_v),
-        );
-        let e_call = ctx.output.push_edge_args(&[call_out]);
-        ctx.output.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, e_call));
+            // `bb_fallback`: invoke original `memcmp`/`bcmp` and forward result to `bb_cont`.
+            let (es, el) = ctx.output.push_extra(&[a.0, b.0, len.0]);
+            let call_out = ctx.output.append_inst(
+                bb_fallback,
+                InstRec::new(Opcode::Call, rec.alias, rec.aux, es, el),
+                ret_ty,
+                ctx.input.fact(in_v),
+            );
+            let e_call = ctx.output.push_edge_args(&[call_out]);
+            ctx.output.blocks[bb_fallback.index()].term = Terminator::Goto(JumpTarget::new(bb_cont, e_call));
+        }
 
         ctx.cur_out_blk = bb_cont;
         self.slice_cmps_inlined += 1;
@@ -684,8 +788,21 @@ pub struct LateLowerStats {
 ///
 /// Zero-cost O(1) bypass when none of the enabled late reducers have candidate ops in `func`.
 pub fn run_phase3_late_lower(
+    func: Function,
+    flags: FuncFlags,
+    enable_switch_lut: bool,
+    enable_slice_cmp: bool,
+    enable_smallcopy: bool,
+) -> (Function, LateLowerStats) {
+    run_phase3_late_lower_with_semantic(func, flags, None, enable_switch_lut, enable_slice_cmp, enable_smallcopy)
+}
+
+/// Semantic-aware variant of [`run_phase3_late_lower`], letting [`SliceCmpReducer`] consume
+/// [`crate::semantic::SemanticAnalysis`] to elide provably-impossible `len == 0` / `len == 1` checks.
+pub fn run_phase3_late_lower_with_semantic(
     mut func: Function,
     flags: FuncFlags,
+    semantic: Option<&crate::semantic::SemanticAnalysis>,
     enable_switch_lut: bool,
     enable_slice_cmp: bool,
     enable_smallcopy: bool,
@@ -701,7 +818,7 @@ pub fn run_phase3_late_lower(
         return (func, LateLowerStats::default());
     }
 
-    let mut slice_cmp = SliceCmpReducer::from_input(&func, want_scmp);
+    let mut slice_cmp = SliceCmpReducer::from_input_with_semantic(&func, semantic, want_scmp);
     if slice_cmp.short_sites.len() >= 6
         && !kfrc_cfg_ir::PassEnv::get().is_disabled("length_dispatch")
         && length_dispatch::group(&mut func)
@@ -709,6 +826,8 @@ pub fn run_phase3_late_lower(
         // Grouped comparisons are bounded straight-line loads, not the
         // multi-block fallback used for dynamic lengths.
         slice_cmp.max_short_sites = 64;
+        // CFG was reshaped by `length_dispatch::group`; drop pre-group block-indexed facts.
+        slice_cmp.len_facts.clear();
     }
     let mut stack = Stack::new(
         CopyChainReducer::new(),
@@ -723,4 +842,57 @@ pub fn run_phase3_late_lower(
         switches_lut_lowered: stack.tail.tail.tail.head.switches_lut_lowered,
     };
     (out, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kfrc_body::{FunctionAbi, Mutability, RecordedTypes};
+    use kfrc_cfg_ir::ir::{CalleeDecl, DomTree};
+    use kfrc_cfg_ir::verify::verify_function;
+
+    #[test]
+    fn slice_cmp_semantic_elides_proven_zero_and_one_checks() {
+        let mut tys = RecordedTypes::new();
+        let u8_ty = tys.intern_int(IntegerWidth::W8, false);
+        let u64_ty = tys.intern_int(IntegerWidth::W64, false);
+        let i32_ty = tys.intern_int(IntegerWidth::W32, true);
+        let bool_ty = tys.intern_bool();
+        let ptr_u8 = tys.intern_thin_ptr(u8_ty, Mutability::Not);
+
+        let mut f = Function::new("slice_cmp_ge2", FunctionAbi::direct(3), i32_ty, tys);
+        let a = f.add_param(ptr_u8, ValueFact::NonNull, 0);
+        let b = f.add_param(ptr_u8, ValueFact::NonNull, 0);
+        let len = f.add_param(u64_ty, ValueFact::Unknown, 0);
+        let [entry, cmp_bb, short_bb] = std::array::from_fn(|_| f.new_block());
+        let c2 = f.emit_scalar(entry, 2, u64_ty);
+        let ge2 = f.emit_binop(entry, BinaryOp::Ge, len, c2, bool_ty);
+        f.set_term(entry, Terminator::branch(ge2, JumpTarget::empty(cmp_bb), JumpTarget::empty(short_bb)));
+
+        let cid = f.add_callee(CalleeDecl::sysv("memcmp".into(), FunctionAbi::direct(3)));
+        let (es, el) = f.push_extra(&[a.0, b.0, len.0]);
+        let res = f.emit(cmp_bb, InstRec::new(Opcode::Call, AliasDomain::SHARED_UNKNOWN, cid.0, es, el), i32_ty);
+        f.set_term(cmp_bb, Terminator::Return(Some(res)));
+
+        let z0 = f.emit_scalar(short_bb, 0, i32_ty);
+        f.set_term(short_bb, Terminator::Return(Some(z0)));
+        f.analyze_cfg_and_escapes();
+        f.recompute_uses();
+        verify_function(&f).unwrap();
+
+        let dom = DomTree::build(&f);
+        let lat = crate::lattice::solve_combined_lattice(&mut f);
+        let sem = crate::semantic::SemanticAnalysis::from_lattice(&f, Some(&dom), lat, true);
+        let flags = f.compute_flags();
+        let (out, stats) = run_phase3_late_lower_with_semantic(f, flags, Some(&sem), false, true, false);
+        verify_function(&out).unwrap();
+        assert_eq!(stats.slice_cmps_inlined, 1);
+        // Without `len != 0` block split: entry + cmp_bb + fallback + cont + short_bb = 5 blocks (not 6).
+        assert_eq!(out.blocks.len(), 5, "expected len != 0 check to be elided");
+        // No `BitOr` (from `diff != 0 || len == 1`) should exist anywhere!
+        let has_bitor = out.blocks.iter().any(|blk| {
+            out.live_insts(&blk.insts).any(|(_, r)| r.binary_op() == Some(BinaryOp::BitOr))
+        });
+        assert!(!has_bitor, "expected len == 1 check and BitOr to be elided when len >= 2");
+    }
 }

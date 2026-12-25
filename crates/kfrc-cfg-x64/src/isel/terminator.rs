@@ -367,6 +367,50 @@ impl<'a> IselCtx<'a> {
     }
 }
 
+#[inline]
+fn is_live_flag_producer(inst: &MInst, cc: CondCode) -> bool {
+    match *inst {
+        MInst::CmpRR { .. }
+        | MInst::CmpRI { .. }
+        | MInst::CmpRM { .. }
+        | MInst::CmpMI { .. }
+        | MInst::TestRI { .. }
+        | MInst::TestRM { .. }
+        | MInst::TestMI { .. } => true,
+        MInst::Cmp128 { .. } if matches!(cc, CondCode::B | CondCode::Ae | CondCode::L | CondCode::Ge) => true,
+        MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }
+            if cc == CondCode::B =>
+        true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when the tail of `insts` has a pending `SetCc` backed by a live EFLAGS
+/// producer with only flag-preserving instructions since it, so emitting `MInst::Lea` instead
+/// of flag-clobbering `AluRI`/`AluRR` lets a following `Select`/`Branch` fuse directly.
+pub(super) fn has_live_flags(insts: &[MInst]) -> bool {
+    let mut iter = insts.iter().rev();
+    while let Some(inst) = iter.next() {
+        match *inst {
+            MInst::Mov { .. }
+            | MInst::Mov32 { .. }
+            | MInst::MovImm { .. }
+            | MInst::Movsx { .. }
+            | MInst::Lea { .. }
+            | MInst::Load { .. }
+            | MInst::LoadSx { .. }
+            | MInst::CMov { .. }
+            | MInst::Store { .. }
+            | MInst::StoreImm { .. } => {}
+            MInst::SetCc { cc, .. } => {
+                return iter.next().is_some_and(|prev| is_live_flag_producer(prev, cc));
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
 /// Follow renames of a materialized condition through flag-preserving
 /// operations. Live flags also force constant materialization to use MOV
 /// rather than XOR/OR. ISel dead-def elimination keeps any shared boolean.
@@ -390,22 +434,7 @@ pub(super) fn live_condition(insts: &[MInst], mut value: Reg) -> Option<CondCode
             MInst::SetCc { dst, cc } if dst == value => {
                 // Only use producers that survive dead-vreg elimination
                 // even if the boolean itself no longer needs a register.
-                return match iter.next()? {
-                    MInst::CmpRR { .. }
-                    | MInst::CmpRI { .. }
-                    | MInst::CmpRM { .. }
-                    | MInst::CmpMI { .. }
-                    | MInst::TestRI { .. }
-                    | MInst::TestRM { .. }
-                    | MInst::TestMI { .. } => Some(cc),
-                    MInst::Cmp128 { .. }
-                        if matches!(cc, CondCode::B | CondCode::Ae | CondCode::L | CondCode::Ge) =>
-                    Some(cc),
-                    MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }
-                        if cc == CondCode::B =>
-                    Some(cc),
-                    _ => None,
-                };
+                return is_live_flag_producer(iter.next()?, cc).then_some(cc);
             }
             _ => break,
         }

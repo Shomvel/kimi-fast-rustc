@@ -123,6 +123,17 @@ pub fn optimize_loops_and_heap_with_semantic(
             if stats.heap_elided_to_stack > prev {
                 func.bump_mem_epoch();
                 func.bump_def_epoch();
+                if !env.is_disabled("heap2stack_sroa") {
+                    func.analyze_cfg_and_escapes();
+                    let mut fstats = crate::forward::ForwardStats::default();
+                    crate::forward::promote_local_slots(func, &mut fstats);
+                    if fstats.loads_forwarded > 0 || fstats.dead_insts_removed > 0 {
+                        func.analyze_cfg_and_escapes();
+                        func.bump_cfg_epoch();
+                        func.bump_mem_epoch();
+                        func.bump_def_epoch();
+                    }
+                }
             }
             env.post_pass(func, "heap2stack");
         }
@@ -199,18 +210,25 @@ pub fn optimize_loops_and_heap_with_semantic(
     }
     let mut dom_dirty = false;
     if !env.is_disabled("licm") {
+        let prev_licm = stats.licm_hoisted;
         let sem_vals = if sem_wiring {
             opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func)).map_or(&[][..], |s| s.vals.as_slice())
         } else {
             &[]
         };
         run_alias_licm(func, &dom, callees, sem_vals, &mut stats);
+        if stats.licm_hoisted > prev_licm {
+            func.bump_def_epoch();
+        }
         env.post_pass(func, "licm");
     }
     if !env.is_disabled("promote") {
         run_loop_scalar_promote(func, callees, &mut stats);
         if stats.scalars_promoted > 0 {
             func.analyze_cfg_and_escapes();
+            func.bump_cfg_epoch();
+            func.bump_mem_epoch();
+            func.bump_def_epoch();
             dom_dirty = true;
         }
         env.post_pass(func, "promote");
@@ -227,9 +245,53 @@ pub fn optimize_loops_and_heap_with_semantic(
         run_loop_rotate(func, &dom, &mut stats);
         if stats.loops_rotated > prev_rot {
             func.analyze_cfg_and_escapes();
+            func.bump_cfg_epoch();
+            func.bump_def_epoch();
             dom_dirty = true;
         }
         env.post_pass(func, "rotate2");
+    }
+    // Stage 2C (M1): Conditional post-promote BCE + LICM closure.
+    // Once `promote + rotate2` lifts `&mut` iterator cursors into loop `BlockParam`s and
+    // removes their in-loop stores, re-run semantic/SCEV BCE and alias LICM to eliminate
+    // residual iterator bounds checks and hoist newly unblocked invariant loads.
+    if stats.scalars_promoted > 0 && !env.is_disabled("post_promote_loop_close") {
+        if dom_dirty {
+            dom = DomTree::build(func);
+            dom_dirty = false;
+        }
+        if !env.is_disabled("bce") {
+            let has_bc = func.has_opcode_flag(FuncFlags::HAS_BOUNDS_CHECK);
+            let sem_snap = if !sem_wiring || env.is_disabled("lattice") {
+                None
+            } else {
+                opt_cache.as_deref_mut().map(|c| c.semantic_with_dom(func, true, Some(&dom)))
+            };
+            if has_bc {
+                run_semantic_bce(func, &dom, sem_snap, &mut stats);
+            }
+            let changed = scev::run_scev_bce(func, &dom, sem_snap, &mut stats);
+            if changed {
+                func.analyze_cfg_and_uses();
+                func.bump_cfg_epoch();
+                func.bump_def_epoch();
+                dom = DomTree::build(func);
+            }
+            env.post_pass(func, "post_promote_bce");
+        }
+        if !env.is_disabled("licm") {
+            let prev_licm = stats.licm_hoisted;
+            let sem_vals = if sem_wiring {
+                opt_cache.as_deref().and_then(|c| c.semantic_if_fresh(func)).map_or(&[][..], |s| s.vals.as_slice())
+            } else {
+                &[]
+            };
+            run_alias_licm(func, &dom, callees, sem_vals, &mut stats);
+            if stats.licm_hoisted > prev_licm {
+                func.bump_def_epoch();
+            }
+            env.post_pass(func, "post_promote_licm");
+        }
     }
     let mut runrolled_headers: HashSet<BlockId> = HashSet::default();
     if !env.is_disabled("loop_idiom") {
@@ -295,6 +357,14 @@ pub fn optimize_loops_and_heap_with_semantic(
         if do_tiny_unroll {
             env.post_pass(func, "unroll");
         }
+    }
+    if !env.is_disabled("scaled_iv") && scaled_iv::reduce(func) {
+        stats.licm_hoisted += 1;
+        func.analyze_cfg_and_escapes();
+        func.bump_cfg_epoch();
+        func.bump_def_epoch();
+        dom_dirty = true;
+        env.post_pass(func, "scaled_iv");
     }
     if !env.is_disabled("loop_exit_sink") {
         if dom_dirty {

@@ -6,7 +6,7 @@ pub use cold_args::outline as outline_cold_call_args;
 mod fastpath;
 mod ipcp;
 mod promote;
-pub use promote::run as promote_private_arguments;
+pub use promote::{run as promote_private_arguments, run_sir as promote_private_arguments_sir};
 mod repeat_call;
 pub use repeat_call::fold as reuse_returned_calls;
 #[cfg(test)]

@@ -253,10 +253,11 @@ fn fold_integer_edges(func: &mut Function, stats: &mut ForwardStats, rpo: &[Bloc
 }
 
 /// Remove unused `BlockParam`s and fold `BlockParam`s whose incoming edges all pass the same value.
-pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
+pub(super) fn eliminate_redundant_block_params(func: &mut Function) -> bool {
     // Rewriting parameters never changes edge destinations. Reuse the
     // traversal, and keep slices into the edge pool instead of copying args.
     let rpo = func.compute_rpo();
+    let mut any_changed = false;
     for _ in 0..3 {
         func.recompute_uses_in(&rpo);
         if !rpo.iter().any(|b| !func.blocks[b.index()].params.is_empty()) { break; }
@@ -343,8 +344,10 @@ pub(super) fn eliminate_redundant_block_params(func: &mut Function) {
         }
 
         if !changed { break; }
+        any_changed = true;
         filter_edge_args(func, &rpo, &keep_masks);
     }
+    any_changed
 }
 
 pub(crate) fn filter_edge_args(func: &mut Function, rpo: &[BlockId], keep_masks: &[Option<Vec<bool>>]) {

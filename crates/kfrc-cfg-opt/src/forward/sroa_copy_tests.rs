@@ -579,3 +579,262 @@ fn retire_only_the_markers_of_the_promoted_slot() {
     assert!(gone.iter().all(|&v| f.inst(v).is_dead()));
     assert!(keep.iter().all(|&v| !f.inst(v).is_dead()));
 }
+
+#[test]
+fn slice_sroa_80b_nested_zip_struct_and_copy_chain() {
+    use kfrc_body::{AggregateLayout, FieldLayout};
+    let mut tys = RecordedTypes::new();
+    let u64_ty = tys.intern_int(IntegerWidth::W64, false);
+    let u8_ty = tys.intern_int(IntegerWidth::W8, false);
+    let ptr_u8 = tys.intern_thin_ptr(u8_ty, Mutability::Mut);
+    let slice_pointee = tys.intern(TypeShape::Slice { element: u8_ty }, None);
+    let slice_u8 = tys.intern(
+        TypeShape::Reference {
+            pointee: slice_pointee,
+            mutability: Mutability::Mut,
+        },
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    let iter_ty = tys.intern(
+        TypeShape::Tuple(vec![ptr_u8, ptr_u8]),
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    tys.aggregates.insert(
+        iter_ty,
+        AggregateLayout {
+            fields: vec![
+                FieldLayout { offset: 0, ty: ptr_u8 },
+                FieldLayout { offset: 8, ty: ptr_u8 },
+            ],
+            variants: vec![],
+        },
+    );
+    let chunks_ty = tys.intern(
+        TypeShape::Tuple(vec![slice_u8, slice_u8, u64_ty]),
+        Some(SizeAlign { size: 40, align: 8 }),
+    );
+    tys.aggregates.insert(
+        chunks_ty,
+        AggregateLayout {
+            fields: vec![
+                FieldLayout { offset: 0, ty: slice_u8 },
+                FieldLayout { offset: 16, ty: slice_u8 },
+                FieldLayout { offset: 32, ty: u64_ty },
+            ],
+            variants: vec![],
+        },
+    );
+    let zip_ty = tys.intern(
+        TypeShape::Tuple(vec![iter_ty, chunks_ty, u64_ty, u64_ty, u64_ty]),
+        Some(SizeAlign { size: 80, align: 8 }),
+    );
+    tys.aggregates.insert(
+        zip_ty,
+        AggregateLayout {
+            fields: vec![
+                FieldLayout { offset: 0, ty: iter_ty },
+                FieldLayout { offset: 16, ty: chunks_ty },
+                FieldLayout { offset: 56, ty: u64_ty },
+                FieldLayout { offset: 64, ty: u64_ty },
+                FieldLayout { offset: 72, ty: u64_ty },
+            ],
+            variants: vec![],
+        },
+    );
+    let zip_ptr = tys.intern(
+        TypeShape::PlaceAddress { pointee: zip_ty },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let unit = tys.intern_unit();
+    let mut orig = Function::new("zip_80b_sroa", FunctionAbi::direct(3), u64_ty, tys);
+    let p0 = orig.add_param(ptr_u8, ValueFact::NonNull, 0);
+    let p1 = orig.add_param(ptr_u8, ValueFact::NonNull, 0);
+    let n = orig.add_param(u64_ty, ValueFact::Unknown, 0);
+    let bb = orig.new_block();
+
+    let a0 = AliasDomain::local(0);
+    let a1 = AliasDomain::local(1);
+    let s0 = orig.add_slot(StackSlotDecl::new(zip_ty, 80, 8, a0));
+    let s1 = orig.add_slot(StackSlotDecl::new(zip_ty, 80, 8, a1));
+    let addr0 = orig.emit_slot_addr(bb, s0, a0, zip_ptr);
+    let addr1 = orig.emit_slot_addr(bb, s1, a1, zip_ptr);
+
+    let c4 = orig.emit_scalar(bb, 4, u64_ty);
+    let c0 = orig.emit_scalar(bb, 0, u64_ty);
+    let c80 = orig.emit_scalar(bb, 80, u64_ty);
+    let (es_iter, el_iter) = orig.push_extra(&[p0.0, p1.0]);
+    let mk_iter = orig.emit(bb, InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, es_iter, el_iter), iter_ty);
+    let mk_slice_v = orig.emit(bb, InstRec::new(Opcode::MakeSlice, AliasDomain::NONE, 0, p1.0, n.0), slice_u8);
+    let mk_slice_r = orig.emit(bb, InstRec::new(Opcode::MakeSlice, AliasDomain::NONE, 0, p0.0, c0.0), slice_u8);
+    let (es_ch, el_ch) = orig.push_extra(&[mk_slice_v.0, mk_slice_r.0, c4.0]);
+    let mk_chunks = orig.emit(bb, InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, es_ch, el_ch), chunks_ty);
+    let (es_zip, el_zip) = orig.push_extra(&[mk_iter.0, mk_chunks.0, c0.0, n.0, n.0]);
+    let mk_zip = orig.emit(bb, InstRec::new(Opcode::MakeAggregate, AliasDomain::NONE, 0, es_zip, el_zip), zip_ty);
+    orig.emit_store(bb, a0, addr0, 0, mk_zip, unit);
+    let (es_cp, el_cp) = orig.push_extra(&[addr1.0, addr0.0, c80.0]);
+    orig.emit(bb, InstRec::new(Opcode::CopyBytes, AliasDomain::NONE, 1, es_cp, el_cp), unit);
+
+    let chunk_sz = orig.emit_load(bb, a1, addr1, 48, u64_ty);
+    let len_v = orig.emit_load(bb, a1, addr1, 64, u64_ty);
+    let slice_len = orig.emit_load(bb, a1, addr1, 24, u64_ty);
+    let s_ab = orig.emit_binop(bb, BinaryOp::Add, chunk_sz, len_v, u64_ty);
+    let total = orig.emit_binop(bb, BinaryOp::Add, s_ab, slice_len, u64_ty);
+    orig.set_term(bb, Terminator::Return(Some(total)));
+    orig.recompute_uses();
+    verify_function(&orig).unwrap();
+
+    let mut opt = orig.clone();
+    promote_local_slots(&mut opt, &mut ForwardStats::default());
+    opt.recompute_uses();
+    verify_function(&opt).unwrap();
+    assert!(opt.is_slot_retired(s0), "source 80B Zip slot must retire");
+    assert!(opt.is_slot_retired(s1), "copied 80B Zip slot must retire");
+
+    for n_val in [0u64, 7, 1024] {
+        let args = [EvalValue::Scalar(0x1000), EvalValue::Scalar(0x2000), EvalValue::Scalar(n_val)];
+        let got = eval_function_with_memory(&opt, &args, &HashMap::default(), &mut Memory::new()).unwrap().value;
+        assert_eq!(got, EvalValue::Scalar(4 + n_val + n_val));
+    }
+}
+
+#[test]
+fn slice_sroa_24b_option_with_fat_ptr_and_storage_live_loop() {
+    let mut tys = RecordedTypes::new();
+    let u64_ty = tys.intern_int(IntegerWidth::W64, false);
+    let u8_ty = tys.intern_int(IntegerWidth::W8, false);
+    let bool_ty = tys.intern_bool();
+    let unit = tys.intern_unit();
+    let ptr_u8 = tys.intern_thin_ptr(u8_ty, Mutability::Mut);
+    let slice_pointee = tys.intern(TypeShape::Slice { element: u8_ty }, None);
+    let slice_u8 = tys.intern(
+        TypeShape::Reference {
+            pointee: slice_pointee,
+            mutability: Mutability::Mut,
+        },
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    let opt_ty = tys.intern(
+        TypeShape::Tuple(vec![u64_ty, slice_u8]),
+        Some(SizeAlign { size: 24, align: 8 }),
+    );
+    let opt_ptr = tys.intern(
+        TypeShape::PlaceAddress { pointee: opt_ty },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+
+    let mut orig = Function::new("opt_24b_loop", FunctionAbi::direct(3), u64_ty, tys);
+    let p_in = orig.add_param(ptr_u8, ValueFact::NonNull, 0);
+    let count = orig.add_param(u64_ty, ValueFact::Unknown, 0);
+    let init_acc = orig.add_param(u64_ty, ValueFact::Unknown, 0);
+    let [entry, header, some_bb, none_bb, join, body, exit] = std::array::from_fn(|_| orig.new_block());
+    let i_param = orig.add_block_param(header, u64_ty);
+    let acc_param = orig.add_block_param(header, u64_ty);
+
+    let alias = AliasDomain::local(0);
+    let slot = orig.add_slot(StackSlotDecl::new(opt_ty, 24, 8, alias));
+    let addr = orig.emit_slot_addr(entry, slot, alias, opt_ptr);
+    let c0 = orig.emit_scalar(entry, 0, u64_ty);
+    let c1 = orig.emit_scalar(entry, 1, u64_ty);
+    let c4 = orig.emit_scalar(entry, 4, u64_ty);
+    let ea_entry = orig.push_edge_args(&[c0, init_acc]);
+    orig.set_term(entry, Terminator::Goto(JumpTarget::new(header, ea_entry)));
+
+    orig.emit(header, InstRec::new(Opcode::StorageLive, alias, slot.0, 0, 0), unit);
+    let has_more = orig.emit_binop(header, BinaryOp::Lt, i_param, count, bool_ty);
+    orig.set_term(header, Terminator::branch(has_more, JumpTarget::empty(some_bb), JumpTarget::empty(none_bb)));
+
+    // Some: writes tag=1 at +0 and 16B MakeSlice(p_in, 4) at +8.
+    orig.emit_store(some_bb, alias, addr, 0, c1, unit);
+    let sl = orig.emit(some_bb, InstRec::new(Opcode::MakeSlice, AliasDomain::NONE, 0, p_in.0, c4.0), slice_u8);
+    orig.emit_store(some_bb, alias, addr, 8, sl, unit);
+    orig.set_term(some_bb, Terminator::Goto(JumpTarget::empty(join)));
+
+    // None: writes ONLY tag=0 at +0 (bytes +8..24 uninitialized after StorageLive!).
+    orig.emit_store(none_bb, alias, addr, 0, c0, unit);
+    orig.set_term(none_bb, Terminator::Goto(JumpTarget::empty(join)));
+
+    let tag = orig.emit_load(join, alias, addr, 0, u64_ty);
+    let is_some = orig.emit_binop(join, BinaryOp::Ne, tag, c0, bool_ty);
+    orig.set_term(join, Terminator::branch(is_some, JumpTarget::empty(body), JumpTarget::empty(exit)));
+
+    // Body: loads 16B slice at +8 and adds its SliceLen (4) to acc.
+    let loaded_sl = orig.emit_load(body, alias, addr, 8, slice_u8);
+    let sl_len = orig.emit(body, InstRec::new(Opcode::SliceLen, AliasDomain::NONE, 0, loaded_sl.0, 0), u64_ty);
+    let next_acc = orig.emit_binop(body, BinaryOp::Add, acc_param, sl_len, u64_ty);
+    let next_i = orig.emit_binop(body, BinaryOp::Add, i_param, c1, u64_ty);
+    orig.emit(body, InstRec::new(Opcode::StorageDead, alias, slot.0, 0, 0), unit);
+    let ea_back = orig.push_edge_args(&[next_i, next_acc]);
+    orig.set_term(body, Terminator::Goto(JumpTarget::new(header, ea_back)));
+
+    orig.emit(exit, InstRec::new(Opcode::StorageDead, alias, slot.0, 0, 0), unit);
+    orig.set_term(exit, Terminator::Return(Some(acc_param)));
+    orig.analyze_cfg_and_escapes();
+    orig.recompute_uses();
+    verify_function(&orig).unwrap();
+
+    let mut opt = orig.clone();
+    promote_local_slots(&mut opt, &mut ForwardStats::default());
+    opt.analyze_cfg_and_escapes();
+    opt.recompute_uses();
+    verify_function(&opt).unwrap();
+    assert!(opt.is_slot_retired(slot), "24B Option<(&mut T, &mut [u8])> slot must retire via slice SROA");
+
+    for n in [0u64, 1, 5] {
+        let args = [EvalValue::Scalar(0x1000), EvalValue::Scalar(n), EvalValue::Scalar(10)];
+        let got = eval_function_with_memory(&opt, &args, &HashMap::default(), &mut Memory::new()).unwrap().value;
+        assert_eq!(got, EvalValue::Scalar(10 + 4 * n));
+    }
+}
+
+#[test]
+fn slice_sroa_80b_copy_chain_matches_interpreter_bit_for_bit() {
+    let mut tys = RecordedTypes::new();
+    let u64_ty = tys.intern_int(IntegerWidth::W64, false);
+    let u8_ty = tys.intern_int(IntegerWidth::W8, false);
+    let ptr_u8 = tys.intern_thin_ptr(u8_ty, Mutability::Mut);
+    let rec_ty = tys.intern(
+        TypeShape::Array { element: u64_ty, length: 10 },
+        Some(SizeAlign { size: 80, align: 8 }),
+    );
+    let unit = tys.intern_unit();
+    let mut orig = Function::new("copy_80b_diff", FunctionAbi::direct(3), u64_ty, tys);
+    let a = orig.add_param(u64_ty, ValueFact::Unknown, 0);
+    let b = orig.add_param(u64_ty, ValueFact::Unknown, 0);
+    let c = orig.add_param(u64_ty, ValueFact::Unknown, 0);
+    let bb = orig.new_block();
+
+    let d0 = AliasDomain::local(0);
+    let d1 = AliasDomain::local(1);
+    let s0 = orig.add_slot(StackSlotDecl::new(rec_ty, 80, 8, d0));
+    let s1 = orig.add_slot(StackSlotDecl::new(rec_ty, 80, 8, d1));
+    let p0 = orig.emit_slot_addr(bb, s0, d0, ptr_u8);
+    let p1 = orig.emit_slot_addr(bb, s1, d1, ptr_u8);
+    for (i, val) in [a, b, c, a, b, c, a, b, c, a].into_iter().enumerate() {
+        orig.emit_store(bb, d0, p0, (i as u32) * 8, val, unit);
+    }
+    let c80 = orig.emit_scalar(bb, 80, u64_ty);
+    let (es, el) = orig.push_extra(&[p1.0, p0.0, c80.0]);
+    orig.emit(bb, InstRec::new(Opcode::CopyBytes, AliasDomain::NONE, 1, es, el), unit);
+    let r0 = orig.emit_load(bb, d1, p1, 0, u64_ty);
+    let r1 = orig.emit_load(bb, d1, p1, 40, u64_ty);
+    let r2 = orig.emit_load(bb, d1, p1, 72, u64_ty);
+    let s_ab = orig.emit_binop(bb, BinaryOp::Add, r0, r1, u64_ty);
+    let sum = orig.emit_binop(bb, BinaryOp::Add, s_ab, r2, u64_ty);
+    orig.set_term(bb, Terminator::Return(Some(sum)));
+    orig.recompute_uses();
+    verify_function(&orig).unwrap();
+
+    let mut opt = orig.clone();
+    promote_local_slots(&mut opt, &mut ForwardStats::default());
+    opt.recompute_uses();
+    verify_function(&opt).unwrap();
+    assert!(opt.is_slot_retired(s0), "source 80B slot must retire");
+    assert!(opt.is_slot_retired(s1), "destination 80B slot must retire");
+
+    for args in [[1u64, 2, 3], [0xdead_beef, 0x1234_5678, 999]] {
+        let ev = args.map(EvalValue::Scalar);
+        let want = eval_function_with_memory(&orig, &ev, &HashMap::default(), &mut Memory::new()).unwrap().value;
+        let got = eval_function_with_memory(&opt, &ev, &HashMap::default(), &mut Memory::new()).unwrap().value;
+        assert_eq!(got, want);
+    }
+}

@@ -975,6 +975,17 @@ pub fn run_crate_pipeline<E: ParExecutor>(
                 mod_opt_touched.insert(sym);
             }
         }
+        if !has_pending_asm && !pass_env.is_disabled("ipa_sra") && !pass_env.is_disabled("sir_ipa_sra") {
+            let touched = crate::opt::module_opt::promote_private_arguments_sir(
+                &mut s_irs,
+                &internal_symbols,
+                &address_taken,
+                |s| root_symbols.contains(s) || import_only_symbols.contains(s) || adapter_targets.contains(s),
+            );
+            for sym in touched {
+                mod_opt_touched.insert(sym);
+            }
+        }
         if !mod_opt_touched.is_empty() {
             for sym in &mod_opt_touched {
                 if let Some(f) = s_irs.get(sym) {

@@ -28,6 +28,31 @@ impl PathFacts {
         self.known_bool.iter().rev().find(|&&(k, _)| k == v).map(|&(_, b)| b)
     }
 
+    pub(super) fn fold_dominated_select(&self, out: &Function, mut v: ValueId) -> ValueId {
+        if self.known_bool.is_empty() || kfrc_cfg_ir::PassEnv::get().is_disabled("path_select_fold") {
+            return v;
+        }
+        for _ in 0..4 {
+            if !v.is_valid() || v.index() >= out.num_insts() { break; }
+            let r = out.inst(v);
+            if r.is_dead() || r.op != Opcode::Select || r.is_pinned() { break; }
+            let cond = ValueId(r.aux);
+            let known = self.known_bool_of(cond).or_else(|| {
+                let cr = out.inst(cond);
+                if !cr.is_dead() && cr.op == Opcode::UnaryOp && decode_unop(cr.aux) == UnaryOp::Not {
+                    self.known_bool_of(ValueId(cr.a)).map(|b| !b)
+                } else {
+                    None
+                }
+            });
+            let Some(taken) = known else { break; };
+            let chosen = ValueId(if taken { r.a } else { r.b });
+            if out.ty(chosen) != out.ty(v) { break; }
+            v = chosen;
+        }
+        v
+    }
+
     pub(super) fn subst_const(
         &self,
         out: &mut Function,
@@ -35,7 +60,12 @@ impl PathFacts {
         v: ValueId,
         gvn: &mut HashMap<GvnKey, ValueId>,
     ) -> ValueId {
-        let cur = if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") { self.rel.canonical_var(out, v) } else { v };
+        let sel_folded = self.fold_dominated_select(out, v);
+        let cur = if !kfrc_cfg_ir::PassEnv::get().is_disabled("eqprop") {
+            self.rel.canonical_var(out, sel_folded)
+        } else {
+            sel_folded
+        };
         if let Some(c) = self.known_const_of(cur) {
             let ty = out.ty(cur);
             if out.word_int_info(ty).is_some() {
@@ -152,16 +182,45 @@ pub(super) fn refine_path_facts_from_edge(
         }
         Terminator::Switch { discriminant, cases, otherwise } => {
             let matching: Vec<u64> = cases.iter().filter(|&&(_, t)| t.block == dst_old).map(|&(k, _)| k).collect();
+            let unwrap_bool = |v: ValueId| -> Option<ValueId> {
+                if matches!(out.types.shape(out.ty(v)), TypeShape::Bool) {
+                    return Some(v);
+                }
+                let r = out.inst(v);
+                if !r.is_dead() && r.cast_kind() == Some(CastKind::IntToInt) {
+                    let inner = ValueId(r.a);
+                    if matches!(out.types.shape(out.ty(inner)), TypeShape::Bool) {
+                        return Some(inner);
+                    }
+                }
+                None
+            };
             if !matching.is_empty() && otherwise.block != dst_old {
                 let d = resolve_val(val_map, *discriminant);
                 if d.is_valid() && d.index() < out.num_insts() {
                     facts.rel.record_switch_arm(d, &matching);
+                    if matching.len() == 1 && let Some(b) = unwrap_bool(d) {
+                        if matching[0] == 0 {
+                            facts.record_false(out, b);
+                        } else if matching[0] == 1 {
+                            facts.record_true(out, b);
+                        }
+                    }
                 }
             } else if matching.is_empty() && otherwise.block == dst_old {
                 // On the `otherwise` edge of a `Switch`, `d` is provably NOT equal to any case key!
                 let d = resolve_val(val_map, *discriminant);
                 if d.is_valid() && d.index() < out.num_insts() {
                     facts.rel.record_switch_otherwise(d, cases);
+                    if let Some(b) = unwrap_bool(d) {
+                        let has0 = cases.iter().any(|&(k, _)| k == 0);
+                        let has1 = cases.iter().any(|&(k, _)| k == 1);
+                        if has0 && !has1 {
+                            facts.record_true(out, b);
+                        } else if has1 && !has0 {
+                            facts.record_false(out, b);
+                        }
+                    }
                 }
             }
         }

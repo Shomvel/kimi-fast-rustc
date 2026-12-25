@@ -173,14 +173,16 @@ pub(super) fn thread_empty_branch_blocks(func: &mut Function, stats: &mut Forwar
 /// Lightweight L-IR CFG cleanup (post-`lower_layout_and_abi`): jump-threads trivial blocks,
 /// drops redundant `BlockParam`s, and coalesces linear `Goto` chains without introducing any
 /// extra `BlockParam`s or stack-slot spills.
-pub fn cleanup_layout_cfg(func: &mut Function) {
+pub fn cleanup_layout_cfg(func: &mut Function) -> bool {
+    let before_insts = func.num_insts();
     let mut dummy = ForwardStats::default();
     thread_empty_goto_blocks(func);
     thread_empty_branch_blocks(func, &mut dummy);
     run_switchify(func, &mut dummy);
     simplify_diamond_branches(func, &mut dummy);
-    eliminate_redundant_block_params(func);
-    merge_linear_blocks(func);
+    let dropped_params = eliminate_redundant_block_params(func);
+    let merged = merge_linear_blocks(func);
+    dummy.branches_folded > 0 || func.num_insts() != before_insts || dropped_params || merged
 }
 
 /// Both chain folds bypass a non-entry branch without block parameters.
@@ -567,6 +569,8 @@ pub(super) fn thread_variant_branch_blocks(func: &mut Function, stats: &mut Forw
             let is_arg_nonzero = |arg: ValueId| -> bool {
                 matches!(func.fact(arg), ValueFact::NonNull | ValueFact::UnsignedRange { min: 1.., .. })
                     || matches!(func.inst(arg).op, Opcode::SlotAddr | Opcode::SymbolAddr)
+                    || (!PassEnv::get().is_disabled("reduce_select_niche")
+                        && reduce::is_proven_nonnull_ptr(func, arg, true))
             };
             let eval_target = |arg: ValueId| -> Option<JumpTarget> {
                 let val = match join_test {
@@ -1012,19 +1016,21 @@ pub(super) fn simplify_diamond_branches(func: &mut Function, stats: &mut Forward
 }
 
 /// Merge single-predecessor `Goto` chains (`bbA -> bbB`) in O(B) time.
-pub fn merge_linear_blocks(func: &mut Function) {
-    if !func.blocks.iter().any(|b| matches!(b.term, Terminator::Goto(_))) { return; }
+pub fn merge_linear_blocks(func: &mut Function) -> bool {
+    if !func.blocks.iter().any(|b| matches!(b.term, Terminator::Goto(_))) { return false; }
     // Contracting A -> B removes B's only incoming edge and transfers
     // all of its outgoing edges to A. No other target changes its number
     // of reachable incoming edges, even for loops or parallel switch arms.
     let rpo = func.compute_rpo();
     let pred_count = func.incoming_counts(rpo.iter().copied());
+    let mut merged = false;
     for bb in rpo {
         loop {
             let target = match func.blocks[bb.index()].term {
                 Terminator::Goto(t) if t.block != bb && t.block != BlockId(0) && pred_count[t.block.index()] == 1 => t,
                 _ => break,
             };
+            merged = true;
             let dst = target.block;
             let dst_params = std::mem::take(&mut func.blocks[dst.index()].params);
             let dst_insts = std::mem::take(&mut func.blocks[dst.index()].insts);
@@ -1045,6 +1051,7 @@ pub fn merge_linear_blocks(func: &mut Function) {
             func.blocks[bb.index()].term = dst_term;
         }
     }
+    merged
 }
 
 /// An untagged constructor cannot have an all-zero representation when

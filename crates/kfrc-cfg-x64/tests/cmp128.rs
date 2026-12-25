@@ -108,3 +108,47 @@ fn cmp128_lowering_and_select_fusion_match_exact_semantics() {
         }
     }
 }
+
+#[test]
+fn cmp128_followed_by_add_imm_preserves_flags_into_cmov() {
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let u128_ty = types.intern_int(IntegerWidth::W128, false);
+    let bool_ty = types.intern_shape(TypeShape::Bool);
+    let mut f = Function::new("cmp128_bsearch_step", FunctionAbi::direct(5), u64_ty, types);
+    let a_lo = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let a_hi = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let b_lo = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let b_hi = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let mid = f.add_param(u64_ty, ValueFact::Unknown, 8);
+    let bb = f.new_block();
+    let a = f.emit(bb, InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, a_lo.0, a_hi.0), u128_ty);
+    let b = f.emit(bb, InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, b_lo.0, b_hi.0), u128_ty);
+    let cmp = f.emit(bb, InstRec::binop(BinaryOp::Ge, false, a.0, b.0), bool_ty);
+    let one = f.emit_scalar(bb, 1, u64_ty);
+    let mid_plus_1 = f.emit(bb, InstRec::binop(BinaryOp::Add, false, mid.0, one.0), u64_ty);
+    let res = f.emit(bb, InstRec::select(cmp, mid_plus_1, mid), u64_ty);
+    f.set_term(bb, Terminator::Return(Some(res)));
+    f.analyze_cfg_and_uses();
+
+    let lir = LirFunction::try_seal(f).expect("valid L-IR");
+    let mut mfunc = select_instructions(&lir);
+    let all_insts: Vec<_> = mfunc.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    assert!(all_insts.iter().any(|i| matches!(i, MInst::Cmp128 { .. })));
+    assert!(all_insts.iter().any(|i| matches!(i, MInst::Lea { .. })), "Add 1 under live flags should emit Lea");
+    assert!(
+        all_insts.iter().all(|i| !matches!(i, MInst::SetCc { .. })),
+        "Cmp128 + Lea(mid+1) + Select must fuse directly to CMov without SetCc: {all_insts:?}"
+    );
+    assert!(
+        all_insts.iter().all(|i| !matches!(i, MInst::CmpRI { .. })),
+        "Cmp128 + Lea(mid+1) + Select must not emit redundant test/cmp $0: {all_insts:?}"
+    );
+    allocate_registers(&mut mfunc);
+    let enc = encode_x86_64(&mfunc);
+    assert!(!enc.bytes.is_empty());
+    let (ge_res, _) = eval_machine(&mfunc, &[10, 2, 5, 2, 41]).unwrap();
+    let (lt_res, _) = eval_machine(&mfunc, &[5, 2, 10, 2, 41]).unwrap();
+    assert_eq!(ge_res, 42);
+    assert_eq!(lt_res, 41);
+}

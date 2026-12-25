@@ -31,7 +31,10 @@ pub enum PgoHeat {
 pub struct SamplePgoProfile {
     exact: HashMap<String, u64>,
     normalized: HashMap<String, u64>,
+    exact_max_share: HashMap<String, f64>,
+    norm_max_share: HashMap<String, f64>,
     total_samples: u64,
+    section_count: u32,
 }
 
 impl SamplePgoProfile {
@@ -42,21 +45,69 @@ impl SamplePgoProfile {
         prof.is_active().then_some(prof)
     }
 
-    /// Parse sample counts from either `<symbol> <count>` lines or `perf report --stdio` text.
+    /// Parse sample counts from either `<symbol> <count>` lines or single/multi-section
+    /// `perf report --stdio` text. When multiple `# Samples:` sections are present, each
+    /// section is normalized independently so short-running workloads are not drowned out
+    /// by longer-running workloads.
     pub fn parse(text: &str) -> Self {
         let mut prof = Self::default();
+        let mut sec_exact: HashMap<String, (u64, f64)> = HashMap::default();
+        let mut sec_norm: HashMap<String, (u64, f64)> = HashMap::default();
+        let mut sec_total: u64 = 0;
+        let flush_section = |prof: &mut Self,
+                             sec_exact: &mut HashMap<String, (u64, f64)>,
+                             sec_norm: &mut HashMap<String, (u64, f64)>,
+                             sec_total: &mut u64| {
+            if *sec_total == 0 {
+                return;
+            }
+            prof.section_count = prof.section_count.saturating_add(1);
+            let denom = (*sec_total).max(1) as f64;
+            for (sym, (w, pct_sum)) in sec_exact.drain() {
+                let share = if pct_sum > 0.0 { (pct_sum / 100.0).clamp(0.0, 1.0) } else { w as f64 / denom };
+                let e = prof.exact_max_share.entry(sym).or_insert(0.0);
+                if share > *e {
+                    *e = share;
+                }
+            }
+            for (norm, (w, pct_sum)) in sec_norm.drain() {
+                let share = if pct_sum > 0.0 { (pct_sum / 100.0).clamp(0.0, 1.0) } else { w as f64 / denom };
+                let e = prof.norm_max_share.entry(norm).or_insert(0.0);
+                if share > *e {
+                    *e = share;
+                }
+            }
+            *sec_total = 0;
+        };
+
         for raw_line in text.lines() {
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() {
                 continue;
             }
-            if let Some((sym, weight)) = parse_profile_line(line)
+            if line.starts_with('#') {
+                if line.starts_with("# Samples:") && sec_total > 0 {
+                    flush_section(&mut prof, &mut sec_exact, &mut sec_norm, &mut sec_total);
+                }
+                continue;
+            }
+            if let Some((sym, weight, pct)) = parse_profile_line(line)
                 && weight > 0
                 && !sym.is_empty()
             {
                 prof.insert(sym, weight);
+                sec_total = sec_total.saturating_add(weight);
+                let pct_v = pct.unwrap_or(0.0);
+                let ee = sec_exact.entry(sym.to_owned()).or_insert((0, 0.0));
+                ee.0 = ee.0.saturating_add(weight);
+                ee.1 += pct_v;
+                let norm = normalize_rust_symbol(sym);
+                let ne = sec_norm.entry(norm).or_insert((0, 0.0));
+                ne.0 = ne.0.saturating_add(weight);
+                ne.1 += pct_v;
             }
         }
+        flush_section(&mut prof, &mut sec_exact, &mut sec_norm, &mut sec_total);
         prof
     }
 
@@ -89,11 +140,19 @@ impl SamplePgoProfile {
         self.normalized.get(&norm).copied().unwrap_or(0)
     }
 
-    /// Fraction of total samples attributed to `symbol` in `[0.0, 1.0]`.
+    /// Fraction of samples attributed to `symbol` in `[0.0, 1.0]`.
+    /// For multi-section profiles, returns the maximum within-section share across workloads.
     #[inline]
     pub fn share_of(&self, symbol: &str) -> f64 {
         if self.total_samples == 0 {
             return 0.0;
+        }
+        if self.section_count > 1 {
+            if let Some(&s) = self.exact_max_share.get(symbol) {
+                return s;
+            }
+            let norm = normalize_rust_symbol(symbol);
+            return self.norm_max_share.get(&norm).copied().unwrap_or(0.0);
         }
         self.samples_of(symbol) as f64 / self.total_samples as f64
     }
@@ -101,11 +160,10 @@ impl SamplePgoProfile {
     /// Classify `symbol` into a discrete [`PgoHeat`] tier.
     #[inline]
     pub fn heat_of(&self, symbol: &str) -> PgoHeat {
-        let w = self.samples_of(symbol);
-        if w == 0 {
+        if self.samples_of(symbol) == 0 {
             return PgoHeat::Cold;
         }
-        let share = w as f64 / self.total_samples.max(1) as f64;
+        let share = self.share_of(symbol);
         if share >= 0.02 {
             PgoHeat::VeryHot
         } else if share >= 0.002 {
@@ -160,7 +218,7 @@ pub fn normalize_rust_symbol(sym: &str) -> String {
     out
 }
 
-fn parse_profile_line(line: &str) -> Option<(&str, u64)> {
+fn parse_profile_line(line: &str) -> Option<(&str, u64, Option<f64>)> {
     // Format 1: `perf report --stdio --no-children -n`:
     //   `43.10%   1361  bench_kfrc  [.] _RNv...`
     // or without `-n`:
@@ -185,7 +243,7 @@ fn parse_profile_line(line: &str) -> Option<(&str, u64)> {
                 .parse::<u64>()
                 .ok()
                 .unwrap_or_else(|| (pct * 1000.0).round().max(0.0) as u64);
-            return Some((sym, weight));
+            return Some((sym, weight, Some(pct)));
         }
     }
 
@@ -194,10 +252,10 @@ fn parse_profile_line(line: &str) -> Option<(&str, u64)> {
     let a = parts.next()?;
     let b = parts.next()?;
     if let Ok(w) = b.parse::<u64>() {
-        return Some((a, w));
+        return Some((a, w, None));
     }
     if let Ok(w) = a.parse::<u64>() {
-        return Some((b, w));
+        return Some((b, w, None));
     }
     None
 }
@@ -227,5 +285,24 @@ custom_hot_fn 1896
         assert_eq!(prof.heat_of("custom_hot_fn"), PgoHeat::VeryHot);
         assert_eq!(prof.heat_of("never_sampled_cold_fn"), PgoHeat::Cold);
         assert_eq!(prof.samples_of("__do_page_fault"), 0);
+    }
+
+    #[test]
+    fn multi_section_perf_report_normalizes_short_workloads_independently() {
+        let text = r#"
+# Samples: 100K of event 'cycles'
+  95.00%  95000  bench_kfrc  [.] btree_hot_loop
+   0.50%    500  bench_kfrc  [.] btree_helper
+# Samples: 50 of event 'cycles'
+  40.00%     20  bench_kfrc  [.] jq_short_hot
+   1.00%      1  bench_kfrc  [.] jq_short_helper
+"#;
+        let prof = SamplePgoProfile::parse(text);
+        assert_eq!(prof.heat_of("btree_hot_loop"), PgoHeat::VeryHot);
+        assert_eq!(prof.heat_of("btree_helper"), PgoHeat::Hot);
+        // Without per-section normalization, 20 / 95521 = 0.02% would drop to Warm!
+        assert_eq!(prof.heat_of("jq_short_hot"), PgoHeat::VeryHot);
+        assert_eq!(prof.heat_of("jq_short_helper"), PgoHeat::Hot);
+        assert_eq!(prof.heat_of("unseen_cold"), PgoHeat::Cold);
     }
 }

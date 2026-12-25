@@ -619,7 +619,31 @@ impl<'a> IselCtx<'a> {
                                 _ => false,
                             };
                         if !lowered_lea_mul {
-                            out.push(MInst::alu_ri(alu, dst, lhs, eff_imm, is_32));
+                            // M4: Preserve live EFLAGS across 64-bit `Add/Sub imm` (e.g. `mid + 1`
+                            // between `Cmp128` and `Select`/`CMov`) by emitting `MInst::Lea` directly
+                            // in ISel so `live_condition` fuses `Cmp128 -> CMov` without `setcc+test`.
+                            let lea_disp = if !is_32
+                                && narrow_info.is_none()
+                                && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_lea_preserve_flags")
+                                && super::terminator::has_live_flags(out)
+                            {
+                                match alu {
+                                    AluOp::Add => Some(eff_imm),
+                                    AluOp::Sub => eff_imm.checked_neg(),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(disp) = lea_disp {
+                                if disp == 0 {
+                                    out.push(MInst::mov(dst, lhs));
+                                } else {
+                                    out.push(MInst::lea(dst, MemOp::base_disp(Reg::Virt(lhs), disp)));
+                                }
+                            } else {
+                                out.push(MInst::alu_ri(alu, dst, lhs, eff_imm, is_32));
+                            }
                         }
                     } else {
                         let rhs_raw = self.vreg_of(rhs_id);
@@ -633,7 +657,19 @@ impl<'a> IselCtx<'a> {
                         } else {
                             rhs_raw
                         };
-                        out.push(MInst::alu_rr(alu, dst, lhs, rhs, is_32));
+                        if alu == AluOp::Add
+                            && !is_32
+                            && narrow_info.is_none()
+                            && !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_lea_preserve_flags")
+                            && super::terminator::has_live_flags(out)
+                        {
+                            out.push(MInst::lea(
+                                dst,
+                                MemOp { base: Reg::Virt(lhs), index: Some((Reg::Virt(rhs), 1)), disp: 0 },
+                            ));
+                        } else {
+                            out.push(MInst::alu_rr(alu, dst, lhs, rhs, is_32));
+                        }
                     }
                     if low_operands.is_none()
                         && narrow_info.is_some()

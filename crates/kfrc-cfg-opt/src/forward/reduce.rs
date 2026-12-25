@@ -347,7 +347,7 @@ enum Predicate {
     Compare(InstRec),
 }
 
-fn unwrap_bool_arm(out: &Function, mut v: ValueId) -> Option<ValueId> {
+pub(super) fn unwrap_bool_arm(out: &Function, mut v: ValueId) -> Option<ValueId> {
     for _ in 0..6 {
         if !v.is_valid() || v.index() >= out.num_insts() {
             return None;
@@ -400,6 +400,73 @@ fn unwrap_same_width_select(out: &Function, mut v: ValueId) -> Option<InstRec> {
         }
     }
     None
+}
+
+/// True when 8-byte pointer/niche value `v` is statically proven non-null.
+///
+/// When `allow_inbounds_gep` is `true` (sound inside `Select(cond, arm, 0)` where the arm
+/// is only selected when its original in-bounds path was taken, or on a concrete predecessor
+/// edge in `thread_variant_branch_blocks`), also walks through `IndexAddr` and arbitrary
+/// `FieldAddr` on a non-null base pointer.
+pub(super) fn is_proven_nonnull_ptr(out: &Function, mut v: ValueId, allow_inbounds_gep: bool) -> bool {
+    let mut total_off: u64 = 0;
+    let mut saw_gep = false;
+    for _ in 0..6 {
+        let r = out.inst(v);
+        if r.is_dead() { return false; }
+        if (total_off == 0 || allow_inbounds_gep) && out.types.size_of(out.ty(v)) == Some(8) {
+            if matches!(out.fact(v), ValueFact::NonNull | ValueFact::UnsignedRange { min: 1.., .. })
+                || out.types.is_thin_non_null(out.ty(v))
+                || out
+                    .types
+                    .scalar_valid_range(out.ty(v))
+                    .is_some_and(|vr| vr.bits() == 64 && vr.start() > 0 && vr.start() <= vr.end())
+            {
+                return true;
+            }
+            if !saw_gep && total_off == 0 && r.op == Opcode::MakeVariant && excludes_zero_word(out, out.ty(v), r.aux) {
+                return true;
+            }
+        }
+        match r.op {
+            Opcode::SlotAddr => {
+                return allow_inbounds_gep
+                    || out.slots.get(r.aux as usize).is_some_and(|slot| total_off <= u64::from(slot.size));
+            }
+            Opcode::SymbolAddr if total_off == 0 || allow_inbounds_gep => {
+                return !out.is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(r.aux));
+            }
+            Opcode::Const if total_off == 0 || allow_inbounds_gep => {
+                return matches!(
+                    out.consts.get(r.aux as usize),
+                    Some(ConstData::SymbolAddress { symbol, addend })
+                        if !(*addend == 0 && out.is_weak_extern_symbol(*symbol))
+                );
+            }
+            Opcode::FieldAddr => {
+                let Some(next_off) = total_off.checked_add(u64::from(r.aux)) else {
+                    return false;
+                };
+                total_off = next_off;
+                saw_gep = true;
+                v = ValueId(r.a);
+            }
+            Opcode::IndexAddr if allow_inbounds_gep => {
+                saw_gep = true;
+                v = ValueId(r.a);
+            }
+            Opcode::Copy => v = ValueId(r.a),
+            Opcode::Cast
+                if matches!(decode_cast(r.aux), CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt)
+                    && out.types.size_of(out.ty(v)) == Some(8)
+                    && out.types.size_of(out.ty(ValueId(r.a))) == Some(8) =>
+            {
+                v = ValueId(r.a);
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn pred_to_mask(op: BinaryOp) -> Option<u8> {
@@ -746,7 +813,7 @@ pub(super) fn reduce_single_inst(
     let mut rewrite = Rewrite { bb, ty, fact, gvn, stats };
     match rec.op {
         Opcode::Copy => {
-            let src = resolve_val(val_map, ValueId(rec.a));
+            let src = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.a)));
             // L6 + Stage 2b: Never silently strip cross-bank (`Float <-> Int`, `Vec* <-> Int`,
             // or mismatched vector width) Copy; emit explicit Transmute!
             let dst_is_float = out.types.shape(ty).is_float();
@@ -901,44 +968,92 @@ pub(super) fn reduce_single_inst(
                 rewrite.stats.variants_folded += 1;
                 return emit_const_scalar(out, bb, disc, ty, rewrite.gvn);
             }
-            // Fold `Discriminant(non_null_niche_enum)` (e.g. `Option<&u8>` from `.rodata`
-            // `Const(SymbolAddress)` or `NonNull` value where 0 is the sole niche variant)!
+            // Fold `Discriminant(non_null_niche_enum)` and `Discriminant(Select(cond, non_null, 0))`
+            // (e.g. `slice.get(i)` / `Zip::next()` `Option<&T>` where 0 is the sole niche variant)!
             // L51: Never assume `NonNull` for a weak undefined extern symbol with zero addend!
-            let base_is_nonnull = out.fact(base) == ValueFact::NonNull
-                || (!PassEnv::get().is_disabled("reduce_select_niche")
-                    && out.inst(base).op == Opcode::SymbolAddr
-                    && !out.is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(out.inst(base).aux)))
-                || (out.inst(base).op == Opcode::Const
-                    && matches!(
-                        out.consts.get(out.inst(base).aux as usize),
-                        Some(ConstData::SymbolAddress { symbol, addend })
-                            if !(*addend == 0 && out.is_weak_extern_symbol(*symbol))
-                    ));
-            if base_is_nonnull {
-                let base_ty = out.ty(base);
-                if out.types.size_of(base_ty) == Some(8)
-                    && let Some(el) = out.types.enum_layout(base_ty)
-                    && el.tag.is_some_and(|t| t.offset == 0)
-                    && let kfrc_body::TagEncoding::Niche { untagged_variant, niche_variants, niche_start } =
-                        &el.encoding
-                    && *niche_start == 0
-                    && niche_variants.start() == niche_variants.end()
-                {
-                    let disc = out
-                        .types
-                        .semantic()
-                        .discriminant(base_ty, *untagged_variant)
-                        .unwrap_or(u128::from(*untagged_variant));
-                    let dval = kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, disc);
+            let base_ty = out.ty(base);
+            if out.types.size_of(base_ty) == Some(8)
+                && let Some(el) = out.types.enum_layout(base_ty)
+                && el.tag.is_some_and(|t| t.offset == 0)
+                && let kfrc_body::TagEncoding::Niche { untagged_variant, niche_variants, niche_start } = &el.encoding
+                && *niche_start == 0
+                && niche_variants.start() == niche_variants.end()
+            {
+                let d_some = kfrc_cfg_ir::abi::normalize_disc_for_ty(
+                    out,
+                    ty,
+                    out.types.semantic().discriminant(base_ty, *untagged_variant).unwrap_or(u128::from(*untagged_variant)),
+                );
+                let base_is_nonnull = out.fact(base) == ValueFact::NonNull
+                    || (!PassEnv::get().is_disabled("reduce_select_niche")
+                        && is_proven_nonnull_ptr(out, base, false));
+                if base_is_nonnull {
                     rewrite.stats.variants_folded += 1;
-                    return emit_const_scalar(out, bb, dval, ty, rewrite.gvn);
+                    return emit_const_scalar(out, bb, d_some, ty, rewrite.gvn);
+                }
+                if !PassEnv::get().is_disabled("reduce_select_niche")
+                    && !PassEnv::get().is_disabled("disc_select_niche")
+                    && let Some(sel) = unwrap_same_width_select(out, base)
+                {
+                    let cond = ValueId(sel.aux);
+                    if matches!(out.types.shape(out.ty(cond)), TypeShape::Bool) {
+                        let arm_is_zero = |arm: ValueId| -> Option<bool> {
+                            if let Some(c) = const_scalar_of(out, arm) {
+                                return Some(c == 0);
+                            }
+                            if is_proven_nonnull_ptr(out, arm, true) {
+                                return Some(false);
+                            }
+                            None
+                        };
+                        if let (Some(t_zero), Some(e_zero)) = (arm_is_zero(ValueId(sel.a)), arm_is_zero(ValueId(sel.b)))
+                        {
+                            let d_niche = kfrc_cfg_ir::abi::normalize_disc_for_ty(
+                                out,
+                                ty,
+                                out.types
+                                    .semantic()
+                                    .discriminant(base_ty, *niche_variants.start())
+                                    .unwrap_or(u128::from(*niche_variants.start())),
+                            );
+                            let dt = if t_zero { d_niche } else { d_some };
+                            let de = if e_zero { d_niche } else { d_some };
+                            rewrite.stats.variants_folded += 1;
+                            if dt == de {
+                                return emit_const_scalar(out, bb, dt, ty, rewrite.gvn);
+                            }
+                            if (dt == 1 && de == 0) || (dt == 0 && de == 1) {
+                                let bool_res = if dt == 1 {
+                                    cond
+                                } else {
+                                    rewrite.emit_as(
+                                        out,
+                                        InstRec::unary(UnaryOp::Not, cond),
+                                        out.ty(cond),
+                                        ValueFact::UnsignedRange { min: 0, max: 1 },
+                                    )
+                                };
+                                if out.ty(bool_res) == ty {
+                                    return bool_res;
+                                }
+                                if out.scalar_int_info(ty).is_some() {
+                                    return rewrite.emit_as(
+                                        out,
+                                        InstRec::cast(CastKind::IntToInt, bool_res),
+                                        ty,
+                                        ValueFact::UnsignedRange { min: 0, max: 1 },
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             rewrite.emit(out, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, base.0, 0))
         }
 
         Opcode::VariantPayload => {
-            let base = resolve_val(val_map, ValueId(rec.a));
+            let base = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.a)));
             let brec = out.inst(base);
             if brec.op == Opcode::MakeVariant && brec.aux == rec.aux {
                 let fields = out.extra_slice(brec.a, brec.b);
@@ -1111,63 +1226,14 @@ pub(super) fn reduce_single_inst(
 
             // Fold `Eq/Ne(proven_nonnull_ptr, 0)` -> `false` / `true`.
             // Covers: `SymbolAddr` / `Const(SymbolAddress)` (non-weak), `ValueFact::NonNull`,
-            // and `SlotAddr` / in-bounds `FieldAddr(SlotAddr, off)` through 64-bit ptr/int casts.
-            if !PassEnv::get().is_disabled("reduce_select_niche") && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-                let is_proven_nonnull_ptr = |mut v: ValueId| -> bool {
-                    let mut total_off: u64 = 0;
-                    for _ in 0..6 {
-                        let r = out.inst(v);
-                        if r.is_dead() { return false; }
-                        if total_off == 0
-                            && out.fact(v) == ValueFact::NonNull
-                            && out.types.size_of(out.ty(v)) == Some(8)
-                        {
-                            return true;
-                        }
-                        match r.op {
-                            Opcode::SlotAddr => {
-                                return out
-                                    .slots
-                                    .get(r.aux as usize)
-                                    .is_some_and(|slot| total_off <= u64::from(slot.size));
-                            }
-                            Opcode::SymbolAddr if total_off == 0 => {
-                                return !out.is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(r.aux));
-                            }
-                            Opcode::Const if total_off == 0 => {
-                                return matches!(
-                                    out.consts.get(r.aux as usize),
-                                    Some(ConstData::SymbolAddress { symbol, addend })
-                                        if !(*addend == 0 && out.is_weak_extern_symbol(*symbol))
-                                );
-                            }
-                            Opcode::FieldAddr => {
-                                let Some(next_off) = total_off.checked_add(u64::from(r.aux)) else {
-                                    return false;
-                                };
-                                total_off = next_off;
-                                v = ValueId(r.a);
-                            }
-                            Opcode::Copy => v = ValueId(r.a),
-                            Opcode::Cast
-                                if matches!(
-                                    decode_cast(r.aux),
-                                    CastKind::PtrToPtr | CastKind::Transmute | CastKind::IntToInt
-                                ) && out.types.size_of(out.ty(v)) == Some(8)
-                                    && out.types.size_of(out.ty(ValueId(r.a))) == Some(8) =>
-                            {
-                                v = ValueId(r.a);
-                            }
-                            _ => return false,
-                        }
-                    }
-                    false
-                };
-                if (const_scalar_of(out, r) == Some(0) && is_proven_nonnull_ptr(l))
-                    || (const_scalar_of(out, l) == Some(0) && is_proven_nonnull_ptr(r))
-                {
-                    return rewrite.fold_const(out, u64::from(op == BinaryOp::Ne));
-                }
+            // thin non-null Rust types (`&T`/`NonNull`/`Box`/`NonZero*`), and `SlotAddr` /
+            // in-bounds `FieldAddr(SlotAddr, off)` through 64-bit ptr/int casts.
+            if !PassEnv::get().is_disabled("reduce_select_niche")
+                && matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                && ((const_scalar_of(out, r) == Some(0) && is_proven_nonnull_ptr(out, l, false))
+                    || (const_scalar_of(out, l) == Some(0) && is_proven_nonnull_ptr(out, r, false)))
+            {
+                return rewrite.fold_const(out, u64::from(op == BinaryOp::Ne));
             }
 
             // Test the selected arm against a constant without materializing its payload
@@ -1202,7 +1268,10 @@ pub(super) fn reduce_single_inst(
                         if let Some(n) = const_scalar_of(out, v) {
                             return Some((n & mask) == km);
                         }
-                        if km == 0 && out.fact(v) == ValueFact::NonNull {
+                        if km == 0
+                            && (out.fact(v) == ValueFact::NonNull
+                                || (sel_niche_enabled && is_proven_nonnull_ptr(out, v, true)))
+                        {
                             return Some(false);
                         }
                         if km >= 2 && is_zero_or_one_val(out, v) {
@@ -2369,7 +2438,7 @@ pub(super) fn reduce_single_inst(
 
         // --- Alias-Domain Memory Forwarding & Clobbering ---
         Opcode::Load => {
-            let addr = resolve_val(val_map, ValueId(rec.a));
+            let addr = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.a)));
             if let Some(folded) = try_fold_rodata_load(out, bb, addr, rec.aux, ty, rewrite.gvn, rewrite.stats) {
                 return folded;
             }
@@ -2422,6 +2491,31 @@ pub(super) fn reduce_single_inst(
                     }
                     let nrec = InstRec::vec_unary(kfrc_body::Simd128Op::ExtractLane0, cval);
                     return rewrite.emit_as(out, nrec, ty, ValueFact::Unknown);
+                }
+                // High-half zero forwarding: `Store(ScalarToVecZero(_))` at `off` guarantees
+                // bytes `off+8..off+16` are zero!
+                if let Some((bits, _)) = out.scalar_int_info(ty)
+                    && bits <= 64
+                    && !rec.is_pinned()
+                {
+                    let load_bytes = bits.div_ceil(8) as u32;
+                    let hit_zero_hi = mem_cache.iter().any(|(ckey, cached)| {
+                        ckey.base == norm_base
+                            && norm_off >= ckey.offset.saturating_add(8)
+                            && norm_off.saturating_add(load_bytes) <= ckey.offset.saturating_add(16)
+                            && out.vec_width_bits(out.ty(cached.val)) == Some(128)
+                            && {
+                                let crec = out.inst(cached.val);
+                                !crec.is_dead()
+                                    && crec.op == Opcode::VecUnary
+                                    && kfrc_cfg_ir::ir::decode_simd_op(crec.aux)
+                                        == kfrc_body::Simd128Op::ScalarToVecZero
+                            }
+                    });
+                    if hit_zero_hi {
+                        rewrite.stats.loads_forwarded += 1;
+                        return rewrite.fold_const(out, 0);
+                    }
                 }
             }
             // Sub-word & width-combining load forwarding (little-endian x86-64):
@@ -2621,7 +2715,29 @@ pub(super) fn reduce_single_inst(
             } else {
                 out.access_alias_at(rec.alias, addr)
             };
-            let load_fact = if fact != ValueFact::Unknown { fact } else { type_value_fact(out, ty) };
+            let load_fact = if fact != ValueFact::Unknown {
+                fact
+            } else {
+                let tf = type_value_fact(out, ty);
+                if tf != ValueFact::Unknown {
+                    tf
+                } else if rec.aux == 0
+                    && out.types.size_of(ty) == Some(8)
+                    && !out.types.shape(ty).is_float()
+                    && out.vec_width_bits(ty).is_none()
+                    && let TypeShape::PlaceAddress { pointee } = out.types.shape(out.ty(addr))
+                    && out.types.size_of(*pointee) == Some(8)
+                    && (out.types.is_thin_non_null(*pointee)
+                        || out
+                            .types
+                            .scalar_valid_range(*pointee)
+                            .is_some_and(|vr| vr.bits() == 64 && vr.start() > 0 && vr.start() <= vr.end()))
+                {
+                    ValueFact::NonNull
+                } else {
+                    ValueFact::Unknown
+                }
+            };
             let nrec = InstRec::load(reader_dom, addr, rec.aux);
             let loaded = out.append_inst(bb, nrec, ty, load_fact);
             mem_cache.insert(key, CachedMemVal { val: loaded, domain: reader_dom });
@@ -2629,8 +2745,8 @@ pub(super) fn reduce_single_inst(
         }
 
         Opcode::Store => {
-            let addr = resolve_val(val_map, ValueId(rec.a));
-            let val = resolve_val(val_map, ValueId(rec.b));
+            let addr = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.a)));
+            let val = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.b)));
             // Storing a pointer value into memory escapes its pointed-to domain!
             cur_escape.mark_escaped(out.value_ptr_alias(val));
             let addr_dom = out.value_ptr_alias(addr);
@@ -3092,7 +3208,7 @@ pub(super) fn reduce_single_inst(
             } else {
                 match rec.op {
                     Opcode::FieldAddr => {
-                        let base = resolve_val(val_map, ValueId(rec.a));
+                        let base = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.a)));
                         if rec.aux == 0 {
                             return rewrite.folded(base);
                         }
@@ -3129,8 +3245,8 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     Opcode::IndexAddr => {
-                        let base = resolve_val(val_map, ValueId(rec.a));
-                        let idx = resolve_val(val_map, ValueId(rec.b));
+                        let base = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.a)));
+                        let idx = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.b)));
                         let stride = rec.aux;
                         if let Some(k) = const_scalar_of(out, idx) {
                             if k == 0 || stride == 0 {
@@ -3218,7 +3334,7 @@ pub(super) fn reduce_single_inst(
                         }
                     }
                     Opcode::Cast => {
-                        let src = resolve_val(val_map, ValueId(rec.a));
+                        let src = path_facts.fold_dominated_select(out, resolve_val(val_map, ValueId(rec.a)));
                         let ckind = decode_cast(rec.aux);
                         if matches!(ckind, CastKind::IntToInt | CastKind::Transmute) {
                             let src_ty = out.ty(src);
@@ -3767,4 +3883,116 @@ fn lex_pair_sentinel_select_folds_to_u128_compare() {
             }
         }
     }
+}
+
+#[test]
+fn select_nonnull_index_addr_ne_zero_folds_to_cond() {
+    use kfrc_body::{FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign};
+    use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    let mut types = RecordedTypes::new();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let ptr_u8 = types.intern(
+        TypeShape::RawPointer { pointee: u8_ty, mutability: Mutability::Not },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let usize_ty = types.intern_int(IntegerWidth::Pointer, false);
+    let bool_ty = types.intern_shape(TypeShape::Bool);
+
+    let mut f = Function::new("zip_next_ne_zero", FunctionAbi::direct(3), bool_ty, types);
+    let base = f.add_param(ptr_u8, ValueFact::NonNull, 0);
+    let idx = f.add_param(usize_ty, ValueFact::Unknown, 1);
+    let len = f.add_param(usize_ty, ValueFact::Unknown, 2);
+    let bb = f.new_block();
+    let cond = f.emit_binop(bb, BinaryOp::Lt, idx, len, bool_ty);
+    // Mimic `BinaryOp::Offset` lowering (`IndexAddr` with `ValueFact::Unknown` on a `NonNull` base).
+    let elem_ptr = f.emit(bb, InstRec::index_addr(AliasDomain::SHARED_UNKNOWN, base, idx, 4), ptr_u8);
+    let zero = f.emit_scalar(bb, 0, ptr_u8);
+    let sel = f.emit(bb, InstRec::select(cond, elem_ptr, zero), ptr_u8);
+    let res = f.emit_binop(bb, BinaryOp::Ne, sel, zero, bool_ty);
+    f.set_term(bb, Terminator::Return(Some(res)));
+    f.analyze_cfg_and_uses();
+
+    let (out, stats) = fused_forward_reduce(f, None, &NoCallees, false);
+    assert!(stats.constants_folded > 0);
+    assert!(
+        out.blocks[0].insts.iter().all(|&v| out.inst(v).is_dead() || out.inst(v).op != Opcode::Select),
+        "Ne(Select(cond, IndexAddr(NonNull, idx), 0), 0) must fold directly to `cond`"
+    );
+    for (i, n) in [(0u64, 0u64), (0, 4), (3, 4), (4, 4), (9, 4)] {
+        let eval = eval_function(
+            &out,
+            &[EvalValue::Scalar(0x1000), EvalValue::Scalar(i), EvalValue::Scalar(n)],
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(eval.value, EvalValue::Scalar(u64::from(i < n)), "i={i} n={n}");
+    }
+}
+
+#[test]
+fn discriminant_select_option_ref_index_addr_folds_and_elides_bounds_check() {
+    use kfrc_body::{
+        EnumLayout, FieldLayout, FunctionAbi, IntegerWidth, Mutability, RecordedTypes, SizeAlign, TagEncoding,
+    };
+
+    let mut types = RecordedTypes::new();
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let ptr_u8 = types.intern(
+        TypeShape::RawPointer { pointee: u8_ty, mutability: Mutability::Not },
+        Some(SizeAlign { size: 8, align: 8 }),
+    );
+    let usize_ty = types.intern_int(IntegerWidth::Pointer, false);
+    let isize_ty = types.intern_int(IntegerWidth::Pointer, true);
+    let bool_ty = types.intern_shape(TypeShape::Bool);
+    let opt_ref_ty = types.intern_adt("core::option::Option<&u8>", 8, 8);
+    types.enums.insert(
+        opt_ref_ty,
+        EnumLayout {
+            tag: Some(FieldLayout { offset: 0, ty: usize_ty }),
+            encoding: TagEncoding::Niche { untagged_variant: 1, niche_variants: 0..=0, niche_start: 0 },
+        },
+    );
+
+    let mut f = Function::new("blend_tiles_zip_disc", FunctionAbi::direct(3), usize_ty, types);
+    let base = f.add_param(ptr_u8, ValueFact::NonNull, 0);
+    let idx = f.add_param(usize_ty, ValueFact::Unknown, 1);
+    let len = f.add_param(usize_ty, ValueFact::Unknown, 2);
+    let entry = f.new_block();
+    let some_bb = f.new_block();
+    let none_bb = f.new_block();
+
+    let cond = f.emit_binop(entry, BinaryOp::Lt, idx, len, bool_ty);
+    let elem_ptr = f.emit(entry, InstRec::index_addr(AliasDomain::SHARED_UNKNOWN, base, idx, 4), ptr_u8);
+    let elem_opt = f.emit_cast(entry, CastKind::Transmute, elem_ptr, opt_ref_ty);
+    let zero_opt = f.emit_scalar(entry, 0, opt_ref_ty);
+    let opt_sel = f.emit(entry, InstRec::select(cond, elem_opt, zero_opt), opt_ref_ty);
+    let four = f.emit_scalar(entry, 4, usize_ty);
+    let zero_u = f.emit_scalar(entry, 0, usize_ty);
+    let chunk_len = f.emit(entry, InstRec::select(cond, four, zero_u), usize_ty);
+    let disc = f.emit(entry, InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, opt_sel.0, 0), isize_ty);
+    f.set_term(
+        entry,
+        Terminator::Switch {
+            discriminant: disc,
+            cases: vec![(0, JumpTarget::empty(none_bb))],
+            otherwise: JumpTarget::empty(some_bb),
+        },
+    );
+
+    let three = f.emit_scalar(some_bb, 3, usize_ty);
+    let _bc = f.emit(some_bb, InstRec::new(Opcode::BoundsCheck, AliasDomain::NONE, 0, three.0, chunk_len.0), usize_ty);
+    f.set_term(some_bb, Terminator::Return(Some(chunk_len)));
+    f.set_term(none_bb, Terminator::Return(Some(zero_u)));
+    f.analyze_cfg_and_uses();
+
+    let (out, stats) = fused_forward_reduce(f, None, &NoCallees, false);
+    assert!(stats.variants_folded > 0);
+    assert!(
+        out.blocks.iter().all(|b| b.insts.iter().all(|&v| {
+            let r = out.inst(v);
+            r.is_dead() || !matches!(r.op, Opcode::Discriminant | Opcode::BoundsCheck | Opcode::Select)
+        })),
+        "Discriminant(Select(cond, IndexAddr(NonNull), 0)) must fold to `cond`, proving `chunk_len == 4` and eliding BoundsCheck"
+    );
 }

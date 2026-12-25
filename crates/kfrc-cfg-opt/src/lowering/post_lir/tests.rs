@@ -292,3 +292,35 @@ fn uniform_switch_preserves_argument_values_and_observable_trampolines() {
         }
     }
 }
+
+#[test]
+fn run_post_lir_folds_constant_select_exposed_by_cleanup_layout_cfg() {
+    let mut types = RecordedTypes::new();
+    let w = types.intern_int(IntegerWidth::W64, false);
+    let b = types.intern_bool();
+    let mut f = Function::new("post_cfg_select_const", FunctionAbi::direct(1), w, types);
+    let x = f.add_param(w, ValueFact::Unknown, 0);
+    let [entry, mid, join] = std::array::from_fn(|_| f.new_block());
+    let one_b = f.emit_scalar(entry, 1, b);
+    let ten = f.emit_scalar(entry, 10, w);
+    let twenty = f.emit_scalar(entry, 20, w);
+    let e_mid = f.edge(mid, &[one_b]);
+    f.set_term(entry, Terminator::Goto(e_mid));
+    let p_mid = f.add_block_param(mid, b);
+    let e_join = f.edge(join, &[p_mid]);
+    f.set_term(mid, Terminator::Goto(e_join));
+    let p_join = f.add_block_param(join, b);
+    let sel = f.emit(join, InstRec::select(p_join, ten, twenty), w);
+    let sum = f.emit_binop(join, BinaryOp::Add, sel, x, w);
+    f.set_term(join, Terminator::Return(Some(sum)));
+    f.analyze_cfg_and_uses();
+
+    run_post_lir(&mut f, true);
+    verify_function(&f).unwrap();
+    assert!(
+        f.blocks.iter().all(|blk| blk.insts.iter().all(|&v| f.inst(v).is_dead() || f.inst(v).op != Opcode::Select)),
+        "constant Select exposed by cleanup_layout_cfg must fold before codegen"
+    );
+    let eval = eval_function(&f, &[EvalValue::Scalar(5)], &Default::default()).unwrap();
+    assert_eq!(eval.value, EvalValue::Scalar(15));
+}

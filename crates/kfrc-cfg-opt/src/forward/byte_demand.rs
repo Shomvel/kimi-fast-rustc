@@ -4,18 +4,20 @@
 use super::*;
 use kfrc_cfg_ir::ir::inst_flags::{MOVED_SOURCE, TYPED_COPY};
 
-fn mask(off: u32, width: u32) -> Option<u64> {
-    if width == 0 || off.checked_add(width)? > 64 { return None; }
-    Some((u64::MAX >> (64 - width)) << off)
+fn mask(off: u32, width: u32) -> Option<u128> {
+    if width == 0 || off.checked_add(width)? > 128 { return None; }
+    Some((u128::MAX >> (128 - width)) << off)
 }
 
 pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
     if !f.insts().iter().any(|r| !r.is_dead() && r.op == Opcode::CopyBytes && r.flags & TYPED_COPY != 0) { return; }
+    // Cap at 80B (<=10 GPR words) so widened copy narrowing never exceeds x86-64's register file.
+    let max_slot_bytes: u32 = if kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_slice_128") { 64 } else { 80 };
     let mut roots = vec![None; f.num_insts()];
-    let mut demand: Vec<u64> = f
+    let mut demand: Vec<u128> = f
         .slots
         .iter()
-        .map(|s| if s.is_indirect_ret || s.size > 64 || !s.alias.is_local() { u64::MAX } else { 0 })
+        .map(|s| if s.is_indirect_ret || s.size > max_slot_bytes || !s.alias.is_local() { u128::MAX } else { 0 })
         .collect();
     let mut sites = Vec::new();
     for &bb in rpo {
@@ -29,7 +31,7 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                         if let Some(offset) = off.checked_add(if r.op == Opcode::FieldAddr { r.aux } else { 0 }) {
                             roots[v.index()] = Some((slot, offset));
                         } else {
-                            demand[slot] = u64::MAX;
+                            demand[slot] = u128::MAX;
                         }
                     }
                 }
@@ -37,15 +39,15 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                     if let Some((slot, off)) = roots[r.a as usize] {
                         let bytes = f.types.size_of(f.ty(v)).and_then(|size| u32::try_from(size).ok());
                         demand[slot] |= if r.is_pinned() || f.memory_access_alias(r) != f.slots[slot].alias {
-                            u64::MAX
+                            u128::MAX
                         } else {
-                            off.checked_add(r.aux).and_then(|off| mask(off, bytes?)).unwrap_or(u64::MAX)
+                            off.checked_add(r.aux).and_then(|off| mask(off, bytes?)).unwrap_or(u128::MAX)
                         };
                     }
                 }
                 Opcode::Store => {
                     if let Some((slot, _)) = roots[r.b as usize] {
-                        demand[slot] = u64::MAX;
+                        demand[slot] = u128::MAX;
                     }
                 }
                 Opcode::CopyBytes if r.flags & TYPED_COPY != 0 && r.aux == 1 && r.b == 3 => {
@@ -53,12 +55,12 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                     let (dst, src, n) = (ValueId(args[0]), ValueId(args[1]), ValueId(args[2]));
                     // An outgoing copy is an observer, including copies to callers or raw memory.
                     if let Some((slot, _)) = roots[src.index()] {
-                        demand[slot] = u64::MAX;
+                        demand[slot] = u128::MAX;
                     }
                     if let Some((slot, off)) = roots[dst.index()]
-                        && f.slots[slot].size <= u64::BITS
+                        && f.slots[slot].size <= max_slot_bytes
                         && let Some(n) = const_scalar_of(f, n)
-                        && (2..=64).contains(&n)
+                        && (2..=u64::from(max_slot_bytes)).contains(&n)
                         && off.checked_add(n as u32).is_some_and(|e| e <= f.slots[slot].size)
                     {
                         sites.push((bb, v, dst, src, slot, off, n as u32, r.flags & MOVED_SOURCE != 0));
@@ -66,14 +68,14 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
                 }
                 _ => f.for_each_operand(v, |u| {
                     if let Some((slot, _)) = roots[u.index()] {
-                        demand[slot] = u64::MAX;
+                        demand[slot] = u128::MAX;
                     }
                 }),
             }
         }
         f.for_each_term_operand(&f.blocks[bb.index()].term, |u| {
             if let Some((slot, _)) = roots[u.index()] {
-                demand[slot] = u64::MAX;
+                demand[slot] = u128::MAX;
             }
         });
     }
@@ -83,20 +85,27 @@ pub(super) fn narrow_private_copies(f: &mut Function, rpo: &[BlockId]) {
             move_budget -= 1;
             if forward_last_move(f, &roots, bb, v, src, slot) { continue; }
         }
-        if demand[slot] == u64::MAX { continue; }
+        if demand[slot] == u128::MAX { continue; }
         let all = mask(0, n).unwrap();
         let bits = (demand[slot] >> off) & all;
         if bits == all { continue; }
+        let max_chunks = if max_slot_bytes > 64 && n > 64 {
+            8
+        } else if max_slot_bytes > 64 && n > 32 {
+            6
+        } else {
+            4
+        };
         let mut plan = Vec::new();
         let mut left = bits;
-        while left != 0 && plan.len() < 5 {
+        while left != 0 && plan.len() <= max_chunks {
             let start = left.trailing_zeros();
             let len = (left >> start).trailing_ones();
             let w = [8u32, 4, 2, 1].into_iter().find(|w| *w <= len).unwrap();
             plan.push((start, w));
             left &= !mask(start, w).unwrap();
         }
-        if left != 0 || plan.len() > 4 { continue; }
+        if left != 0 || plan.len() > max_chunks { continue; }
         let mut stores = Vec::new();
         let mut insts = Vec::new();
         let src_alias = roots[src.index()].map_or_else(|| f.ptr_access_alias(src), |(s, _)| f.slots[s].alias);

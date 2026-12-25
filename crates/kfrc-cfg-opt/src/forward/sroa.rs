@@ -201,24 +201,98 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     }
 }
 
+/// Recursively flatten a `MakeAggregate` tree (including nested `MakeAggregate`, `MakeSlice`,
+/// and `PackWords`) into disjoint `(byte_offset, leaf_value)` stores up to `max_leaves` leaves.
+#[allow(clippy::too_many_arguments)]
+fn flatten_make_aggregate(
+    func: &Function,
+    value: ValueId,
+    base_off: u32,
+    agg_size: u32,
+    disp: u32,
+    max_leaves: usize,
+    depth: u8,
+    intervals: &mut Vec<(u32, u32)>,
+    out: &mut Vec<(u32, ValueId)>,
+) -> bool {
+    if depth > 4 || out.len() >= max_leaves { return false; }
+    let make = func.inst(value);
+    if make.op != Opcode::MakeAggregate || !(1..=16).contains(&make.b) { return false; }
+    let ty = func.ty(value);
+    if func.types.is_union(ty) || func.types.semantic().is_opaque_union(ty) { return false; }
+    let Some(agg) = func.types.aggregate(ty) else { return false; };
+    let args = func.extra_slice(make.a, make.b);
+    if agg.fields.len() != args.len() { return false; }
+
+    for (field, &raw) in agg.fields.iter().zip(args) {
+        let arg = ValueId(raw);
+        let Some(fsz) = func.types.size_of(field.ty).and_then(|s| u32::try_from(s).ok()) else { return false; };
+        if fsz == 0 { continue; }
+        let Some(arg_sz) = func.types.size_of(func.ty(arg)).and_then(|s| u32::try_from(s).ok()) else { return false; };
+        if arg_sz != fsz { return false; }
+        let Some(rel) = u32::try_from(field.offset).ok() else { return false; };
+        let Some(foff) = base_off.checked_add(rel) else { return false; };
+        if foff.checked_add(fsz).is_none_or(|end| end > agg_size) || disp.checked_add(foff).is_none() {
+            return false;
+        }
+        let arg_rec = func.inst(arg);
+        match arg_rec.op {
+            Opcode::MakeVariant => return false,
+            Opcode::MakeAggregate => {
+                if !flatten_make_aggregate(func, arg, foff, agg_size, disp, max_leaves, depth + 1, intervals, out) {
+                    return false;
+                }
+            }
+            Opcode::MakeSlice | Opcode::PackWords if fsz == 16 => {
+                let lo = ValueId(arg_rec.a);
+                let hi = ValueId(arg_rec.b);
+                if out.len() + 2 > max_leaves
+                    || func.types.size_of(func.ty(lo)) != Some(8)
+                    || func.types.size_of(func.ty(hi)) != Some(8)
+                    || disp.checked_add(foff + 8).is_none()
+                {
+                    return false;
+                }
+                intervals.push((foff, 8));
+                intervals.push((foff + 8, 8));
+                out.push((foff, lo));
+                out.push((foff + 8, hi));
+            }
+            _ => {
+                let ok_leaf = single_reg_layout(func, func.ty(arg)).is_some()
+                    || is_aggregate_word_pair(func, func.ty(arg));
+                if !ok_leaf || out.len() >= max_leaves { return false; }
+                intervals.push((foff, fsz));
+                out.push((foff, arg));
+            }
+        }
+    }
+    true
+}
+
 /// Decompose `Store(slot + off, MakeAggregate(f0, ..., fk))` into per-field stores
-/// in memory layout order when the slot has narrower field accesses inside `[off, off + size)`.
-/// Covers 16B pairs (`(&str, usize)`, `(usize, u8)`, `(usize, char)`) as well as multi-field
-/// structs/tuples (`2..=8` fields, `<= 64B`), eliminating mixed-width STLF stalls and unlocking SROA.
+/// in memory layout order when the slot has narrower field accesses inside `[off, off + size)`
+/// or when decomposing a multi-field `> 16B` aggregate (`<= 128B`) in an unescaped local slot.
+/// Covers 16B pairs (`(&str, usize)`, `(usize, u8)`, `(usize, char)`) as well as nested
+/// multi-field structs/tuples/iterators (`Zip`, `ChunksExactMut`, `<= 128B`), eliminating
+/// mixed-width STLF stalls and unlocking slice-level SROA.
 fn aggregate_store_fields(
     func: &Function,
     slot_size: u32,
     value: ValueId,
     offset: u32,
     disp: u32,
+    max_agg_size: u32,
     accesses: &[(u32, u32, TyId)],
 ) -> Option<Vec<(u32, ValueId)>> {
     let make = func.inst(value);
-    if make.op != Opcode::MakeAggregate || !(2..=8).contains(&make.b) { return None; }
+    let max_fields = if max_agg_size > 64 { 16 } else { 8 };
+    let min_fields = if max_agg_size > 64 { 1 } else { 2 };
+    if make.op != Opcode::MakeAggregate || !(min_fields..=max_fields).contains(&make.b) { return None; }
     let ty = func.ty(value);
     let agg_size = u32::try_from(func.types.size_of(ty)?).ok()?;
     if agg_size == 0
-        || agg_size > 64
+        || agg_size > max_agg_size
         || offset.checked_add(agg_size).is_none_or(|end| end > slot_size)
         || func.types.is_union(ty)
         || func.types.semantic().is_opaque_union(ty)
@@ -236,29 +310,20 @@ fn aggregate_store_fields(
         && fields.len() == 2
         && fields.iter().any(|f| matches!(func.types.shape(f.ty), TypeShape::Reference { .. }))
         && accesses.iter().any(|&(o, n, _)| n <= 8 && o >= offset && o < offset + 16);
-    if !has_narrow_or_sub && !has_ref_pair {
+    let wide_private_agg = max_agg_size > 64 && agg_size > 16;
+    if !has_narrow_or_sub && !has_ref_pair && !wide_private_agg {
         return None;
     }
 
+    let max_leaves = if max_agg_size > 64 { 16 } else { 8 };
     let mut out = Vec::with_capacity(fields.len());
     let mut intervals = Vec::with_capacity(fields.len());
-    for (field, &raw) in fields.iter().zip(args) {
-        let arg = ValueId(raw);
-        let fsz = u32::try_from(func.types.size_of(field.ty)?).ok()?;
-        if fsz == 0 { continue; }
-        let arg_sz = u32::try_from(func.types.size_of(func.ty(arg))?).ok()?;
-        if arg_sz != fsz { return None; }
-        if matches!(func.inst(arg).op, Opcode::MakeVariant | Opcode::MakeAggregate) { return None; }
-        let ok_leaf = single_reg_layout(func, func.ty(arg)).is_some()
-            || is_aggregate_word_pair(func, func.ty(arg));
-        if !ok_leaf { return None; }
-        let foff = u32::try_from(field.offset).ok()?;
-        if foff.checked_add(fsz).is_none_or(|end| end > agg_size) { return None; }
-        disp.checked_add(foff)?;
-        intervals.push((foff, fsz));
-        out.push((foff, arg));
+    if !flatten_make_aggregate(func, value, 0, agg_size, disp, max_leaves, 0, &mut intervals, &mut out) {
+        return None;
     }
-    if out.is_empty() { return None; }
+    if out.is_empty() || (make.b == 1 && out.len() == 1 && func.ty(out[0].1) == ty) {
+        return None;
+    }
     intervals.sort_by_key(|&(o, _)| o);
     if intervals.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) { return None; }
     out.sort_by_key(|&(o, _)| o);
@@ -437,14 +502,21 @@ impl SplitAccess {
     // Both pair and sub-word splitting require a narrower observation in
     // the same slot. A CopyBytes can create one in a later round, so this
     // predicate is local to the current access table.
-    fn needs_pair_scan(&self) -> bool {
+    fn needs_pair_scan(&self, func: &Function, max_slice_sroa: u32) -> bool {
         self.slot_acc.iter().enumerate().any(|(i, accesses)| {
             self.slot_has_non_pow2_access[i]
                 || accesses.split_first().is_some_and(|(first, rest)| rest.iter().any(|other| other.1 != first.1))
+                || (max_slice_sroa > 64
+                    && !self.slot_non_promotable[i]
+                    && func.slots[i].size > 16
+                    && accesses.iter().any(|&(_, n, ty)| {
+                        (n == 16 && is_aggregate_word_pair(func, ty))
+                            || (matches!(n, 32 | 64) && func.vec_width_bits(ty).is_none())
+                    }))
         })
     }
 
-    fn collect(func: &Function, rpo: &[BlockId], slot_is_pure_simd_agg: &[bool]) -> Self {
+    fn collect(func: &Function, rpo: &[BlockId], slot_is_pure_simd_agg: &[bool], max_slice_sroa: u32) -> Self {
         let n_slots = func.slots.len();
         let mut copy_blocks = Vec::new();
         let n_insts = func.num_insts();
@@ -453,6 +525,8 @@ impl SplitAccess {
         // are escaped / `is_indirect_ret` / oversized so we NEVER wastefully split
         // `CopyBytes` between two non-promotable slots (which only bloats `.text` on large structs!).
         // Stage 2b #5: Allow pure-SIMD aggregate slots up to 256B (e.g. `SlimAVX2<3>` 192B/96B)!
+        // M2 Slice SROA: Allow general non-escaping aggregate slots up to 128B (`Zip`, `ChunksExactMut`,
+        // wide `Option`/`Result` aggregates).
         let mut slot_acc: Vec<Vec<(u32, u32, TyId)>> = vec![Vec::new(); n_slots];
         let mut slot_non_promotable: Vec<bool> = func
             .slots
@@ -462,10 +536,11 @@ impl SplitAccess {
                 s.is_indirect_ret
                     || func.is_slot_retired(SlotId(si as u32))
                     || s.size == 0
-                    || (s.size > 64 && !slot_is_pure_simd_agg[si])
+                    || (s.size > max_slice_sroa && !slot_is_pure_simd_agg[si])
             })
             .collect();
         let gate_subword = !kfrc_cfg_ir::PassEnv::get().is_disabled("sroa_subword_gate");
+        let max_ext_copy = 32;
         let mut slot_has_unsplittable_copy = vec![false; n_slots];
         let mut slot_has_non_pow2_access = vec![false; n_slots];
         let mark_escapes = |rec, offsets: &[Option<(usize, u32)>], escaped: &mut [bool]| {
@@ -515,7 +590,8 @@ impl SplitAccess {
                             for (slot, other) in [(to, from), (from, to)] {
                                 if let Some((si, _)) = slot {
                                     slot_has_unsplittable_copy[si] |= total.is_none_or(|n| {
-                                        !slot_is_pure_simd_agg[si] && (n > 64 || (n > 32 && other.is_none()))
+                                        !slot_is_pure_simd_agg[si]
+                                            && (n > max_slice_sroa || (n > max_ext_copy && other.is_none()))
                                     });
                                 }
                             }
@@ -612,6 +688,7 @@ struct SplitPolicy {
     aligned_gaps: bool,
     field_align: bool,
     wide_subword: bool,
+    max_slice_sroa: u32,
 }
 
 impl SplitPolicy {
@@ -623,6 +700,7 @@ impl SplitPolicy {
             aligned_gaps: !env.is_disabled("sroa_aligned_gaps"),
             field_align: !env.is_disabled("sroa_copy_field_align"),
             wide_subword: !env.is_disabled("sroa_subword_4_8"),
+            max_slice_sroa: if env.is_disabled("sroa_slice_128") { 64 } else { 80 },
         }
     }
 
@@ -803,9 +881,15 @@ impl Builder<'_> {
         if store && !a.slot_non_promotable[si] && r.alias.is_local() {
             match op {
                 Opcode::MakeAggregate => {
-                    if let Some(parts) =
-                        aggregate_store_fields(self.f, self.f.slots[si].size, value, off, r.aux, fields)
-                    {
+                    if let Some(parts) = aggregate_store_fields(
+                        self.f,
+                        self.f.slots[si].size,
+                        value,
+                        off,
+                        r.aux,
+                        p.max_slice_sroa,
+                        fields,
+                    ) {
                         let store_ty = self.f.ty(v);
                         for (delta, field_val) in parts {
                             self.emit(InstRec::store(r.alias, ValueId(r.a), r.aux + delta, field_val), store_ty);
@@ -876,10 +960,20 @@ impl Builder<'_> {
             }
         }
 
-        // A 16-byte pair already has two registers. Smaller values must
-        // pass the subword legality checks before any instructions are added.
-        let pair =
-            is_aggregate_word_pair(self.f, ty) && fields.iter().any(|&(o, n, _)| n <= 8 && o < off + 16 && o + n > off);
+        // A 16-byte pair already has two registers. Split into two 8-byte words when:
+        // - there is an overlapping <=8B access in the slot, OR
+        // - it sits inside an unescaped multi-field aggregate/enum slot (> 16B, <= 128B) so
+        //   each word promotes independently (unlocking `StorageLive` resets and constant len
+        //   propagation for `Option<(&mut T, &mut [u8])>` / `ChunksExactMut` / `Zip`).
+        // Smaller values must pass the subword legality checks before any instructions are added.
+        let wide_agg_pair = p.max_slice_sroa > 64
+            && !a.slot_non_promotable[si]
+            && self.f.slots[si].size > 16
+            && r.aux.checked_add(8).is_some()
+            && off.checked_add(16).is_some_and(|end| end <= self.f.slots[si].size);
+        let pair = is_aggregate_word_pair(self.f, ty)
+            && (store || !r.is_pinned())
+            && (wide_agg_pair || fields.iter().any(|&(o, n, _)| n <= 8 && o < off + 16 && o + n > off));
         let stride = if pair {
             8
         } else {
@@ -889,7 +983,20 @@ impl Builder<'_> {
         let half = p.word(stride);
         if store {
             let words = if pair {
-                [0, 1].map(|i| self.emit(InstRec::extract_word(value, i), half))
+                let vrec = self.f.inst(value);
+                if matches!(vrec.op, Opcode::MakeSlice | Opcode::PackWords) {
+                    let lo = ValueId(vrec.a);
+                    let hi = ValueId(vrec.b);
+                    if single_reg_layout(self.f, self.f.ty(lo)) == Some((8, false, 0))
+                        && single_reg_layout(self.f, self.f.ty(hi)) == Some((8, false, 0))
+                    {
+                        [lo, hi]
+                    } else {
+                        [0, 1].map(|i| self.emit(InstRec::extract_word(value, i), half))
+                    }
+                } else {
+                    [0, 1].map(|i| self.emit(InstRec::extract_word(value, i), half))
+                }
             } else {
                 let full = p.word(2 * stride);
                 let bits = self.reinterpret(value, full);
@@ -941,13 +1048,17 @@ impl Builder<'_> {
                 && fields.iter().all(|&(_, n, ty)| matches!(n, 16 | 32 | 64) && f.vec_width_bits(ty).is_some())
                 && fields.iter().map(|s| s.1).sum::<u32>() == total
         };
-        // Larger non-vector copies need two private slots. Leave sparse
-        // 49..64-byte source layouts for memcpyopt.
-        if total > 32
-            && !vector_copy(&source)
-            && !vector_copy(&dest)
-            && !(total <= 64 && read && write && (total <= 48 || from.is_some_and(|(si, _)| a.slot_acc[si].len() >= 2)))
-        {
+        // Larger non-vector copies need two private slots (up to 80B / <=10 words
+        // when guided by observed scalar fields, staying inside x86-64's GPR budget).
+        // Leave >32B copies against external pointers to `memcpyopt`.
+        let is_vec = vector_copy(&source) || vector_copy(&dest);
+        let allow_wide_copy = total <= p.max_slice_sroa
+            && read
+            && write
+            && (total <= 48
+                || from.is_some_and(|(si, _)| a.slot_acc[si].len() >= 2)
+                || to.is_some_and(|(si, _)| a.slot_acc[si].len() >= 2));
+        if total > 32 && !is_vec && !allow_wide_copy {
             return None;
         }
 
@@ -969,6 +1080,10 @@ impl Builder<'_> {
         };
         let align = alignment(from, read).max(alignment(to, write));
         let plan = p.fill_gaps(fields, total, align);
+        // Cap scalar copy expansion to 10 pieces so wide structs never bloat `.text` or spill.
+        if !is_vec && total > 32 && plan.len() > 10 {
+            return None;
+        }
         // Avoid paying for many small or misaligned loads of unused padding.
         if total >= 32
             && used <= total / 2
@@ -1036,9 +1151,10 @@ fn sroa_split_slot_copies_and_pairs(func: &mut Function, stats: &mut ForwardStat
     loop {
         let guided_only = guided_left != 0;
         let fallback = unchanged.is_some();
-        let analysis = unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, rpo, &policy.pure_simd));
+        let analysis =
+            unchanged.take().unwrap_or_else(|| SplitAccess::collect(func, rpo, &policy.pure_simd, policy.max_slice_sroa));
         let copy_blocks = &analysis.copy_blocks;
-        let scan_pairs = !fallback && analysis.needs_pair_scan();
+        let scan_pairs = !fallback && analysis.needs_pair_scan(func, policy.max_slice_sroa);
         if !scan_pairs && copy_blocks.is_empty() { break; }
         let snapshots = if !guided_only && !PassEnv::get().is_disabled("sroa_word_snapshot") {
             private_word_snapshots(func, rpo, &analysis.exact_slot_off, &analysis.slot_non_promotable)
