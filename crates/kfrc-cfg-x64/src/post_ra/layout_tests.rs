@@ -589,6 +589,7 @@ fn double_shift_reuses_only_an_intact_count() {
                 lo: si,
                 hi: di,
                 cnt: cx,
+                is_left: false,
             },
             copy,
             MInst::AluRR {

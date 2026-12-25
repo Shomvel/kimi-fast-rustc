@@ -252,6 +252,40 @@ impl<'a> IselCtx<'a> {
                     out.push(MInst::cmov64(dst, CondCode::Ne, zero, lo_sm));
                     return;
                 }
+                if !kfrc_cfg_ir::PassEnv::get().is_disabled("x64_u128_shrd") {
+                    // Hardware `shldq %cl, a_lo, hi_sm` masks `%cl` by 63 and handles `s == 0`
+                    // directly; `shl %cl` masks `%cl` by 63; bit 6 (`test $64`) selects `>= 64`.
+                    // Emit `ShrdCl` immediately before `AluRR(Shl)` so `combine.rs` shares `%cl`.
+                    // When `lhs == 1u128`, `(1 << s)` has zero carry into `hi_sm` (5 instructions).
+                    let is_one_u128 = matches!(
+                        self.func.get_inst(lhs_id).and_then(|r| {
+                            (r.op == Opcode::Const).then(|| self.func.consts.get(r.aux as usize)).flatten()
+                        }),
+                        Some(&ConstData::Scalar(1))
+                    );
+                    let hi_sm_opt = if is_one_u128 {
+                        None
+                    } else {
+                        let hs = self.alloc_vreg();
+                        out.push(MInst::ShrdCl {
+                            dst: Reg::Virt(hs),
+                            lo: Reg::Virt(a_hi),
+                            hi: Reg::Virt(a_lo),
+                            cnt: Reg::Virt(b_lo),
+                            is_left: true,
+                        });
+                        Some(hs)
+                    };
+                    let lo_sm = self.alloc_vreg();
+                    out.push(MInst::alu64(AluOp::Shl, lo_sm, a_lo, b_lo));
+                    let zero = self.constant_reg(0, out);
+                    let hi_sm = hi_sm_opt.unwrap_or(zero);
+                    out.push(MInst::TestRI { lhs: Reg::Virt(b_lo), imm: 64, is_32: true });
+                    out.push(MInst::cmov64(dst, CondCode::Ne, zero, lo_sm));
+                    out.push(MInst::TestRI { lhs: Reg::Virt(b_lo), imm: 64, is_32: true });
+                    out.push(MInst::cmov64(dst_hi, CondCode::Ne, lo_sm, hi_sm));
+                    return;
+                }
                 self.shift_pair(out, [dst, dst_hi], [a_lo, a_hi], b_lo, AluOp::Shl);
             }
             BinaryOp::Shr | BinaryOp::ShrUnchecked => {
@@ -300,6 +334,7 @@ impl<'a> IselCtx<'a> {
                         lo: Reg::Virt(a_lo),
                         hi: Reg::Virt(a_hi),
                         cnt: Reg::Virt(b_lo),
+                        is_left: false,
                     });
                     let hi_sm = self.alloc_vreg();
                     out.push(MInst::alu64(r_op, hi_sm, a_hi, b_lo));

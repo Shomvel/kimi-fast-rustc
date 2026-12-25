@@ -330,13 +330,16 @@ pub enum MInst {
         hi: Reg,
         imm: u8,
     },
-    /// Double-precision right shift by `%cl` (`shrdq %cl, hi, dst`):
-    /// computes `(lo >> (cnt & 63)) | (hi << (64 - (cnt & 63)))` (or `lo` when `cnt & 63 == 0`).
+    /// Double-precision shift by `%cl` (`shrdq %cl, hi, dst` when `!is_left`,
+    /// `shldq %cl, hi, dst` when `is_left`):
+    /// - `!is_left`: `(lo >> s) | (hi << (64 - s))` (or `lo` when `s == 0`)
+    /// - `is_left`:  `(lo << s) | (hi >> (64 - s))` (or `lo` when `s == 0`)
     ShrdCl {
         dst: Reg,
         lo: Reg,
         hi: Reg,
         cnt: Reg,
+        is_left: bool,
     },
     /// 64-bit add capturing unsigned carry (`addq`, never `leaq`):
     /// `dst_lo = lhs + rhs`; if `carry` is `Some(c)`, `c = CF (0/1)`; always sets `CF`.

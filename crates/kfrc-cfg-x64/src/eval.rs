@@ -276,11 +276,17 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     let h = regs[phys(*hi) as usize];
                     regs[phys(*dst) as usize] = (l >> *imm) | (h << (64 - *imm));
                 }
-                MInst::ShrdCl { dst, lo, hi, cnt } => {
+                MInst::ShrdCl { dst, lo, hi, cnt, is_left } => {
                     let l = regs[phys(*lo) as usize];
                     let h = regs[phys(*hi) as usize];
                     let s = (regs[phys(*cnt) as usize] & 63) as u32;
-                    regs[phys(*dst) as usize] = if s == 0 { l } else { (l >> s) | (h << (64 - s)) };
+                    regs[phys(*dst) as usize] = if s == 0 {
+                        l
+                    } else if *is_left {
+                        (l << s) | (h >> (64 - s))
+                    } else {
+                        (l >> s) | (h << (64 - s))
+                    };
                 }
                 MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
                     let l = regs[phys(*lhs) as usize];

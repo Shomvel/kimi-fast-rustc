@@ -266,3 +266,132 @@ fn wave3b_checked_binop_gvn_reuses_low_word_and_folds_dominated_select() {
     assert_eq!(eval_machine(&lowered.mfunc, &[10, 25]).unwrap().0, 35);
     assert_eq!(eval_machine(&lowered.mfunc, &[u64::MAX, 1]).unwrap().0, u64::MAX);
 }
+
+#[test]
+fn wave4_field_addr_of_slot_folds_nonnull_and_const_join_threads() {
+    let mut types = RecordedTypes::new();
+    let bool_ty = types.intern_bool();
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let rec_ty = types.intern_adt("Pair16", 16, 8);
+    let ptr_rec = types.intern_thin_ptr(rec_ty, Mutability::Mut);
+    let ptr_u64 = types.intern_thin_ptr(u64_ty, Mutability::Mut);
+
+    let mut f = Function::new("nonnull_field_and_const_join", FunctionAbi::direct(1), u64_ty, types);
+    let cond = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let slot = f.add_slot(StackSlotDecl::new(rec_ty, 16, 8, AliasDomain::local(0)));
+
+    let bb0 = f.new_block();
+    let bb_a = f.new_block();
+    let bb_b = f.new_block();
+    let bb_join = f.new_block();
+    let bb_yes = f.new_block();
+    let bb_no = f.new_block();
+
+    // 1. FieldAddr(SlotAddr, 8) cast to u64 != 0 must fold to true!
+    let saddr = f.emit_slot_addr(bb0, slot, AliasDomain::local(0), ptr_rec);
+    let faddr = f.emit(bb0, InstRec::new(Opcode::FieldAddr, AliasDomain::local(0), 8, saddr.0, 0), ptr_u64);
+    let as_int = f.emit_cast(bb0, CastKind::Transmute, faddr, u64_ty);
+    let c0 = f.emit_scalar(bb0, 0, u64_ty);
+    let nz = f.emit_binop(bb0, BinaryOp::Ne, as_int, c0, bool_ty);
+    let is_c = f.emit_binop(bb0, BinaryOp::Ne, cond, c0, bool_ty);
+    let both = f.emit_binop(bb0, BinaryOp::BitAnd, nz, is_c, bool_ty);
+    f.blocks[bb0.index()].term = Terminator::branch(both, jt(bb_a), jt(bb_b));
+
+    let tag1 = f.emit_scalar(bb_a, 1, u64_ty);
+    f.blocks[bb_a.index()].term = Terminator::Goto(f.edge(bb_join, &[tag1]));
+    let tag0 = f.emit_scalar(bb_b, 0, u64_ty);
+    f.blocks[bb_b.index()].term = Terminator::Goto(f.edge(bb_join, &[tag0]));
+
+    let tag = f.add_block_param(bb_join, u64_ty);
+    let c1 = f.emit_scalar(bb_join, 1, u64_ty);
+    let is1 = f.emit_binop(bb_join, BinaryOp::Eq, tag, c1, bool_ty);
+    f.blocks[bb_join.index()].term = Terminator::branch(is1, jt(bb_yes), jt(bb_no));
+
+    let r1 = f.emit_scalar(bb_yes, 111, u64_ty);
+    f.blocks[bb_yes.index()].term = Terminator::Return(Some(r1));
+    let r2 = f.emit_scalar(bb_no, 222, u64_ty);
+    f.blocks[bb_no.index()].term = Terminator::Return(Some(r2));
+
+    let (opt, _stats) = optimize_function(f, &NoCallees, OptConfig::default());
+    let has_slot_addr = opt
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|&v| !opt.inst(v).is_dead() && opt.inst(v).op == Opcode::SlotAddr);
+    assert!(!has_slot_addr, "in-bounds FieldAddr(SlotAddr, 8) != 0 must fold to constant true");
+
+    let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
+    let lowered = lower_to_x86_64(&lir);
+    assert_eq!(eval_machine(&lowered.mfunc, &[1]).unwrap().0, 111);
+    assert_eq!(eval_machine(&lowered.mfunc, &[0]).unwrap().0, 222);
+}
+
+#[test]
+fn wave4_u128_variable_shl_shld_matches_oracle_all_shifts() {
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let u128_ty = types.intern_int(IntegerWidth::W128, false);
+
+    // Case 1: `1u128 << c` (5-insn fast path) and Case 2: general `x_u128 << c` (`shldq`).
+    for general in [false, true] {
+        let mut f = Function::new(
+            if general { "shl128_gen" } else { "shl128_one" },
+            FunctionAbi::direct(if general { 3 } else { 1 }),
+            u64_ty,
+            types.clone(),
+        );
+        let bb = f.new_block();
+        let (lhs, shift) = if general {
+            let lo = f.add_param(u64_ty, ValueFact::Unknown, 0);
+            let hi = f.add_param(u64_ty, ValueFact::Unknown, 1);
+            let c = f.add_param(u64_ty, ValueFact::Unknown, 2);
+            let packed = f.emit(bb, InstRec::pack_words(lo, hi), u128_ty);
+            (packed, c)
+        } else {
+            let c = f.add_param(u64_ty, ValueFact::Unknown, 0);
+            let one = f.emit_scalar(bb, 1, u128_ty);
+            (one, c)
+        };
+        let shifted = f.emit_binop(bb, BinaryOp::Shl, lhs, shift, u128_ty);
+        let out_lo = f.emit(bb, InstRec::extract_word(shifted, 0), u64_ty);
+        let out_hi = f.emit(bb, InstRec::extract_word(shifted, 1), u64_ty);
+        // Combine lo ^ rotl(hi, 13) so both halves are live and distinguishable.
+        let c13 = f.emit_scalar(bb, 13, u64_ty);
+        let c51 = f.emit_scalar(bb, 51, u64_ty);
+        let h1 = f.emit_binop(bb, BinaryOp::Shl, out_hi, c13, u64_ty);
+        let h2 = f.emit_binop(bb, BinaryOp::Shr, out_hi, c51, u64_ty);
+        let hrot = f.emit_binop(bb, BinaryOp::BitOr, h1, h2, u64_ty);
+        let mixed = f.emit_binop(bb, BinaryOp::BitXor, out_lo, hrot, u64_ty);
+        f.blocks[bb.index()].term = Terminator::Return(Some(mixed));
+
+        let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+        let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
+        let lowered = lower_to_x86_64(&lir);
+
+        let sample_vals: &[(u64, u64)] = if general {
+            &[
+                (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+                (1, 0),
+                (0, 1),
+                (u64::MAX, u64::MAX),
+            ]
+        } else {
+            &[(1, 0)]
+        };
+        for &(lo, hi) in sample_vals {
+            let full = (u128::from(hi) << 64) | u128::from(lo);
+            for s in [0u64, 1, 7, 31, 63, 64, 65, 95, 127, 128, 191, 255] {
+                let expect = full.wrapping_shl(s as u32);
+                let elo = expect as u64;
+                let ehi = (expect >> 64) as u64;
+                let emixed = elo ^ ehi.rotate_left(13);
+                let got = if general {
+                    eval_machine(&lowered.mfunc, &[lo, hi, s]).unwrap().0
+                } else {
+                    eval_machine(&lowered.mfunc, &[s]).unwrap().0
+                };
+                assert_eq!(got, emixed, "general={general} lo={lo:#x} hi={hi:#x} s={s}");
+            }
+        }
+    }
+}

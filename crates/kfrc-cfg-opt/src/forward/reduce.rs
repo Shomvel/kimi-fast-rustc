@@ -816,22 +816,44 @@ pub(super) fn reduce_single_inst(
                 }
             }
 
-            // Fold `Eq/Ne(SymbolAddr | Const(SymbolAddress), 0)` -> `false` / `true`.
+            // Fold `Eq/Ne(proven_nonnull_ptr, 0)` -> `false` / `true`.
+            // Covers: `SymbolAddr` / `Const(SymbolAddress)` (non-weak), `ValueFact::NonNull`,
+            // and `SlotAddr` / in-bounds `FieldAddr(SlotAddr, off)` through 64-bit ptr/int casts.
             if !PassEnv::get().is_disabled("reduce_select_niche") && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-                let is_nonnull_sym = |mut v: ValueId| -> bool {
-                    for _ in 0..4 {
+                let is_proven_nonnull_ptr = |mut v: ValueId| -> bool {
+                    let mut total_off: u64 = 0;
+                    for _ in 0..6 {
                         let r = out.inst(v);
                         if r.is_dead() { return false; }
+                        if total_off == 0
+                            && out.fact(v) == ValueFact::NonNull
+                            && out.types.size_of(out.ty(v)) == Some(8)
+                        {
+                            return true;
+                        }
                         match r.op {
-                            Opcode::SymbolAddr => {
+                            Opcode::SlotAddr => {
+                                return out
+                                    .slots
+                                    .get(r.aux as usize)
+                                    .is_some_and(|slot| total_off <= u64::from(slot.size));
+                            }
+                            Opcode::SymbolAddr if total_off == 0 => {
                                 return !out.is_weak_extern_symbol(kfrc_cfg_ir::ir::SymbolId(r.aux));
                             }
-                            Opcode::Const => {
+                            Opcode::Const if total_off == 0 => {
                                 return matches!(
                                     out.consts.get(r.aux as usize),
                                     Some(ConstData::SymbolAddress { symbol, addend })
                                         if !(*addend == 0 && out.is_weak_extern_symbol(*symbol))
                                 );
+                            }
+                            Opcode::FieldAddr => {
+                                let Some(next_off) = total_off.checked_add(u64::from(r.aux)) else {
+                                    return false;
+                                };
+                                total_off = next_off;
+                                v = ValueId(r.a);
                             }
                             Opcode::Copy => v = ValueId(r.a),
                             Opcode::Cast
@@ -848,8 +870,8 @@ pub(super) fn reduce_single_inst(
                     }
                     false
                 };
-                if (const_scalar_of(out, r) == Some(0) && is_nonnull_sym(l))
-                    || (const_scalar_of(out, l) == Some(0) && is_nonnull_sym(r))
+                if (const_scalar_of(out, r) == Some(0) && is_proven_nonnull_ptr(l))
+                    || (const_scalar_of(out, l) == Some(0) && is_proven_nonnull_ptr(r))
                 {
                     return rewrite.fold_const(out, u64::from(op == BinaryOp::Ne));
                 }

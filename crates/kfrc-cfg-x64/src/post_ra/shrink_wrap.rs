@@ -38,7 +38,7 @@ fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
         | MInst::MulHi { dst, lhs, rhs, .. }
         | MInst::ShrdImm { dst, lo: lhs, hi: rhs, .. }
         | MInst::RotateCl { dst, src: lhs, cnt: rhs, .. } => reg_ok(*dst) && reg_ok(*lhs) && reg_ok(*rhs),
-        MInst::ShrdCl { dst, lo, hi, cnt } => reg_ok(*dst) && reg_ok(*lo) && reg_ok(*hi) && reg_ok(*cnt),
+        MInst::ShrdCl { dst, lo, hi, cnt, .. } => reg_ok(*dst) && reg_ok(*lo) && reg_ok(*hi) && reg_ok(*cnt),
         MInst::AddCarry { dst_lo, carry, lhs, rhs } => {
             reg_ok(*dst_lo) && carry.is_none_or(reg_ok) && reg_ok(*lhs) && reg_ok(*rhs)
         }
@@ -111,7 +111,7 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
             *lhs = map_r(*lhs);
             *rhs = map_r(*rhs);
         }
-        MInst::ShrdCl { dst, lo, hi, cnt } => {
+        MInst::ShrdCl { dst, lo, hi, cnt, .. } => {
             *dst = map_r(*dst);
             *lo = map_r(*lo);
             *hi = map_r(*hi);

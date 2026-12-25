@@ -175,7 +175,7 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.gpr(hi, Use);
             0
         }
-        MInst::ShrdCl { dst, lo, hi, cnt } => {
+        MInst::ShrdCl { dst, lo, hi, cnt, .. } => {
             slots.gpr(dst, TiedDef(1));
             slots.gpr(lo, Use);
             slots.gpr(hi, Use);

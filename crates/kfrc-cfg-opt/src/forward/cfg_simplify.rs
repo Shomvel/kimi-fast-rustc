@@ -1380,12 +1380,6 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                 && !b.is_feature_guard
                 && matches!(b.term, Terminator::Branch { .. } | Terminator::Switch { .. })
         })
-        // Every successful unwrap_three_way_cmp bottoms out at a Cmp, even
-        // through casts, masks or enum wrappers. Check the flat table before
-        // building dominators and scanning all uses for the common no-Cmp case.
-        || !func.insts().iter().any(|r| {
-            r.op == Opcode::BinOp && r.aux == encode_binop(BinaryOp::Cmp) && !r.is_dead()
-        })
     {
         return;
     }
@@ -1501,6 +1495,7 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
             }
             if incoming.len() < 2 || incoming.len() > 6 { continue; }
             let mut any_cmp = false;
+            let mut all_const = true;
             for &(_, _, range) in &incoming {
                 let args = func.edge_arg_slice(range);
                 if args.len() != jb.params.len() {
@@ -1509,11 +1504,13 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                 let a = args[bp_pi];
                 if reduce::unwrap_three_way_cmp(func, a).is_some() {
                     any_cmp = true;
+                    all_const = false;
                 } else if const_scalar_of(func, a).is_none() {
                     continue 'join_loop;
                 }
             }
-            if !any_cmp { continue; }
+            let const_dispatch = all_const && live_insts.len() <= 3 && jb.params.len() <= 2 && incoming.len() <= 4;
+            if !any_cmp && !const_dispatch { continue; }
 
             // Ensure every external operand used inside `join` dominates every predecessor `p`.
             let mut ext_ops: Vec<ValueId> = Vec::new();
