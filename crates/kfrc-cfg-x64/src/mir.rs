@@ -410,6 +410,16 @@ pub enum MInst {
         rhs: Reg,
         is_32: bool,
     },
+    /// Atomic 128-bit compare (`cmpq b_lo, a_lo; movq a_hi, tmp; sbbq b_hi, tmp`).
+    /// Sets `CF` (`B`/`Ae` for unsigned 128-bit `<`/`>=`) and `SF^OF` (`L`/`Ge` for signed 128-bit `<`/`>=`);
+    /// does NOT set `ZF` for full 128-bit equality. `tmp` is an `EarlyDef` scratch register.
+    Cmp128 {
+        a_lo: Reg,
+        a_hi: Reg,
+        b_lo: Reg,
+        b_hi: Reg,
+        tmp: Reg,
+    },
     CmpRI {
         lhs: Reg,
         imm: i32,
@@ -911,6 +921,7 @@ impl MInst {
             MInst::InlineAsm { .. } | MInst::InlineAsmRendered(_) => live_f = FlagDemand::All,
             MInst::AdcRR { .. } | MInst::AdcRI { .. } => live_f = FlagDemand::Unsigned,
             MInst::CmpRR { .. }
+            | MInst::Cmp128 { .. }
             | MInst::CmpRI { .. }
             | MInst::TestRI { .. }
             | MInst::CmpRM { .. }

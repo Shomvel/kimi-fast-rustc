@@ -647,6 +647,25 @@ pub fn eval_machine(mfunc: &MFunc, args: &[u64]) -> Result<(u64, u64), String> {
                     last_cmp =
                         if *is_32 { (l as u32 as i32 as i64 as u64, r as u32 as i32 as i64 as u64) } else { (l, r) };
                 }
+                MInst::Cmp128 { a_lo, a_hi, b_lo, b_hi, tmp } => {
+                    let alo = regs[phys(*a_lo) as usize];
+                    let ahi = regs[phys(*a_hi) as usize];
+                    let blo = regs[phys(*b_lo) as usize];
+                    let bhi = regs[phys(*b_hi) as usize];
+                    let borrow = u64::from(alo < blo);
+                    regs[phys(*tmp) as usize] = ahi.wrapping_sub(bhi).wrapping_sub(borrow);
+                    let a = (u128::from(ahi) << 64) | u128::from(alo);
+                    let b = (u128::from(bhi) << 64) | u128::from(blo);
+                    let u_lt = a < b;
+                    let s_lt = (a as i128) < (b as i128);
+                    last_cf = u_lt;
+                    last_cmp = match (u_lt, s_lt) {
+                        (false, false) => (1, 0),
+                        (true, true) => (0, 1),
+                        (false, true) => (u64::MAX, 0),
+                        (true, false) => (0, u64::MAX),
+                    };
+                }
                 MInst::CmpRI { lhs, imm, is_32 } => {
                     let l = regs[phys(*lhs) as usize];
                     last_cmp = if *is_32 {

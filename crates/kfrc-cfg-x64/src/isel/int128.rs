@@ -58,26 +58,30 @@ impl<'a> IselCtx<'a> {
                     out.push(MInst::alu_imm32(AluOp::And, dst, sel, 0xff));
                 }
                 _ => {
-                    let hi_cc = match (op, signed) {
-                        (BinaryOp::Lt | BinaryOp::Le, true) => CondCode::L,
-                        (BinaryOp::Lt | BinaryOp::Le, false) => CondCode::B,
-                        (BinaryOp::Gt | BinaryOp::Ge, true) => CondCode::G,
-                        _ => CondCode::A,
+                    // Exact 128-bit ordered compare in 3 instructions (`cmp lo; mov hi, tmp; sbb hi, tmp`):
+                    // - `a < b`  => `Cmp128(a, b)` + `B` (unsigned) / `L` (signed)
+                    // - `a >= b` => `Cmp128(a, b)` + `Ae` (unsigned) / `Ge` (signed)
+                    // - `a > b`  => `Cmp128(b, a)` + `B` (unsigned) / `L` (signed)
+                    // - `a <= b` => `Cmp128(b, a)` + `Ae` (unsigned) / `Ge` (signed)
+                    let (lhs_lo, lhs_hi, rhs_lo, rhs_hi, cc) = match (op, signed) {
+                        (BinaryOp::Lt, false) => (a_lo, a_hi, b_lo, b_hi, CondCode::B),
+                        (BinaryOp::Lt, true) => (a_lo, a_hi, b_lo, b_hi, CondCode::L),
+                        (BinaryOp::Ge, false) => (a_lo, a_hi, b_lo, b_hi, CondCode::Ae),
+                        (BinaryOp::Ge, true) => (a_lo, a_hi, b_lo, b_hi, CondCode::Ge),
+                        (BinaryOp::Gt, false) => (b_lo, b_hi, a_lo, a_hi, CondCode::B),
+                        (BinaryOp::Gt, true) => (b_lo, b_hi, a_lo, a_hi, CondCode::L),
+                        (BinaryOp::Le, false) => (b_lo, b_hi, a_lo, a_hi, CondCode::Ae),
+                        _ => (b_lo, b_hi, a_lo, a_hi, CondCode::Ge),
                     };
-                    let lo_cc = match op {
-                        BinaryOp::Lt => CondCode::B,
-                        BinaryOp::Le => CondCode::Be,
-                        BinaryOp::Gt => CondCode::A,
-                        _ => CondCode::Ae,
-                    };
-                    let hi_res = self.alloc_vreg();
-                    out.push(MInst::cmp64(a_hi, b_hi));
-                    out.push(MInst::setcc(hi_res, hi_cc));
-                    let lo_res = self.alloc_vreg();
-                    out.push(MInst::cmp64(a_lo, b_lo));
-                    out.push(MInst::setcc(lo_res, lo_cc));
-                    out.push(MInst::cmp64(a_hi, b_hi));
-                    out.push(MInst::cmov32(dst, CondCode::E, lo_res, hi_res));
+                    let tmp = self.alloc_vreg();
+                    out.push(MInst::Cmp128 {
+                        a_lo: Reg::Virt(lhs_lo),
+                        a_hi: Reg::Virt(lhs_hi),
+                        b_lo: Reg::Virt(rhs_lo),
+                        b_hi: Reg::Virt(rhs_hi),
+                        tmp: Reg::Virt(tmp),
+                    });
+                    out.push(MInst::setcc(dst, cc));
                 }
             }
             return;

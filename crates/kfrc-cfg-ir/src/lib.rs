@@ -16,6 +16,7 @@ pub mod dump;
 pub mod eval;
 pub mod ir;
 pub mod pass_env;
+pub mod pgo;
 pub mod pointer;
 pub mod stage;
 pub mod summary;
@@ -24,5 +25,6 @@ pub mod verify;
 
 pub use cha::{ChaResolution, ClosedChaTable, LtoScope};
 pub use pass_env::PassEnv;
+pub use pgo::{PgoHeat, SamplePgoProfile};
 pub use stage::{LirFunction, SirFunction};
 pub use target_features::TargetFeatureSet;

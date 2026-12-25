@@ -960,7 +960,19 @@ impl InlinePolicy {
         // slots and a caller's pre-existing frame incur no marginal cost.
         let added_slots = usize::from(summary.slot_count);
         let pressured_slots = added_slots.saturating_sub(12usize.saturating_sub(caller_live_slots));
-        let loop_factor = if small_loop_candidate && !in_loop && !is_sole { 1.35 } else { 1.0 };
+        let pgo = inline_cfg.pgo_profile.as_ref();
+        let pgo_caller_heat = pgo.map(|p| p.heat_of(&ctx.caller.symbol));
+        let pgo_callee_heat = pgo.map(|p| p.heat_of(ctx.callee_sym));
+        let pgo_hot_edge = matches!(
+            pgo_caller_heat,
+            Some(kfrc_cfg_ir::PgoHeat::Hot | kfrc_cfg_ir::PgoHeat::VeryHot)
+        ) || matches!(
+            pgo_callee_heat,
+            Some(kfrc_cfg_ir::PgoHeat::Hot | kfrc_cfg_ir::PgoHeat::VeryHot)
+        );
+        let pgo_very_hot_edge = matches!(pgo_caller_heat, Some(kfrc_cfg_ir::PgoHeat::VeryHot))
+            || matches!(pgo_callee_heat, Some(kfrc_cfg_ir::PgoHeat::VeryHot));
+        let loop_factor = if small_loop_candidate && !in_loop && !is_sole && !pgo_hot_edge { 1.35 } else { 1.0 };
         let frame_pressure = |slots: usize| {
             // Increase the per-slot charge smoothly from zero at 12 slots to
             // four at 36 slots. Charge the difference between the two frames.
@@ -1095,7 +1107,16 @@ impl InlinePolicy {
             f64::from(inline_cfg.inline_ordinary)
                 + f64::from(savings)
                 + if inherited_hot {
-                    12.0
+                    if !in_rare_arm
+                        && !is_drop_glue
+                        && summary.slot_count == 0
+                        && summary.live_insts <= 40
+                        && merged_insts <= 256
+                    {
+                        20.0
+                    } else {
+                        12.0
+                    }
                 } else if hot_loop_small_arm {
                     32.0
                 } else {
@@ -1121,7 +1142,18 @@ impl InlinePolicy {
             let sole_base = if is_rare_or_drop {
                 32.0
             } else if pressure {
-                if in_loop { 80.0 } else { 60.0 }
+                if in_loop
+                    && merged_insts <= 512
+                    && effective_cold_cost < 12
+                    && pressured_slots == 0
+                    && summary.slot_bytes < 128
+                {
+                    140.0
+                } else if in_loop {
+                    80.0
+                } else {
+                    60.0
+                }
             } else if in_loop {
                 260.0
             } else {
@@ -1169,14 +1201,27 @@ impl InlinePolicy {
         }
         let heat = if in_rare_arm {
             0.25
-        } else if in_loop {
+        } else if in_loop || pgo_very_hot_edge {
             1.0
-        } else if inherited_hot {
-            0.75
+        } else if inherited_hot || pgo_hot_edge {
+            0.85
         } else {
             0.5
         };
         benefit += heat * f64::from(cycles_saved.saturating_sub(boundary_instructions)) + sret_bonus;
+        // Sample-PGO feedback (`KFRC_PGO_PROFILE`): boost hot-sampled call edges for compact,
+        // non-cold callees so measured call-chain bottlenecks inline cleanly without bloating cold code.
+        if pgo_hot_edge
+            && !in_cold
+            && !in_rare_arm
+            && !is_drop_glue
+            && !effective_cold_heavy_slowpath
+            && summary.live_insts <= 160
+            && summary.slot_bytes <= 128
+            && merged_insts <= 640
+        {
+            benefit += if pgo_very_hot_edge { 36.0 } else { 18.0 };
+        }
         // A small loop-free callee that unconditionally returns a single enum/Result variant
         // (e.g. `Vec<u8>::write_all` always returning `Ok(())`) or constant `bool` folds away the
         // caller's error/tag branch, error constructor call, and Result stack slot upon inlining.

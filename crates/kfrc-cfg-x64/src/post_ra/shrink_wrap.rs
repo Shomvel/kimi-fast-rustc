@@ -44,6 +44,9 @@ fn inst_is_shrinkwrap_safe(inst: &MInst, used_cs: &[PReg]) -> bool {
         }
         MInst::AluOverflow { dst, ovf, lhs, rhs, .. } => reg_ok(*dst) && reg_ok(*ovf) && reg_ok(*lhs) && reg_ok(*rhs),
         MInst::CmpRR { lhs, rhs, .. } => reg_ok(*lhs) && reg_ok(*rhs),
+        MInst::Cmp128 { a_lo, a_hi, b_lo, b_hi, tmp } => {
+            reg_ok(*a_lo) && reg_ok(*a_hi) && reg_ok(*b_lo) && reg_ok(*b_hi) && reg_ok(*tmp)
+        }
         MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => reg_ok(*lhs),
         MInst::CMov { dst, src, fallback, .. } => reg_ok(*dst) && reg_ok(*src) && reg_ok(*fallback),
         MInst::Lea { dst, mem }
@@ -134,6 +137,13 @@ pub(crate) fn remap_shrinkwrap_inst(inst: &MInst, sunk: &[(PReg, PReg)]) -> MIns
         MInst::CmpRR { lhs, rhs, .. } => {
             *lhs = map_r(*lhs);
             *rhs = map_r(*rhs);
+        }
+        MInst::Cmp128 { a_lo, a_hi, b_lo, b_hi, tmp } => {
+            *a_lo = map_r(*a_lo);
+            *a_hi = map_r(*a_hi);
+            *b_lo = map_r(*b_lo);
+            *b_hi = map_r(*b_hi);
+            *tmp = map_r(*tmp);
         }
         MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
             *lhs = map_r(*lhs);
@@ -232,6 +242,7 @@ fn inst_writes_any(inst: &MInst, forbidden: &[PReg]) -> bool {
                 || forbidden.contains(&PReg::R11)
         }
         MInst::AddCarry { dst_lo, carry, .. } => hit(*dst_lo) || carry.is_some_and(hit),
+        MInst::Cmp128 { tmp, .. } => hit(*tmp),
         MInst::AluOverflow { dst, ovf, .. } => hit(*dst) || hit(*ovf),
         MInst::CmpRR { .. }
         | MInst::CmpRI { .. }

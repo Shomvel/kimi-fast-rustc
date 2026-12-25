@@ -430,6 +430,14 @@ fn walk_slots(inst: &mut MInst, slots: &mut impl Slots, use_vex_128: bool) -> u8
             slots.gpr(rhs, Use);
             0
         }
+        MInst::Cmp128 { a_lo, a_hi, b_lo, b_hi, tmp } => {
+            slots.gpr(tmp, EarlyDef);
+            slots.gpr(a_lo, Use);
+            slots.gpr(a_hi, Use);
+            slots.gpr(b_lo, Use);
+            slots.gpr(b_hi, Use);
+            0
+        }
         MInst::CmpRI { lhs, .. } | MInst::TestRI { lhs, .. } => {
             slots.gpr(lhs, Use);
             0

@@ -421,6 +421,20 @@ pub(super) fn emit_minst(
             let r = phys(*rhs);
             emit_alu_rr_w(bytes, !*is_32, 0x39, l, r);
         }
+        MInst::Cmp128 { a_lo, a_hi, b_lo, b_hi, tmp } => {
+            let alo = phys(*a_lo);
+            let ahi = phys(*a_hi);
+            let blo = phys(*b_lo);
+            let bhi = phys(*b_hi);
+            let t = phys(*tmp);
+            // `cmpq b_lo, a_lo; movq a_hi, tmp; sbbq b_hi, tmp`
+            // `EarlyDef` guarantees `t != bhi`, so `mov` never clobbers `b_hi`.
+            emit_alu_rr_w(bytes, true, 0x39, alo, blo);
+            if t != ahi {
+                emit_mov_rr(bytes, t, ahi);
+            }
+            emit_alu_rr_w(bytes, true, 0x19, t, bhi);
+        }
         MInst::CmpRI { lhs, imm, is_32 } => {
             fusion = Some(bytes.len());
             let l = phys(*lhs);

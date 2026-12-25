@@ -153,6 +153,7 @@ pub(crate) fn eliminate_dead_spill_stores(mfunc: &mut MFunc, frame_reg: PReg, sp
             | MInst::AdcRI { .. }
             | MInst::Bt { .. }
             | MInst::CmpRR { .. }
+            | MInst::Cmp128 { .. }
             | MInst::CmpRI { .. }
             | MInst::TestRI { .. }
             | MInst::SetCc { .. }

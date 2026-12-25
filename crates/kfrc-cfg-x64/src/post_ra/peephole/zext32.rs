@@ -277,7 +277,7 @@ pub(super) fn run_zext32_pass(insts: &mut Vec<MInst>, flags_after: &[FlagDemand]
                     set_z(&mut zext32, *c, true);
                 }
             }
-            MInst::AddCarryImm { dst, .. } | MInst::AdcRR { dst, .. } | MInst::AdcRI { dst, .. } => {
+            MInst::AddCarryImm { dst, .. } | MInst::AdcRR { dst, .. } | MInst::AdcRI { dst, .. } | MInst::Cmp128 { tmp: dst, .. } => {
                 set_z(&mut zext32, *dst, false);
             }
             MInst::InlineAsm { outputs, clobbers, .. } => {

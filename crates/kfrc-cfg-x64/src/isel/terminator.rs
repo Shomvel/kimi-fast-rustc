@@ -384,6 +384,7 @@ pub(super) fn live_condition(insts: &[MInst], mut value: Reg) -> Option<CondCode
             | MInst::Lea { dst, .. }
             | MInst::Load { dst, .. }
             | MInst::LoadSx { dst, .. }
+            | MInst::CMov { dst, .. }
                 if dst != value => {}
             MInst::Store { .. } | MInst::StoreImm { .. } => {}
             MInst::SetCc { dst, cc } if dst == value => {
@@ -397,6 +398,9 @@ pub(super) fn live_condition(insts: &[MInst], mut value: Reg) -> Option<CondCode
                     | MInst::TestRI { .. }
                     | MInst::TestRM { .. }
                     | MInst::TestMI { .. } => Some(cc),
+                    MInst::Cmp128 { .. }
+                        if matches!(cc, CondCode::B | CondCode::Ae | CondCode::L | CondCode::Ge) =>
+                    Some(cc),
                     MInst::AddCarry { .. } | MInst::AddCarryImm { .. } | MInst::MulWide { signed: false, .. }
                         if cc == CondCode::B =>
                     Some(cc),

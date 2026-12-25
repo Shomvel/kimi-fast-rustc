@@ -378,6 +378,9 @@ pub fn classify_crate_compile_tiers(
 ) {
     let mut tiers: HashMap<String, CompileTier> = HashMap::with_capacity_and_hasher(s_irs.len(), Default::default());
 
+    let pgo = kfrc_cfg_ir::PassEnv::get().pgo_profile.as_ref();
+    let crate_has_pgo_hits = pgo.is_some_and(|p| s_irs.keys().any(|sym| p.samples_of(sym) > 0));
+
     // Step 1: Seed initial cold & hot tiers.
     for (sym, func) in s_irs.iter() {
         if import_only_symbols.contains(sym) { continue; }
@@ -385,14 +388,26 @@ pub fn classify_crate_compile_tiers(
         let alloc_fast = crate::opt::is_alloc_fast_symbol(sym);
         let has_hot_loop = func.has_loops && func.blocks.iter().any(|b| b.loop_depth > 0 && !b.is_cold);
         let all_cold_body = summaries.get(sym).is_some_and(|s| s.hot_insts == 0 && s.live_insts > 0);
+        let pgo_hot = pgo.is_some_and(|p| p.is_hot(sym));
+        let pgo_zero_cold = crate_has_pgo_hits
+            && pgo.is_some_and(|p| p.samples_of(sym) == 0)
+            && internal_symbols.contains(sym)
+            && !is_root
+            && !address_taken.contains(sym)
+            && !has_hot_loop
+            && !alloc_fast
+            && !func.target_features.has_non_baseline();
 
-        let initial = if !has_hot_loop
+        let initial = if pgo_hot {
+            CompileTier::Tier2Hot
+        } else if !has_hot_loop
             && !alloc_fast
             && (lazy_cold_only_symbols.contains(sym)
                 || func.compile_tier == CompileTier::Tier0Cold
                 || func.blocks.first().is_some_and(|b| b.is_cold)
                 || (crate::opt::is_cold_symbol_name(sym) && !func.has_loops)
-                || (all_cold_body && !is_root))
+                || (all_cold_body && !is_root)
+                || pgo_zero_cold)
         {
             CompileTier::Tier0Cold
         } else if has_hot_loop || target_feature_masks.contains_key(sym) || func.target_features.has_non_baseline() {

@@ -72,6 +72,12 @@ macro_rules! gpr_uses {
                 $f(lhs);
                 $f(rhs);
             }
+            Self::Cmp128 { a_lo, a_hi, b_lo, b_hi, .. } => {
+                $f(a_lo);
+                $f(a_hi);
+                $f(b_lo);
+                $f(b_hi);
+            }
             Self::ShrdImm { lo, hi, .. } => {
                 $f(lo);
                 $f(hi);
@@ -225,6 +231,7 @@ macro_rules! gpr_defs {
                     $f(c);
                 }
             }
+            Self::Cmp128 { tmp, .. } => $f(tmp),
             Self::AluOverflow { dst, ovf, .. } => {
                 $f(dst);
                 $f(ovf);

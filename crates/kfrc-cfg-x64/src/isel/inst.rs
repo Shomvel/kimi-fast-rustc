@@ -750,10 +750,15 @@ impl<'a> IselCtx<'a> {
                         self.func.scalar_int_info(self.func.ty(v)),
                         Some((bits, false)) if bits <= 32
                     );
-                out.push(MInst::CmpRI { lhs: Reg::Virt(c), imm: 0, is_32: is_32_cmp });
+                let cc = if let Some(live_cc) = super::terminator::live_condition(out, Reg::Virt(c)) {
+                    live_cc
+                } else {
+                    out.push(MInst::CmpRI { lhs: Reg::Virt(c), imm: 0, is_32: is_32_cmp });
+                    CondCode::Ne
+                };
                 out.push(MInst::CMov {
                     dst: Reg::Virt(dst),
-                    cc: CondCode::Ne,
+                    cc,
                     src: Reg::Virt(t),
                     fallback: Reg::Virt(e),
                     is_32: is_32_val,

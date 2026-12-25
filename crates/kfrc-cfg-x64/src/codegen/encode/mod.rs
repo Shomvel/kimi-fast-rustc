@@ -44,7 +44,12 @@ pub(self) struct EncodeCtx<'a> {
 /// Encode a register-allocated `MFunc` directly into x86-64 bytes + ELF relocations.
 pub fn encode_x86_64(mfunc: &MFunc) -> EncodedFunction {
     let env = kfrc_cfg_ir::PassEnv::get();
-    encode_with_alignment(mfunc, env.fn_align, env.hot_simd_align)
+    let scalar_align = if env.pgo_profile.as_ref().is_some_and(|p| p.is_very_hot(&mfunc.symbol)) {
+        env.hot_simd_align
+    } else {
+        env.fn_align
+    };
+    encode_with_alignment(mfunc, scalar_align, env.hot_simd_align)
 }
 
 pub(crate) fn encode_with_alignment(mfunc: &MFunc, scalar: u64, vector: u64) -> EncodedFunction {

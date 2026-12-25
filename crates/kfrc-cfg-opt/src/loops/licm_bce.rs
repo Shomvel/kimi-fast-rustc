@@ -375,8 +375,9 @@ pub(super) fn run_alias_licm(
                             });
                             !clobbered
                                 && !loop_has_call_or_fence
-                                && (reader.is_local() || reader.unique_index().is_some())
-                                && !reader.is_escaped(loop_escape)
+                                && (header_safe
+                                    || ((reader.is_local() || reader.unique_index().is_some())
+                                        && !reader.is_escaped(loop_escape)))
                         }
                     } else {
                         false

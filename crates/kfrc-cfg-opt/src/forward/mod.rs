@@ -1413,6 +1413,11 @@ fn is_zero_or_one_val(func: &Function, v: ValueId) -> bool {
     if matches!(func.types.shape(func.ty(v)), TypeShape::Bool) { return true; }
     if matches!(func.fact(v), ValueFact::UnsignedRange { max, .. } if max <= 1) { return true; }
     let rec = func.inst(v);
+    if matches!(rec.cast_kind(), Some(CastKind::IntToInt | CastKind::Transmute))
+        && matches!(func.types.shape(func.ty(ValueId(rec.a))), TypeShape::Bool)
+    {
+        return true;
+    }
     rec.binary_op() == Some(BinaryOp::BitAnd) && const_scalar_of(func, ValueId(rec.b)) == Some(1)
 }
 

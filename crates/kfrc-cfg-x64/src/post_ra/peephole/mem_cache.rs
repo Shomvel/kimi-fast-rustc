@@ -365,6 +365,7 @@ pub(super) fn run_mem_cache_pass(insts: &mut Vec<MInst>, frame_reg: Option<PReg>
                     | MInst::ShrdImm { dst, .. }
                     | MInst::AdcRR { dst, .. }
                     | MInst::AddCarryImm { dst, .. }
+                    | MInst::Cmp128 { tmp: dst, .. }
                     | MInst::AdcRI { dst, .. }
                     | MInst::MovFromXmm { dst, .. }
                     | MInst::MovHiFromXmm { dst, .. }

@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use kfrc_body::fx_hash::HashSet;
 
 use crate::ir::Function;
+use crate::pgo::SamplePgoProfile;
 
 /// Process-wide diagnostic / verification / tuning switches:
 /// - `KFRC_VERIFY=1`: verify IR at key pipeline boundaries (`"0"` explicitly disables).
@@ -34,6 +35,7 @@ pub struct PassEnv {
     pub inline_ord_total: u32,
     pub inline_stats: bool,
     pub dump_wimmer: bool,
+    pub pgo_profile: Option<SamplePgoProfile>,
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -65,6 +67,9 @@ impl PassEnv {
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|&a| a.is_power_of_two() && (16..=64).contains(&a));
+            let pgo_profile = std::env::var_os("KFRC_PGO_PROFILE")
+                .filter(|p| !p.is_empty())
+                .and_then(|p| SamplePgoProfile::load_file(std::path::Path::new(&p)));
             PassEnv {
                 verify,
                 verify_each_pass,
@@ -78,6 +83,7 @@ impl PassEnv {
                 inline_ord_total: env_u32("KFRC_INLINE_ORD_TOTAL", 64),
                 inline_stats: env_truthy("KFRC_INLINE_STATS"),
                 dump_wimmer: std::env::var_os("KFRC_DUMP_WIMMER").is_some(),
+                pgo_profile,
             }
         })
     }

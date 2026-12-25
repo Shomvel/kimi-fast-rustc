@@ -347,6 +347,299 @@ enum Predicate {
     Compare(InstRec),
 }
 
+fn unwrap_bool_arm(out: &Function, mut v: ValueId) -> Option<ValueId> {
+    for _ in 0..6 {
+        if !v.is_valid() || v.index() >= out.num_insts() {
+            return None;
+        }
+        if matches!(out.types.shape(out.ty(v)), TypeShape::Bool) {
+            return Some(v);
+        }
+        let r = out.inst(v);
+        if r.op == Opcode::Copy {
+            v = ValueId(r.a);
+        } else if matches!(r.cast_kind(), Some(CastKind::IntToInt | CastKind::Transmute)) {
+            let src = ValueId(r.a);
+            if matches!(out.types.shape(out.ty(src)), TypeShape::Bool)
+                || matches!(out.fact(src), ValueFact::UnsignedRange { max, .. } if max <= 1)
+            {
+                v = src;
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    matches!(out.types.shape(out.ty(v)), TypeShape::Bool).then_some(v)
+}
+
+/// Unwrap same-width non-float `Copy` / `Transmute` wrappers around a scalar/enum `Select`.
+fn unwrap_same_width_select(out: &Function, mut v: ValueId) -> Option<InstRec> {
+    let orig_size = out.types.size_of(out.ty(v))?;
+    if out.types.shape(out.ty(v)).is_float() || out.vec_width_bits(out.ty(v)).is_some() {
+        return None;
+    }
+    for _ in 0..4 {
+        let r = out.get_inst(v)?;
+        if r.is_dead() {
+            return None;
+        }
+        if r.op == Opcode::Select {
+            return Some(r);
+        }
+        if r.op == Opcode::Copy
+            || (r.cast_kind() == Some(CastKind::Transmute)
+                && out.types.size_of(out.ty(ValueId(r.a))) == Some(orig_size)
+                && !out.types.shape(out.ty(ValueId(r.a))).is_float()
+                && out.vec_width_bits(out.ty(ValueId(r.a))).is_none())
+        {
+            v = ValueId(r.a);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn pred_to_mask(op: BinaryOp) -> Option<u8> {
+    match op {
+        BinaryOp::Lt => Some(0b001),
+        BinaryOp::Eq => Some(0b010),
+        BinaryOp::Gt => Some(0b100),
+        BinaryOp::Le => Some(0b011),
+        BinaryOp::Ne => Some(0b101),
+        BinaryOp::Ge => Some(0b110),
+        _ => None,
+    }
+}
+
+fn mask_to_pred(mask: u8) -> Option<BinaryOp> {
+    match mask {
+        0b001 => Some(BinaryOp::Lt),
+        0b010 => Some(BinaryOp::Eq),
+        0b100 => Some(BinaryOp::Gt),
+        0b011 => Some(BinaryOp::Le),
+        0b101 => Some(BinaryOp::Ne),
+        0b110 => Some(BinaryOp::Ge),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn swap_pred_mask(m: u8) -> u8 {
+    ((m & 0b001) << 2) | (m & 0b010) | ((m & 0b100) >> 2)
+}
+
+fn are_bool_negations(out: &Function, x: ValueId, y: ValueId) -> bool {
+    let x = unwrap_bool_arm(out, x).unwrap_or(x);
+    let y = unwrap_bool_arm(out, y).unwrap_or(y);
+    if !x.is_valid() || !y.is_valid() || x.index() >= out.num_insts() || y.index() >= out.num_insts() {
+        return false;
+    }
+    let xr = out.inst(x);
+    let yr = out.inst(y);
+    if xr.is_dead() || yr.is_dead() {
+        return false;
+    }
+    if (xr.op == Opcode::UnaryOp && decode_unop(xr.aux) == UnaryOp::Not && ValueId(xr.a) == y)
+        || (yr.op == Opcode::UnaryOp && decode_unop(yr.aux) == UnaryOp::Not && ValueId(yr.a) == x)
+    {
+        return true;
+    }
+    if xr.op != Opcode::BinOp || yr.op != Opcode::BinOp || xr.is_pinned() || yr.is_pinned() {
+        return false;
+    }
+    let (Some(mx), Some(my)) = (pred_to_mask(decode_binop(xr.aux)), pred_to_mask(decode_binop(yr.aux))) else {
+        return false;
+    };
+    let (xa, xb) = (ValueId(xr.a), ValueId(xr.b));
+    let (ya, yb) = (ValueId(yr.a), ValueId(yr.b));
+    if out.types.shape(out.ty(xa)).is_float() || out.scalar_int_info(out.ty(xa)).is_none() {
+        return false;
+    }
+    let my_aligned = if xa == ya && xb == yb {
+        my
+    } else if xa == yb && xb == ya {
+        swap_pred_mask(my)
+    } else {
+        return false;
+    };
+    let x_ord = !matches!(decode_binop(xr.aux), BinaryOp::Eq | BinaryOp::Ne);
+    let y_ord = !matches!(decode_binop(yr.aux), BinaryOp::Eq | BinaryOp::Ne);
+    if x_ord && y_ord && xr.is_signed() != yr.is_signed() {
+        return false;
+    }
+    mx == (my_aligned ^ 0b111)
+}
+
+fn try_fold_sentinel_bool_cmp(
+    out: &mut Function,
+    cond: ValueId,
+    bool_arm: ValueId,
+    cond_holds_for_bool: bool,
+    want_bool_true: bool,
+    invert_result: bool,
+    rewrite: &mut Rewrite<'_>,
+) -> Option<ValueId> {
+    let c_val = unwrap_bool_arm(out, cond)?;
+    let b_val = unwrap_bool_arm(out, bool_arm)?;
+    let c_rec = out.inst(c_val);
+    let b_rec = out.inst(b_val);
+    if c_rec.is_dead() || b_rec.is_dead() || c_rec.is_pinned() || b_rec.is_pinned() {
+        return None;
+    }
+    if c_rec.op != Opcode::BinOp || b_rec.op != Opcode::BinOp {
+        return None;
+    }
+    let c_op = decode_binop(c_rec.aux);
+    let b_op = decode_binop(b_rec.aux);
+    let mut mc = pred_to_mask(c_op)?;
+    let mut mb = pred_to_mask(b_op)?;
+    let (ca, cb) = (ValueId(c_rec.a), ValueId(c_rec.b));
+    let (ba, bb) = (ValueId(b_rec.a), ValueId(b_rec.b));
+    if out.types.shape(out.ty(ba)).is_float() || out.scalar_int_info(out.ty(ba)).is_none() {
+        return None;
+    }
+    if ca == bb && cb == ba {
+        mc = swap_pred_mask(mc);
+    } else if ca != ba || cb != bb {
+        return None;
+    }
+    let c_ord = !matches!(c_op, BinaryOp::Eq | BinaryOp::Ne);
+    let b_ord = !matches!(b_op, BinaryOp::Eq | BinaryOp::Ne);
+    if c_ord && b_ord && c_rec.is_signed() != b_rec.is_signed() {
+        return None;
+    }
+    let signed = if b_ord { b_rec.is_signed() } else { c_rec.is_signed() };
+    if !cond_holds_for_bool {
+        mc ^= 0b111;
+    }
+    if !want_bool_true {
+        mb ^= 0b111;
+    }
+    let mut m = mc & mb;
+    if invert_result {
+        m ^= 0b111;
+    }
+    if m == 0 {
+        return Some(rewrite.fold_const(out, 0));
+    }
+    if m == 0b111 {
+        return Some(rewrite.fold_const(out, 1));
+    }
+    let op = mask_to_pred(m)?;
+    let bool_ty = out.types.intern_bool();
+    let cmp_v = rewrite.emit_as(
+        out,
+        InstRec::binop(op, signed, ba.0, bb.0),
+        bool_ty,
+        ValueFact::UnsignedRange { min: 0, max: 1 },
+    );
+    rewrite.stats.constants_folded += 1;
+    if rewrite.ty == bool_ty {
+        return Some(cmp_v);
+    }
+    Some(rewrite.emit_as(
+        out,
+        InstRec::cast(CastKind::IntToInt, cmp_v),
+        rewrite.ty,
+        ValueFact::UnsignedRange { min: 0, max: 1 },
+    ))
+}
+
+fn try_fold_lex_pair_select(
+    out: &mut Function,
+    c: ValueId,
+    mut t: ValueId,
+    mut e: ValueId,
+    ty: TyId,
+    rewrite: &mut Rewrite<'_>,
+) -> Option<ValueId> {
+    let mut c = unwrap_bool_arm(out, c).unwrap_or(c);
+    // Unwrap `Not(cond)` on the outer select condition (e.g. from `Ne(sentinel_sel, 2) -> Not(Eq)`).
+    if let Some(cr) = out.get_inst(c)
+        && cr.op == Opcode::UnaryOp
+        && decode_unop(cr.aux) == UnaryOp::Not
+    {
+        c = ValueId(cr.a);
+        std::mem::swap(&mut t, &mut e);
+    }
+    let cr = out.get_inst(c)?;
+    if cr.is_dead() || cr.is_pinned() || cr.op != Opcode::BinOp {
+        return None;
+    }
+    let c_op = decode_binop(cr.aux);
+    let (lo_arm, hi_arm) = match c_op {
+        BinaryOp::Eq => (t, e),
+        BinaryOp::Ne => (e, t),
+        _ => return None,
+    };
+    let (eq_a, eq_b) = (ValueId(cr.a), ValueId(cr.b));
+    if out.scalar_int_info(out.ty(eq_a)).is_none_or(|(bits, _)| bits != 64)
+        || out.scalar_int_info(out.ty(eq_b)).is_none_or(|(bits, _)| bits != 64)
+    {
+        return None;
+    }
+    let lo_v = unwrap_bool_arm(out, lo_arm)?;
+    let hi_v = unwrap_bool_arm(out, hi_arm)?;
+    let lo_r = out.get_inst(lo_v)?;
+    let hi_r = out.get_inst(hi_v)?;
+    if lo_r.is_dead() || hi_r.is_dead() || lo_r.is_pinned() || hi_r.is_pinned() {
+        return None;
+    }
+    if lo_r.op != Opcode::BinOp || hi_r.op != Opcode::BinOp || lo_r.is_signed() {
+        return None;
+    }
+    let lo_op = decode_binop(lo_r.aux);
+    let hi_op = decode_binop(hi_r.aux);
+    if !matches!(lo_op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+        || !matches!(hi_op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+    {
+        return None;
+    }
+    let (lo_a, lo_b) = (ValueId(lo_r.a), ValueId(lo_r.b));
+    let (hi_a, hi_b) = (ValueId(hi_r.a), ValueId(hi_r.b));
+    if out.scalar_int_info(out.ty(lo_a)).is_none_or(|(bits, _)| bits != 64)
+        || out.scalar_int_info(out.ty(lo_b)).is_none_or(|(bits, _)| bits != 64)
+    {
+        return None;
+    }
+    if !((hi_a == eq_a && hi_b == eq_b) || (hi_a == eq_b && hi_b == eq_a)) {
+        return None;
+    }
+    let lo_is_lt = matches!(lo_op, BinaryOp::Lt | BinaryOp::Le);
+    let hi_is_lt = matches!(hi_op, BinaryOp::Lt | BinaryOp::Le);
+    let (hi_lhs, hi_rhs) = if lo_is_lt == hi_is_lt { (hi_a, hi_b) } else { (hi_b, hi_a) };
+    let hi_signed = hi_r.is_signed();
+    let ty128 = out.types.intern_int(kfrc_body::IntegerWidth::W128, hi_signed);
+    let bool_ty = out.types.intern_bool();
+    let lhs128 = rewrite.emit_as(
+        out,
+        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, lo_a.0, hi_lhs.0),
+        ty128,
+        ValueFact::Unknown,
+    );
+    let rhs128 = rewrite.emit_as(
+        out,
+        InstRec::new(Opcode::PackWords, AliasDomain::NONE, 0, lo_b.0, hi_rhs.0),
+        ty128,
+        ValueFact::Unknown,
+    );
+    let cmp_v = rewrite.emit_as(
+        out,
+        InstRec::binop(lo_op, hi_signed, lhs128.0, rhs128.0),
+        bool_ty,
+        ValueFact::UnsignedRange { min: 0, max: 1 },
+    );
+    rewrite.stats.constants_folded += 1;
+    if ty == bool_ty {
+        return Some(cmp_v);
+    }
+    let cast = InstRec::cast(CastKind::IntToInt, cmp_v);
+    Some(rewrite.emit_as(out, cast, ty, ValueFact::UnsignedRange { min: 0, max: 1 }))
+}
+
 /// One output value. Intermediates may have different types and facts,
 /// and do not count as additional folds of the original instruction.
 struct Rewrite<'a> {
@@ -895,21 +1188,24 @@ pub(super) fn reduce_single_inst(
             });
             if let Some(bits) = sel_cmp_bits
                 && matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-                && matches!(out.types.shape(ty), TypeShape::Bool)
+                && (matches!(out.types.shape(ty), TypeShape::Bool) || out.scalar_int_info(ty).is_some())
             {
                 let mask = u64::MAX >> (64 - bits);
                 for (value, k_val) in [(l, r), (r, l)] {
-                    let sel = out.inst(value);
                     let Some(k_raw) = const_scalar_of(out, k_val) else { continue; };
-                    if sel.op != Opcode::Select || (!sel_niche_enabled && k_raw != 0) { continue; }
+                    if !sel_niche_enabled && k_raw != 0 { continue; }
+                    let Some(sel) = unwrap_same_width_select(out, value) else { continue; };
                     let cond = ValueId(sel.aux);
-                    if out.ty(cond) != ty { continue; }
+                    if !matches!(out.types.shape(out.ty(cond)), TypeShape::Bool) { continue; }
                     let km = k_raw & mask;
                     let arm_eq = |v: ValueId| -> Option<bool> {
                         if let Some(n) = const_scalar_of(out, v) {
                             return Some((n & mask) == km);
                         }
                         if km == 0 && out.fact(v) == ValueFact::NonNull {
+                            return Some(false);
+                        }
+                        if km >= 2 && is_zero_or_one_val(out, v) {
                             return Some(false);
                         }
                         if out.scalar_int_info(out.ty(v)).is_some_and(|(_, s)| !s) {
@@ -934,11 +1230,49 @@ pub(super) fn reduce_single_inst(
                         if t_eq == e_eq {
                             return emit_const_scalar(out, bb, u64::from(t_eq == want_eq), ty, rewrite.gvn);
                         }
-                        if t_eq == want_eq {
-                            return cond;
+                        let bool_res = if t_eq == want_eq {
+                            cond
+                        } else {
+                            let inv = InstRec::unary(UnaryOp::Not, cond);
+                            rewrite.emit_as(out, inv, out.ty(cond), ValueFact::UnsignedRange { min: 0, max: 1 })
+                        };
+                        if out.ty(bool_res) == ty {
+                            return bool_res;
                         }
-                        let inv = InstRec::unary(UnaryOp::Not, cond);
-                        return rewrite.emit_as(out, inv, ty, ValueFact::Unknown);
+                        return rewrite.emit_as(
+                            out,
+                            InstRec::cast(CastKind::IntToInt, bool_res),
+                            ty,
+                            ValueFact::UnsignedRange { min: 0, max: 1 },
+                        );
+                    }
+                    // Sentinel-tag boolean collapse:
+                    // `Eq/Ne(Select(c, sentinel, bool_arm), 0|1)` where `sentinel != km` (e.g. `2`)
+                    // and both `c` and `bool_arm` are integer predicates on the same `(a, b)`.
+                    // Collapses `Eq(Select(Eq(d, 0), 2, Lt(d, 0)), 1) -> Lt(d, 0)` in one step.
+                    if km <= 1 {
+                        let sel_t = ValueId(sel.a);
+                        let sel_e = ValueId(sel.b);
+                        let pair = if arm_eq(sel_t) == Some(false) && is_zero_or_one_val(out, sel_e) {
+                            Some((sel_e, false))
+                        } else if arm_eq(sel_e) == Some(false) && is_zero_or_one_val(out, sel_t) {
+                            Some((sel_t, true))
+                        } else {
+                            None
+                        };
+                        if let Some((bool_arm, cond_holds_for_bool)) = pair
+                            && let Some(folded) = try_fold_sentinel_bool_cmp(
+                                out,
+                                cond,
+                                bool_arm,
+                                cond_holds_for_bool,
+                                km == 1,
+                                op == BinaryOp::Ne,
+                                &mut rewrite,
+                            )
+                        {
+                            return folded;
+                        }
                     }
                 }
             }
@@ -1837,8 +2171,56 @@ pub(super) fn reduce_single_inst(
 
         Opcode::Select => {
             let c = resolve_val(val_map, ValueId(rec.aux));
-            let t = resolve_val(val_map, ValueId(rec.a));
-            let e = resolve_val(val_map, ValueId(rec.b));
+            let mut t = resolve_val(val_map, ValueId(rec.a));
+            let mut e = resolve_val(val_map, ValueId(rec.b));
+            // Simplify nested `Select` arms (including same-width `Transmute` enum wrappers)
+            // whose condition is identical or logically negated:
+            // - `Select(c, Select(c, a, b), e)  -> Select(c, a, e)`
+            // - `Select(!c, Select(c, a, b), e) -> Select(!c, b, e)`
+            // - `Select(c, t, Select(c, a, b))  -> Select(c, t, b)`
+            // - `Select(!c, t, Select(c, a, b)) -> Select(!c, t, a)`
+            let c_unwrapped = unwrap_bool_arm(out, c).unwrap_or(c);
+            let coerce_arm = |out: &Function, candidate: ValueId, orig_ty: TyId| -> Option<ValueId> {
+                if out.ty(candidate) == ty || out.ty(candidate) == orig_ty {
+                    return Some(candidate);
+                }
+                if matches!(out.types.shape(ty), TypeShape::Bool)
+                    && let Some(b) = unwrap_bool_arm(out, candidate)
+                {
+                    return Some(b);
+                }
+                None
+            };
+            if let Some(tr) = unwrap_same_width_select(out, t) {
+                let tc = ValueId(tr.aux);
+                let picked = if tc == c_unwrapped {
+                    Some(ValueId(tr.a))
+                } else if are_bool_negations(out, c_unwrapped, tc) {
+                    Some(ValueId(tr.b))
+                } else {
+                    None
+                };
+                if let Some(cand) = picked
+                    && let Some(rep) = coerce_arm(out, cand, out.ty(t))
+                {
+                    t = rep;
+                }
+            }
+            if let Some(er) = unwrap_same_width_select(out, e) {
+                let ec = ValueId(er.aux);
+                let picked = if ec == c_unwrapped {
+                    Some(ValueId(er.b))
+                } else if are_bool_negations(out, c_unwrapped, ec) {
+                    Some(ValueId(er.a))
+                } else {
+                    None
+                };
+                if let Some(cand) = picked
+                    && let Some(rep) = coerce_arm(out, cand, out.ty(e))
+                {
+                    e = rep;
+                }
+            }
             if t == e {
                 return rewrite.folded(t);
             }
@@ -1971,6 +2353,15 @@ pub(super) fn reduce_single_inst(
                         return rewrite.emit_as(out, nrec, ty, ValueFact::UnsignedRange { min: 0, max: 1 });
                     }
                 }
+            }
+            // Fold 2-word lexicographic compare:
+            // `Select(Eq(hi_a, hi_b), pred_lo(lo_a, lo_b), pred_hi(hi_a, hi_b))`
+            // into a single 128-bit `BinOp(pred_lo, hi_signed, PackWords(lo_a, hi_a), PackWords(lo_b, hi_b))`
+            // so x64 lowers it to a 3-instruction `cmpq + movq + sbbq` (`MInst::Cmp128`)!
+            if dst_is_int_or_bool
+                && let Some(lex_v) = try_fold_lex_pair_select(out, c, t, e, ty, &mut rewrite)
+            {
+                return lex_v;
             }
             let nrec = InstRec::select(c, t, e);
             rewrite.emit(out, nrec)
@@ -3280,6 +3671,100 @@ fn algebra_replacements_keep_their_result_type_and_fact() {
             let args = [EvalValue::Scalar(x)];
             let eval = eval_function(&out, &args, &Default::default()).unwrap();
             assert_eq!(eval.value, EvalValue::Scalar(expected), "{op:?} {x}");
+        }
+    }
+}
+
+#[test]
+fn sentinel_tag_select_folds_to_direct_predicate() {
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
+    use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    for (cmp_op, k) in [(BinaryOp::Eq, 1u64), (BinaryOp::Ne, 1), (BinaryOp::Eq, 0), (BinaryOp::Ne, 0)] {
+        let mut types = RecordedTypes::new();
+        let i32_ty = types.intern_int(IntegerWidth::W32, true);
+        let u8_ty = types.intern_int(IntegerWidth::W8, false);
+        let bool_ty = types.intern_shape(TypeShape::Bool);
+        let mut f = Function::new("sentinel_cmp", FunctionAbi::direct(1), bool_ty, types);
+        let d = f.add_param(i32_ty, ValueFact::Unknown, 0);
+        let bb = f.new_block();
+        let zero = f.emit_scalar(bb, 0, i32_ty);
+        let two = f.emit_scalar(bb, 2, u8_ty);
+        let is_eq = f.emit_binop(bb, BinaryOp::Eq, d, zero, bool_ty);
+        let is_lt = f.emit(bb, InstRec::binop(BinaryOp::Lt, true, d.0, zero.0), bool_ty);
+        let lt_u8 = f.emit_cast(bb, CastKind::IntToInt, is_lt, u8_ty);
+        let sel = f.emit(bb, InstRec::select(is_eq, two, lt_u8), u8_ty);
+        let kv = f.emit_scalar(bb, u128::from(k), u8_ty);
+        let res = f.emit_binop(bb, cmp_op, sel, kv, bool_ty);
+        f.set_term(bb, Terminator::Return(Some(res)));
+        f.analyze_cfg_and_uses();
+
+        let (out, stats) = fused_forward_reduce(f, None, &NoCallees, false);
+        assert!(stats.constants_folded > 0);
+        assert!(
+            out.blocks[0].insts.iter().all(|&v| out.inst(v).is_dead() || out.inst(v).op != Opcode::Select),
+            "sentinel select should fold away completely for ({cmp_op:?}, {k})"
+        );
+        for &x in &[i32::MIN, -100, -1, 0, 1, 100, i32::MAX] {
+            let tag = if x == 0 { 2u64 } else { u64::from(x < 0) };
+            let expected = u64::from(if cmp_op == BinaryOp::Eq { tag == k } else { tag != k });
+            let eval = eval_function(&out, &[EvalValue::Scalar(x as u32 as u64)], &Default::default()).unwrap();
+            assert_eq!(eval.value, EvalValue::Scalar(expected), "{cmp_op:?} k={k} x={x}");
+        }
+    }
+}
+
+#[test]
+fn lex_pair_sentinel_select_folds_to_u128_compare() {
+    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
+    use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    let mut types = RecordedTypes::new();
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let u8_ty = types.intern_int(IntegerWidth::W8, false);
+    let bool_ty = types.intern_shape(TypeShape::Bool);
+    let mut f = Function::new("lex_pair", FunctionAbi::direct(4), bool_ty, types);
+    let q0 = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let q1 = f.add_param(u64_ty, ValueFact::Unknown, 1);
+    let k0 = f.add_param(u64_ty, ValueFact::Unknown, 2);
+    let k1 = f.add_param(u64_ty, ValueFact::Unknown, 3);
+    let bb = f.new_block();
+    let two = f.emit_scalar(bb, 2, u8_ty);
+    let eq0 = f.emit_binop(bb, BinaryOp::Eq, q0, k0, bool_ty);
+    let le0 = f.emit_binop(bb, BinaryOp::Le, q0, k0, bool_ty);
+    let le0_u8 = f.emit_cast(bb, CastKind::IntToInt, le0, u8_ty);
+    let tag = f.emit(bb, InstRec::select(eq0, two, le0_u8), u8_ty);
+    let ne2 = f.emit_binop(bb, BinaryOp::Ne, tag, two, bool_ty);
+    let le1 = f.emit_binop(bb, BinaryOp::Le, q1, k1, bool_ty);
+    let le1_u8 = f.emit_cast(bb, CastKind::IntToInt, le1, u8_ty);
+    let out_u8 = f.emit(bb, InstRec::select(ne2, tag, le1_u8), u8_ty);
+    let zero_u8 = f.emit_scalar(bb, 0, u8_ty);
+    let out_b = f.emit_binop(bb, BinaryOp::Ne, out_u8, zero_u8, bool_ty);
+    f.set_term(bb, Terminator::Return(Some(out_b)));
+    f.analyze_cfg_and_uses();
+
+    let (out, stats) = fused_forward_reduce(f, None, &NoCallees, false);
+    assert!(stats.constants_folded > 0);
+    assert!(
+        out.blocks[0].insts.iter().any(|&v| !out.inst(v).is_dead() && out.inst(v).op == Opcode::PackWords),
+        "2-word lex compare should fold into PackWords + 128-bit compare"
+    );
+    let vals = [0u64, 1, 2, u64::MAX - 1, u64::MAX];
+    for &a0 in &vals {
+        for &a1 in &vals {
+            for &b0 in &vals {
+                for &b1 in &vals {
+                    let expected = u64::from((a0, a1) <= (b0, b1));
+                    let args = [
+                        EvalValue::Scalar(a0),
+                        EvalValue::Scalar(a1),
+                        EvalValue::Scalar(b0),
+                        EvalValue::Scalar(b1),
+                    ];
+                    let eval = eval_function(&out, &args, &Default::default()).unwrap();
+                    assert_eq!(eval.value, EvalValue::Scalar(expected), "({a0},{a1}) <= ({b0},{b1})");
+                }
+            }
         }
     }
 }
