@@ -302,7 +302,13 @@ pub(crate) fn codegen_crate_cfg<'tcx>(tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
                                 &symbol,
                                 body.abi.ret == kfrc_body::PassMode::Indirect,
                             );
-                            if is_cold_fn || dod_hints.is_lazy_cold_only {
+                            let has_return = body
+                                .blocks
+                                .iter()
+                                .any(|b| matches!(b.terminator, kfrc_body::Terminator::Return));
+                            if (is_cold_fn && (!has_return || kfrc_cfg::opt::is_cold_symbol_name(&symbol)))
+                                || dod_hints.is_lazy_cold_only
+                            {
                                 lazy_cold_only_symbols.insert(symbol.clone());
                             }
                             if dod_hints.internal_cc == crate::dod_bridge::InternalCcHint::ColdPreserveMost {

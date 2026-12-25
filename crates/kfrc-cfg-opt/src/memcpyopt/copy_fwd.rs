@@ -1,4 +1,203 @@
+use kfrc_cfg_ir::ir::DomTree;
+
 use super::*;
+
+/// Elide stack copies from immutable `READONLY_CONST` `.rodata` symbols when the
+/// destination slot has a single dominating full-slot `CopyBytes` write, zero other
+/// writes, and zero address-observing escapes (even when read via dynamic `IndexAddr`).
+fn elide_readonly_const_slot_copies(func: &mut Function, dom: &DomTree, stats: &mut MemcpyOptStats) {
+    let n_slots = func.slots.len();
+    if n_slots == 0 { return; }
+    let rpo = &dom.rpo;
+    let n_insts = func.num_insts();
+    let mut ptr_slot: Vec<Option<SlotId>> = vec![None; n_insts];
+    let mut slot_base: Vec<Option<SlotId>> = vec![None; n_insts];
+    let mut slot_addrs: Vec<Vec<ValueId>> = vec![Vec::new(); n_slots];
+    let mut derived_ptrs: Vec<Vec<ValueId>> = vec![Vec::new(); n_slots];
+    let mut reads: Vec<Vec<(BlockId, usize, ValueId)>> = vec![Vec::new(); n_slots];
+    let mut write_copy: Vec<Option<(BlockId, usize, ValueId, InstRec)>> = vec![None; n_slots];
+    let mut disqualified: Vec<bool> = func
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(si, s)| s.is_indirect_ret || func.is_slot_retired(SlotId(si as u32)) || s.size == 0)
+        .collect();
+
+    let resolve_rodata_inst = |f: &Function, mut v: ValueId| -> Option<InstRec> {
+        for _ in 0..8 {
+            let r = f.inst(v);
+            match r.op {
+                Opcode::SymbolAddr
+                    if r.alias == AliasDomain::READONLY_CONST || is_readonly_rodata_ptr(f, v) =>
+                {
+                    return Some(InstRec::new(Opcode::SymbolAddr, AliasDomain::READONLY_CONST, r.aux, 0, 0));
+                }
+                Opcode::Const
+                    if matches!(f.consts.get(r.aux as usize), Some(ConstData::SymbolAddress { .. }))
+                        && (r.alias == AliasDomain::READONLY_CONST || is_readonly_rodata_ptr(f, v)) =>
+                {
+                    return Some(InstRec::new(Opcode::Const, AliasDomain::READONLY_CONST, r.aux, 0, 0));
+                }
+                Opcode::Copy => v = ValueId(r.a),
+                Opcode::Cast if decode_cast(r.aux) == CastKind::PtrToPtr => v = ValueId(r.a),
+                Opcode::FieldAddr if r.aux == 0 => v = ValueId(r.a),
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    for &bb in rpo {
+        let block = &func.blocks[bb.index()];
+        for (pos, v, rec) in func.live_positions(&block.insts) {
+            match rec.op {
+                Opcode::SlotAddr => {
+                    let sid = SlotId(rec.aux);
+                    if sid.index() < n_slots {
+                        ptr_slot[v.index()] = Some(sid);
+                        slot_base[v.index()] = Some(sid);
+                        slot_addrs[sid.index()].push(v);
+                    }
+                }
+                Opcode::Copy => {
+                    let s = ptr_slot[rec.a as usize];
+                    ptr_slot[v.index()] = s;
+                    slot_base[v.index()] = slot_base[rec.a as usize];
+                    if let Some(sid) = s {
+                        derived_ptrs[sid.index()].push(v);
+                    }
+                }
+                Opcode::Cast if decode_cast(rec.aux) == CastKind::PtrToPtr => {
+                    let s = ptr_slot[rec.a as usize];
+                    ptr_slot[v.index()] = s;
+                    slot_base[v.index()] = slot_base[rec.a as usize];
+                    if let Some(sid) = s {
+                        derived_ptrs[sid.index()].push(v);
+                    }
+                }
+                Opcode::FieldAddr => {
+                    let s = ptr_slot[rec.a as usize];
+                    ptr_slot[v.index()] = s;
+                    if rec.aux == 0 {
+                        slot_base[v.index()] = slot_base[rec.a as usize];
+                    }
+                    if let Some(sid) = s {
+                        derived_ptrs[sid.index()].push(v);
+                    }
+                }
+                Opcode::IndexAddr => {
+                    if let Some(sid) = ptr_slot[rec.b as usize] {
+                        disqualified[sid.index()] = true;
+                    }
+                    let s = ptr_slot[rec.a as usize];
+                    ptr_slot[v.index()] = s;
+                    if let Some(sid) = s {
+                        derived_ptrs[sid.index()].push(v);
+                    }
+                }
+                Opcode::Load => {
+                    if let Some(sid) = ptr_slot[rec.a as usize] {
+                        if rec.is_pinned() {
+                            disqualified[sid.index()] = true;
+                        } else {
+                            reads[sid.index()].push((bb, pos, v));
+                        }
+                    }
+                }
+                Opcode::CopyBytes => {
+                    let args = func.extra_slice(rec.a, rec.b);
+                    if args.len() >= 3 {
+                        let dst_v = ValueId(args[0]);
+                        let src_v = ValueId(args[1]);
+                        for &raw in &args[2..] {
+                            if let Some(sid) = ptr_slot.get(raw as usize).copied().flatten() {
+                                disqualified[sid.index()] = true;
+                            }
+                        }
+                        if let Some(sid) = ptr_slot[src_v.index()] {
+                            reads[sid.index()].push((bb, pos, v));
+                        }
+                        if let Some(sid) = ptr_slot[dst_v.index()] {
+                            let ok = !disqualified[sid.index()]
+                                && write_copy[sid.index()].is_none()
+                                && slot_base[dst_v.index()] == Some(sid)
+                                && ptr_slot[src_v.index()] != Some(sid)
+                                && const_copy_bytes(func, rec) == Some(u64::from(func.slots[sid.index()].size));
+                            if ok && let Some(ro_rec) = resolve_rodata_inst(func, src_v) {
+                                write_copy[sid.index()] = Some((bb, pos, v, ro_rec));
+                            } else {
+                                disqualified[sid.index()] = true;
+                            }
+                        }
+                    } else {
+                        func.for_each_operand(v, |op| {
+                            if let Some(sid) = ptr_slot.get(op.index()).copied().flatten() {
+                                disqualified[sid.index()] = true;
+                            }
+                        });
+                    }
+                }
+                Opcode::StorageLive | Opcode::StorageDead => {}
+                _ => {
+                    func.for_each_operand(v, |op| {
+                        if let Some(sid) = ptr_slot.get(op.index()).copied().flatten() {
+                            disqualified[sid.index()] = true;
+                        }
+                    });
+                }
+            }
+        }
+        func.for_each_term_operand(&block.term, |op| {
+            if let Some(sid) = ptr_slot.get(op.index()).copied().flatten() {
+                disqualified[sid.index()] = true;
+            }
+        });
+    }
+
+    if rpo.len() < func.blocks.len() {
+        let mut in_rpo = vec![false; func.blocks.len()];
+        for &bb in rpo {
+            in_rpo[bb.index()] = true;
+        }
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if in_rpo[bi] { continue; }
+            for (_, rec) in func.live_insts(&block.insts) {
+                if rec.op == Opcode::SlotAddr && (rec.aux as usize) < n_slots {
+                    disqualified[rec.aux as usize] = true;
+                }
+            }
+        }
+    }
+
+    for si in 0..n_slots {
+        if disqualified[si] { continue; }
+        let Some((copy_bb, copy_pos, copy_v, ro_rec)) = write_copy[si] else { continue; };
+        if slot_addrs[si].is_empty() { continue; }
+        let all_dominated = reads[si].iter().all(|&(r_bb, r_pos, _)| {
+            if r_bb == copy_bb { r_pos > copy_pos } else { dom.dominates(copy_bb, r_bb) }
+        });
+        if !all_dominated { continue; }
+
+        func.insts_mut()[copy_v.index()].mark_dead();
+        for &sa_v in &slot_addrs[si] {
+            *func.inst_mut(sa_v) = ro_rec;
+        }
+        for &pv in &derived_ptrs[si] {
+            let r = func.inst_mut(pv);
+            if matches!(r.op, Opcode::FieldAddr | Opcode::IndexAddr) {
+                r.alias = AliasDomain::READONLY_CONST;
+            }
+        }
+        for &(_, _, rv) in &reads[si] {
+            let r = func.inst_mut(rv);
+            if r.op == Opcode::Load {
+                r.alias = AliasDomain::READONLY_CONST;
+            }
+        }
+        func.retire_slot_and_erase_markers(SlotId(si as u32));
+        stats.copies_forwarded += 1;
+    }
+}
 
 /// Pass 1: Dominator-aware Copy Forwarding (`CopyBytes(mid, src, N)` -> `CopyBytes(dst, mid, N)`
 /// and `Load(mid + off)` rewritten to use `src` directly when neither `mid` nor `src`
@@ -19,6 +218,7 @@ pub(super) fn run_copy_forwarding(func: &mut Function, stats: &mut MemcpyOptStat
     // Use the conservative function-wide escape state for non-slot `Unique`/`Shared` domains,
     // PLUS an exact unlimited per-slot `slot_escaped: Vec<bool>` for ALL local `StackSlot`s.
     let (dom, preds) = func.analyze_cfg_with_dominators();
+    elide_readonly_const_slot_copies(func, &dom, stats);
     let mut global_esc = kfrc_cfg_ir::alias::EscapeState::EMPTY;
     for b in &func.blocks {
         global_esc = global_esc.merge(b.escape_in).merge(b.escape_out);

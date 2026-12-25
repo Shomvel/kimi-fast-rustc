@@ -11,7 +11,7 @@ use super::*;
 /// `BlockParam` (eliminating ALL in-loop loads & stores!), and sinks a single final `Store`
 /// onto each loop exit edge.
 pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeProvider, stats: &mut LoopOptStats) {
-    if func.blocks.len() > 160 { return; }
+    if func.blocks.len() > 640 { return; }
     let mut promoted_loops: HashSet<BlockId> = HashSet::default();
     let unit_ty = func.types.intern_unit();
 
@@ -80,7 +80,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
             let preheader_escape = func.blocks[preheader.index()].escape_out;
             let mut loop_has_write_call_or_fence = false;
             let mut loop_has_asm_or_opaque = false;
-            let mut loop_has_trap_or_call = false;
+            let mut loop_has_unwind_call = false;
             let mut bad_domains: HashSet<AliasDomain> = HashSet::default();
             let mut hot_bad_domains: HashSet<AliasDomain> = HashSet::default();
             let mut cold_unsafe_domains: HashSet<AliasDomain> = HashSet::default();
@@ -241,9 +241,6 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
             for &lb in &loop_blocks {
                 let lb_is_cold = func.blocks[lb.index()].infrequent();
                 loop_escape = loop_escape.merge(func.blocks[lb.index()].escape_out);
-                if matches!(func.blocks[lb.index()].term, Terminator::Trap { .. }) {
-                    loop_has_trap_or_call = true;
-                }
                 let lb_insts = func.blocks[lb.index()].insts.clone();
                 for v in lb_insts {
                     let rec = func.inst(v);
@@ -256,8 +253,10 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                             if !is_no_write {
                                 loop_has_write_call_or_fence = true;
                             }
-                            if cdecl.atomic_kind.is_some() || !summary.is_some_and(|s| s.nounwind) {
-                                loop_has_trap_or_call = true;
+                            if !func.is_nounwind
+                                && (cdecl.atomic_kind.is_some() || !summary.is_some_and(|s| s.nounwind))
+                            {
+                                loop_has_unwind_call = true;
                             }
                             for (ai, &raw) in func.extra_slice(rec.a, rec.b).iter().enumerate() {
                                 if (raw as usize) < func.num_insts() {
@@ -273,7 +272,9 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                         }
                         Opcode::CallIndirect | Opcode::InlineAsm => {
                             loop_has_write_call_or_fence = true;
-                            loop_has_trap_or_call = true;
+                            if !func.is_nounwind {
+                                loop_has_unwind_call = true;
+                            }
                             if rec.op == Opcode::InlineAsm {
                                 loop_has_asm_or_opaque = true;
                             }
@@ -283,14 +284,14 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                                 }
                             }
                         }
-                        Opcode::BoundsCheck => {
-                            loop_has_trap_or_call = true;
-                        }
+                        Opcode::BoundsCheck => {}
                         Opcode::HeapAlloc | Opcode::HeapFree | Opcode::Opaque => {
                             // L27: Explicitly block promotion across heap lifecycle ops and Opaque barriers
                             // (prevents write-after-free on loop exit or escaped pointer writes).
                             loop_has_write_call_or_fence = true;
-                            loop_has_trap_or_call = true;
+                            if !func.is_nounwind {
+                                loop_has_unwind_call = true;
+                            }
                             if rec.op == Opcode::Opaque {
                                 loop_has_asm_or_opaque = true;
                             }
@@ -300,10 +301,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                                 }
                             });
                         }
-                        Opcode::BinOp if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() || rec.is_pinned() => {
-                            // L27: Trapping integer Div/Rem/DivExact can exit abnormally mid-loop.
-                            loop_has_trap_or_call = true;
-                        }
+                        Opcode::BinOp if kfrc_cfg_ir::ir::decode_binop(rec.aux).may_trap() || rec.is_pinned() => {}
                         Opcode::CopyBytes => {
                             mark_bad!(rec.alias, lb_is_cold, lb, true);
                             for &raw in func.extra_slice(rec.a, rec.b) {
@@ -492,7 +490,8 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
             let mut to_promote: Vec<(FieldCand, BlockId)> = Vec::new();
             for (dom_tag, fields) in domain_fields {
                 if bad_domains.contains(&dom_tag) || dom_tag.is_escaped(loop_escape) { continue; }
-                if dom_tag.unique_index().is_some() && (loop_has_write_call_or_fence || loop_has_trap_or_call) {
+                let unique_ro_only = dom_tag.unique_index().is_some() && loop_has_unwind_call;
+                if dom_tag.unique_index().is_some() && loop_has_write_call_or_fence {
                     continue;
                 }
                 if dom_tag.is_local() && !allow_post_loop && loop_has_write_call_or_fence { continue; }
@@ -503,6 +502,7 @@ pub(super) fn run_loop_scalar_promote(func: &mut Function, callees: &dyn CalleeP
                         }
                         continue;
                     }
+                    if unique_ro_only { continue; }
                     if f.store_bbs.len() != 1 { continue; }
                     let w_bb = f.store_bbs[0];
                     if func.blocks[w_bb.index()].loop_depth != h_depth { continue; }

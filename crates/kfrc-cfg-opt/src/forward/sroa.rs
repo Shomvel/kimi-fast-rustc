@@ -201,47 +201,68 @@ pub fn promote_local_slots(func: &mut Function, stats: &mut ForwardStats) {
     }
 }
 
-/// Return the stored operands in memory order only when they cover both words
-/// exactly. Source field order can differ from rustc's physical layout.
-fn aggregate_store_words(
+/// Decompose `Store(slot + off, MakeAggregate(f0, ..., fk))` into per-field stores
+/// in memory layout order when the slot has narrower field accesses inside `[off, off + size)`.
+/// Covers 16B pairs (`(&str, usize)`, `(usize, u8)`, `(usize, char)`) as well as multi-field
+/// structs/tuples (`2..=8` fields, `<= 64B`), eliminating mixed-width STLF stalls and unlocking SROA.
+fn aggregate_store_fields(
     func: &Function,
+    slot_size: u32,
     value: ValueId,
     offset: u32,
+    disp: u32,
     accesses: &[(u32, u32, TyId)],
-) -> Option<[ValueId; 2]> {
+) -> Option<Vec<(u32, ValueId)>> {
     let make = func.inst(value);
-    if make.op != Opcode::MakeAggregate || make.b != 2 { return None; }
+    if make.op != Opcode::MakeAggregate || !(2..=8).contains(&make.b) { return None; }
     let ty = func.ty(value);
-    if func.types.size_of(ty)? != 16 || func.types.semantic().is_opaque_union(ty) { return None; }
-    let fields = &func.types.aggregate(ty)?.fields;
-    let [first, second] = fields.as_slice() else { return None };
-    // For a plain pair keep its packed representation unless there is a scalar
-    // consumer of each physical word. Width alone does not prove field layout.
-    if !fields.iter().any(|f| matches!(func.types.shape(f.ty), TypeShape::Reference { .. }))
-        && !fields.iter().all(|f| {
-            u32::try_from(f.offset)
-                .ok()
-                .and_then(|delta| offset.checked_add(delta))
-                .is_some_and(|address| accesses.iter().any(|&(o, size, ty)| o == address && size == 8 && ty == f.ty))
-        })
+    let agg_size = u32::try_from(func.types.size_of(ty)?).ok()?;
+    if agg_size == 0
+        || agg_size > 64
+        || offset.checked_add(agg_size).is_none_or(|end| end > slot_size)
+        || func.types.is_union(ty)
+        || func.types.semantic().is_opaque_union(ty)
     {
         return None;
     }
+    let fields = &func.types.aggregate(ty)?.fields;
     let args = func.extra_slice(make.a, make.b);
-    let (a, b) = (ValueId(args[0]), ValueId(args[1]));
-    for (field, arg) in [(first, a), (second, b)] {
-        if func.types.size_of(field.ty)? != 8
-            || func.types.size_of(func.ty(arg))? != 8
-            || single_reg_layout(func, func.ty(arg))?.2 != 0
-        {
-            return None;
-        }
+    if fields.len() != args.len() { return None; }
+
+    let has_narrow_or_sub = accesses
+        .iter()
+        .any(|&(o, n, _)| n < agg_size && o >= offset && o < offset + agg_size);
+    let has_ref_pair = agg_size == 16
+        && fields.len() == 2
+        && fields.iter().any(|f| matches!(func.types.shape(f.ty), TypeShape::Reference { .. }))
+        && accesses.iter().any(|&(o, n, _)| n <= 8 && o >= offset && o < offset + 16);
+    if !has_narrow_or_sub && !has_ref_pair {
+        return None;
     }
-    match (first.offset, second.offset) {
-        (0, 8) => Some([a, b]),
-        (8, 0) => Some([b, a]),
-        _ => None,
+
+    let mut out = Vec::with_capacity(fields.len());
+    let mut intervals = Vec::with_capacity(fields.len());
+    for (field, &raw) in fields.iter().zip(args) {
+        let arg = ValueId(raw);
+        let fsz = u32::try_from(func.types.size_of(field.ty)?).ok()?;
+        if fsz == 0 { continue; }
+        let arg_sz = u32::try_from(func.types.size_of(func.ty(arg))?).ok()?;
+        if arg_sz != fsz { return None; }
+        if matches!(func.inst(arg).op, Opcode::MakeVariant | Opcode::MakeAggregate) { return None; }
+        let ok_leaf = single_reg_layout(func, func.ty(arg)).is_some()
+            || is_aggregate_word_pair(func, func.ty(arg));
+        if !ok_leaf { return None; }
+        let foff = u32::try_from(field.offset).ok()?;
+        if foff.checked_add(fsz).is_none_or(|end| end > agg_size) { return None; }
+        disp.checked_add(foff)?;
+        intervals.push((foff, fsz));
+        out.push((foff, arg));
     }
+    if out.is_empty() { return None; }
+    intervals.sort_by_key(|&(o, _)| o);
+    if intervals.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) { return None; }
+    out.sort_by_key(|&(o, _)| o);
+    Some(out)
 }
 
 /// Split a packed initializer only when the recorded layout and scalar accesses
@@ -780,22 +801,80 @@ impl Builder<'_> {
         let op = self.f.inst(value).op;
         let fields = &a.slot_acc[si];
         if store && !a.slot_non_promotable[si] && r.alias.is_local() {
-            let init = match op {
-                Opcode::MakeAggregate
-                    if off.checked_add(16).is_some_and(|end| end <= self.f.slots[si].size)
-                        && fields.iter().any(|&(o, n, _)| n <= 8 && o >= off && o < off + 16) =>
-                aggregate_store_words(self.f, value, off, fields).map(|words| (8, words)),
-                Opcode::Const if off == 0 => {
-                    packed_i32_initializer(self.f, si, value, fields, self.insts).map(|words| (4, words))
+            match op {
+                Opcode::MakeAggregate => {
+                    if let Some(parts) =
+                        aggregate_store_fields(self.f, self.f.slots[si].size, value, off, r.aux, fields)
+                    {
+                        let store_ty = self.f.ty(v);
+                        for (delta, field_val) in parts {
+                            self.emit(InstRec::store(r.alias, ValueId(r.a), r.aux + delta, field_val), store_ty);
+                        }
+                        return Some(());
+                    }
                 }
-                _ => None,
-            };
-            if let Some((stride, words)) = init {
-                self.store_pair(r, stride, words, self.f.ty(v));
-                return Some(());
+                Opcode::Const if off == 0 => {
+                    if let Some(words) = packed_i32_initializer(self.f, si, value, fields, self.insts) {
+                        self.store_pair(r, 4, words, self.f.ty(v));
+                        return Some(());
+                    }
+                }
+                _ => {}
             }
         }
         if matches!(op, Opcode::MakeVariant | Opcode::MakeAggregate) { return None; }
+
+        // Split whole-object loads/stores of non-power-of-2 small aggregates/enums
+        // (3/5/6/7B, e.g. `Result<[u8; 4], TryFromSliceError>`) along their disjoint
+        // field layout so mem2reg promotes both tag and payload without STLF stalls.
+        let total = kfrc_cfg_ir::summary::mem_access_bytes(self.f, ty);
+        if cfg!(target_endian = "little")
+            && matches!(total, 3 | 5 | 6 | 7)
+            && !a.slot_non_promotable[si]
+            && r.alias.is_local()
+            && op != Opcode::CheckedBinOp
+            && (store || !r.is_pinned())
+            && off.checked_add(total).is_some_and(|end| end <= self.f.slots[si].size)
+            && !self.f.types.shape(ty).is_float()
+            && self.f.vec_width_bits(ty).is_none()
+        {
+            let mut sub = p.gather(self.f, a, Some((si, off)), total, None);
+            if disjoint(&mut sub) {
+                let plan = p.fill_gaps(sub, total, 1);
+                if plan.len() >= 2
+                    && plan.iter().all(|&(d, n, _)| matches!(n, 1 | 2 | 4) && r.aux.checked_add(d).is_some())
+                {
+                    let full = p.word(8);
+                    if store {
+                        let bits = self.reinterpret(value, full);
+                        for (delta, n, _) in plan {
+                            let piece = p.word(n);
+                            let shifted =
+                                if delta == 0 { bits } else { self.shift(BinaryOp::Shr, bits, delta, full) };
+                            let narrowed = self.cast(shifted, CastKind::IntToInt, piece);
+                            self.emit(InstRec::store(r.alias, ValueId(r.a), r.aux + delta, narrowed), piece);
+                        }
+                    } else {
+                        let mut acc: Option<ValueId> = None;
+                        for (delta, n, _) in plan {
+                            let piece = p.word(n);
+                            let ld = self.emit(InstRec::load(r.alias, ValueId(r.a), r.aux + delta), piece);
+                            let wide = self.cast(ld, CastKind::IntToInt, full);
+                            let shifted =
+                                if delta == 0 { wide } else { self.shift(BinaryOp::Shl, wide, delta, full) };
+                            acc = Some(match acc {
+                                None => shifted,
+                                Some(prev) => self.bin(BinaryOp::BitOr, prev, shifted, full),
+                            });
+                        }
+                        let combined = acc.unwrap();
+                        *self.f.inst_mut(v) = InstRec::cast(self.repr_cast(full, ty), combined);
+                        self.insts.push(v);
+                    }
+                    return Some(());
+                }
+            }
+        }
 
         // A 16-byte pair already has two registers. Smaller values must
         // pass the subword legality checks before any instructions are added.
@@ -1507,12 +1586,24 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             } else {
                 None
             };
+            let mixed_scalar_enum = mixed_enum
+                && enum_word.is_none()
+                && !has_cold_escapes
+                && fstores.len() > 1
+                && matches!(fsz, 1 | 2 | 4 | 8)
+                && fstores.iter().all(|&(_, _, sv, _)| {
+                    !func.types.shape(func.ty(sv)).is_address()
+                        && !matches!(func.inst(sv).op, Opcode::MakeVariant | Opcode::MakeAggregate)
+                })
+                && floads.iter().all(|&(_, lv, _)| {
+                    !func.inst(lv).is_pinned() && !func.types.shape(func.ty(lv)).is_address()
+                });
             if has_cold_escapes {
                 // Retain loads in the cold blocks, where the original slot
                 // must be materialized before any instruction can read it.
                 if fstores.len() != 1 || mixed_enum { continue; }
                 floads.retain(|l| !func.blocks[l.0.index()].is_cold);
-            } else if mixed_enum && enum_word.is_none() && fstores.len() != 1 {
+            } else if mixed_enum && enum_word.is_none() && !mixed_scalar_enum && fstores.len() != 1 {
                 all_fields_promoted = false;
                 continue;
             } else if floads.is_empty() {
@@ -1586,7 +1677,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 promoted_any = true;
                 continue;
             }
-            if has_cold_escapes || (mixed_enum && enum_word.is_none()) || slot_layout.is_none() {
+            if has_cold_escapes || (mixed_enum && enum_word.is_none() && !mixed_scalar_enum) || slot_layout.is_none() {
                 all_fields_promoted = false;
                 continue;
             }
@@ -1650,7 +1741,9 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
             let bounded = all_live_defined && (!used_sl_undef || is_small_gpr_scalar || short);
             let can_fill = if is_small_gpr_scalar { private && live_in_count <= 6 } else { can_reset && short };
             let needs_undef_zero = !all_live_defined || used_sl_undef;
-            if (needs_undef_zero && (publication.is_some() || enum_word.is_some())) || (!bounded && !can_fill) {
+            if (needs_undef_zero && (publication.is_some() || enum_word.is_some() || mixed_scalar_enum))
+                || (!bounded && !can_fill)
+            {
                 all_fields_promoted = false;
                 continue;
             }
@@ -1669,12 +1762,12 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                         .types
                         .scalar_valid_range(slot_ty)
                         .is_some_and(|r| r.bits() <= 64 && r.start() > 0 && r.start() <= r.end()));
-            let (phi_ty, bp_fact) = if written_nonzero {
+            let (phi_ty, bp_fact) = if written_nonzero && !mixed_scalar_enum {
                 (slot_ty, ValueFact::NonNull)
-            } else if uniform_stores && uniform_reads {
+            } else if uniform_stores && uniform_reads && !mixed_scalar_enum {
                 (slot_ty, type_value_fact(func, slot_ty))
             } else if let Some((sz @ (1 | 2 | 4 | 8), signed, 0)) = slot_layout {
-                let signed = signed && !needs_undef_zero && enum_word.is_none();
+                let signed = signed && !needs_undef_zero && enum_word.is_none() && !mixed_scalar_enum;
                 let ty = func.types.intern_word(sz, signed);
                 (ty, ValueFact::Unknown)
             } else {
@@ -1688,6 +1781,13 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                         && (func.ty(v) != phi_ty || func.scalar_literal(v) != Some(u128::from(bits)))
                     {
                         block_last_store[b.index()] = Some(crate::reducers::emit_scalar_const(func, b, bits, phi_ty));
+                    }
+                }
+            } else if mixed_scalar_enum {
+                for &(b, _, v, _) in &fstores {
+                    if block_last_store[b.index()] == Some(v) && func.ty(v) != phi_ty {
+                        let cast = func.emit(b, InstRec::cast(CastKind::Transmute, v), phi_ty);
+                        block_last_store[b.index()] = Some(cast);
                     }
                 }
             }
@@ -1750,6 +1850,7 @@ fn promote_local_slots_once(func: &mut Function, stats: &mut ForwardStats, graph
                 }
                 .expect("verified load has reaching def");
                 let needs_transmute = enum_word.is_some()
+                    || (mixed_scalar_enum && func.ty(v) != func.ty(src))
                     || (allow_signedness_cast
                         && single_reg_layout(func, func.ty(v)) != single_reg_layout(func, func.ty(src)));
                 forward_load(func, stats, v, src, needs_transmute);

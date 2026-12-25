@@ -159,6 +159,26 @@ mod available_reads;
 mod scan_fields;
 use scan_fields::hoist_scan_fields;
 
+/// Trace a pointer + displacement through transparent copies, pointer casts, and
+/// constant `FieldAddr` projections to `(root_ptr, byte_offset, byte_len)`.
+fn trace_const_mem_range(func: &Function, mut ptr: ValueId, disp: u32, bytes: u64) -> Option<(ValueId, u64, u64)> {
+    if bytes == 0 { return None; }
+    let mut off = u64::from(disp);
+    for _ in 0..8 {
+        let Some(rec) = func.get_inst(ptr) else { break; };
+        match rec.op {
+            _ if rec.is_copy_or_pointer_cast() => ptr = ValueId(rec.a),
+            Opcode::FieldAddr => {
+                off = off.checked_add(u64::from(rec.aux))?;
+                ptr = ValueId(rec.a);
+            }
+            _ => break,
+        }
+    }
+    off.checked_add(bytes)?;
+    Some((ptr, off, bytes))
+}
+
 /// Alias-Domain LICM:
 /// For each natural loop with a unique dominating preheader, hoists loop-invariant pure
 /// instructions and non-clobbered `Frozen`/`Unique` loads out of the loop body into the preheader.
@@ -224,8 +244,10 @@ pub(super) fn run_alias_licm(
             continue;
         }
 
-        // Collect all memory domains written inside the loop (and merged escape state).
-        let mut written_domains: Vec<AliasDomain> = Vec::new();
+        // Collect all memory domains written inside the loop (and merged escape state),
+        // retaining exact `(root_ptr, byte_off, byte_len)` ranges for stores so writes to
+        // one field of `&mut self` never block hoisting disjoint invariant fields.
+        let mut written_accesses: Vec<(AliasDomain, Option<(ValueId, u64, u64)>)> = Vec::new();
         let mut loop_escape = func.blocks[header.index()].escape_in;
         let mut loop_has_call_or_fence = false;
         let mut loop_has_frozen_load = false;
@@ -237,8 +259,13 @@ pub(super) fn run_alias_licm(
                     Opcode::Load if rec.alias.is_frozen_or_const() => {
                         loop_has_frozen_load = true;
                     }
-                    Opcode::Store | Opcode::CopyBytes => {
-                        written_domains.push(func.memory_access_alias(rec));
+                    Opcode::Store => {
+                        let w_bytes = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(ValueId(rec.b))));
+                        let range = trace_const_mem_range(func, ValueId(rec.a), rec.aux, w_bytes);
+                        written_accesses.push((func.memory_access_alias(rec), range));
+                    }
+                    Opcode::CopyBytes => {
+                        written_accesses.push((func.memory_access_alias(rec), None));
                     }
                     Opcode::Call => {
                         let cdecl = &func.callees[rec.aux as usize];
@@ -246,12 +273,12 @@ pub(super) fn run_alias_licm(
                             && callees.get_summary(&cdecl.symbol).is_some_and(|s| s.no_write);
                         if !is_no_write {
                             loop_has_call_or_fence = true;
-                            written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                            written_accesses.push((AliasDomain::SHARED_UNKNOWN, None));
                         }
                     }
                     Opcode::CallIndirect | Opcode::InlineAsm => {
                         loop_has_call_or_fence = true;
-                        written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                        written_accesses.push((AliasDomain::SHARED_UNKNOWN, None));
                     }
                     Opcode::StorageLive | Opcode::StorageDead => {
                         loop_changes_lifetime = true;
@@ -259,7 +286,7 @@ pub(super) fn run_alias_licm(
                     Opcode::HeapFree => {
                         // L26: HeapFree invalidates heap memory; treat as write + call barrier.
                         loop_has_call_or_fence = true;
-                        written_domains.push(AliasDomain::SHARED_UNKNOWN);
+                        written_accesses.push((AliasDomain::SHARED_UNKNOWN, None));
                     }
                     Opcode::HeapAlloc => {
                         // L26: HeapAlloc invokes the allocator; prevent read-only loop assumptions.
@@ -280,7 +307,7 @@ pub(super) fn run_alias_licm(
             func.blocks[preheader.index()].term,
             Terminator::Goto(t) if t.block == header
         );
-        let loop_is_read_only = written_domains.is_empty() && !loop_has_call_or_fence;
+        let loop_is_read_only = written_accesses.is_empty() && !loop_has_call_or_fence;
         let mut available = available_reads::AvailableReads::default();
         if loop_is_read_only || loop_has_frozen_load {
             available.collect(func, dom, &preds, preheader, callees);
@@ -332,8 +359,20 @@ pub(super) fn run_alias_licm(
                             true
                         } else {
                             let reader = func.memory_access_alias(rec);
-                            let clobbered =
-                                written_domains.iter().any(|&w| write_may_clobber_read(w, reader, loop_escape));
+                            let l_bytes = u64::from(kfrc_cfg_ir::summary::mem_access_bytes(func, func.ty(v)));
+                            let load_range = trace_const_mem_range(func, ValueId(rec.a), rec.aux, l_bytes);
+                            let clobbered = written_accesses.iter().any(|&(w_dom, w_range)| {
+                                if !write_may_clobber_read(w_dom, reader, loop_escape) {
+                                    return false;
+                                }
+                                if let (Some((lr, lo, ls)), Some((wr, wo, ws))) = (load_range, w_range)
+                                    && lr == wr
+                                    && (lo + ls <= wo || wo + ws <= lo)
+                                {
+                                    return false;
+                                }
+                                true
+                            });
                             !clobbered
                                 && !loop_has_call_or_fence
                                 && (reader.is_local() || reader.unique_index().is_some())
