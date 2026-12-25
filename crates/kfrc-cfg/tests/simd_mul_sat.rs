@@ -14,7 +14,10 @@ use kfrc_cfg_x64::eval::eval_machine;
 use kfrc_cfg_x64::lower_to_x86_64;
 use Simd128Op::*;
 
-const OPS: [(Simd128Op, u8); 6] = [
+const OPS: [(Simd128Op, u8); 9] = [
+    (PsadBw, 0xf6),
+    (PmaddUbSw, 0x04),
+    (PmaddWd, 0xf5),
     (MulLo16, 0xd5),
     (MulHiU16, 0xe4),
     (SatSubU8, 0xd8),
@@ -29,6 +32,11 @@ fn packed_word_and_saturating_ops_require_avx2_for_wide_vectors() {
     for (op, _) in OPS {
         assert_eq!(Simd128Op::from_payload(op.to_payload()), Some(op));
         let mut tf = TargetFeatureSet::baseline();
+        if op == PmaddUbSw {
+            assert_eq!(simd_legality(op, 128, &tf), Reject);
+            assert_eq!(simd_legality(op, 256, &tf), Reject);
+            tf.enable("ssse3");
+        }
         assert_eq!(simd_legality(op, 128, &tf), Native);
         assert_eq!(simd_legality(op, 256, &tf), SplitToNarrower(128));
         tf.enable("avx");
@@ -69,6 +77,9 @@ fn fixture(op: Simd128Op, bytes: u16) -> Function {
     if bytes == 32 {
         f.target_features.enable("avx2");
     }
+    if op == PmaddUbSw {
+        f.target_features.enable("ssse3");
+    }
     let a = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let b = f.add_param(u64_ty, ValueFact::Unknown, 0);
     let idx = f.add_param(u64_ty, ValueFact::Unknown, 0);
@@ -95,13 +106,26 @@ fn fixture(op: Simd128Op, bytes: u16) -> Function {
 }
 
 fn scalar_reference(op: Simd128Op, a: u64, b: u64) -> u64 {
-    let width = if matches!(op, SatSubU8 | SatSubS8) { 8 } else { 16 };
+    if op == PsadBw {
+        return a.to_le_bytes().into_iter().zip(b.to_le_bytes())
+            .map(|(x, y)| (i64::from(x) - i64::from(y)).unsigned_abs())
+            .sum();
+    }
+    let width = match op {
+        SatSubU8 | SatSubS8 => 8,
+        PmaddWd => 32,
+        _ => 16,
+    };
     let mask = (1u64 << width) - 1;
     let mut out = 0;
     for shift in (0..64).step_by(width) {
         let x = ((a >> shift) & mask) as i64;
         let y = ((b >> shift) & mask) as i64;
         let lane = match op {
+            PmaddUbSw => ((x & 255) * i64::from(y as i8)
+                + (x >> 8) * i64::from((y >> 8) as i8)).clamp(-32768, 32767),
+            PmaddWd => i64::from(x as i16) * i64::from(y as i16)
+                + i64::from((x >> 16) as i16) * i64::from((y >> 16) as i16),
             MulLo16 => x * y,
             MulHiU16 => (x * y) / 65536,
             SatSubU8 | SatSubU16 => (x - y).max(0),
@@ -140,7 +164,16 @@ fn packed_arithmetic_matches_scalar_lanes_before_and_after_allocation() {
             let lir = lower_sir_to_lir(SirFunction::new(f.clone())).unwrap();
             let m = lower_to_x86_64(&lir).mfunc;
             let code = encode_x86_64(&m).bytes;
-            let packed = if bytes == 16 {
+            let packed = if op == PmaddUbSw {
+                // PMADDUBSW uses the 0F 38 map, never a two-byte VEX.
+                if bytes == 16 {
+                    code.windows(4).any(|w| w[..3] == [0x0f, 0x38, opcode])
+                } else {
+                    code.windows(5).any(|w| {
+                        w[0] == 0xc4 && w[1] & 31 == 2 && w[2] & 0x87 == 5 && w[3] == opcode
+                    })
+                }
+            } else if bytes == 16 {
                 code.windows(3).any(|w| w == [0x66, 0x0f, opcode])
                     || code.windows(4).any(|w| w[0] == 0x66 && w[1] & 0xf0 == 0x40
                         && w[2..] == [0x0f, opcode])
@@ -150,6 +183,8 @@ fn packed_arithmetic_matches_scalar_lanes_before_and_after_allocation() {
             assert!(packed, "missing {op:?} at {bytes} bytes: {code:02x?}");
             for (a, b) in [
                 (0u64, u64::MAX),
+                (u64::MAX, 0x8080_7f7f_807f_0102),
+                (0x8000_8000_8000_8000, 0x8000_8000_7fff_7fff),
                 (0x8000_7fff_0080_007f, 0x0001_ffff_0001_00ff),
                 (0xffff_fffe_8000_1234, 0xffff_00ff_8000_4321),
                 (0xfe87_192f_42b0_3380, 0xab3c_a0f0_f20b_ee7f),

@@ -457,10 +457,10 @@ impl<'tcx> Converter<'tcx> {
         }
         // The input vectors have the same lane count. Each output lane
         // combines either eight byte differences or two adjacent products.
-        let (input, output) = match op {
-            Simd128Op::PsadBw => (8, 64),
-            Simd128Op::PmaddUbSw => (8, 16),
-            Simd128Op::PmaddWd => (16, 32),
+        let (input, output, gate) = match op {
+            Simd128Op::PsadBw => (8, 64, "wide_sad"),
+            Simd128Op::PmaddUbSw => (8, 16, "wide_madd"),
+            Simd128Op::PmaddWd => (16, 32, "wide_madd"),
             _ => unreachable!(),
         };
         let sig = self.tcx.fn_sig(instance.def_id()).instantiate(self.tcx, instance.args).skip_binder();
@@ -478,9 +478,16 @@ impl<'tcx> Converter<'tcx> {
         {
             return Err(format!("{symbol} unexpected SIMD types `{in0_ty}`, `{in1_ty}` -> `{out_ty}`"));
         }
-        let vec128_id = self.simd_vec128_ty_id();
         let chunks = Self::simd_chunks_128_count(out_simd)
             .ok_or_else(|| format!("{symbol} unsupported vector width `{out_ty}`"))?;
+        if chunks == 2
+            && self.cfg_supports_simd_wide(256)
+            && !kfrc_cfg::PassEnv::get().is_disabled(gate)
+        {
+            self.builder.assign(destination, Rvalue::SimdWide { bits: 256, op, args: vec![args[0], args[1]] });
+            return Ok(());
+        }
+        let vec128_id = self.simd_vec128_ty_id();
         let a_chunks = self.simd_read_chunks_128(args[0], chunks);
         let b_chunks = self.simd_read_chunks_128(args[1], chunks);
         let out: Vec<_> = a_chunks

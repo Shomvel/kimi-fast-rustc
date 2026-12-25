@@ -796,6 +796,8 @@ fn supports_xmm_eval(op: kfrc_body::Simd128Op) -> bool {
             | SatSubS16
             | CmpEq8
             | PsadBw
+            | PmaddUbSw
+            | PmaddWd
             | Splat8
             | Splat16
             | Splat32
@@ -859,7 +861,7 @@ fn eval_vector(op: kfrc_body::Simd128Op, a: &[u8], b: &[u8], out: &mut [u8]) -> 
         }
         // The machine evaluator models these ops only on its narrow path
         // (or not at all), although the IR evaluator accepts them.
-        CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 | PsadBw | Splat8 | Splat16 | Splat32 | Splat64 if len > 16 => {
+        CmpGtU16 | CmpGtU32 | CmpLtU16 | CmpLtU32 | Splat8 | Splat16 | Splat32 | Splat64 if len > 16 => {
             return Err(format!("unsupported wide eval op {op:?}"));
         }
         _ if simd::apply(op, a, b, out) => {}

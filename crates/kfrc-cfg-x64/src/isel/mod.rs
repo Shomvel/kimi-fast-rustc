@@ -53,7 +53,8 @@ pub fn select_instructions(func: &LirFunction) -> MFunc {
         max_local_slot_align: 8,
         has_calls: false,
         narrow_written_slots: HashSet::default(),
-        cur_block_is_cold: false,
+        cur_block: BlockId(0),
+        loop_copy_budget: 3 * 128,
         const_div_cache: HashMap::default(),
         rodata_xmm_cache: HashMap::default(),
         u128_hi_dead: HashSet::default(),
@@ -294,7 +295,9 @@ struct IselCtx<'a> {
     max_local_slot_align: u32,
     has_calls: bool,
     narrow_written_slots: HashSet<usize>,
-    cur_block_is_cold: bool,
+    cur_block: BlockId,
+    /// Extra bytes of fixed-size stack copies to inline per function.
+    loop_copy_budget: u64,
     /// Per-block SSA quotient cache `(lhs_vreg, divisor, bits, signed) -> q_vreg` so adjacent
     /// `x % d` and `x / d` (e.g. `itoa`/`ryu`/`humantime`) share ONE magic multiply!
     const_div_cache: HashMap<(VReg, u64, u8, bool), VReg>,

@@ -52,6 +52,16 @@ pub fn apply(op: Simd128Op, a: &[u8], b: &[u8], out: &mut [u8]) -> bool {
         Sub64 => lane_op(8, u64::wrapping_sub),
         MulLo16 => lane_op(2, u64::wrapping_mul),
         MulHiU16 => lane_op(2, |x, y| (x * y) >> 16),
+        PmaddUbSw => lane_op(2, |x, y| {
+            let lo = i32::from(x as u8) * i32::from(y as i8);
+            let hi = i32::from((x >> 8) as u8) * i32::from((y >> 8) as i8);
+            (lo + hi).clamp(i16::MIN.into(), i16::MAX.into()) as u16 as u64
+        }),
+        PmaddWd => lane_op(4, |x, y| {
+            let lo = i32::from(x as i16) * i32::from(y as i16);
+            let hi = i32::from((x >> 16) as i16) * i32::from((y >> 16) as i16);
+            u64::from(lo.wrapping_add(hi) as u32)
+        }),
         SatSubU8 => lane_op(1, u64::saturating_sub),
         SatSubU16 => lane_op(2, u64::saturating_sub),
         SatSubS8 => lane_op(1, |x, y| (x as i8).saturating_sub(y as i8) as u64),

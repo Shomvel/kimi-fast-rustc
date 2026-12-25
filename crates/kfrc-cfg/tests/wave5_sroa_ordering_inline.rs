@@ -7,13 +7,13 @@
 
 use kfrc_body::{
     BinaryOp, CastKind, EnumLayout, FieldLayout, FunctionAbi, IntegerWidth, Mutability,
-    RecordedTypes, TagEncoding,
+    PassMode, RecordedTypes, SizeAlign, TagEncoding, TypeShape,
 };
 use kfrc_cfg_ir::SirFunction;
 use kfrc_cfg_ir::alias::AliasDomain;
 use kfrc_cfg_ir::ir::{
-    BlockId, Function, InstRec, JumpTarget, Opcode, RangeU32, StackSlotDecl, Terminator,
-    ValueFact, decode_binop,
+    BlockId, ConstData, Function, InstRec, JumpTarget, Opcode, RangeU32, StackSlotDecl, Terminator,
+    ValueFact, decode_binop, encode_cast,
 };
 use kfrc_cfg_ir::summary::FunctionSummary;
 use kfrc_cfg_opt::forward::{CalleeProvider, IncomingCalls, NoCallees};
@@ -325,4 +325,279 @@ fn wave5d_inherited_hot_rare_arm_allows_small_helper_and_expanded_budget() {
         decision.should_inline(),
         "hot-loop-called dispatcher must inline small leaf helper inside match arm; got {decision:?}"
     );
+}
+
+#[test]
+fn three_way_ordering_preserves_signedness_and_each_edges_arguments() {
+    for signed in [false, true] {
+        let mut types = RecordedTypes::new();
+        let word = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let ord = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W8,
+                signed: true,
+            },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        let abi = FunctionAbi {
+            args: vec![PassMode::Direct; 2],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("match_ordering", abi, word, types);
+        let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
+        let entry = f.new_block();
+        let join = f.new_block();
+        let result = f.add_block_param(join, word);
+        let cmp = f.append_inst(
+            entry,
+            InstRec::binop(BinaryOp::Cmp, signed, x.0, y.0),
+            ord,
+            ValueFact::Unknown,
+        );
+        // All three edges have the same block but carry different values.
+        let [less, equal, greater] = [31, 17, 53].map(|n| {
+            let id = f.add_const(ConstData::Scalar(u128::from(n)));
+            let arg = f.append_inst(
+                entry,
+                InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+                word,
+                ValueFact::Const(n),
+            );
+            JumpTarget {
+                block: join,
+                args: f.push_edge_args(&[arg]),
+            }
+        });
+        f.set_term(join, Terminator::Return(Some(result)));
+        // Before inlining, a constant-vs-parameter match should keep a
+        // single Ordering rather than materializing two live predicates.
+        let mut callee = f.clone();
+        let k = callee.add_const(ConstData::Scalar(1));
+        let one = callee.append_inst(
+            entry,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, k.0, 0, 0),
+            word,
+            ValueFact::Const(1),
+        );
+        let against_one = callee.append_inst(
+            entry,
+            InstRec::binop(BinaryOp::Cmp, signed, x.0, one.0),
+            ord,
+            ValueFact::Unknown,
+        );
+        callee.set_term(entry, Terminator::Switch {
+            discriminant: against_one,
+            cases: vec![(0, equal), (255, less)],
+            otherwise: greater,
+        });
+        let (before_inline, _) =
+            kfrc_cfg_opt::forward::fused_forward_reduce(callee, None, &NoCallees, false);
+        assert!(before_inline.insts().iter().any(|r| {
+            !r.is_dead() && r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Cmp
+        }));
+        for (cases, otherwise) in [
+            ([(0, equal), (255, less)], greater),
+            ([(1, greater), (0, equal)], less),
+            ([(255, less), (1, greater)], equal),
+        ] {
+            let mut f = f.clone();
+            f.set_term(
+                entry,
+                Terminator::Switch {
+                    discriminant: cmp,
+                    cases: cases.to_vec(),
+                    otherwise,
+                },
+            );
+            let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+            kfrc_cfg::verify::verify_function_strict(&opt).unwrap();
+            assert!(!opt.insts().iter().any(|r| {
+                !r.is_dead() && r.op == Opcode::BinOp && decode_binop(r.aux) == BinaryOp::Cmp
+            }));
+            let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
+            let m = lower_to_x86_64(&lir).mfunc;
+            for x in [0, 1, i64::MIN as u64, i64::MAX as u64, u64::MAX] {
+                for y in [0, 1, i64::MIN as u64, i64::MAX as u64, u64::MAX] {
+                    let lt = if signed {
+                        (x as i64) < (y as i64)
+                    } else {
+                        x < y
+                    };
+                    let want = if lt {
+                        31
+                    } else if x == y {
+                        17
+                    } else {
+                        53
+                    };
+                    assert_eq!(
+                        eval_machine(&m, &[x, y]).unwrap().0,
+                        want,
+                        "{x} {y} {signed}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn transmuted_integer_discriminants_respect_the_enum_encoding() {
+    use kfrc_cfg_ir::eval::{EvalValue, eval_function};
+
+    // Model the direct alignment tag in an inlined allocator, the signed
+    // byte in Ordering::Less, and a niche whose payload is not a tag.
+    for (width, signed, raw, niche, expected) in [
+        (IntegerWidth::W64, false, 8u64, false, 8u64),
+        (IntegerWidth::W8, true, 255, false, u64::MAX),
+        (IntegerWidth::W8, false, 255, false, 255),
+        (IntegerWidth::W16, true, 0x8000, false, i16::MIN as u64),
+        (IntegerWidth::W32, true, 0x8000_0000, false, i32::MIN as u64),
+        (IntegerWidth::W8, false, 8, true, 1),
+    ] {
+        let mut types = RecordedTypes::new();
+        let size = u64::from(width.bits(64) / 8);
+        let layout = Some(SizeAlign { size, align: size });
+        let src_ty = types.intern(
+            TypeShape::Int {
+                width,
+                signed: false,
+            },
+            layout,
+        );
+        let tag = types.intern(TypeShape::Int { width, signed }, layout);
+        let dst = types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W64,
+                signed,
+            },
+            Some(SizeAlign { size: 8, align: 8 }),
+        );
+        let enumeration = types.intern(TypeShape::Adt { name: "Tag".into() }, layout);
+        let discs = vec![0, if niche { 1 } else { u128::from(raw) }];
+        let encoding = if niche {
+            TagEncoding::Niche {
+                untagged_variant: 1,
+                niche_variants: 0..=0,
+                niche_start: 0,
+            }
+        } else {
+            TagEncoding::Direct {
+                discriminants: discs.clone(),
+            }
+        };
+        types.enums.insert(
+            enumeration,
+            EnumLayout {
+                tag: Some(FieldLayout { ty: tag, offset: 0 }),
+                encoding,
+            },
+        );
+        types.record_semantic_enum(enumeration, discs);
+        let abi = FunctionAbi {
+            args: vec![],
+            ret: PassMode::Direct,
+            c_variadic: false,
+        };
+        let mut f = Function::new("constant_tag", abi, dst, types);
+        let bb = f.new_block();
+        let c = f.add_const(ConstData::Scalar(u128::from(raw)));
+        let value = f.append_inst(
+            bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, c.0, 0, 0),
+            src_ty,
+            ValueFact::Const(raw),
+        );
+        let cast = f.append_inst(
+            bb,
+            InstRec::new(
+                Opcode::Cast,
+                AliasDomain::NONE,
+                encode_cast(CastKind::Transmute),
+                value.0,
+                0,
+            ),
+            enumeration,
+            ValueFact::Unknown,
+        );
+        let disc = f.append_inst(
+            bb,
+            InstRec::new(Opcode::Discriminant, AliasDomain::NONE, 0, cast.0, 0),
+            dst,
+            ValueFact::Unknown,
+        );
+        f.set_term(bb, Terminator::Return(Some(disc)));
+        let check = |func: &Function| {
+            let actual = eval_function(func, &[], &Default::default()).unwrap().value;
+            assert_eq!(
+                actual,
+                EvalValue::Scalar(expected),
+                "{width:?} {signed} {niche}"
+            );
+        };
+        check(&f);
+        let (forward, _) =
+            kfrc_cfg_opt::forward::fused_forward_reduce(f.clone(), None, &NoCallees, false);
+        check(&forward);
+        // No lattice or propagated facts: folding the comparison must
+        // depend on the physical tag layout, not a lucky constant fact.
+        let mut comparison = f.clone();
+        let ord = comparison.types.intern(
+            TypeShape::Int {
+                width: IntegerWidth::W8,
+                signed: true,
+            },
+            Some(SizeAlign { size: 1, align: 1 }),
+        );
+        comparison.return_ty = ord;
+        let id = comparison.add_const(ConstData::Scalar(1));
+        let one = comparison.append_inst(
+            bb,
+            InstRec::new(Opcode::Const, AliasDomain::NONE, id.0, 0, 0),
+            dst,
+            ValueFact::Const(1),
+        );
+        let cmp = comparison.append_inst(
+            bb,
+            InstRec::binop(BinaryOp::Cmp, signed, disc.0, one.0),
+            ord,
+            ValueFact::Unknown,
+        );
+        comparison.set_term(bb, Terminator::Return(Some(cmp)));
+        let (folded, _) =
+            kfrc_cfg_opt::forward::fused_forward_reduce(comparison, None, &NoCallees, false);
+        if !niche {
+            assert!(!folded.insts().iter().any(|r| !r.is_dead()
+                && r.op == Opcode::BinOp
+                && decode_binop(r.aux) == BinaryOp::Cmp));
+        }
+        let got = eval_function(&folded, &[], &Default::default())
+            .unwrap()
+            .value;
+        let want = if niche {
+            0
+        } else if signed {
+            u64::MAX
+        } else {
+            1
+        };
+        assert_eq!(got, EvalValue::Scalar(want), "{width:?} {signed} {niche}");
+        let (opt, _) = optimize_function(f, &NoCallees, OptConfig::default());
+        kfrc_cfg::verify::verify_function_strict(&opt).unwrap();
+        check(&opt);
+        let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
+        let m = lower_to_x86_64(&lir).mfunc;
+        assert_eq!(
+            eval_machine(&m, &[]).unwrap().0,
+            expected,
+            "{width:?} {signed} {niche}"
+        );
+    }
 }

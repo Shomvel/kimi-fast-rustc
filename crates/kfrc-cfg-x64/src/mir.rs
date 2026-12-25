@@ -985,7 +985,7 @@ pub(crate) fn simd_commutes(op: Simd128Op, wide: bool) -> bool {
         BitAnd | BitOr | BitXor | Add8 | Add16 | Add32 | Add64 | MulLo16 | MulHiU16 | CmpEq8 | CmpEq16 | CmpEq32
         | CmpEq64 | MinU8 | MaxU8 => true,
         MinS8 | MaxS8 => wide,
-        PsadBw | PmaddWd => !wide,
+        PsadBw | PmaddWd => true,
         _ => false,
     }
 }

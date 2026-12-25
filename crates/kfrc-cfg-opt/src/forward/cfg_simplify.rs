@@ -339,24 +339,8 @@ pub(super) fn known_discriminant_of(func: &Function, v: ValueId, dst_ty: TyId) -
     {
         return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(tag_c)));
     }
-    if let Some(c) = const_scalar_of(func, cur) {
-        let cur_ty = func.ty(cur);
-        if let Some(el) = func.types.enum_layout(cur_ty) {
-            return match &el.encoding {
-                kfrc_body::TagEncoding::Single { discriminant, .. } => {
-                    Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, *discriminant))
-                }
-                kfrc_body::TagEncoding::Direct { .. } => {
-                    Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(c)))
-                }
-                kfrc_body::TagEncoding::Empty => None,
-                kfrc_body::TagEncoding::Niche { .. } => {
-                    kfrc_cfg_ir::abi::decode_niche_variant(&func.types, cur_ty, u128::from(c))
-                        .map(|(_, d)| kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(d)))
-                }
-            };
-        }
-        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(func, dst_ty, u128::from(c)));
+    if let Some(disc) = reduce::constant_discriminant(func, cur, dst_ty) {
+        return Some(disc);
     }
     if !PassEnv::get().is_disabled("phi_three_way_cmp")
         && (reduce::unwrap_three_way_cmp(func, cur).is_some()

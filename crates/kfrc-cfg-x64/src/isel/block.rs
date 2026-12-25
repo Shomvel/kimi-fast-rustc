@@ -3,6 +3,7 @@ use super::terminator::BitTest;
 
 impl<'a> IselCtx<'a> {
     pub(super) fn lower_block(&mut self, bb: BlockId, is_entry: bool, fallthrough: Option<BlockId>) -> MBlock {
+        self.cur_block = bb;
         self.const_div_cache.clear();
         self.rodata_xmm_cache.clear();
         self.u128_hi_dead.clear();
@@ -1262,7 +1263,6 @@ impl<'a> IselCtx<'a> {
             super::match_dag::BlockDagPlan::default()
         };
 
-        self.cur_block_is_cold = block.is_cold;
         for &v in &block.insts {
             let rec = self.func.inst(v);
             if rec.is_dead()

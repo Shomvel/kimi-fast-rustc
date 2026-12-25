@@ -144,6 +144,92 @@ pub(super) fn unwrap_three_way_cmp(out: &Function, v: ValueId) -> Option<(ValueI
     Some((ValueId(r.a), ValueId(r.b), r.is_signed(), rep))
 }
 
+pub(super) fn constant_discriminant(f: &Function, base: ValueId, dst: TyId) -> Option<u64> {
+    let raw = const_scalar_of(f, base)?;
+    let ty = f.ty(base);
+    if f.types.enum_layout(ty).is_none() {
+        return Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(f, dst, u128::from(raw)));
+    }
+    kfrc_cfg_ir::abi::scalar_discriminant(f, ty, dst, raw)
+}
+
+/// A constant layout comparison can disappear completely. Recover integer
+/// bits behind a direct tag at the comparison, without rewriting unrelated
+/// uses (e.g. the same alignment may also be used in address arithmetic).
+fn ordering_operand(f: &Function, v: ValueId) -> Option<u64> {
+    let disc = f.inst(v);
+    if disc.op != Opcode::Discriminant {
+        return None;
+    }
+    let base = ValueId(disc.a);
+    let cast = f.inst(base);
+    if cast.op != Opcode::Cast || decode_cast(cast.aux) != CastKind::Transmute {
+        return None;
+    }
+    let src = ValueId(cast.a);
+    let raw = const_scalar_of(f, src)?;
+    let ty = f.ty(base);
+    let (_, kfrc_body::TagEncoding::Direct { .. }) = super::sroa::whole_integer_tag(f, ty)? else {
+        return None;
+    };
+    if !super::sroa::integer_word(f, f.ty(src), f.types.size_align(ty)?.size) {
+        return None;
+    }
+    kfrc_cfg_ir::abi::scalar_discriminant(f, ty, f.ty(v), raw)
+}
+
+/// A real three-arm match needs two tests. Compare the operands directly
+/// instead of building an i8 Ordering, extending it and testing it twice.
+/// Keep the complete edge, including arguments even for a shared destination.
+pub(super) fn split_ordering_switch(
+    f: &mut Function,
+    bb: BlockId,
+    (x, y, signed, rep): (ValueId, ValueId, bool, ThreeWayCmpRep),
+    bits: u8,
+    cases: &[(u64, JumpTarget)],
+    otherwise: JumpTarget,
+) -> Option<Terminator> {
+    // Leave comparisons against a constant intact for later inlining.
+    // A caller may expose the other operand as a constant layout tag.
+    // Otherwise hoisting two predicates can increase loop register pressure.
+    if cases.len() != 2
+        || f.blocks[bb.index()].is_feature_guard
+        || const_scalar_of(f, x).is_some()
+        || const_scalar_of(f, y).is_some()
+        || f.ty(x) != f.ty(y)
+        || !matches!(f.types.shape(f.ty(x)), TypeShape::Int { .. } | TypeShape::Char)
+        || !matches!(f.scalar_int_info(f.ty(x))?.0, 8 | 16 | 32 | 64)
+    {
+        return None;
+    }
+    let mut arms = [None; 3];
+    for &(k, target) in cases {
+        let i = match k {
+            0 => 1,
+            1 => 2,
+            _ if three_way_is_neg1(k, rep, bits) => 0,
+            _ => return None,
+        };
+        if arms[i].replace(target).is_some() {
+            return None;
+        }
+    }
+    let [less, equal, greater] = arms.map(|t| t.unwrap_or(otherwise));
+    let rest = f.new_block();
+    let (parents, added) = f.blocks.split_at_mut(rest.index());
+    let parent = &parents[bb.index()];
+    let tail = &mut added[0];
+    tail.loop_depth = parent.loop_depth;
+    tail.is_cold = parent.is_cold;
+    tail.cold_path_hint = parent.cold_path_hint;
+    tail.required_features = parent.required_features;
+    let ty = f.types.intern_bool();
+    let lt = f.append_inst(bb, InstRec::binop(BinaryOp::Lt, signed, x.0, y.0), ty, ValueFact::Unknown);
+    let eq = f.append_inst(rest, InstRec::binop(BinaryOp::Eq, false, x.0, y.0), ty, ValueFact::Unknown);
+    f.set_term(rest, Terminator::branch(eq, equal, greater));
+    Some(Terminator::branch(lt, less, JumpTarget { block: rest, args: RangeU32::EMPTY }))
+}
+
 /// Unwrap transparent wrappers around `Select(cond, arm_t, arm_e)` where each arm is a three-way
 /// `BinaryOp::Cmp` or an `Ordering` constant (`{-1, 0, 1}`), with at least one arm being a `Cmp`.
 pub(super) fn unwrap_select_three_way_cmp(out: &Function, v: ValueId) -> Option<(ValueId, ThreeWayArm, ThreeWayArm)> {
@@ -518,30 +604,9 @@ pub(super) fn reduce_single_inst(
                 rewrite.stats.variants_folded += 1;
                 return emit_const_scalar(out, bb, dval, ty, rewrite.gvn);
             }
-            // Fold `Discriminant(Const(c))` (e.g. `Ordering::Acquire`, `Level::Info`, `None`)!
-            if let Some(c) = const_scalar_of(out, base) {
-                let base_ty = out.ty(base);
-                let disc = if let Some(el) = out.types.enum_layout(base_ty) {
-                    match &el.encoding {
-                        kfrc_body::TagEncoding::Single { discriminant, .. } => {
-                            Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, *discriminant))
-                        }
-                        kfrc_body::TagEncoding::Direct { .. } => {
-                            Some(kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, u128::from(c)))
-                        }
-                        kfrc_body::TagEncoding::Empty => None,
-                        kfrc_body::TagEncoding::Niche { .. } => {
-                            kfrc_cfg_ir::abi::decode_niche_variant(&out.types, base_ty, u128::from(c))
-                                .map(|(_, d)| kfrc_cfg_ir::abi::normalize_disc_for_ty(out, ty, u128::from(d)))
-                        }
-                    }
-                } else {
-                    Some(c)
-                };
-                if let Some(dval) = disc {
-                    rewrite.stats.variants_folded += 1;
-                    return emit_const_scalar(out, bb, dval, ty, rewrite.gvn);
-                }
+            if let Some(disc) = constant_discriminant(out, base, ty) {
+                rewrite.stats.variants_folded += 1;
+                return emit_const_scalar(out, bb, disc, ty, rewrite.gvn);
             }
             // Fold `Discriminant(non_null_niche_enum)` (e.g. `Option<&u8>` from `.rodata`
             // `Const(SymbolAddress)` or `NonNull` value where 0 is the sole niche variant)!
@@ -645,8 +710,10 @@ pub(super) fn reduce_single_inst(
                 return rewrite.fold_const(out, u64::from(answer));
             }
 
+            let constant =
+                |v| const_scalar_of(out, v).or_else(|| if op == BinaryOp::Cmp { ordering_operand(out, v) } else { None });
             if let Some((int_bits, int_ty_signed)) = int_info
-                && let (Some(lc), Some(rc)) = (const_scalar_of(out, l), const_scalar_of(out, r))
+                && let (Some(lc), Some(rc)) = (constant(l), constant(r))
                 && let Ok(res) =
                     kfrc_cfg_ir::eval::eval_binop_typed(op, lc, rc, int_bits, rec.is_signed() || int_ty_signed)
             {

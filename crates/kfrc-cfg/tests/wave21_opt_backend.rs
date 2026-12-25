@@ -319,6 +319,41 @@ fn wave21_inline_fixed_copy_wide_128b_avx2_and_avx512() {
         f.blocks[bb0.index()].term = Terminator::Return(Some(acc));
         f.analyze_cfg_and_escapes();
 
+        if !expect_512 {
+            // Same two private 128-byte copies on SSE2: only the hot loop
+            // should pay for expansion. Check the narrow-store path too.
+            for (depth, cold_hint, extra_copies, expected_calls) in [
+                (0, false, 0, 2),
+                (1, true, 0, 2),
+                (1, false, 0, 0),
+                (1, false, 2, 1), // The fourth copy exceeds the per-function budget.
+            ] {
+                let mut baseline = f.clone();
+                baseline.target_features = TargetFeatureSet::baseline();
+                for _ in 0..extra_copies {
+                    baseline.append_inst(
+                        bb0,
+                        InstRec::new(Opcode::CopyBytes, AliasDomain::SHARED_UNKNOWN, 1, es2, el2),
+                        u64_ty,
+                        ValueFact::Unknown,
+                    );
+                }
+                baseline.analyze_cfg_and_uses();
+                baseline.blocks[bb0.index()].loop_depth = depth;
+                baseline.blocks[bb0.index()].cold_path_hint = cold_hint;
+                let lir = LirFunction::try_seal(baseline).unwrap();
+                let mut m = select_instructions(&lir);
+                let calls = m.blocks.iter().flat_map(|b| &b.insts)
+                    .filter(|i| matches!(i, MInst::CallDirect { symbol, .. } if symbol == "memcpy"))
+                    .count();
+                assert_eq!(calls, expected_calls, "depth={depth} cold={cold_hint}");
+                if calls == 0 {
+                    allocate_registers(&mut m);
+                    assert_eq!(eval_machine(&m, &[1000]).unwrap().0, 5 * 1001 + 32 + 64 + 96 + 120);
+                }
+            }
+        }
+
         let lir = LirFunction::try_seal(f).unwrap();
         let mut mfunc = select_instructions(&lir);
         let has_memcpy_call = mfunc
