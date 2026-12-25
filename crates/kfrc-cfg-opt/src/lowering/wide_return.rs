@@ -1,8 +1,6 @@
-//! Store a wide register return directly into the following copy's destination.
-//! Also expose wide callee stores to register selection after ABI lowering.
+//! Expose wide callee stores to register selection after ABI lowering.
 use kfrc_body::TypeOracle;
-use kfrc_cfg_ir::ir::{BlockId, CallingConv, Function, Opcode, Terminator, ValueId};
-use kfrc_cfg_ir::pointer::scalar_const_u64;
+use kfrc_cfg_ir::ir::{BlockId, Function, Opcode, Terminator, ValueId};
 
 /// An empty shared return hides the final stores from block-local register
 /// forwarding. Duplicate only the terminator, never its operands or any reads.
@@ -47,87 +45,3 @@ pub(super) fn expose_returns(f: &mut Function) -> bool {
     }
     changed
 }
-
-pub(super) fn forward(f: &mut Function) {
-    if f.slots.len() < 2
-        || !f.callees.iter().any(|c| matches!(c.calling_conv, CallingConv::WideMultiRegReturn { xmms: 0, .. }))
-    {
-        return;
-    }
-    let addresses = f.slot_address_counts(f.insts());
-    f.recompute_uses();
-    let mut changed = false;
-    for bb in f.compute_rpo() {
-        let bi = bb.index();
-        let mut producer = None;
-        for i in 0..f.blocks[bi].insts.len() {
-            let v = f.blocks[bi].insts[i];
-            let r = f.inst(v);
-            if r.is_dead() || (!r.is_pinned() && matches!(r.op, Opcode::Const | Opcode::SlotAddr)) { continue; }
-            let previous = producer.take();
-            if r.op == Opcode::Call && r.uses == 0 {
-                producer = Some((i, v));
-                continue;
-            }
-            let Some((pos, call)) = previous else { continue; };
-            if r.op != Opcode::CopyBytes || r.aux != 1 || r.uses != 0 { continue; }
-            let [to, from, n] = *f.extra_slice(r.a, r.b) else { continue; };
-            let cr = f.inst(call);
-            let callee = &f.callees[cr.aux as usize];
-            let Some(gprs) = callee.wide_return_gprs() else { continue };
-            let size = u32::from(gprs) * 8;
-            // In this ABI the first operand is never passed to the callee.
-            // The caller writes all words on return. A SysV sret callee could
-            // observe the address, so it cannot use the same transformation.
-            if f.extra_slice(cr.a, cr.b).first() != Some(&from)
-                || scalar_const_u64(f, ValueId(n)) != Some(u64::from(size))
-            {
-                continue;
-            }
-            let (src, dst) = (ValueId(from), ValueId(to));
-            let (a, b) = (f.inst(src), f.inst(dst));
-            if a.op != Opcode::SlotAddr
-                || b.op != Opcode::SlotAddr
-                || a.is_pinned()
-                || a.aux == b.aux
-                || a.uses != 2
-                || addresses[a.aux as usize] != 1
-                || f.ty(src) != f.ty(dst)
-            {
-                continue;
-            }
-            let (old, new) = (&f.slots[a.aux as usize], &f.slots[b.aux as usize]);
-            if old.size != size
-                || new.size != size
-                || old.ty != new.ty
-                || old.align != new.align
-                || old.is_indirect_ret
-                || new.is_indirect_ret
-            {
-                continue;
-            }
-            // An argument temporary often gets its address just after the
-            // call. Move only the address definition, never a lifetime marker.
-            let insts = &mut f.blocks[bi].insts;
-            if let Some(offset) = insts[pos + 1..i].iter().position(|&x| x == dst) {
-                insts[pos..=pos + 1 + offset].rotate_right(1);
-            }
-            let mut args = f.extra_slice(cr.a, cr.b).to_vec();
-            args[0] = to;
-            let (start, _) = f.push_extra(&args);
-            f.inst_mut(call).a = start;
-            f.mark_dead(v);
-            f.mark_dead(src);
-            changed = true;
-        }
-    }
-    if changed {
-        f.bump_mem_epoch();
-        f.recompute_uses();
-        f.analyze_cfg_and_escapes();
-    }
-}
-
-#[cfg(test)]
-#[path = "wide_return_tests.rs"]
-mod tests;

@@ -207,3 +207,62 @@ fn wave1c_field_disjoint_mut_self_licm_hoists_invariant_field() {
         .count();
     assert_eq!(loop_loads_off8, 0, "invariant self.len (+8) must be hoisted out of loop mutating self.pos (+0)");
 }
+
+#[test]
+fn wave3b_checked_binop_gvn_reuses_low_word_and_folds_dominated_select() {
+    use kfrc_cfg_ir::ir::encode_binop;
+
+    let mut types = RecordedTypes::new();
+    let bool_ty = types.intern_bool();
+    let u64_ty = types.intern_int(IntegerWidth::W64, false);
+    let checked_ty = types.intern(
+        TypeShape::Tuple(vec![u64_ty, bool_ty]),
+        Some(SizeAlign { size: 16, align: 8 }),
+    );
+    let mut f = Function::new("checked_gvn_and_select", FunctionAbi::direct(2), u64_ty, types);
+    let x = f.add_param(u64_ty, ValueFact::Unknown, 0);
+    let y = f.add_param(u64_ty, ValueFact::Unknown, 1);
+
+    let bb0 = f.new_block();
+    let bb_ok = f.new_block();
+    let bb_err = f.new_block();
+
+    let cb = f.emit(
+        bb0,
+        InstRec::new(Opcode::CheckedBinOp, AliasDomain::NONE, encode_binop(BinaryOp::AddWithOverflow), x.0, y.0),
+        checked_ty,
+    );
+    let ovf = f.emit(bb0, InstRec::new(Opcode::Field, AliasDomain::NONE, 1, cb.0, 0), bool_ty);
+    f.blocks[bb0.index()].term = Terminator::branch(ovf, jt(bb_err), jt(bb_ok));
+
+    // In bb_ok, ovf == false is known from branch path_facts, AND y + x (commuted!) matches CheckedBinOp.0!
+    let sum = f.emit_binop(bb_ok, BinaryOp::AddUnchecked, y, x, u64_ty);
+    let c0 = f.emit_scalar(bb_ok, 0, u64_ty);
+    let picked = f.emit(bb_ok, InstRec::select(ovf, c0, sum), u64_ty);
+    f.blocks[bb_ok.index()].term = Terminator::Return(Some(picked));
+
+    let c_max = f.emit_scalar(bb_err, u64::MAX.into(), u64_ty);
+    f.blocks[bb_err.index()].term = Terminator::Return(Some(c_max));
+
+    let (opt, _stats) = optimize_function(f, &NoCallees, OptConfig::default());
+    let has_add_unchecked = opt
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|&v| {
+            let r = opt.inst(v);
+            !r.is_dead() && r.op == Opcode::BinOp && kfrc_cfg_ir::ir::decode_binop(r.aux) == BinaryOp::AddUnchecked
+        });
+    let has_select = opt
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|&v| !opt.inst(v).is_dead() && opt.inst(v).op == Opcode::Select);
+    assert!(!has_add_unchecked, "commuted AddUnchecked must reuse dominating CheckedBinOp.0");
+    assert!(!has_select, "dominated Select(ovf, 0, sum) must fold using branch path_facts");
+
+    let lir = lower_sir_to_lir(SirFunction::new(opt)).unwrap();
+    let lowered = lower_to_x86_64(&lir);
+    assert_eq!(eval_machine(&lowered.mfunc, &[10, 25]).unwrap().0, 35);
+    assert_eq!(eval_machine(&lowered.mfunc, &[u64::MAX, 1]).unwrap().0, u64::MAX);
+}

@@ -53,17 +53,6 @@ impl EqualityBranch {
         };
         Some(Self { cond, lhs: ValueId(cmp.a), rhs: ValueId(cmp.b), equal, other })
     }
-
-    /// Keep a physical literal distinct from a value that merely has a known fact.
-    pub fn with_literal(&self, f: &Function) -> Option<(ValueId, ValueId)> {
-        if f.inst(self.lhs).op == Opcode::Const {
-            Some((self.rhs, self.lhs))
-        } else if f.inst(self.rhs).op == Opcode::Const {
-            Some((self.lhs, self.rhs))
-        } else {
-            None
-        }
-    }
 }
 
 /// Ordinary shifts wrap at the width of the left operand. On the defined

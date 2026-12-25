@@ -5,7 +5,7 @@
 use kfrc_body::fx_hash::HashMap;
 use kfrc_body::{BinaryOp, TypeOracle, TypeShape};
 use kfrc_cfg_ir::alias::AliasDomain;
-use kfrc_cfg_ir::ir::{BlockId, Function, InstRec, Opcode, ValueFact, ValueId, decode_binop};
+use kfrc_cfg_ir::ir::{Function, InstRec, Opcode, ValueFact, ValueId, decode_binop};
 
 // The unchecked expression is defined only for the non-overflowing
 // result. Operand canonicalization may commute one side but not the other.
@@ -19,52 +19,6 @@ fn matches_low_word(check: InstRec, r: InstRec) -> bool {
         (BinaryOp::SubWithOverflow, BinaryOp::SubUnchecked) => same,
         _ => false,
     }
-}
-
-// Forwarding a field load may change its nominal type from usize to
-// u64. The checked word and the repeated expression still share the
-// exact same SSA inputs. Compare machine widths and signedness, never
-// accept pointers or narrow integers even when represented in a GPR.
-fn word_sign(f: &Function, v: ValueId) -> Option<bool> {
-    match f.types.shape(f.ty(v)) {
-        TypeShape::Int { width, signed } if width.bits(64) == 64 => Some(*signed),
-        _ => None,
-    }
-}
-
-// checked_add and friends can lower to an overflow test followed by
-// unchecked arithmetic in the success block. Keep the flags and use
-// the low result already produced by the checked operation.
-pub(super) fn reuse_checked_word(f: &mut Function) -> bool {
-    let mut preds = None;
-    let mut changed = false;
-    for i in 0..f.blocks.len() {
-        let Some((cond, _, else_target)) = f.blocks[i].term.as_branch() else { continue; };
-        let flag = f.inst(cond);
-        if flag.op != Opcode::ExtractWord || flag.aux != 1 { continue; }
-        let pair = ValueId(flag.a);
-        let check = f.inst(pair);
-        if check.op != Opcode::CheckedBinOp { continue; }
-        let Some(signed) = word_sign(f, ValueId(check.a)) else { continue; };
-        if word_sign(f, ValueId(check.b)) != Some(signed) { continue; }
-        let dst = else_target.block;
-        if dst == BlockId(0)
-            || dst.index() == i
-            || preds.get_or_insert_with(|| f.predecessors())[dst.index()] != [BlockId(i as u32)]
-        {
-            continue;
-        }
-        for j in 0..f.blocks[dst.index()].insts.len() {
-            let v = f.blocks[dst.index()].insts[j];
-            let r = f.inst(v);
-            if matches_low_word(check, r) && word_sign(f, v) == Some(signed) {
-                *f.inst_mut(v) = InstRec::extract_word(pair, 0);
-                f.set_fact(v, ValueFact::Unknown);
-                changed = true;
-            }
-        }
-    }
-    changed
 }
 
 pub(super) fn materialize_compact_results(f: &mut Function) {
@@ -205,100 +159,4 @@ fn forward_private_fields(f: &mut Function, defs: &HashMap<ValueId, [ValueId; 3]
         }
     }
     changed
-}
-
-#[test]
-fn checked_sub_reuses_only_the_matching_success_word() {
-    use kfrc_body::{FunctionAbi, IntegerWidth, RecordedTypes};
-    use kfrc_cfg_ir::ir::{JumpTarget, Terminator, encode_binop};
-
-    let mut types = RecordedTypes::new();
-    let word = types.intern_shape(TypeShape::Int {
-        width: IntegerWidth::W64,
-        signed: false,
-    });
-    let flag = types.intern_shape(TypeShape::Bool);
-    let pair = types.intern_shape(TypeShape::Tuple(vec![word, flag]));
-    let mut f = Function::new(
-        "sub",
-        FunctionAbi::direct(2),
-        word,
-        types,
-    );
-    let [x, y] = [(); 2].map(|_| f.add_param(word, ValueFact::Unknown, 0));
-    let [entry, ok, err] = [(); 3].map(|_| f.new_block());
-    let sub = f.emit(
-        entry,
-        InstRec::new(Opcode::CheckedBinOp, AliasDomain::NONE, encode_binop(BinaryOp::SubWithOverflow), x.0, y.0),
-        pair,
-    );
-    let cond = f.emit(entry, InstRec::extract_word(sub, 1), flag);
-    let edge = |block| JumpTarget::empty(block);
-    f.set_term(entry, Terminator::branch(cond, edge(err), edge(ok)));
-    let value = f.emit_binop(ok, BinaryOp::SubUnchecked, x, y, word);
-    f.set_term(ok, Terminator::Return(Some(value)));
-    f.set_term(err, Terminator::Return(Some(y)));
-
-    let mut shared = f.clone();
-    shared.set_term(err, Terminator::Goto(edge(ok)));
-    assert!(!reuse_checked_word(&mut shared));
-    let mut swapped = f.clone();
-    swapped.inst_mut(value).a = y.0;
-    swapped.inst_mut(value).b = x.0;
-    assert!(!reuse_checked_word(&mut swapped));
-    for (checked, unchecked) in [
-        (BinaryOp::AddWithOverflow, BinaryOp::AddUnchecked),
-        (BinaryOp::MulWithOverflow, BinaryOp::MulUnchecked),
-    ] {
-        let mut commuted = swapped.clone();
-        commuted.inst_mut(sub).aux = encode_binop(checked);
-        commuted.inst_mut(value).aux = encode_binop(unchecked);
-        let mut wrong = commuted.clone();
-        wrong.inst_mut(value).b = y.0;
-        assert!(!reuse_checked_word(&mut wrong));
-        assert!(reuse_checked_word(&mut commuted));
-        assert_eq!(commuted.inst(value).op, Opcode::ExtractWord);
-        assert_eq!(commuted.inst(value).a, sub.0);
-    }
-    // Real lowered field loads use u64 while the literal, result and
-    // pair keep their source usize type. Mixed signedness/width must not
-    // silently become a checked word.
-    let mut field = f.clone();
-    let pointer_word = field.types.intern_shape(TypeShape::Int {
-        width: IntegerWidth::Pointer,
-        signed: false,
-    });
-    let checked_ty = field
-        .types
-        .intern_shape(TypeShape::Tuple(vec![pointer_word, flag]));
-    field.set_ty(y, pointer_word);
-    field.param_tys[1] = pointer_word;
-    field.set_ty(sub, checked_ty);
-    field.set_ty(value, pointer_word);
-    field.return_ty = pointer_word;
-    field.inst_mut(sub).aux = encode_binop(BinaryOp::AddWithOverflow);
-    field.inst_mut(value).aux = encode_binop(BinaryOp::AddUnchecked);
-    for (width, signed) in [(IntegerWidth::W32, false), (IntegerWidth::W64, true)] {
-        let mut bad = field.clone();
-        let other = bad.types.intern_shape(TypeShape::Int { width, signed });
-        bad.set_ty(x, other);
-        assert!(!reuse_checked_word(&mut bad));
-    }
-    let before = field.clone();
-    assert!(reuse_checked_word(&mut field));
-    for g in [&before, &field] {
-        use kfrc_cfg_ir::eval::{EvalValue, eval_function};
-        for a in [0u64, 1, 1 << 32, 1 << 63, u64::MAX - 1, u64::MAX] {
-            for b in [0, 1, 2, u64::MAX] {
-                let args = [EvalValue::Scalar(a), EvalValue::Scalar(b)];
-                let out = eval_function(g, &args, &Default::default()).unwrap().value;
-                assert_eq!(out, EvalValue::Scalar(a.checked_add(b).unwrap_or(b)));
-            }
-        }
-    }
-
-    assert!(reuse_checked_word(&mut f));
-    assert_eq!(f.inst(value).op, Opcode::ExtractWord);
-    assert_eq!((f.inst(value).a, f.inst(value).aux), (sub.0, 0));
-    assert_eq!(f.inst(cond).aux, 1);
 }

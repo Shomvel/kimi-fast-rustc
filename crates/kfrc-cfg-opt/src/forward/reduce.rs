@@ -720,6 +720,59 @@ pub(super) fn reduce_single_inst(
                 return rewrite.fold_const(out, res);
             }
 
+            // General GVN reuse of dominating `CheckedBinOp(op, l, r).0` for wrapping or
+            // unchecked `Add`/`Sub`/`Mul` on identical SSA inputs across all scalar widths.
+            if !rec.is_pinned()
+                && let Some((int_bits, _)) = int_info
+                && out.scalar_int_info(ty).is_some_and(|(tb, _)| tb == int_bits)
+                && out.scalar_int_info(out.ty(r)).is_some_and(|(rb, _)| rb == int_bits)
+            {
+                let base_op = match op {
+                    BinaryOp::Add | BinaryOp::AddUnchecked => Some((BinaryOp::Add, true)),
+                    BinaryOp::Sub | BinaryOp::SubUnchecked => Some((BinaryOp::Sub, false)),
+                    BinaryOp::Mul | BinaryOp::MulUnchecked => Some((BinaryOp::Mul, true)),
+                    _ => None,
+                };
+                if let Some((bop, comm)) = base_op {
+                    let (ka, kb) = if comm && l.0 > r.0 { (r.0, l.0) } else { (l.0, r.0) };
+                    let key = GvnKey {
+                        op: Opcode::CheckedBinOp as u8,
+                        flags: 0,
+                        aux: encode_binop(bop),
+                        a: ka,
+                        b: kb,
+                        c: 1 | (u32::from(int_bits) << 1),
+                        ty: 0,
+                    };
+                    if let Some(&cb_v) = rewrite.gvn.get(&key)
+                        && let Some(field0_ty) = out
+                            .types
+                            .field(out.ty(cb_v), None, 0)
+                            .map(|f| f.ty)
+                            .or_else(|| match out.types.shape(out.ty(cb_v)) {
+                                TypeShape::Tuple(elems) => elems.first().copied(),
+                                _ => None,
+                            })
+                        && out.scalar_int_info(field0_ty).is_some_and(|(fb, _)| fb == int_bits)
+                    {
+                        rewrite.stats.gvn_hits += 1;
+                        let ext = emit_gvn_inst(
+                            out,
+                            bb,
+                            InstRec::new(Opcode::Field, AliasDomain::NONE, 0, cb_v.0, 0),
+                            field0_ty,
+                            ValueFact::Unknown,
+                            rewrite.gvn,
+                            rewrite.stats,
+                        );
+                        if field0_ty == ty {
+                            return ext;
+                        }
+                        return rewrite.emit(out, InstRec::cast(CastKind::IntToInt, ext));
+                    }
+                }
+            }
+
             // Wave 21 (`x64_fdiv_pow2_fmul`): exact IEEE-754 float division by a normal
             // power-of-2 constant whose reciprocal is also normal (`x / (±2^k) == x * (±2^-k)`
             // bit-for-bit for all finite, subnormal, ±0.0, ±Inf, and NaN inputs).
@@ -1770,6 +1823,30 @@ pub(super) fn reduce_single_inst(
             if let Some(cv) = const_scalar_of(out, c) {
                 rewrite.stats.constants_folded += 1;
                 return if cv != 0 { t } else { e };
+            }
+            // Fold dominated `Select(cond, t, e)` using path-sensitive branch/assume facts.
+            let known_cond = path_facts
+                .known_bool_of(c)
+                .or_else(|| path_facts.known_const_of(c).map(|cv| cv != 0))
+                .or_else(|| path_facts.is_not_eq_const(c, 0).then_some(true))
+                .or_else(|| {
+                    let cr = out.inst(c);
+                    if cr.cast_kind() == Some(CastKind::IntToInt) {
+                        let inner = ValueId(cr.a);
+                        if matches!(out.types.shape(out.ty(inner)), TypeShape::Bool) {
+                            return path_facts.known_bool_of(inner);
+                        }
+                    } else if cr.op == Opcode::BinOp && !cr.is_pinned() {
+                        let bop = decode_binop(cr.aux);
+                        if bop.is_predicate() {
+                            return path_facts.eval_cmp(out, bop, cr.is_signed(), ValueId(cr.a), ValueId(cr.b));
+                        }
+                    }
+                    None
+                });
+            if let Some(taken) = known_cond {
+                rewrite.stats.constants_folded += 1;
+                return if taken { t } else { e };
             }
             // Collapse Rust `NonNull::new(raw)` niche select:
             // 1. `Select(Ne(x, 0), x, 0) -> x` and `Select(Eq(x, 0), 0, x) -> x`.
@@ -2831,8 +2908,43 @@ pub(super) fn reduce_single_inst(
                     Opcode::Opaque | Opcode::Assume => {
                         nrec.a = resolve_val(val_map, ValueId(rec.a)).0;
                     }
-                    Opcode::CheckedBinOp
-                    | Opcode::UpdateField
+                    Opcode::CheckedBinOp => {
+                        let la = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.a)), rewrite.gvn);
+                        let rb = path_facts.subst_const(out, bb, resolve_val(val_map, ValueId(rec.b)), rewrite.gvn);
+                        nrec.a = la.0;
+                        nrec.b = rb.0;
+                        let emitted = if !nrec.is_pinned() {
+                            rewrite.emit(out, nrec)
+                        } else {
+                            out.append_inst(bb, nrec, ty, fact)
+                        };
+                        let checked_f0 = out.types.field(ty, None, 0).map(|f| f.ty).or_else(|| {
+                            match out.types.shape(ty) {
+                                TypeShape::Tuple(elems) => elems.first().copied(),
+                                _ => None,
+                            }
+                        });
+                        if !nrec.is_pinned()
+                            && let Some(val_op) = decode_binop(nrec.aux).checked_value_op()
+                            && let Some((int_bits, _)) = out.scalar_int_info(out.ty(la)).filter(|&(b, _)| b > 0 && b <= 64)
+                            && out.scalar_int_info(out.ty(rb)).is_some_and(|(b, _)| b == int_bits)
+                            && checked_f0.is_some_and(|ft| out.scalar_int_info(ft).is_some_and(|(b, _)| b == int_bits))
+                        {
+                            let comm = matches!(val_op, BinaryOp::Add | BinaryOp::Mul);
+                            let (ka, kb) = if comm && la.0 > rb.0 { (rb.0, la.0) } else { (la.0, rb.0) };
+                            rewrite.gvn.entry(GvnKey {
+                                op: Opcode::CheckedBinOp as u8,
+                                flags: 0,
+                                aux: encode_binop(val_op),
+                                a: ka,
+                                b: kb,
+                                c: 1 | (u32::from(int_bits) << 1),
+                                ty: 0,
+                            }).or_insert(emitted);
+                        }
+                        return emitted;
+                    }
+                    Opcode::UpdateField
                     | Opcode::MakeSlice
                     | Opcode::HeapAlloc
                     | Opcode::PackWords => {

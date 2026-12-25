@@ -309,8 +309,14 @@ pub(super) fn sink_pack(f: &mut Function, bb: BlockId, uses: &UseBlocks) -> Opti
     };
     if selected.block == bb || !private_pack(f, &group, scratch?) { return None; }
     let features = b.required_features;
+    let loop_depth = b.loop_depth;
+    let is_cold = b.is_cold;
+    let cold_path_hint = b.cold_path_hint;
     let split = f.new_block();
     f.blocks[split.index()].required_features = features;
+    f.blocks[split.index()].loop_depth = loop_depth;
+    f.blocks[split.index()].is_cold = is_cold;
+    f.blocks[split.index()].cold_path_hint = cold_path_hint;
     f.blocks[bb.index()].insts.retain(|v| !group.contains(v));
     f.blocks[split.index()].insts = group;
     f.set_term(split, Terminator::Goto(selected));

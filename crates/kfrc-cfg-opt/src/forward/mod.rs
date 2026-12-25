@@ -33,7 +33,6 @@ mod tag_path;
 
 pub use self::cfg_simplify::{cleanup_layout_cfg, merge_linear_blocks};
 pub use self::sroa::promote_local_slots;
-pub(crate) use self::block_param_opt::filter_edge_args;
 use self::block_param_opt::*;
 use self::cfg_simplify::*;
 use self::inline::*;

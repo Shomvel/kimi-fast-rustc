@@ -11,27 +11,13 @@
 
 pub mod abi_lower;
 mod storage;
-mod cached_field;
 mod checked_tuple;
 mod guarded_args;
 mod matchers;
 mod result_layout;
 pub mod post_lir;
-mod sret_edge;
-mod stored_guard;
 mod range_pair;
 mod range_table;
-mod ordered_scan;
-mod ordering_join;
-mod scan_range;
-mod loop_offset;
-mod step_join;
-mod pair_guard;
-mod byte_scan;
-mod cold_store;
-mod select_guard;
-mod stored_select;
-mod peel_checked;
 mod wide_return;
 
 use kfrc_body::fx_hash::HashMap;
@@ -74,12 +60,6 @@ pub fn lower_data_to_lir_in_place(data: &mut Function, optimize: bool) {
     let env = PassEnv::get();
     if optimize && !env.is_disabled("cold_result") {
         result_layout::mark_err_returns(data);
-    }
-    if optimize && !env.is_disabled("sret_edge") {
-        sret_edge::sink_result_lanes(data);
-    }
-    if optimize && !env.is_disabled("wide_return_copy") {
-        wide_return::forward(data);
     }
     if optimize && !env.is_disabled("range_table") {
         range_table::fold(data);

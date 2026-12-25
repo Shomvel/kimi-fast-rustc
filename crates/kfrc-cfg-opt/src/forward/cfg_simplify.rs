@@ -1542,6 +1542,8 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                 }
             }
 
+            let join_cold = func.blocks[join.index()].is_cold;
+            let join_cold_hint = func.blocks[join.index()].cold_path_hint;
             for (pred, index, range) in incoming {
                 // A goto can absorb the join. Split only the chosen arm of a
                 // branch/switch, even if several arms have the same destination.
@@ -1551,11 +1553,14 @@ pub(super) fn thread_three_way_cmp_joins(func: &mut Function, stats: &mut Forwar
                     let edge = func.new_block();
                     func.blocks[edge.index()].loop_depth = func.blocks[pred.index()].loop_depth;
                     func.blocks[edge.index()].is_cold = func.blocks[pred.index()].is_cold;
+                    func.blocks[edge.index()].cold_path_hint = func.blocks[pred.index()].cold_path_hint;
                     func.blocks[edge.index()].required_features = func.blocks[pred.index()].required_features;
                     let term = &mut func.blocks[pred.index()].term;
                     *term.targets_mut().nth(index).unwrap() = JumpTarget::empty(edge);
                     edge
                 };
+                func.blocks[dst.index()].is_cold |= join_cold;
+                func.blocks[dst.index()].cold_path_hint |= join_cold_hint;
                 let mut remap = HashMap::default();
                 let params = &func.blocks[join.index()].params;
                 remap.extend(params.iter().copied().zip(func.edge_arg_slice(range).iter().copied()));

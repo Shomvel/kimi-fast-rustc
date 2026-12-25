@@ -853,9 +853,6 @@ mod tests;
 pub fn run_post_lir(func: &mut Function, optimize: bool) {
     let env = PassEnv::get();
     if optimize {
-        if !env.is_disabled("select_guard") {
-            super::select_guard::fold(func);
-        }
         super::guarded_args::fold(func);
         super::range_pair::fold(func);
         if !env.is_disabled("memcpyopt") {
@@ -865,21 +862,9 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
             crate::memcpyopt::sink_discarded_copies(func);
         }
     }
-    let peeled = optimize && func.has_loops && !env.is_disabled("peel_checked") && super::peel_checked::fold(func);
-    let mut term_folded = lir_cleanup(func) || peeled;
-    let ordered = optimize && !env.is_disabled("ordering_join") && super::ordering_join::fold(func);
-    let stepped = optimize && func.has_loops && !env.is_disabled("step_join") && super::step_join::fold(func);
-    let projected = optimize && !env.is_disabled("stored_select") && super::stored_select::fold(func);
-    let niche = optimize && !env.is_disabled("niche_guard") && super::select_guard::niche::fold(func);
-    let cached = optimize && !env.is_disabled("cached_field") && super::cached_field::fold(func);
-    let pair = optimize && !env.is_disabled("pair_guard") && super::pair_guard::fold(func);
-    if optimize
-        && (super::range_pair::fold_nested_bounds(func) || niche || cached || pair || projected || stepped || ordered)
-    {
+    let mut term_folded = lir_cleanup(func);
+    if optimize && super::range_pair::fold_nested_bounds(func) {
         lir_cleanup(func);
-        if stepped && !env.is_disabled("step_compare") {
-            super::step_join::compare::fold(func);
-        }
         term_folded = true;
     }
 
@@ -896,8 +881,7 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         && !env.is_disabled("wide_ret_join")
         && !env.is_disabled("wide_edges_general")
         && super::wide_return::expose_returns(func);
-    let threaded = optimize && !env.is_disabled("stored_guard") && super::stored_guard::thread(func);
-    if exposed || threaded || term_folded || func.blocks.len() != before_blocks || func.has_loops {
+    if exposed || term_folded || func.blocks.len() != before_blocks || func.has_loops {
         func.analyze_cfg_and_escapes();
     }
 
@@ -908,24 +892,6 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
         func.slot_liveness_verified.clear();
         func.slot_conflict_bits.clear();
         func.recompute_uses();
-    }
-    if optimize && !env.is_disabled("byte_scan") && super::byte_scan::fold(func) {
-        lir_cleanup(func);
-        crate::forward::cleanup_layout_cfg(func);
-        func.analyze_cfg_and_escapes();
-    }
-    if optimize && !env.is_disabled("ordered_scan") && super::ordered_scan::fold(func) {
-        lir_cleanup(func);
-        func.analyze_cfg_and_escapes();
-    }
-    if optimize && !env.is_disabled("scan_range") && super::scan_range::fold(func) {
-        func.analyze_cfg_and_escapes();
-    }
-    if optimize && !env.is_disabled("loop_offset") {
-        super::loop_offset::fold(func);
-        if func.has_loops && !env.is_disabled("paired_iv") {
-            super::loop_offset::paired::reduce(func);
-        }
     }
     if optimize && !env.is_disabled("scaled_iv") && crate::loops::scaled_iv::reduce(func) {
         lir_cleanup(func);
@@ -943,15 +909,8 @@ pub fn run_post_lir(func: &mut Function, optimize: bool) {
     if optimize && !env.is_disabled("range_table") && !env.is_disabled("low_keys") {
         super::range_table::low_keys::run(func);
     }
-    if optimize && super::checked_tuple::reuse_checked_word(func) {
-        func.bump_def_epoch();
-        func.recompute_uses();
-    }
     if optimize && crate::wide_int::reuse_low_products(func) {
         func.recompute_uses();
-    }
-    if optimize && !env.is_disabled("cold_store") {
-        super::cold_store::sink(func);
     }
     crate::fsched::run_sink_constants(func);
     if optimize && !env.is_disabled("fsched") {
